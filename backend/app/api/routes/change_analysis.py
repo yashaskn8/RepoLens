@@ -609,7 +609,9 @@ def get_change_analysis_markdown_report(
         content=report.markdown_report,
         media_type="text/markdown",
         headers={
-            "Content-Disposition": f"attachment; filename=repolens_change_report_{str(analysis_id)[:8]}.md"
+            "Content-Disposition": f"attachment; filename=repolens_change_report_{str(analysis_id)[:8]}.md",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
         },
     )
 

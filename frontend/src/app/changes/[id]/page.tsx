@@ -12,6 +12,9 @@ import { Skeleton } from '@/components/ui/Skeleton';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { useAuth } from '@/context/AuthContext';
 import { ChangeTelemetryPanel } from '@/features/change-analysis/ChangeTelemetryPanel';
+import { ContractDeltasPanel } from '@/features/change-analysis/ContractDeltasPanel';
+import { ImpactExplorer } from '@/features/change-analysis/ImpactExplorer';
+import { OwnedReviewReport } from '@/features/review/ReviewReportPanel';
 import {
   ApiError,
   fetchChangeAnalysis,
@@ -122,6 +125,9 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
   const [telemetryRetry, setTelemetryRetry] = useState(0);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const [impactSeverity, setImpactSeverity] = useState('ALL');
+  const [impactStatus, setImpactStatus] = useState('ALL');
+  const [expandedImpactId, setExpandedImpactId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isPublishing, setIsPublishing] = useState(false);
   const [confirmedPublish, setConfirmedPublish] = useState(false);
@@ -130,6 +136,34 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
   const [analysisLoadError, setAnalysisLoadError] = useState<string | null>(null);
   const [artifactRetryToken, setArtifactRetryToken] = useState(0);
   const retryPendingRef = useRef(false);
+
+  // Optional diagnostics are fetched only when opened, independently of required evidence.
+  const completedAnalysis = analysis?.status === 'COMPLETED';
+  useEffect(() => {
+    if (!completedAnalysis || centerTab !== 'telemetry') {
+      setTelemetry(null);
+      setTelemetryLoading(false);
+      setTelemetryError(null);
+      return;
+    }
+    let cancelled = false;
+    const controller = new AbortController();
+    setTelemetry(null);
+    setTelemetryLoading(true);
+    setTelemetryError(null);
+    void withChangeDetailDeadline((signal) => {
+      signal.addEventListener('abort', () => controller.abort(), { once: true });
+      return fetchChangeAnalysisTelemetry(analysisId, controller.signal);
+    }).then((value) => {
+      if (!cancelled && value.analysis_id === analysisId) setTelemetry(value);
+      else if (!cancelled) setTelemetryError('Telemetry did not match this analysis.');
+    }, (error: unknown) => {
+      if (!cancelled) setTelemetryError(getErrorMessage(error, 'Unable to load execution telemetry.'));
+    }).finally(() => {
+      if (!cancelled) setTelemetryLoading(false);
+    });
+    return () => { cancelled = true; controller.abort(); };
+  }, [analysisId, completedAnalysis, centerTab, telemetryRetry]);
 
   useEffect(() => {
     let cancelled = false;
@@ -229,34 +263,6 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
       if (retryTimer) clearTimeout(retryTimer);
     };
   }, [analysisId, artifactRetryToken]);
-
-  // Optional diagnostics are fetched only when opened, independently of required evidence.
-  const completedAnalysis = analysis?.status === 'COMPLETED';
-  useEffect(() => {
-    if (!completedAnalysis || centerTab !== 'telemetry') {
-      setTelemetry(null);
-      setTelemetryLoading(false);
-      setTelemetryError(null);
-      return;
-    }
-    let cancelled = false;
-    const controller = new AbortController();
-    setTelemetry(null);
-    setTelemetryLoading(true);
-    setTelemetryError(null);
-    void withChangeDetailDeadline((signal) => {
-      signal.addEventListener('abort', () => controller.abort(), { once: true });
-      return fetchChangeAnalysisTelemetry(analysisId, controller.signal);
-    }).then((value) => {
-      if (!cancelled && value.analysis_id === analysisId) setTelemetry(value);
-      else if (!cancelled) setTelemetryError('Telemetry did not match this analysis.');
-    }, (error: unknown) => {
-      if (!cancelled) setTelemetryError(getErrorMessage(error, 'Unable to load execution telemetry.'));
-    }).finally(() => {
-      if (!cancelled) setTelemetryLoading(false);
-    });
-    return () => { cancelled = true; controller.abort(); };
-  }, [analysisId, completedAnalysis, centerTab, telemetryRetry]);
 
   const retryMissingArtifacts = () => {
     if (analysis?.status !== 'COMPLETED' || missingArtifacts.length === 0 || retryPendingRef.current) return;
@@ -664,52 +670,10 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
                       title="Zero breaking changes detected"
                       description="No route or schema deltas were detected in the available structural diff. This is not a compatibility guarantee."
                     />
-                  ) : (
-                    <>
-                      {diff?.route_deltas?.map((rDelta, idx) => (
-                        <div
-                          key={idx}
-                          style={{
-                            padding: '1rem',
-                            background: 'rgba(239, 68, 68, 0.08)',
-                            border: '1px solid rgba(239, 68, 68, 0.3)',
-                            borderRadius: 'var(--radius-md)',
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.35rem' }}>
-                            <Badge variant="critical" size="sm">ROUTE DELTA</Badge>
-                            <span style={{ fontSize: '0.875rem', fontWeight: 600, color: '#ffffff' }}>
-                              {rDelta.head_http_method || rDelta.base_http_method} {rDelta.head_path || rDelta.base_path}
-                            </span>
-                          </div>
-                          <p style={{ fontSize: '0.8125rem', color: 'var(--text-secondary)' }}>
-                            {rDelta.change_type} • {rDelta.details}
-                          </p>
-                        </div>
-                      ))}
-
-                      {diff?.schema_deltas?.map((sDelta, idx) => (
-                        <div
-                          key={idx}
-                          style={{
-                            padding: '1rem',
-                            background: 'rgba(239, 68, 68, 0.08)',
-                            border: '1px solid rgba(239, 68, 68, 0.3)',
-                            borderRadius: 'var(--radius-md)',
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.35rem' }}>
-                            <Badge variant="critical" size="sm">SCHEMA DELTA</Badge>
-                            <span style={{ fontSize: '0.875rem', fontWeight: 600, color: '#ffffff' }}>
-                              {sDelta.model_name}.{sDelta.field_name}
-                            </span>
-                          </div>
-                          <p style={{ fontSize: '0.8125rem', color: 'var(--text-secondary)' }}>
-                            {sDelta.change_type} • {sDelta.details}
-                          </p>
-                        </div>
-                      ))}
-                    </>
+                  ) : null}
+                  {diff !== null && (
+                    <ContractDeltasPanel routeDeltas={diff.route_deltas ?? []} schemaDeltas={diff.schema_deltas ?? []}
+                      dependencyDeltas={diff.dependency_deltas ?? []} configDeltas={diff.config_deltas ?? []} />
                   )}
                 </div>
               )}
@@ -734,34 +698,9 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
                       description="No downstream caller impacts were returned by the available analysis. This is not proof that no consumers are affected."
                     />
                   ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
-                      {impacts.map((impact, idx) => (
-                        <div
-                          key={idx}
-                          style={{
-                            padding: '0.85rem 1rem',
-                            background: 'rgba(5, 8, 18, 0.7)',
-                            border: '1px solid var(--border-subtle)',
-                            borderRadius: 'var(--radius-md)',
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                          }}
-                        >
-                          <div>
-                            <div style={{ fontSize: '0.8125rem', fontWeight: 600, color: '#ffffff', fontFamily: 'var(--font-mono)' }}>
-                              {impact.affected_symbol || impact.affected_file || impact.title}
-                            </div>
-                            <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                              Impact type: {impact.impact_type} • Source: {impact.source_symbol || impact.source_file || 'File change'}
-                            </div>
-                          </div>
-                          <Badge variant="cyan" size="sm">
-                            {impact.severity || 'IMPACT'}
-                          </Badge>
-                        </div>
-                      ))}
-                    </div>
+                    <ImpactExplorer impacts={impacts} severityFilter={impactSeverity} onSeverityFilterChange={setImpactSeverity}
+                      statusFilter={impactStatus} onStatusFilterChange={setImpactStatus}
+                      expandedImpactId={expandedImpactId} onToggleExpand={(id) => setExpandedImpactId(current => current === id ? null : id)} />
                   )}
                 </div>
               )}
@@ -785,6 +724,7 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
                   }}
                 >
                   {review?.summary || 'No review summary generated yet.'}
+                  {completedAnalysis && <OwnedReviewReport key={analysisId} analysisId={analysisId} />}
                 </div>
               )}
             </div>

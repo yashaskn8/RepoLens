@@ -35,7 +35,7 @@ export const ImpactExplorer: React.FC<ImpactExplorerProps> = ({
       <div className="flex justify-between items-center mb-5 flex-wrap gap-3">
         <div className="flex gap-2 items-center flex-wrap" role="group" aria-label="Filter by severity">
           <span className="text-xs text-slate-400 font-semibold">Severity:</span>
-          {['ALL', 'CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].map((sev) => (
+          {['ALL', 'CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO'].map((sev) => (
             <Button
               key={sev}
               variant={severityFilter === sev ? 'filter-active' : 'filter'}
@@ -78,8 +78,8 @@ export const ImpactExplorer: React.FC<ImpactExplorerProps> = ({
             return (
               <div
                 key={imp.id}
-                className="finding-card cursor-pointer"
-                onClick={() => onToggleExpand(imp.id)}
+                className="glass-panel"
+                style={{ padding: '0.85rem', borderRadius: 'var(--radius-md)' }}
               >
                 <div className="flex justify-between items-start flex-wrap gap-2">
                   <div className="flex items-center gap-2 flex-wrap">
@@ -97,9 +97,9 @@ export const ImpactExplorer: React.FC<ImpactExplorerProps> = ({
                       {imp.verification_status}
                     </Badge>
                   </div>
-                  <span className="text-xs text-slate-400">
-                    {isExpanded ? '▲ Hide Evidence' : '▼ Expand Evidence'}
-                  </span>
+                  <Button variant="secondary" size="sm" aria-expanded={isExpanded} onClick={() => onToggleExpand(imp.id)}>
+                    {isExpanded ? 'Hide Evidence' : 'Expand Evidence'}
+                  </Button>
                 </div>
 
                 <div className="text-base font-semibold mt-2.5 text-slate-100">
@@ -128,10 +128,17 @@ export const ImpactExplorer: React.FC<ImpactExplorerProps> = ({
                     onClick={(e) => e.stopPropagation()}
                   >
                     <div className="text-xs font-semibold text-slate-400 mb-2">
-                      DETERMINISTIC EVIDENCE & CONTEXT PAYLOAD
+                      Impact provenance (reported verification status: {imp.verification_status})
                     </div>
                     <pre className="code-snippet">
-                      {JSON.stringify(imp.evidence_payload || {}, null, 2)}
+                      {JSON.stringify({
+                        source_file: imp.source_file,
+                        source_symbol: imp.source_symbol,
+                        affected_file: imp.affected_file,
+                        affected_symbol: imp.affected_symbol,
+                        impact_type: imp.impact_type,
+                        verification_status: imp.verification_status,
+                      }, null, 2)}
                     </pre>
                   </div>
                 )}

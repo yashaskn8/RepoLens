@@ -29,14 +29,14 @@ export const ContractDeltasPanel: React.FC<ContractDeltasPanelProps> = ({
         </div>
         {routeDeltas.length === 0 ? (
           <div className="text-slate-400 text-xs">
-            No API route contract changes detected.
+            No API route changes in the available diff; omitted scope is unknown.
           </div>
         ) : (
           <div className="flex flex-col gap-3">
             {routeDeltas.map((r, idx) => (
-              <div key={idx} className="finding-card">
+              <div key={idx} className="glass-panel" style={{ padding: '0.85rem', borderRadius: 'var(--radius-md)' }}>
                 <div className="flex items-center gap-2 flex-wrap">
-                  <Badge variant="high">{r.change_type}</Badge>
+                  <Badge variant="tag">{r.change_type}</Badge>
                   <span className="font-mono font-semibold text-xs text-slate-100">{r.route_name}</span>
                   <Badge variant="tag">{r.file_path}</Badge>
                 </div>
@@ -56,14 +56,14 @@ export const ContractDeltasPanel: React.FC<ContractDeltasPanelProps> = ({
         </div>
         {schemaDeltas.length === 0 ? (
           <div className="text-slate-400 text-xs">
-            No schema or model field changes detected.
+            No schema or model changes in the available diff.
           </div>
         ) : (
           <div className="flex flex-col gap-3">
             {schemaDeltas.map((s, idx) => (
-              <div key={idx} className="finding-card">
+              <div key={idx} className="glass-panel" style={{ padding: '0.85rem', borderRadius: 'var(--radius-md)' }}>
                 <div className="flex items-center gap-2 flex-wrap">
-                  <Badge variant="medium">{s.change_type}</Badge>
+                  <Badge variant="tag">{s.change_type}</Badge>
                   <span className="font-mono font-semibold text-xs text-slate-100">
                     {s.model_name}.{s.field_name}
                   </span>
@@ -87,12 +87,12 @@ export const ContractDeltasPanel: React.FC<ContractDeltasPanelProps> = ({
         </div>
         {dependencyDeltas.length === 0 ? (
           <div className="text-slate-400 text-xs">
-            No dependency manifest changes detected.
+            No dependency changes in the available diff.
           </div>
         ) : (
           <div className="flex flex-col gap-3">
             {dependencyDeltas.map((d, idx) => (
-              <div key={idx} className="finding-card">
+              <div key={idx} className="glass-panel" style={{ padding: '0.85rem', borderRadius: 'var(--radius-md)' }}>
                 <div className="flex items-center gap-2 flex-wrap">
                   <Badge variant="info">{d.change_type}</Badge>
                   <span className="font-semibold text-xs text-slate-100">{d.package_name}</span>
@@ -115,7 +115,7 @@ export const ContractDeltasPanel: React.FC<ContractDeltasPanelProps> = ({
           </div>
           <div className="flex flex-col gap-3">
             {configDeltas.map((c, idx) => (
-              <div key={idx} className="finding-card">
+              <div key={idx} className="glass-panel" style={{ padding: '0.85rem', borderRadius: 'var(--radius-md)' }}>
                 <div className="flex items-center gap-2 flex-wrap">
                   <Badge variant="info">{c.change_type}</Badge>
                   <span className="font-mono font-semibold text-xs text-slate-100">{c.key}</span>
