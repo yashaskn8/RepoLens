@@ -18,7 +18,8 @@ from app.agents.checkpointer import get_analysis_checkpointer
 from app.agents.graph import run_analysis_workflow
 from app.analysis.service import get_intelligence_service
 from app.analysis.chainbrain_explanations import explain_with_ai
-from app.analysis.authority import authority_digest, compatibility_digest, runtime_authorities
+from app.analysis.authority import compatibility_digest, runtime_authorities
+from app.analysis.reuse import exact_reuse_key
 from app.artifacts.scan_provenance import (
     publish_analysis_artifacts,
     publish_finding_provenance,
@@ -433,7 +434,12 @@ async def execute_background_scan(
             policy_snapshot_id=scan_policy_snapshot_id(db, scan_model),
             scanner_summary=scanner_summary,
         )
-        graph_meta["analysis_authority_fingerprint"] = authority_digest(authority_values)
+        graph_meta["analysis_authority_fingerprint"] = exact_reuse_key(
+            tenant_id=tenant_id,
+            repository_id=authority_values.get("repository"),
+            commit_sha=commit_sha,
+            authorities=authority_values,
+        )
         graph_meta["analysis_compatibility_fingerprint"] = compatibility_digest(authority_values)
         graph_meta["analysis_authorities"] = authority_values
         graph_meta["artifact_lineage"] = [

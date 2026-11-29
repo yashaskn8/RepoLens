@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from app.analysis.authority import analysis_fingerprint
 from app.schemas.evidence import Evidence
 from app.services.finding_grounding import (
     GROUNDING_SCHEMA_VERSION,
@@ -50,13 +51,8 @@ def exact_reuse_key(
         return None
     required = dict(authorities)
     required.update({"tenant": tenant_id, "repository": repository_id, "commit": commit_sha})
-    # The key must contain the authority values themselves, not only a caller
-    # supplied digest, so an omitted component cannot collide accidentally.
-    missing = [k for k in ("ingestion", "parser", "scanner", "analysis_policy", "graph", "verifier", "detectors", "prompt_schema", "runtime_policy") if required.get(k) in (None, "", "unknown", "UNVERIFIED")]
-    if missing:
-        return None
-    encoded = json.dumps(required, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    # Use the same required-authority validation and digest as runtime admission.
+    return analysis_fingerprint(required)
 
 
 def _attestation(notes: Any) -> dict[str, Any] | None:

@@ -283,6 +283,15 @@ export async function fetchCurrentUser(): Promise<UserResponse> {
 /* System & Health API                                                       */
 /* ========================================================================= */
 
+/** Read-only aggregate operations status; the server independently requires an operator. */
+export async function fetchOperationsOverview(signal?: AbortSignal): Promise<Record<string, unknown>> {
+  const response = await apiFetch('/api/v1/operations/overview', { cache: 'no-store', signal });
+  if (!response.ok) throw await apiErrorFromResponse(response, 'Operations overview unavailable');
+  const value: unknown = await response.json();
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid operations response.');
+  return value as Record<string, unknown>;
+}
+
 export async function fetchHealth(): Promise<HealthResponse> {
   const response = await apiFetch('/health', {
     cache: 'no-store',

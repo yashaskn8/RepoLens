@@ -107,6 +107,7 @@ def runtime_authorities(
     scanner_sources = [
         root / "analysis" / "service.py",
         root / "analysis" / "core.py",
+        root / "analysis" / "workflow_security.py",
         root / "analysis" / "base.py",
         root / "analysis" / "adapters" / "semgrep.py",
         root / "analysis" / "adapters" / "trivy.py",
@@ -117,6 +118,9 @@ def runtime_authorities(
         root / "graph" / "builder.py",
         root / "graph" / "matcher.py",
         root / "graph" / "schemas.py",
+        root / "graph" / "persistent.py",
+        root / "graph" / "module_resolution.py",
+        root / "graph" / "imports.py",
         root / "context" / "runtime.py",
         root / "retrieval" / "service.py",
     ]
@@ -143,6 +147,13 @@ def runtime_authorities(
     values["ingestion"] = source_fingerprint(*(str(path) for path in ingestion_sources))
     values["scanner"] = values.get("scanner") or scanner_config_fingerprint
     values["graph"] = source_fingerprint(*(str(path) for path in graph_sources))
+    # Changes to specialist orchestration and verification must invalidate exact reuse.
+    values["verifier"] = source_fingerprint(*(str(root / "agents" / name) for name in (
+        "verifier.py", "graph.py", "state.py", "grounding.py", "revision.py", "investigator.py",
+    )))
+    values["detectors"] = source_fingerprint(*(str(root / "agents" / name) for name in (
+        "deterministic.py", "architecture.py", "integration.py", "security.py", "bug.py", "mapper.py",
+    )))
     return values
 
 

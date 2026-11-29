@@ -15,6 +15,7 @@ import { ChangeTelemetryPanel } from '@/features/change-analysis/ChangeTelemetry
 import { ContractDeltasPanel } from '@/features/change-analysis/ContractDeltasPanel';
 import { ImpactExplorer } from '@/features/change-analysis/ImpactExplorer';
 import { OwnedReviewReport } from '@/features/review/ReviewReportPanel';
+import { ChangeReviewPanel } from '@/features/review/ChangeReviewPanel';
 import {
   ApiError,
   fetchChangeAnalysis,
@@ -128,6 +129,7 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
   const [impactSeverity, setImpactSeverity] = useState('ALL');
   const [impactStatus, setImpactStatus] = useState('ALL');
   const [expandedImpactId, setExpandedImpactId] = useState<string | null>(null);
+  const [expandedReviewId, setExpandedReviewId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isPublishing, setIsPublishing] = useState(false);
   const [confirmedPublish, setConfirmedPublish] = useState(false);
@@ -755,40 +757,9 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
                       : 'No automated review findings were returned; this is not a safety guarantee.'}
                   </div>
                 ) : (
-                  review.findings.map((item, idx) => (
-                    <div
-                      key={idx}
-                      style={{
-                        padding: '0.85rem',
-                        borderRadius: 'var(--radius-md)',
-                        backgroundColor: 'rgba(5, 8, 18, 0.7)',
-                        border: '1px solid var(--border-subtle)',
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginBottom: '0.3rem' }}>
-                        <Badge
-                          variant={
-                            item.severity === 'CRITICAL'
-                              ? 'critical'
-                              : item.severity === 'HIGH'
-                              ? 'high'
-                              : item.severity === 'MEDIUM'
-                              ? 'medium'
-                              : 'low'
-                          }
-                          size="sm"
-                        >
-                          {item.severity}
-                        </Badge>
-                        <span style={{ fontSize: '0.8125rem', fontWeight: 600, color: '#ffffff' }}>
-                          {item.title}
-                        </span>
-                      </div>
-                      <p style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-                        {item.reasoning_summary}
-                      </p>
-                    </div>
-                  ))
+                  <ChangeReviewPanel reviewFindings={review.findings}
+                    expandedFindingId={expandedReviewId}
+                    onToggleExpand={id => setExpandedReviewId(current => current === id ? null : id)} />
                 )}
               </div>
             </div>

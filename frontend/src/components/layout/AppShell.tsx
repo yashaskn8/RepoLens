@@ -7,6 +7,7 @@ import { useAuth } from '@/context/AuthContext';
 import { HealthResponse } from '@/types/domain';
 import { fetchHealth } from '@/lib/api';
 import { AppHeader } from './AppHeader';
+import { AppFooter } from './AppFooter';
 import { AuthModal } from '@/components/auth/AuthModal';
 import { CommandPalette } from '@/components/ui/CommandPalette';
 import {
@@ -92,7 +93,7 @@ export function AppShell({ children, breadcrumbs = [], title }: AppShellProps) {
 
   const renderNavLinks = (collapsed: boolean) => (
     <nav style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
-      {navItems.map((item) => {
+      {(isOperator ? [...navItems, { label: 'Operations', href: '/operations', icon: <LayoutDashboard size={18} /> }] : navItems).map((item) => {
         const isActive = pathname === item.href || (item.href !== '/dashboard' && pathname.startsWith(item.href));
         return (
           <Link
@@ -358,6 +359,7 @@ export function AppShell({ children, breadcrumbs = [], title }: AppShellProps) {
         >
           {children}
         </main>
+        <AppFooter health={health} />
       </div>
     </div>
   );

@@ -39,6 +39,10 @@ export const ScanStatusPanel: React.FC<ScanStatusPanelProps> = ({ scan }) => {
           <div className="metric-value text-sm" style={{ overflowWrap: 'anywhere' }}>{scan.repository_url}</div>
         </div>
         <div className="metric-item">
+          <div className="metric-label">BRANCH</div>
+          <div className="metric-value-mono">{scan.branch || scan.requested_branch || 'Not reported'}</div>
+        </div>
+        <div className="metric-item">
           <div className="metric-label">COMMIT SHA</div>
           <div className="metric-value-mono">{scan.commit_hash || 'Not reported'}</div>
         </div>

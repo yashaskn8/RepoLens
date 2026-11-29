@@ -20,3 +20,14 @@ Method: three role-based review passes (frontend reachability, backend authority
 ## Verification status
 
 The merged baseline passed CI. The subsequent diagnostics integration had frontend regression failures. Corrections and additional tests are committed, but the combined new revision must pass CI before claiming successful verification. The full repository has not yet been exhaustively analyzed.
+
+
+## Follow-up wiring and consolidation
+
+- Active scan and PR entry routes now share the legacy input presentation rather than starting another stateful controller. Scan lifecycle status and recorded route-contract matches are reachable; unavailable graph nodes remain explicitly unavailable.
+- Remediation compatibility exports are used by the active route. All five existing lifecycle panels were already reachable; patch labels now describe static verification without an assumed check count or safety guarantee.
+- Existing read-only operator diagnostics are reachable through an independently server-authorized endpoint, with identity-keyed rendering and bounded requests. Mutation endpoints are not newly exposed.
+- Exact reuse now delegates to the central authority digest; scanner, graph and specialist source coverage contributes to reuse invalidation. The existing agent execution topology and checkpoint contract are preserved because runtime specialist registration was confirmed and there was no demonstrated safe duplicate to remove.
+- Legacy controllers remain preserved and test-covered. Their independent submission flows have not been mounted in production. Incremental reuse remains disabled pending verified full change discovery.
+- Shared role, service status and footer components are mounted; common metric and progress styles are defined. This does not establish that every selector or export is reachable.
+- New tests are committed. Latest combined CI and browser end-to-end behavior must be verified before marking this follow-up complete.

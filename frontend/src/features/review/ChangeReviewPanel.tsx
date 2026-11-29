@@ -1,6 +1,7 @@
 import React from 'react';
 import { ChangeReviewFinding } from '@/types/domain';
 import { Badge } from '@/components/ui/Badge';
+import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 
 export interface ChangeReviewPanelProps {
@@ -19,7 +20,7 @@ export const ChangeReviewPanel: React.FC<ChangeReviewPanelProps> = ({
       <EmptyState
         icon="🤖"
         title="No AI review findings"
-        description="No findings generated or analysis is still in progress."
+        description="No findings were returned by the available review. This is not a safety guarantee."
       />
     );
   }
@@ -31,8 +32,8 @@ export const ChangeReviewPanel: React.FC<ChangeReviewPanelProps> = ({
         return (
           <div
             key={rf.id}
-            className="finding-card cursor-pointer"
-            onClick={() => onToggleExpand(rf.id)}
+            className="glass-panel"
+            style={{ padding: '0.85rem', borderRadius: 'var(--radius-md)' }}
           >
             <div className="flex justify-between items-start flex-wrap gap-2">
               <div className="flex items-center gap-2 flex-wrap">
@@ -44,9 +45,9 @@ export const ChangeReviewPanel: React.FC<ChangeReviewPanelProps> = ({
                   {rf.verdict} ({Math.round(rf.confidence * 100)}%)
                 </Badge>
               </div>
-              <span className="text-xs text-slate-400">
-                {isExpanded ? '▲ Hide Details' : '▼ View Details'}
-              </span>
+              <Button size="sm" variant="secondary" aria-expanded={isExpanded} onClick={() => onToggleExpand(rf.id)}>
+                {isExpanded ? 'Hide Details' : 'View Details'}
+              </Button>
             </div>
 
             <div className="text-base font-semibold mt-2.5 text-slate-100">
@@ -81,7 +82,7 @@ export const ChangeReviewPanel: React.FC<ChangeReviewPanelProps> = ({
                   GROUNDED EVIDENCE REFS
                 </div>
                 <div className="text-xs text-slate-300 mb-3 font-mono">
-                  {rf.evidence_refs.join(', ') || 'Direct AST diff facts'}
+                  {rf.evidence_refs.join(', ') || 'No evidence references reported'}
                 </div>
 
                 {rf.assumptions && rf.assumptions.length > 0 && (
