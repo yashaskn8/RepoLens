@@ -2,8 +2,7 @@
 
 import React from 'react';
 import Link from 'next/link';
-import { Layers, GitBranch, Shield, Heart } from 'lucide-react';
-import { Badge } from '@/components/ui/Badge';
+import { Layers } from 'lucide-react';
 import { HealthResponse } from '@/types/domain';
 import { StatusIndicator } from '@/components/ui/StatusIndicator';
 

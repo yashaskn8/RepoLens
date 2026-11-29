@@ -4,7 +4,6 @@ import React from 'react';
 import Link from 'next/link';
 import { Layers, ArrowRight, GitBranch, LogIn } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
-import { Badge } from '@/components/ui/Badge';
 import { useAuth } from '@/context/AuthContext';
 
 export interface LandingNavProps {

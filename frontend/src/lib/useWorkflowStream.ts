@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { WORKFLOW_EVENT_TYPES, WorkflowEvent, WorkflowEventType } from '@/types/domain';
+import { WORKFLOW_EVENT_TYPES, WorkflowEvent } from '@/types/domain';
 import { getApiBaseUrl } from '@/lib/api';
 import { WorkflowRetryBudget } from '@/lib/workflowRetry';
 import { isNewWorkflowEvent } from '@/lib/workflowEvent';

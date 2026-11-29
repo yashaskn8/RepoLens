@@ -10,7 +10,6 @@ import {
   Wrench,
   User,
   LayoutDashboard,
-  ExternalLink,
   Layers,
   ArrowRight,
 } from 'lucide-react';

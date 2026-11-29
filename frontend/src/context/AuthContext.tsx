@@ -5,7 +5,7 @@
  */
 
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { UserResponse, UserRole } from '@/types/domain';
+import { UserResponse } from '@/types/domain';
 import { fetchCurrentUser, loginUser, logoutUser, registerUser } from '@/lib/api';
 
 interface AuthContextType {

@@ -7,13 +7,8 @@ import {
   Server,
   FileCode,
   Database,
-  CheckCircle2,
-  AlertTriangle,
-  ArrowRight,
-  ExternalLink,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
-import { Button } from '@/components/ui/Button';
 
 export interface ArchitectureNode {
   id: string;

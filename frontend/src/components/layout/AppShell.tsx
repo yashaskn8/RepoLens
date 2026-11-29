@@ -22,7 +22,6 @@ import {
   Layers,
   X,
 } from 'lucide-react';
-import { Badge } from '@/components/ui/Badge';
 
 export interface AppShellProps {
   children: React.ReactNode;
@@ -70,7 +69,7 @@ export function AppShell({ children, breadcrumbs = [], title }: AppShellProps) {
   const [health, setHealth] = useState<HealthResponse | null>(null);
 
   const pathname = usePathname();
-  const { user, isOperator } = useAuth();
+  const { isOperator } = useAuth();
 
   useEffect(() => {
     fetchHealth()

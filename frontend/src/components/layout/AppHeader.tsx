@@ -7,16 +7,13 @@ import { HealthResponse } from '@/types/domain';
 import { StatusIndicator } from '@/components/ui/StatusIndicator';
 import { ServiceStatus } from './ServiceStatus';
 import { RoleBadge } from './RoleBadge';
-import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import {
   Search,
-  Shield,
   User,
   LogOut,
   LogIn,
   Menu,
-  Sparkles,
 } from 'lucide-react';
 
 export interface AppHeaderProps {
