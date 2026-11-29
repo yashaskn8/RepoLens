@@ -31,3 +31,11 @@ The merged baseline passed CI. The subsequent diagnostics integration had fronte
 - Legacy controllers remain preserved and test-covered. Their independent submission flows have not been mounted in production. Incremental reuse remains disabled pending verified full change discovery.
 - Shared role, service status and footer components are mounted; common metric and progress styles are defined. This does not establish that every selector or export is reachable.
 - New tests are committed. Latest combined CI and browser end-to-end behavior must be verified before marking this follow-up complete.
+
+
+## Function-level follow-up
+
+- Corrected the required empty-state description that caused the contract panel TypeScript build to fail.
+- Reconnected the existing findings list, evidence renderer and severity toolbar on active routes. Additional evidence is available without starting additional remediation controllers. INFO is separately filterable.
+- Bounded scan status, history, telemetry and complete findings-page retrieval. Rejected mismatched scan identity responses and backwards RUNNING-to-PENDING transitions. Shared poll reconciliation now also covers the preserved legacy workspace; late callbacks cannot release a newer submission lock.
+- Existing owner checks, verification and mutation authorization remain unchanged. No claim is made that all legacy exports or backend functions are reachable.

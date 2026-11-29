@@ -4,7 +4,7 @@ import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { FindingEvidence } from './FindingEvidence';
 import { RemediationLifecycle } from '@/components/RemediationLifecycle';
-import { AlertCircle, AlertTriangle, FileCode, HelpCircle, ShieldAlert, Sparkles, Wrench } from 'lucide-react';
+import { Wrench } from 'lucide-react';
 
 export interface FindingCardProps {
   finding: Finding;
@@ -118,34 +118,17 @@ export const FindingCard: React.FC<FindingCardProps> = ({
           </div>
           <div style={{ flex: 1 }}>
             {primaryEvidence ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.8125rem', fontFamily: 'var(--font-mono)', color: 'var(--accent-cyan)' }}>
-                  <FileCode size={14} />
-                  <span>{primaryEvidence.file_path}</span>
-                  {primaryEvidence.start_line && (
-                    <span style={{ color: 'var(--text-muted)' }}>
-                      :L{primaryEvidence.start_line}
-                      {primaryEvidence.end_line && primaryEvidence.end_line !== primaryEvidence.start_line ? `-L${primaryEvidence.end_line}` : ''}
-                    </span>
-                  )}
-                </div>
-
-                {primaryEvidence.code_snippet && (
-                  <pre
-                    style={{
-                      margin: '0.35rem 0 0 0',
-                      padding: '0.65rem 0.85rem',
-                      background: '#030611',
-                      border: '1px solid var(--border-subtle)',
-                      borderRadius: 'var(--radius-sm)',
-                      fontSize: '0.75rem',
-                      fontFamily: 'var(--font-mono)',
-                      color: 'var(--text-code)',
-                      overflowX: 'auto',
-                    }}
-                  >
-                    <code>{primaryEvidence.code_snippet}</code>
-                  </pre>
+              <div style={{ display: 'grid', gap: '0.65rem', minWidth: 0 }}>
+                <FindingEvidence evidence={primaryEvidence} />
+                {finding.evidences.length > 1 && (
+                  <details>
+                    <summary style={{ cursor: 'pointer', color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
+                      Additional recorded evidence ({finding.evidences.length - 1})
+                    </summary>
+                    <div style={{ display: 'grid', gap: '0.65rem', marginTop: '0.5rem' }}>
+                      {finding.evidences.slice(1).map(evidence => <FindingEvidence key={evidence.id} evidence={evidence} />)}
+                    </div>
+                  </details>
                 )}
               </div>
             ) : (
@@ -183,7 +166,7 @@ export const FindingCard: React.FC<FindingCardProps> = ({
       {/* Embedded Remediation Lifecycle */}
       {isExpanded && (
         <div style={{ marginTop: '0.75rem', paddingTop: '0.75rem', borderTop: '1px solid var(--border-subtle)' }}>
-          <RemediationLifecycle finding={finding} />
+          <RemediationLifecycle key={finding.id} finding={finding} />
         </div>
       )}
     </article>

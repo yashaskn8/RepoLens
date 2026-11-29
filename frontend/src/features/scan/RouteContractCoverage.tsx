@@ -34,7 +34,7 @@ export function RouteContractCoverage({ metadata }: { metadata?: Record<string, 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))', gap: '0.75rem' }}>
         {metrics.map(([label, value]) => <div key={label} className="metric-item"><div className="metric-label">{label}</div><div className="metric-value">{count(value)}</div></div>)}
       </div>
-      {matches === null ? <EmptyState title="Individual route records unavailable" /> :
+      {matches === null ? <EmptyState title="Individual route records unavailable" description="The scan reported aggregate counts but did not provide individual route records." /> :
         <>
           <label style={{ display: 'flex', gap: '0.5rem', margin: '1rem 0' }}><input type="checkbox" checked={onlyUnresolved} onChange={e => { setOnlyUnresolved(e.target.checked); setLimit(25); }} /> Show unresolved contracts only</label>
           {rows.length === 0 && <p style={{ color: 'var(--text-muted)' }}>No recorded rows match this filter. This does not establish complete coverage.</p>}

@@ -10,7 +10,8 @@ import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { SearchInput } from '@/components/ui/Input';
 import { CardSkeleton } from '@/components/ui/Skeleton';
-import { FindingCard } from '@/features/findings/FindingCard';
+import { FindingsList } from '@/features/findings/FindingsList';
+import { FindingsToolbar } from '@/features/findings/FindingsToolbar';
 import { fetchScanFindings, listScans } from '@/lib/api';
 import { loadScanFindingsPage } from '@/lib/findingsPagination';
 import { Finding, Severity } from '@/types/domain';
@@ -32,6 +33,7 @@ export default function FindingsPage() {
   const [search, setSearch] = useState('');
   const [severity, setSeverity] = useState<'ALL' | Severity>('ALL');
   const [expandedFindingId, setExpandedFindingId] = useState<string | null>(null);
+  const setSeverityFromList = (value: string) => { if (SEVERITIES.includes(value as 'ALL' | Severity)) setSeverity(value as 'ALL' | Severity); };
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadedScanCount, setLoadedScanCount] = useState(0);
@@ -193,16 +195,8 @@ export default function FindingsPage() {
               placeholder="Search title, rule, category, or source file..."
             />
           </div>
-          <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
-            Severity
-            <select
-              value={severity}
-              onChange={(event) => setSeverity(event.target.value as 'ALL' | Severity)}
-              style={{ background: 'var(--surface-raised)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', padding: '0.45rem 0.65rem' }}
-            >
-              {SEVERITIES.map((value) => <option key={value} value={value}>{value}</option>)}
-            </select>
-          </label>
+          <FindingsToolbar totalCount={visibleFindings.length} filteredCount={filteredFindings.length}
+            severityFilter={severity} onSeverityFilterChange={value => { if (SEVERITIES.includes(value as 'ALL' | Severity)) setSeverity(value as 'ALL' | Severity); }} />
           <Button
             variant="secondary"
             size="sm"
@@ -257,14 +251,8 @@ export default function FindingsPage() {
             <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
               Showing {filteredFindings.length} of {visibleFindings.length} persisted, evidence-grounded finding{visibleFindings.length === 1 ? '' : 's'} across {loadedScanCount} loaded scan{loadedScanCount === 1 ? '' : 's'}.
             </p>
-            {filteredFindings.map((finding) => (
-              <FindingCard
-                key={finding.id}
-                finding={finding}
-                isExpanded={expandedFindingId === finding.id}
-                onToggleExpand={() => setExpandedFindingId(expandedFindingId === finding.id ? null : finding.id)}
-              />
-            ))}
+            <FindingsList findings={filteredFindings} severityFilter="ALL" onSeverityFilterChange={setSeverityFromList}
+              expandedFindingId={expandedFindingId} onToggleExpand={id => setExpandedFindingId(current => current === id ? null : id)} showToolbar={false} />
           </div>
         )}
         {!displayLoading && accountId && hasOlderScans && (

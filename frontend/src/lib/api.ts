@@ -332,14 +332,16 @@ export async function explainChainBrainSignal(scanId: string, signalIndex: numbe
 
 export async function fetchScan(scanId: string): Promise<Scan> {
   const response = await apiFetch(`/api/v1/scans/${scanId}`, {
-    cache: 'no-store',
+    cache: 'no-store', signal: AbortSignal.timeout(15000),
   });
 
   if (!response.ok) {
     throw await apiErrorFromResponse(response, 'Failed to fetch scan status');
   }
 
-  return response.json();
+  const scan: Scan = await response.json();
+  if (!scan || scan.id !== scanId) throw new ApiError('Scan response identity mismatch.', 502, 'SCAN_IDENTITY_MISMATCH');
+  return scan;
 }
 
 export async function requestScanReport(scanId: string): Promise<ScanReportResource> {
@@ -418,6 +420,7 @@ export async function fetchScanFindings(scanId: string): Promise<Finding[]> {
   const maxPages = 20;
   const all: Finding[] = [];
   const seen = new Set<string>();
+  const signal = AbortSignal.timeout(60000);
 
   for (let page = 0; page < maxPages; page += 1) {
     const params = new URLSearchParams({
@@ -425,7 +428,7 @@ export async function fetchScanFindings(scanId: string): Promise<Finding[]> {
       offset: String(page * pageSize),
     });
     const response = await apiFetch(`/api/v1/scans/${scanId}/findings?${params}`, {
-      cache: 'no-store',
+      cache: 'no-store', signal,
     });
     if (!response.ok) {
       throw await apiErrorFromResponse(response, 'Failed to fetch scan findings');
@@ -435,7 +438,7 @@ export async function fetchScanFindings(scanId: string): Promise<Finding[]> {
       throw new ApiError('Invalid findings pagination response.', 502, 'FINDINGS_PAGE_INVALID');
     }
     for (const finding of batch) {
-      if (!finding || typeof finding.id !== 'string' || seen.has(finding.id)) {
+      if (!finding || typeof finding.id !== 'string' || finding.scan_id !== scanId || seen.has(finding.id)) {
         throw new ApiError('Inconsistent findings pagination.', 502, 'FINDINGS_PAGE_INCONSISTENT');
       }
       seen.add(finding.id);
@@ -453,7 +456,7 @@ export async function fetchScanFindings(scanId: string): Promise<Finding[]> {
 export async function listScans(limit = 20, offset = 0): Promise<Scan[]> {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   const response = await apiFetch(`/api/v1/scans?${params.toString()}`, {
-    cache: 'no-store',
+    cache: 'no-store', signal: AbortSignal.timeout(15000),
   });
 
   if (!response.ok) {
@@ -465,14 +468,16 @@ export async function listScans(limit = 20, offset = 0): Promise<Scan[]> {
 
 export async function fetchScanTelemetry(scanId: string): Promise<ScanTelemetry> {
   const response = await apiFetch(`/api/v1/scans/${scanId}/telemetry`, {
-    cache: 'no-store',
+    cache: 'no-store', signal: AbortSignal.timeout(15000),
   });
 
   if (!response.ok) {
     throw await apiErrorFromResponse(response, 'Failed to fetch scan telemetry');
   }
 
-  return response.json();
+  const telemetry: ScanTelemetry = await response.json();
+  if (!telemetry || telemetry.scan_id !== scanId) throw new ApiError('Telemetry response identity mismatch.', 502, 'SCAN_IDENTITY_MISMATCH');
+  return telemetry;
 }
 
 /* ========================================================================= */

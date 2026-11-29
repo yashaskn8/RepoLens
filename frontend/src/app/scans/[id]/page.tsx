@@ -21,6 +21,7 @@ import { RouteContractCoverage } from '@/features/scan/RouteContractCoverage';
 import { ScanTelemetryPanel } from '@/features/scan/ScanTelemetryPanel';
 import { WorkflowTimelineView } from '@/components/WorkflowTimeline';
 import { FindingCard } from '@/features/findings/FindingCard';
+import { FindingsList } from '@/features/findings/FindingsList';
 import { Finding, Scan, ScanTelemetry, Severity } from '@/types/domain';
 import {
   Scan as ScanIcon,
@@ -436,7 +437,8 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
                     { label: `Critical (${criticalCount})`, value: 'CRITICAL' },
                     { label: `High (${highCount})`, value: 'HIGH' },
                     { label: `Medium (${mediumCount})`, value: 'MEDIUM' },
-                    { label: `Low (${lowCount})`, value: 'LOW' },
+                    { label: `Low (${findings.filter(f => f.severity === 'LOW').length})`, value: 'LOW' },
+                    { label: `Info (${findings.filter(f => f.severity === 'INFO').length})`, value: 'INFO' },
                   ]}
                 />
               </div>
@@ -490,16 +492,8 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
                 <div style={{ fontSize: '0.8125rem', color: 'var(--text-secondary)' }}>
                   Showing {filteredFindings.length} of {findings.length} findings. Each finding explains what happened, why it matters, where it is, and what to do.
                 </div>
-                {filteredFindings.map((finding) => (
-                  <FindingCard
-                    key={finding.id}
-                    finding={finding}
-                    isExpanded={expandedFindingId === finding.id}
-                    onToggleExpand={() =>
-                      setExpandedFindingId(expandedFindingId === finding.id ? null : finding.id)
-                    }
-                  />
-                ))}
+                <FindingsList findings={filteredFindings} severityFilter="ALL" onSeverityFilterChange={setSeverityFilter}
+                  expandedFindingId={expandedFindingId} onToggleExpand={id => setExpandedFindingId(current => current === id ? null : id)} showToolbar={false} />
               </div>
             )}
           </div>

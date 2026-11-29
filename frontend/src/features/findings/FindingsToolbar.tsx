@@ -9,20 +9,21 @@ export interface FindingsToolbarProps {
 }
 
 export const FindingsToolbar: React.FC<FindingsToolbarProps> = ({
+  totalCount,
   filteredCount,
   severityFilter,
   onSeverityFilterChange,
 }) => {
-  const severities = ['ALL', 'CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
+  const severities = ['ALL', 'CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO'];
 
   return (
     <div className="flex justify-between items-center flex-wrap gap-4 mb-6">
       <div>
         <h2 className="text-xl font-bold text-slate-100 m-0">
-          Verified Grounded Findings ({filteredCount})
+          Recorded findings ({filteredCount} of {totalCount})
         </h2>
         <p className="text-xs text-slate-400 mt-0.5">
-          Validated against source evidence with false-positive rejection
+          Only the loaded findings are represented; omitted coverage remains unknown.
         </p>
       </div>
 

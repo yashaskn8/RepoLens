@@ -10,5 +10,7 @@ export function reconcilePolledScan<T extends { id: string; status: string }>(
   if (current.status === 'COMPLETED' || current.status === 'FAILED') {
     return current;
   }
+  // A delayed PENDING response is not forward progress once work is running.
+  if (current.status === 'RUNNING' && updated.status === 'PENDING') return current;
   return updated;
 }

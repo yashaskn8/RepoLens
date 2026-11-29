@@ -1,6 +1,5 @@
 import React from 'react';
 import { Finding } from '@/types/domain';
-import { Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { FindingsToolbar } from './FindingsToolbar';
 import { FindingCard } from './FindingCard';
@@ -11,6 +10,7 @@ export interface FindingsListProps {
   onSeverityFilterChange: (sev: string) => void;
   expandedFindingId: string | null;
   onToggleExpand: (id: string) => void;
+  showToolbar?: boolean;
 }
 
 export const FindingsList: React.FC<FindingsListProps> = ({
@@ -19,19 +19,20 @@ export const FindingsList: React.FC<FindingsListProps> = ({
   onSeverityFilterChange,
   expandedFindingId,
   onToggleExpand,
+  showToolbar = true,
 }) => {
   const filteredFindings = findings.filter((f) => {
     return severityFilter === 'ALL' || f.severity === severityFilter;
   });
 
   return (
-    <Card>
-      <FindingsToolbar
+    <div>
+      {showToolbar && <FindingsToolbar
         totalCount={findings.length}
         filteredCount={filteredFindings.length}
         severityFilter={severityFilter}
         onSeverityFilterChange={onSeverityFilterChange}
-      />
+      />}
 
       {filteredFindings.length === 0 ? (
         <EmptyState
@@ -53,6 +54,6 @@ export const FindingsList: React.FC<FindingsListProps> = ({
           ))}
         </div>
       )}
-    </Card>
+    </div>
   );
 };

@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Finding, Scan, ScanTelemetry } from '@/types/domain';
 import { fetchScan, fetchScanFindings, fetchScanTelemetry, startScan } from '@/lib/api';
 import { WorkspaceMode } from '@/components/layout/WorkspaceNav';
+import { reconcilePolledScan } from '@/lib/scanPolling';
 import { RepositoryScanForm } from './RepositoryScanForm';
 import { ScanStatusPanel } from './ScanStatusPanel';
 import { ScanOverview } from './ScanOverview';
@@ -40,6 +41,9 @@ export function RepositoryScanWorkspace({
   // React state cannot synchronously prevent a second submit in the same render.
   const scanSubmissionPendingRef = useRef(false);
 
+  // Retire every outstanding response when this compatibility workspace unmounts.
+  useEffect(() => () => { scanGenerationRef.current += 1; scanSubmissionPendingRef.current = false; }, []);
+
   // Sync initialRepoUrl / initialBranch when changed externally (e.g. from preset click)
   useEffect(() => {
     if (initialRepoUrl) setRepoUrl(initialRepoUrl);
@@ -64,7 +68,7 @@ export function RepositoryScanWorkspace({
       try {
         const updated = await fetchScan(scanId);
         if (!isCurrent()) return;
-        setActiveScan((current) => current?.id === scanId ? updated : current);
+        setActiveScan((current) => reconcilePolledScan(current, updated, scanId));
 
         if (updated.status === 'COMPLETED' || updated.status === 'FAILED') {
           const [findingsResult, telemetryResult] = await Promise.allSettled([
@@ -131,8 +135,10 @@ export function RepositoryScanWorkspace({
         setErrorMsg(err instanceof Error ? err.message : 'Failed to initiate scan.');
       }
     } finally {
-      scanSubmissionPendingRef.current = scanStillRunning;
-      if (generation === scanGenerationRef.current) setIsSubmitting(false);
+      if (generation === scanGenerationRef.current) {
+        scanSubmissionPendingRef.current = scanStillRunning;
+        setIsSubmitting(false);
+      }
     }
   };
 

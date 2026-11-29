@@ -7,7 +7,7 @@ export interface FindingEvidenceProps {
 
 export const FindingEvidence: React.FC<FindingEvidenceProps> = ({ evidence }) => {
   return (
-    <div className="evidence-box">
+    <div className="evidence-box" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
       <div className="text-xs font-semibold text-sky-400 mb-2 flex items-center gap-1.5 flex-wrap">
         <span aria-hidden="true">📍</span>
         <span className="font-mono">{evidence.file_path}</span>
@@ -23,7 +23,7 @@ export const FindingEvidence: React.FC<FindingEvidenceProps> = ({ evidence }) =>
       </div>
 
       {evidence.code_snippet && (
-        <pre className="code-snippet">
+        <pre className="code-snippet" style={{ overflowX: 'auto', maxHeight: '20rem' }}>
           <code>{evidence.code_snippet}</code>
         </pre>
       )}
