@@ -58,6 +58,19 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Backend reachability inventory
+        run: |
+          python -m unittest discover -s scripts -p test_reachability_audit.py
+          python scripts/reachability_audit.py --output backend-reachability.json
+
+      - name: Upload backend reachability inventory
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: backend-reachability
+          path: backend-reachability.json
+          if-no-files-found: warn
+
       - name: Set up locked Python environment
         uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
         with:
@@ -164,6 +177,18 @@ jobs:
         run: |
           cd frontend
           npm ci
+
+      - name: Frontend reachability inventory
+        working-directory: frontend
+        run: node scripts/reachability-audit.mjs frontend-reachability.json
+
+      - name: Upload frontend reachability inventory
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: frontend-reachability
+          path: frontend/frontend-reachability.json
+          if-no-files-found: warn
 
       - name: TypeScript Type Check
         run: |
