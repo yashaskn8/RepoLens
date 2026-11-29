@@ -71,7 +71,11 @@ from app.services.finding_grounding import (
     is_canonical_confirmed_finding,
 )
 from app.services.quota_service import check_and_increment_quota
-from app.services.scan_reuse import copy_exact_verified_findings, find_exact_reusable_scan
+from app.services.scan_reuse import (
+    complete_scanner_observation,
+    copy_exact_verified_findings,
+    find_exact_reusable_scan,
+)
 from app.services.workflow_event_service import WorkflowEventService
 
 logger = logging.getLogger(__name__)
@@ -425,6 +429,7 @@ async def execute_background_scan(
         graph_meta.update(graph_projection)
         graph_meta["graph_coverage"] = graph_data.coverage
         graph_meta["graph_complete"] = bool(graph_data.complete)
+        graph_meta["complete_scanner_observation"] = complete_scanner_observation(evidence_store.scanner_results)
         if graph_data.contract_report is not None:
             graph_meta["route_contract_coverage"] = graph_data.contract_report.model_dump(mode="json")
         authority_values = runtime_authorities(
@@ -463,6 +468,7 @@ async def execute_background_scan(
             commit_sha=commit_sha,
             authority_fingerprint=authority_fingerprint,
             exclude_scan_id=scan_id,
+            target_scan=scan_model,
         )
         if reusable_scan is not None and authority_fingerprint:
             copied_count = copy_exact_verified_findings(
@@ -479,6 +485,13 @@ async def execute_background_scan(
                 "copied_verified_findings": copied_count,
                 "remote_provider_calls": 0,
             }
+            # Carry the source's recorded architecture and verification coverage;
+            # the reuse path did not run the specialists again.
+            source_meta = reusable_scan.model_metadata or {}
+            for key in ("architecture_overview", "languages", "frameworks", "candidate_selection_coverage", "index_authority"):
+                if key in source_meta:
+                    graph_meta[key] = source_meta[key]
+            graph_meta["workflow_completion_status"] = "COMPLETED"
             graph_meta["verification_summary"] = {
                 "canonical_confirmed_findings": copied_count,
                 "excluded_noncanonical_findings": 0,
@@ -740,6 +753,7 @@ async def execute_background_scan(
         scan_model.completed_at = _utc_now()
         existing_meta = dict(scan_model.model_metadata or {})
         existing_meta.update({
+            "workflow_completion_status": final_state.get("status"),
             "architecture_overview": final_state.get("architecture_overview"),
             "languages": final_state.get("languages", {}),
             "frameworks": final_state.get("frameworks", []),

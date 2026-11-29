@@ -107,6 +107,7 @@ def runtime_authorities(
     scanner_sources = [
         root / "analysis" / "service.py",
         root / "analysis" / "core.py",
+        root / "analysis" / "chainbrain.py",
         root / "analysis" / "workflow_security.py",
         root / "analysis" / "base.py",
         root / "analysis" / "adapters" / "semgrep.py",

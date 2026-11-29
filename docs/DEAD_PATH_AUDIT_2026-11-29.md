@@ -39,3 +39,11 @@ The merged baseline passed CI. The subsequent diagnostics integration had fronte
 - Reconnected the existing findings list, evidence renderer and severity toolbar on active routes. Additional evidence is available without starting additional remediation controllers. INFO is separately filterable.
 - Bounded scan status, history, telemetry and complete findings-page retrieval. Rejected mismatched scan identity responses and backwards RUNNING-to-PENDING transitions. Shared poll reconciliation now also covers the preserved legacy workspace; late callbacks cannot release a newer submission lock.
 - Existing owner checks, verification and mutation authorization remain unchanged. No claim is made that all legacy exports or backend functions are reachable.
+
+
+## Runtime metadata and reuse follow-up
+
+- Fixed the scan overview's legacy nested metadata assumption: the active backend emits architecture, languages and frameworks at the top level. Legacy nested fields are fallback only.
+- Exact reuse now requires recorded completed workflow status, complete graph coverage, and identical complete scanner observations (not merely source-code authority or finding counts). Older or partial scans conservatively fall through to fresh analysis. The lookup is bounded to recent candidates; cache misses do not remove functionality.
+- Scanner results are hashed without generated finding/evidence IDs. Missing or incomplete scanner observations cannot authorize reuse. The source's recorded architecture is preserved on eligible reuse. Incremental reuse is still not activated.
+- Combined CI pending; no production release claim.

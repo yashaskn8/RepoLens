@@ -11,11 +11,16 @@ export interface ScanOverviewProps {
   scan: Scan;
 }
 
+/** Current backend persists aggregate scan metadata at the top level. */
+export function scanOverviewMetadata(metadata?: Record<string, unknown> | null): Record<string, unknown> {
+  const extra = metadata?.extra_metadata;
+  const legacy = extra && typeof extra === 'object' && !Array.isArray(extra)
+    ? extra as Record<string, unknown> : {};
+  return { ...legacy, ...metadata };
+}
+
 export const ScanOverview: React.FC<ScanOverviewProps> = ({ scan }) => {
-  const extraMetadata = scan.model_metadata?.extra_metadata;
-  const details = extraMetadata && typeof extraMetadata === 'object' && !Array.isArray(extraMetadata)
-    ? extraMetadata as Record<string, unknown>
-    : {};
+  const details = scanOverviewMetadata(scan.model_metadata);
   const archOverview = typeof details.architecture_overview === 'string'
     ? details.architecture_overview
     : undefined;
@@ -30,7 +35,14 @@ export const ScanOverview: React.FC<ScanOverviewProps> = ({ scan }) => {
   const [error, setError] = useState<string | null>(null);
   const request = useRef<AbortController | null>(null);
 
-  useEffect(() => () => request.current?.abort(), [scan.id]);
+  useEffect(() => {
+    setBusy(null);
+    setError(null);
+    return () => {
+      request.current?.abort();
+      request.current = null;
+    };
+  }, [scan.id]);
 
   async function download(format: 'markdown' | 'json') {
     if (scan.status !== 'COMPLETED' || request.current) return;
@@ -40,7 +52,7 @@ export const ScanOverview: React.FC<ScanOverviewProps> = ({ scan }) => {
     setError(null);
     try {
       const blob = await downloadScanDataReport(scan.id, format, controller.signal);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || request.current !== controller) return;
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
@@ -53,8 +65,10 @@ export const ScanOverview: React.FC<ScanOverviewProps> = ({ scan }) => {
     } catch (err) {
       if (!controller.signal.aborted) setError(err instanceof Error ? err.message : 'Report download failed.');
     } finally {
-      if (request.current === controller) request.current = null;
-      if (!controller.signal.aborted) setBusy(null);
+      if (request.current === controller) {
+        request.current = null;
+        if (!controller.signal.aborted) setBusy(null);
+      }
     }
   }
 

@@ -40,6 +40,41 @@ def _recorded_authority(scan: ScanModel, key: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def complete_scanner_observation(results: Any) -> str | None:
+    """Stable identity for complete scanner observations, not just finding counts."""
+    import hashlib
+    import json
+
+    if not isinstance(results, dict) or not results:
+        return None
+    observations = []
+    for name, result in sorted(results.items()):
+        if getattr(result.status, "value", result.status) != "COMPLETED":
+            return None
+        findings = []
+        for finding in result.findings:
+            value = finding.model_dump(mode="json", exclude={"id": True, "evidence": {"id"}})
+            findings.append(json.dumps(value, sort_keys=True, separators=(",", ":")))
+        observations.append((name, sorted(findings)))
+    encoded = json.dumps(observations, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def exact_reuse_eligible(source: ScanModel, target: ScanModel) -> bool:
+    """Missing completion or observation evidence is a cache miss."""
+    source_meta = source.model_metadata if isinstance(source.model_metadata, dict) else {}
+    target_meta = target.model_metadata if isinstance(target.model_metadata, dict) else {}
+    observed = source_meta.get("complete_scanner_observation")
+    return bool(
+        source_meta.get("workflow_completion_status") == "COMPLETED"
+        and source_meta.get("graph_complete") is True
+        and target_meta.get("graph_complete") is True
+        and isinstance(observed, str)
+        and observed
+        and observed == target_meta.get("complete_scanner_observation")
+    )
+
+
 def find_exact_reusable_scan(
     db: Session,
     *,
@@ -48,8 +83,9 @@ def find_exact_reusable_scan(
     commit_sha: str,
     authority_fingerprint: str | None,
     exclude_scan_id: str | None = None,
+    target_scan: ScanModel | None = None,
 ) -> ScanModel | None:
-    if not authority_fingerprint:
+    if not authority_fingerprint or target_scan is None:
         return None
     query = (
         db.query(ScanModel)
@@ -61,11 +97,14 @@ def find_exact_reusable_scan(
         )
         .order_by(ScanModel.completed_at.desc(), ScanModel.id.desc())
     )
-    for scan in query.all():
+    for scan in query.limit(100).all():
         if exclude_scan_id and str(scan.id) == str(exclude_scan_id):
             continue
         metadata = scan.model_metadata if isinstance(scan.model_metadata, dict) else {}
-        if metadata.get("analysis_authority_fingerprint") == authority_fingerprint:
+        if (
+            metadata.get("analysis_authority_fingerprint") == authority_fingerprint
+            and exact_reuse_eligible(scan, target_scan)
+        ):
             return scan
     return None
 
@@ -84,6 +123,7 @@ def copy_exact_verified_findings(
         or not authority_fingerprint
         or _recorded_authority(source_scan, "analysis_authority_fingerprint") != authority_fingerprint
         or _recorded_authority(target_scan, "analysis_authority_fingerprint") != authority_fingerprint
+        or not exact_reuse_eligible(source_scan, target_scan)
     ):
         raise ValueError("Exact scan reuse requires matching recorded ownership, repository, commit and authority")
     copied = 0
