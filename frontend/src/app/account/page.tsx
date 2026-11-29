@@ -10,20 +10,16 @@ import { useAuth } from '@/context/AuthContext';
 import { getCsrfToken } from '@/lib/api';
 import {
   User,
-  Shield,
   ShieldCheck,
-  Lock,
-  Key,
   LogOut,
   LogIn,
   CheckCircle2,
   XCircle,
-  Database,
   Trash2,
 } from 'lucide-react';
 
 export default function AccountPage() {
-  const { user, isAuthenticated, isOperator, logout, refreshUser } = useAuth();
+  const { user, isAuthenticated, isOperator, logout } = useAuth();
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [clearMessage, setClearMessage] = useState<string | null>(null);
   const [signOutError, setSignOutError] = useState<string | null>(null);

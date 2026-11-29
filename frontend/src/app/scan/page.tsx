@@ -4,9 +4,7 @@ import React, { useState, useEffect, useRef, Suspense, useSyncExternalStore } fr
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { AppShell } from '@/components/layout/AppShell';
-import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
-import { Input } from '@/components/ui/Input';
 import { Badge } from '@/components/ui/Badge';
 import { startScan, fetchScan, listScans } from '@/lib/api';
 import { useWorkflowStream } from '@/lib/useWorkflowStream';
@@ -16,8 +14,6 @@ import { reconcilePolledScan } from '@/lib/scanPolling';
 import { Scan } from '@/types/domain';
 import { useAuth } from '@/context/AuthContext';
 import {
-  Scan as ScanIcon,
-  GitBranch,
   Terminal,
   ShieldCheck,
   CheckCircle2,

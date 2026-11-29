@@ -1,10 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef, use } from 'react';
-import { useRouter } from 'next/navigation';
-import Link from 'next/link';
 import { AppShell } from '@/components/layout/AppShell';
-import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Tabs } from '@/components/ui/Tabs';
@@ -42,8 +39,6 @@ import {
 } from '@/types/domain';
 import {
   GitPullRequest,
-  GitBranch,
-  ShieldAlert,
   Layers,
   FileCode,
   FileDiff,
@@ -52,12 +47,6 @@ import {
   Send,
   Eye,
   Lock,
-  ExternalLink,
-  ChevronRight,
-  Sparkles,
-  ShieldX,
-  AlertCircle,
-  HelpCircle,
   Network,
   Activity,
 } from 'lucide-react';
@@ -105,7 +94,6 @@ export default function ChangeDetailPage({ params }: ChangeDetailPageProps) {
 }
 
 function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
-  const router = useRouter();
   const { isOperator } = useAuth();
   const actionGeneration = useRef(0);
   const publishingRef = useRef(false);

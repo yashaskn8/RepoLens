@@ -11,7 +11,6 @@ import { parseExactChangeCommits } from '@/lib/exactChangeCommits';
 import { ChangeAnalysisFields } from '@/features/change-analysis/ChangeAnalysisInput';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
-import { Input } from '@/components/ui/Input';
 import { Badge } from '@/components/ui/Badge';
 import { Tabs } from '@/components/ui/Tabs';
 import { EmptyState } from '@/components/ui/EmptyState';
@@ -21,14 +20,10 @@ import { ChangeAnalysisSummary } from '@/types/domain';
 import {
   GitPullRequest,
   GitBranch,
-  Terminal,
   ArrowRight,
   ShieldCheck,
   AlertCircle,
-  Clock,
-  Layers,
   ChevronRight,
-  Zap,
 } from 'lucide-react';
 
 function ChangeAnalysisEntryContent() {

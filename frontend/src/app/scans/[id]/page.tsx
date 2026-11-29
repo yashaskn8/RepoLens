@@ -2,14 +2,12 @@
 
 import React, { useState, useEffect, use, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
-import Link from 'next/link';
 import { AppShell } from '@/components/layout/AppShell';
-import { Card, StatCard } from '@/components/ui/Card';
+import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Tabs } from '@/components/ui/Tabs';
 import { SearchInput, Select } from '@/components/ui/Input';
-import { Drawer } from '@/components/ui/Drawer';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { fetchScan, fetchScanFindings, fetchScanTelemetry, explainChainBrainSignal } from '@/lib/api';
@@ -22,25 +20,16 @@ import { ScanTelemetryPanel } from '@/features/scan/ScanTelemetryPanel';
 import { WorkflowTimelineView } from '@/components/WorkflowTimeline';
 import { FindingCard } from '@/features/findings/FindingCard';
 import { FindingsList } from '@/features/findings/FindingsList';
-import { Finding, Scan, ScanTelemetry, Severity } from '@/types/domain';
+import { Finding, Scan, ScanTelemetry } from '@/types/domain';
 import {
   Scan as ScanIcon,
   ShieldAlert,
-  Layers,
   FileCode,
-  Clock,
   Activity,
-  ArrowRight,
-  ExternalLink,
   GitBranch,
-  Wrench,
   CheckCircle2,
   AlertTriangle,
-  FileText,
-  Search,
   Package,
-  Cpu,
-  ChevronDown,
 } from 'lucide-react';
 
 interface ScanDetailPageProps {

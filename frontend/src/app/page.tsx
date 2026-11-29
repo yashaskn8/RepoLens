@@ -18,9 +18,7 @@ import {
   GitPullRequest,
   Code2,
   CheckCircle2,
-  FileCode,
   Shield,
-  Layers,
 } from 'lucide-react';
 
 export default function LandingPage() {

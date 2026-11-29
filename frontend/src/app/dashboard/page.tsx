@@ -4,7 +4,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { AppShell } from '@/components/layout/AppShell';
-import { StatCard, Card } from '@/components/ui/Card';
+import { StatCard } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Skeleton } from '@/components/ui/Skeleton';
@@ -18,16 +18,7 @@ import {
   ShieldAlert,
   Wrench,
   ArrowRight,
-  Sparkles,
-  Server,
-  Layers,
-  Clock,
-  ExternalLink,
   ChevronRight,
-  CheckCircle2,
-  AlertTriangle,
-  FileCode,
-  Lock,
   Activity,
   Cpu,
   ShieldCheck,
