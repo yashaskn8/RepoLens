@@ -697,6 +697,9 @@ export default function LandingPage() {
             </div>
           </div>
         </section>
+        <div style={{ textAlign: 'center', padding: '0 1rem 2rem' }}>
+          <Link href="/architecture" style={{ color: 'var(--accent-cyan)' }}>Explore the interactive engine architecture →</Link>
+        </div>
       </main>
 
       {/* Footer */}

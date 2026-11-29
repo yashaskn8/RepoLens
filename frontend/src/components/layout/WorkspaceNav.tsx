@@ -13,8 +13,7 @@ export const WorkspaceNav: React.FC<WorkspaceNavProps> = ({ currentMode, onModeC
       <button
         suppressHydrationWarning
         type="button"
-        role="tab"
-        aria-selected={currentMode === 'LANDING'}
+        aria-current={currentMode === 'LANDING' ? 'page' : undefined}
         className={`filter-btn workspace-nav-btn ${currentMode === 'LANDING' ? 'filter-btn-active' : ''}`}
         onClick={() => onModeChange('LANDING')}
       >
@@ -23,8 +22,7 @@ export const WorkspaceNav: React.FC<WorkspaceNavProps> = ({ currentMode, onModeC
       <button
         suppressHydrationWarning
         type="button"
-        role="tab"
-        aria-selected={currentMode === 'SCAN'}
+        aria-current={currentMode === 'SCAN' ? 'page' : undefined}
         className={`filter-btn workspace-nav-btn ${currentMode === 'SCAN' ? 'filter-btn-active' : ''}`}
         onClick={() => onModeChange('SCAN')}
       >
@@ -33,8 +31,7 @@ export const WorkspaceNav: React.FC<WorkspaceNavProps> = ({ currentMode, onModeC
       <button
         suppressHydrationWarning
         type="button"
-        role="tab"
-        aria-selected={currentMode === 'CHANGE_ANALYSIS'}
+        aria-current={currentMode === 'CHANGE_ANALYSIS' ? 'page' : undefined}
         className={`filter-btn workspace-nav-btn ${currentMode === 'CHANGE_ANALYSIS' ? 'filter-btn-active' : ''}`}
         onClick={() => onModeChange('CHANGE_ANALYSIS')}
       >
@@ -43,8 +40,7 @@ export const WorkspaceNav: React.FC<WorkspaceNavProps> = ({ currentMode, onModeC
       <button
         suppressHydrationWarning
         type="button"
-        role="tab"
-        aria-selected={currentMode === 'ARCHITECTURE'}
+        aria-current={currentMode === 'ARCHITECTURE' ? 'page' : undefined}
         className={`filter-btn workspace-nav-btn ${currentMode === 'ARCHITECTURE' ? 'filter-btn-active' : ''}`}
         onClick={() => onModeChange('ARCHITECTURE')}
       >

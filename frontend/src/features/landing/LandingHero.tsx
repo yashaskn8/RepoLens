@@ -27,14 +27,14 @@ export function LandingHero({ onNavigate, onSelectPreset }: LandingHeroProps) {
       {/* Descriptive Lead */}
       <p>
         Analyze public GitHub repositories with Tree-sitter AST structural parsing, Semgrep, Trivy, OSV-Scanner,
-        and parallel specialist agents grounded in mathematical source evidence — zero hallucinations, verifiable patch diffs.
+        and parallel specialist agents grounded in source evidence, with verification checks and explicit limits.
       </p>
 
       {/* Capability / Trust Metrics Strip */}
       <div className="capability-strip" role="list" aria-label="Key platform capabilities">
         <div className="capability-chip" role="listitem">
           <span aria-hidden="true">🛡️</span>
-          <span>100% Deterministic Evidence</span>
+          <span>Evidence-First Verification</span>
         </div>
         <div className="capability-chip" role="listitem">
           <span aria-hidden="true">🌳</span>
@@ -63,7 +63,7 @@ export function LandingHero({ onNavigate, onSelectPreset }: LandingHeroProps) {
           aria-label="Ready to Fix: Launch Security and Code Scan"
         >
           <span aria-hidden="true">⚡</span>
-          <span>Ready to Fix &amp; Scan</span>
+          <span>Start Repository Scan</span>
         </button>
 
         <button

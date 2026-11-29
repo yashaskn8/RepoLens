@@ -21,7 +21,7 @@ export const PIPELINE_STEPS: PipelineStep[] = [
     step: '01',
     title: 'AST Ingestion & Parsing',
     badge: 'Tree-sitter',
-    desc: 'Clones repository into ephemeral sandbox. Generates full concrete AST across TypeScript, Python, Go, Rust, Java.',
+    desc: 'Acquires permitted repositories for passive parsing. Extracts syntax trees and facts for supported languages.',
     details: ['Concrete Syntax Tree', 'Symbol Mapping', 'Route Discovery'],
     deepDive: {
       overview:
@@ -29,7 +29,7 @@ export const PIPELINE_STEPS: PipelineStep[] = [
       guarantees: [
         'Deterministic, reproducible symbol graph extraction',
         'AST-derived facts where supported',
-        'Native support for TypeScript, JavaScript, Python, Go, Rust, and Java',
+        'Supported languages depend on configured parsers and coverage',
       ],
       technicalDetails:
         'AST Nodes are indexed with byte offsets and line/column coordinates, enabling pinpoint accuracy for downstream LLM prompt grounding.',
@@ -76,7 +76,7 @@ export const PIPELINE_STEPS: PipelineStep[] = [
     title: 'Verifiable Remediation & PR',
     badge: 'Automated Patches',
     desc: 'Proposes bounded patch diffs with deterministic checks and explicit human approval before authorized GitHub delivery.',
-    details: ['Patch Diff Synthesis', 'Sandbox Test Pass', 'One-Click PR Delivery'],
+    details: ['Patch Diff Synthesis', 'Static Patch Checks', 'Approval-Gated Delivery'],
     deepDive: {
       overview:
         'Transforms validated security findings into surgical, minimal unified git patch diffs. The patch is statically checked in a temporary worktree without executing untrusted repository tests or scripts.',
@@ -176,9 +176,11 @@ export function ArchitecturePipeline({
                 }`}
                 onClick={() => setSelectedStepIdx(idx)}
                 role="button"
+                aria-pressed={isSelected}
                 tabIndex={0}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
                     setSelectedStepIdx(idx);
                   }
                 }}
@@ -254,7 +256,7 @@ export function ArchitecturePipeline({
             <div>
               <h3 className="text-base font-bold text-white">Ready to test the engine on your repository?</h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Run an AST-grounded multi-agent scan on any public GitHub repository in seconds.
+                Start a bounded scan of a supported public repository; duration and coverage vary.
               </p>
             </div>
             <div className="flex items-center gap-3">

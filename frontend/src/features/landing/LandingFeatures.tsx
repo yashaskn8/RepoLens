@@ -19,7 +19,7 @@ export const FEATURES_DATA: FeatureItem[] = [
     title: 'Tree-sitter Concrete AST Parsing',
     badge: 'Deterministic',
     description:
-      'Parses full concrete syntax trees across TypeScript, Python, Go, Rust, and Java. Maps exact symbols, class hierarchies, API routes, and call chains with sub-second performance.',
+      'Extracts syntax trees, symbols, routes and relationships for supported languages, with explicit partial-coverage reporting.',
     tags: ['AST Parser', 'Symbol Graph', 'Cross-Language'],
     targetMode: 'SCAN',
     actionText: 'Launch AST Scan →',
@@ -69,7 +69,7 @@ export const FEATURES_DATA: FeatureItem[] = [
     title: 'GitHub Operator PR Integration',
     badge: 'CI/CD Delivery',
     description:
-      'Publishes line-level automated code reviews directly to GitHub Pull Requests and supports approval-gated remediation delivery with audit logs.',
+      'Supports authorized, approval-gated GitHub review comments and remediation delivery when configured.',
     tags: ['PR Comments', 'Branch Creation', 'RBAC Security'],
     targetMode: 'CHANGE_ANALYSIS',
     actionText: 'Review PR Delivery →',
@@ -89,7 +89,7 @@ export function LandingFeatures({ onNavigate }: LandingFeaturesProps) {
           <span>Next-Gen Architecture</span>
         </div>
         <h2 id="features-section-title" className="text-2xl md:text-3xl font-extrabold text-white tracking-tight mb-2">
-          Engineered for Enterprise Security &amp; Speed
+          Explore RepoLens capabilities
         </h2>
         <p className="text-sm text-slate-400">
           Confirmed findings must be evidence-backed; scanner coverage may vary and model-generated proposals can be rejected.

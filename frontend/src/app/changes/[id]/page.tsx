@@ -11,12 +11,14 @@ import { Tabs } from '@/components/ui/Tabs';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { useAuth } from '@/context/AuthContext';
+import { ChangeTelemetryPanel } from '@/features/change-analysis/ChangeTelemetryPanel';
 import {
   ApiError,
   fetchChangeAnalysis,
   fetchChangeAnalysisDiff,
   fetchChangeAnalysisImpacts,
   fetchChangeAnalysisReview,
+  fetchChangeAnalysisTelemetry,
   fetchReviewPublication,
   generateReviewPublicationPreview,
   approveReviewPublication,
@@ -25,6 +27,7 @@ import {
 } from '@/lib/api';
 import {
   ChangeAnalysisResponse,
+  ChangeAnalysisTelemetry,
   ChangeImpact,
   ChangeReviewReport,
   FileDiffFact,
@@ -50,6 +53,7 @@ import {
   AlertCircle,
   HelpCircle,
   Network,
+  Activity,
 } from 'lucide-react';
 
 // Bound read-only requests so an unresponsive endpoint cannot indefinitely
@@ -112,7 +116,11 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
   const [review, setReview] = useState<ChangeReviewReport | null>(null);
   const [publication, setPublication] = useState<ReviewPublicationPreviewResponse | null>(null);
 
-  const [centerTab, setCenterTab] = useState<'diff' | 'contracts' | 'callers' | 'report'>('diff');
+  const [centerTab, setCenterTab] = useState<'diff' | 'contracts' | 'callers' | 'report' | 'telemetry'>('diff');
+  const [telemetry, setTelemetry] = useState<ChangeAnalysisTelemetry | null>(null);
+  const [telemetryLoading, setTelemetryLoading] = useState(false);
+  const [telemetryError, setTelemetryError] = useState<string | null>(null);
+  const [telemetryRetry, setTelemetryRetry] = useState(0);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isPublishing, setIsPublishing] = useState(false);
@@ -221,6 +229,34 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
       if (retryTimer) clearTimeout(retryTimer);
     };
   }, [analysisId, artifactRetryToken]);
+
+  // Optional diagnostics are fetched only when opened, independently of required evidence.
+  const completedAnalysis = analysis?.status === 'COMPLETED';
+  useEffect(() => {
+    if (!completedAnalysis || centerTab !== 'telemetry') {
+      setTelemetry(null);
+      setTelemetryLoading(false);
+      setTelemetryError(null);
+      return;
+    }
+    let cancelled = false;
+    const controller = new AbortController();
+    setTelemetry(null);
+    setTelemetryLoading(true);
+    setTelemetryError(null);
+    void withChangeDetailDeadline((signal) => {
+      signal.addEventListener('abort', () => controller.abort(), { once: true });
+      return fetchChangeAnalysisTelemetry(analysisId, controller.signal);
+    }).then((value) => {
+      if (!cancelled && value.analysis_id === analysisId) setTelemetry(value);
+      else if (!cancelled) setTelemetryError('Telemetry did not match this analysis.');
+    }, (error: unknown) => {
+      if (!cancelled) setTelemetryError(getErrorMessage(error, 'Unable to load execution telemetry.'));
+    }).finally(() => {
+      if (!cancelled) setTelemetryLoading(false);
+    });
+    return () => { cancelled = true; controller.abort(); };
+  }, [analysisId, completedAnalysis, centerTab, telemetryRetry]);
 
   const retryMissingArtifacts = () => {
     if (analysis?.status !== 'COMPLETED' || missingArtifacts.length === 0 || retryPendingRef.current) return;
@@ -558,6 +594,7 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
                   { id: 'contracts', label: 'Breaking Changes', count: breakingChangesCount, icon: <Layers size={14} /> },
                   { id: 'callers', label: 'Affected Callers', count: impactsLoaded ? impacts.length : undefined, icon: <Network size={14} /> },
                   { id: 'report', label: 'Review Summary', icon: <FileCode size={14} /> },
+                  { id: 'telemetry', label: 'Telemetry', icon: <Activity size={14} /> },
                 ]}
                 activeTab={centerTab}
                 onChange={(id) => setCenterTab(id as any)}
@@ -727,6 +764,13 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
                     </div>
                   )}
                 </div>
+              )}
+
+              {centerTab === 'telemetry' && (
+                !completedAnalysis ? <EmptyState title="Telemetry not yet available" description="Execution diagnostics are available after the analysis completes." /> :
+                telemetryLoading ? <Skeleton height="8rem" /> :
+                telemetryError ? <EmptyState title="Telemetry unavailable" description={telemetryError} actionLabel="Retry telemetry" onAction={() => setTelemetryRetry(value => value + 1)} /> :
+                <ChangeTelemetryPanel telemetry={telemetry} />
               )}
 
               {/* Tab: Review Summary */}

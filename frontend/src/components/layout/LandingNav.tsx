@@ -80,6 +80,12 @@ export function LandingNav({ onOpenAuthModal }: LandingNavProps) {
           PR Analysis
         </Link>
         <Link
+          href="/architecture"
+          style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', transition: 'color var(--transition-fast)' }}
+        >
+          Architecture
+        </Link>
+        <Link
           href="/findings"
           style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', transition: 'color var(--transition-fast)' }}
         >

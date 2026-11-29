@@ -46,6 +46,11 @@ const navItems = [
     icon: <GitPullRequest size={18} />,
   },
   {
+    label: 'Architecture',
+    href: '/architecture',
+    icon: <Layers size={18} />,
+  },
+  {
     label: 'Findings',
     href: '/findings',
     icon: <ShieldAlert size={18} />,

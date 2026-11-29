@@ -662,3 +662,33 @@ a:focus-visible,
     padding-right: 1.25rem !important;
   }
 }
+
+
+/* Restored architecture explorer: scoped styles for previously disconnected components. */
+.architecture-explorer { max-width: 74rem; margin: 0 auto; padding: 1.5rem; }
+.architecture-explorer .workspace-nav, .architecture-explorer .hero-actions,
+.architecture-explorer .capability-strip { display: flex; flex-wrap: wrap; gap: .65rem; align-items: center; }
+.architecture-explorer .workspace-nav { margin-bottom: 1rem; }
+.architecture-explorer button { font: inherit; color: var(--text-primary); cursor: pointer; }
+.architecture-explorer .workspace-nav-btn, .architecture-explorer .filter-btn,
+.architecture-explorer .btn-hero-primary, .architecture-explorer .btn-hero-secondary,
+.architecture-explorer .btn-hero-ghost, .architecture-explorer .feature-action-btn {
+  border: 1px solid var(--border-glass); background: var(--bg-card); padding: .55rem .85rem; border-radius: var(--radius-md);
+}
+.architecture-explorer button:hover, .architecture-explorer .workspace-nav-btn[aria-current="page"] {
+  border-color: var(--accent-cyan); color: var(--accent-cyan);
+}
+.architecture-explorer .hero { padding: 1.25rem 0 2rem; }
+.architecture-explorer .hero h1 { font-size: clamp(1.65rem, 3vw, 2.5rem); margin: .75rem 0; }
+.architecture-explorer .hero p { color: var(--text-secondary); max-width: 55rem; margin-bottom: 1rem; }
+.architecture-explorer .hero-pill, .architecture-explorer .capability-chip { display: inline-flex; gap: .4rem; color: var(--text-secondary); padding: .35rem .6rem; border: 1px solid var(--border-subtle); border-radius: var(--radius-full); font-size: .8rem; }
+.architecture-explorer .hero-actions { margin: 1rem 0; }
+.architecture-explorer .glass-card-glow, .architecture-explorer .feature-glass-card { background: var(--bg-card); border: 1px solid var(--border-glass); border-radius: var(--radius-lg); padding: 1.2rem; }
+.architecture-explorer .pipeline-container, .architecture-explorer .feature-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(225px, 1fr)); gap: 1rem; }
+.architecture-explorer .pipeline-step { border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 1rem; background: var(--bg-base); }
+.architecture-explorer .pipeline-step[aria-pressed="true"] { border-color: var(--accent-cyan); }
+.architecture-explorer .pipeline-step:focus-visible, .architecture-explorer button:focus-visible { outline: 2px solid var(--accent-cyan); outline-offset: 2px; }
+.architecture-explorer .pipeline-desc, .architecture-explorer .feature-desc { color: var(--text-secondary); line-height: 1.55; }
+.architecture-explorer .feature-glass-card { display: flex; flex-direction: column; gap: .75rem; }
+.architecture-explorer .feature-action-btn { margin-top: auto; text-align: left; }
+.architecture-explorer .view-top-bar { display: none; }
