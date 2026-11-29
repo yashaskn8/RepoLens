@@ -32,3 +32,8 @@ class ReachabilityTests(unittest.TestCase):
         self.assertEqual(categories["tool_only"], "tooling_reference_only")
         self.assertEqual(categories["orphan"], "no_observed_identifier_reference")
         self.assertEqual(categories["handler"], "decorated_or_dynamic")
+
+    def test_quoted_annotation_is_a_reference(self):
+        from reachability_audit import names
+        refs = names(ast.parse('class Coverage: pass\ndef consume(value: "Coverage") -> "Coverage":\n    return value\n'))
+        self.assertEqual(refs["Coverage"], 2)

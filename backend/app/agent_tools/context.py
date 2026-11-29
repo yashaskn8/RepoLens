@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import time
 from types import MappingProxyType
-from typing import Iterable, Mapping
+from typing import Iterable, Iterator, Mapping
 from urllib.parse import urlparse
 
 from app.analysis.store import EvidenceStore
@@ -515,10 +515,12 @@ class RepositorySnapshot:
                         "repository indirection escapes the authorized snapshot"
                     ) from exc
 
-    def symbol_records(self):
-        """Yield manifest symbols with their containing file; no source reads."""
-        for identity in sorted(self.symbol_index):
-            yield self.symbol_index[identity]
+    def symbol_records(self) -> Iterator[tuple[str, ParsedSymbol]]:
+        """Yield manifest symbols in canonical path/line/kind/name order."""
+        for entry in sorted(self.manifest.files, key=lambda item: item.path.replace("\\", "/")):
+            path = entry.path.replace("\\", "/")
+            for symbol in sorted(entry.symbols, key=lambda item: (item.start_line, item.kind.value, item.name)):
+                yield path, symbol
 
     def internal_symbol_id(self, public_id: str) -> str:
         try:

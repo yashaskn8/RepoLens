@@ -33,7 +33,7 @@ from app.models.report import ReportModel
 from app.reporting.assembler import ReportAssembler, report_input_digest
 from app.reporting.renderer import ReportLabPdfRenderer, ReportRenderError
 from app.reporting.schemas import REPORT_TYPE_SCAN, ReportDocument, ReportResource, ReportStatus
-from app.reporting.storage import LocalReportArtifactStorage
+from app.reporting.storage import LocalReportArtifactStorage, ReportArtifactStorage
 
 
 logger = logging.getLogger(__name__)
@@ -338,7 +338,7 @@ def report_to_resource(report: ReportModel, *, reused: bool = False) -> ReportRe
 class ReportGenerationService:
     def __init__(self, settings: Optional[Settings] = None):
         self.settings = settings or get_settings()
-        self.storage = LocalReportArtifactStorage.from_settings(self.settings)
+        self.storage: ReportArtifactStorage = LocalReportArtifactStorage.from_settings(self.settings)
         self.assembler = ReportAssembler(self.settings)
 
     def request_report(

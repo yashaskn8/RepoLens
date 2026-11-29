@@ -57,3 +57,10 @@ The merged baseline passed CI. The subsequent diagnostics integration had fronte
 - The existing change-summary panel now renders recorded counts and risk only when required evidence is available. Unknown risk is neutral rather than low-risk colored.
 - The previously detached shared spinner now backs the common loading button and has real CSS independent of unavailable utility classes.
 - No automated candidate deletion or activation of dormant mutation paths.
+
+
+## Full-checkout inventory and candidate repair
+
+The first generated report (CI run 46278135233) parsed 624 Python files, including all 397 backend application modules (102,172 lines; 3,500 definitions; zero parse failures and zero direct post-terminator statement candidates). It reported 247 conservative symbol candidates and one statically disconnected module (the legacy scan dispatcher). The frontend compiler examined 84 code files and 15,857 source lines: 70 unused-binding diagnostics, four disconnected modules, 138 cross-file export candidates and 40 CSS candidates. These are candidate counts, not dead-code counts.
+
+All 70 reported frontend lexical diagnostics and one newly redundant import were addressed by removing unused bindings only; implementations were retained. The shared persisted PR publication evidence is now reachable and human confirmation is bound to its preview digest. The canonical symbol iterator is reused by agent tools without changing ordering. Report storage is typed against its existing protocol; quoted forward annotations are included in the audit. The legacy dispatcher remains deliberately excluded from production execution. Latest reports and full CI must establish the new baseline; no zero-dead-code claim.

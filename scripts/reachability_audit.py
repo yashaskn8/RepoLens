@@ -24,6 +24,17 @@ def names(tree: ast.AST) -> Counter:
             result[node.attr] += 1
         elif isinstance(node, ast.ImportFrom):
             result.update(alias.name for alias in node.names)
+        # Quoted forward annotations are real type references (e.g. Pydantic).
+        annotation = None
+        if isinstance(node, (ast.arg, ast.AnnAssign)):
+            annotation = node.annotation
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            annotation = node.returns
+        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+            try:
+                result.update(names(ast.parse(annotation.value, mode="eval")))
+            except SyntaxError:
+                pass
     return result
 
 

@@ -323,47 +323,43 @@ export const ReviewPublicationPanel: React.FC<ReviewPublicationPanelProps> = ({
             </div>
           )}
 
-          {/* Inline Comments Preview */}
-          {publication.inline_comments && publication.inline_comments.length > 0 && (
-            <div>
-              <div className="text-base font-semibold text-slate-100 mb-3 flex items-center gap-2">
-                <span>💬</span> Mapped Inline Comments ({publication.inline_comments.length})
-              </div>
-              <div className="flex flex-col gap-3">
-                {publication.inline_comments.map((ic, idx) => (
-                  <div key={idx} className="finding-card">
-                    <div className="flex justify-between items-center flex-wrap gap-2">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <Badge severity={(ic.severity as any) || 'HIGH'}>{ic.severity || 'HIGH'}</Badge>
-                        <span className="font-mono font-semibold text-sky-400 text-xs">
-                          {ic.path}:{ic.line}
-                        </span>
-                        <Badge variant="tag">Side: {ic.side}</Badge>
-                      </div>
-                      {ic.finding_title && (
-                        <span className="text-xs text-slate-400">{ic.finding_title}</span>
-                      )}
-                    </div>
-                    <div className="mt-2.5 text-xs text-slate-300 whitespace-pre-wrap leading-relaxed">
-                      {ic.body}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Rendered Review Markdown Preview */}
-          <div>
-            <div className="text-base font-semibold text-slate-100 mb-3 flex items-center gap-2">
-              <span>📄</span> Top-Level Review Body Preview
-            </div>
-            <pre className="bg-slate-950 border border-white/10 rounded-lg p-5 text-xs font-mono text-slate-200 max-h-[400px] overflow-y-auto whitespace-pre-wrap leading-relaxed">
-              {publication.body_markdown}
-            </pre>
-          </div>
+          <ReviewPublicationEvidence publication={publication} />
         </>
       )}
     </div>
   );
 };
+
+
+/** Shared read-only persisted preview; the owning workspace controls all mutations. */
+export function ReviewPublicationEvidence({ publication }: { publication: ReviewPublicationPreviewResponse }) {
+  return (
+    <div style={{ display: 'grid', gap: '0.75rem', minWidth: 0, overflowWrap: 'anywhere' }}>
+      <Badge variant="tag">{publication.status}</Badge>
+      <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+        <div>Repository: {publication.repository_owner}/{publication.repository_name}</div>
+        <div>Pull request: #{publication.pr_number}</div>
+        <div>Base commit: {publication.base_commit_sha}</div>
+        <div>Head commit: {publication.head_commit_sha}</div>
+        <div>Review event: {publication.review_event || 'Not reported'}</div>
+        <div>Digest: {publication.preview_digest || 'Not reported'}</div>
+      </div>
+      {publication.is_truncated && <Alert variant="warning" title="Partial preview">{publication.truncation_reason || 'The recorded preview is truncated.'}</Alert>}
+      {publication.failure_message && <Alert variant="warning" title="Publication status">{publication.failure_message}</Alert>}
+      <details>
+        <summary style={{ cursor: 'pointer', fontSize: '0.8125rem' }}>Recorded review body and inline comments ({publication.inline_comments?.length ?? 0})</summary>
+        <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: '18rem', overflowY: 'auto', padding: '0.75rem', background: 'var(--bg-base)', fontSize: '0.75rem' }}>{publication.body_markdown || 'No review body reported.'}</pre>
+        <div style={{ display: 'grid', gap: '0.65rem', maxHeight: '24rem', overflowY: 'auto' }}>
+          {(publication.inline_comments ?? []).map((comment, index) => (
+            <div key={index} className="glass-panel" style={{ padding: '0.65rem', fontSize: '0.75rem', overflowWrap: 'anywhere' }}>
+              <Badge variant={comment.severity || 'default'}>{comment.severity || 'Not reported'}</Badge>
+              <div>{comment.path}:{comment.line} · {comment.side}</div>
+              {comment.finding_title && <p>{comment.finding_title}</p>}
+              <p style={{ whiteSpace: 'pre-wrap' }}>{comment.body}</p>
+            </div>
+          ))}
+        </div>
+      </details>
+    </div>
+  );
+}

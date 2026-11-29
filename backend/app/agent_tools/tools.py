@@ -226,10 +226,8 @@ def _symbol_record(snapshot: RepositorySnapshot, file_path: str, symbol: ParsedS
 
 def _iter_symbols(snapshot: RepositorySnapshot):
     """Yield manifest symbols in stable order without materializing the repository index."""
-    for entry in sorted(snapshot.manifest.files, key=lambda item: item.path.replace("\\", "/")):
-        path = entry.path.replace("\\", "/")
-        for symbol in sorted(entry.symbols, key=lambda item: (item.start_line, item.kind.value, item.name)):
-            yield _symbol_record(snapshot, path, symbol)
+    for path, symbol in snapshot.symbol_records():
+        yield _symbol_record(snapshot, path, symbol)
 
 
 def _find_symbol(snapshot: RepositorySnapshot, symbol_id: str) -> SymbolRecord:

@@ -15,6 +15,7 @@ import { ContractDeltasPanel } from '@/features/change-analysis/ContractDeltasPa
 import { ImpactExplorer } from '@/features/change-analysis/ImpactExplorer';
 import { OwnedReviewReport } from '@/features/review/ReviewReportPanel';
 import { ChangeReviewPanel } from '@/features/review/ChangeReviewPanel';
+import { ReviewPublicationEvidence } from '@/features/review/ReviewPublicationPanel';
 import {
   ApiError,
   fetchChangeAnalysis,
@@ -122,7 +123,10 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
   const [expandedReviewId, setExpandedReviewId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isPublishing, setIsPublishing] = useState(false);
-  const [confirmedPublish, setConfirmedPublish] = useState(false);
+  // Confirmation belongs to the exact preview, not a previously loaded review.
+  const [confirmedDigest, setConfirmedDigest] = useState<string | null>(null);
+  const confirmedPublish = Boolean(publication?.preview_digest && confirmedDigest === publication.preview_digest);
+  const setConfirmedPublish = (value: boolean) => setConfirmedDigest(value ? publication?.preview_digest ?? null : null);
   const [publishMessage, setPublishMessage] = useState<string | null>(null);
   const [missingArtifacts, setMissingArtifacts] = useState<string[]>([]);
   const [analysisLoadError, setAnalysisLoadError] = useState<string | null>(null);
@@ -263,6 +267,7 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
   };
 
   const handleGeneratePreview = async () => {
+    setConfirmedPublish(false);
     const generation = actionGeneration.current;
     publicationReadSequenceRef.current += 1;
     try {
@@ -790,9 +795,7 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
 
               {publication ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
-                  <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
-                    Digest: {publication.preview_digest?.slice(0, 16)}...
-                  </div>
+                  <ReviewPublicationEvidence publication={publication} />
 
                   <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.75rem', color: 'var(--text-light)', cursor: 'pointer' }}>
                     <input
