@@ -12,6 +12,8 @@ import { Skeleton } from '@/components/ui/Skeleton';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { useAuth } from '@/context/AuthContext';
 import { ChangeTelemetryPanel } from '@/features/change-analysis/ChangeTelemetryPanel';
+import { OwnedChangeAnalysisStatus } from '@/features/change-analysis/ChangeAnalysisStatus';
+import { ChangeSummary } from '@/features/change-analysis/ChangeSummary';
 import { ContractDeltasPanel } from '@/features/change-analysis/ContractDeltasPanel';
 import { ImpactExplorer } from '@/features/change-analysis/ImpactExplorer';
 import { OwnedReviewReport } from '@/features/review/ReviewReportPanel';
@@ -708,10 +710,13 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
               )}
 
               {centerTab === 'telemetry' && (
-                !completedAnalysis ? <EmptyState title="Telemetry not yet available" description="Execution diagnostics are available after the analysis completes." /> :
-                telemetryLoading ? <Skeleton height="8rem" /> :
-                telemetryError ? <EmptyState title="Telemetry unavailable" description={telemetryError} actionLabel="Retry telemetry" onAction={() => setTelemetryRetry(value => value + 1)} /> :
-                <ChangeTelemetryPanel telemetry={telemetry} />
+                <div style={{ display: 'grid', gap: '1rem' }}>
+                  {analysis && <OwnedChangeAnalysisStatus key={analysisId} analysis={analysis} onOpenReport={() => setCenterTab('report')} />}
+                  {!completedAnalysis ? <EmptyState title="Telemetry not yet available" description="Final execution diagnostics are available after the analysis completes." /> :
+                    telemetryLoading ? <Skeleton height="8rem" /> :
+                    telemetryError ? <EmptyState title="Telemetry unavailable" description={telemetryError} actionLabel="Retry telemetry" onAction={() => setTelemetryRetry(value => value + 1)} /> :
+                    <ChangeTelemetryPanel telemetry={telemetry} />}
+                </div>
               )}
 
               {/* Tab: Review Summary */}
@@ -725,6 +730,7 @@ function ChangeDetailWorkspace({ analysisId }: { analysisId: string }) {
                     fontFamily: 'var(--font-sans)',
                   }}
                 >
+                  {analysis && <ChangeSummary analysis={analysis} evidenceAvailable={assessmentAvailable} />}
                   {review?.summary || 'No review summary generated yet.'}
                   {completedAnalysis && <OwnedReviewReport key={analysisId} analysisId={analysisId} />}
                 </div>

@@ -707,3 +707,12 @@ a:focus-visible,
 .progress-bar-animated { height: 100%; width: 35%; background: var(--accent-cyan); animation: repolens-indeterminate 1.6s ease-in-out infinite alternate; }
 @keyframes repolens-indeterminate { from { transform: translateX(-100%); } to { transform: translateX(280%); } }
 @media (prefers-reduced-motion: reduce) { .progress-bar-animated { animation: none; } }
+
+
+/* Canonical loading indicator; no utility-CSS build is required. */
+.repolens-spinner {
+  display: inline-block; flex-shrink: 0; box-sizing: border-box;
+  border-style: solid; border-color: currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: spin .8s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) { .repolens-spinner { animation: none; } }

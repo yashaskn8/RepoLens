@@ -1,7 +1,7 @@
 'use client';
 
 import React, { ButtonHTMLAttributes, forwardRef } from 'react';
-import { Loader2 } from 'lucide-react';
+import { Spinner } from './Spinner';
 
 export type ButtonVariant =
   | 'primary'
@@ -158,7 +158,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
         className={`interactive-btn ${className}`}
         {...props}
       >
-        {isLoading ? <Loader2 className="animate-spin" size={16} /> : leftIcon}
+        {isLoading ? <Spinner size="sm" /> : leftIcon}
         {children}
         {!isLoading && rightIcon}
       </button>

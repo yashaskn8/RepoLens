@@ -49,3 +49,11 @@ The merged baseline passed CI. The subsequent diagnostics integration had fronte
 - Combined CI pending; no production release claim.
 
 - CI fixture maintenance: the shared exact-SHA form now owns the labels under test, and the two remediation harnesses resolve the active compatibility export. Original request, race and account-isolation assertions remain enabled.
+
+
+## Additional live-path restoration
+
+- Reconnected the existing PR workflow status and audit trail within the authenticated detail telemetry tab. It uses the existing read-only event stream, not another submit controller; its report action opens the existing owned report.
+- The existing change-summary panel now renders recorded counts and risk only when required evidence is available. Unknown risk is neutral rather than low-risk colored.
+- The previously detached shared spinner now backs the common loading button and has real CSS independent of unavailable utility classes.
+- No automated candidate deletion or activation of dormant mutation paths.
