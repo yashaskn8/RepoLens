@@ -62,7 +62,7 @@ function mount({ account = 'account-A', authLoading = false } = {}) {
     '@/components/ui/Button': { Button: stub },
     '@/components/ui/EmptyState': { EmptyState: stub },
     '@/components/ui/Skeleton': { CardSkeleton: stub },
-    '@/features/remediation/RemediationLifecycle': { RemediationLifecycle: lifecycle },
+    '@/components/RemediationLifecycle': { RemediationLifecycle: lifecycle },
     '@/lib/api': {
       fetchFinding(id) {
         const request = { account: userId, id, ...deferred() };

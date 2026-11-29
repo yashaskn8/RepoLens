@@ -60,7 +60,7 @@ function mount() {
     '@/components/ui/Button': { Button: stub },
     '@/components/ui/EmptyState': { EmptyState: stub },
     '@/components/ui/Skeleton': { CardSkeleton: stub },
-    '@/features/remediation/RemediationLifecycle': { RemediationLifecycle: lifecycle },
+    '@/components/RemediationLifecycle': { RemediationLifecycle: lifecycle },
     '@/lib/api': { fetchFinding(id) { const d = deferred(); requests.set(id, d); return d.promise; } },
   };
   const code = ts.transpileModule(source + '\nexport { RemediationWorkspaceContent };', {

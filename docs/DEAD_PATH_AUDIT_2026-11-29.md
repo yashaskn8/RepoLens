@@ -47,3 +47,5 @@ The merged baseline passed CI. The subsequent diagnostics integration had fronte
 - Exact reuse now requires recorded completed workflow status, complete graph coverage, and identical complete scanner observations (not merely source-code authority or finding counts). Older or partial scans conservatively fall through to fresh analysis. The lookup is bounded to recent candidates; cache misses do not remove functionality.
 - Scanner results are hashed without generated finding/evidence IDs. Missing or incomplete scanner observations cannot authorize reuse. The source's recorded architecture is preserved on eligible reuse. Incremental reuse is still not activated.
 - Combined CI pending; no production release claim.
+
+- CI fixture maintenance: the shared exact-SHA form now owns the labels under test, and the two remediation harnesses resolve the active compatibility export. Original request, race and account-isolation assertions remain enabled.

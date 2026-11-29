@@ -34,10 +34,12 @@ test('same revision cannot be compared, even with mixed SHA casing', () => {
 });
 
 const page = readFileSync(join(root, 'src/app/change-analysis/page.tsx'), 'utf8');
+const fields = readFileSync(join(root, 'src/features/change-analysis/ChangeAnalysisInput.tsx'), 'utf8');
 test('UI accurately requests exact SHAs rather than advertising unsupported branch resolution', () => {
   assert.match(page, /Compare Exact Commits/);
-  assert.match(page, /Base commit SHA \(40 hexadecimal characters\)/);
-  assert.match(page, /Head commit SHA \(40 hexadecimal characters\)/);
+  assert.match(page, /<ChangeAnalysisFields /);
+  assert.match(fields, /Base commit SHA \(40 hexadecimal characters\)/);
+  assert.match(fields, /Head commit SHA \(40 hexadecimal characters\)/);
   assert.doesNotMatch(page, /Compare Branches \/ Commits/);
   assert.match(page, /const \[baseRef, setBaseRef\] = useState\(''\)/);
   assert.match(page, /const \[headRef, setHeadRef\] = useState\(''\)/);
