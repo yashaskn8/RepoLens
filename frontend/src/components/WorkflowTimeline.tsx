@@ -98,20 +98,32 @@ function matchesFilter(event: WorkflowEvent, filter: FilterCategory): boolean {
   return true;
 }
 
-export function WorkflowTimeline({ scanId }: WorkflowTimelineProps) {
+export function WorkflowTimeline({ scanId, autoScroll }: WorkflowTimelineProps) {
   const { events, status, error } = useWorkflowStream(scanId, true);
+  return <WorkflowTimelineView events={events} status={status} error={error} autoScroll={autoScroll} />;
+}
+
+interface WorkflowTimelineViewProps {
+  events: WorkflowEvent[];
+  status: StreamStatus;
+  error: string | null;
+  autoScroll?: boolean;
+  showPayload?: boolean;
+}
+
+export function WorkflowTimelineView({ events, status, error, autoScroll: initialAutoScroll = true, showPayload = true }: WorkflowTimelineViewProps) {
   const [filter, setFilter] = useState<FilterCategory>('ALL');
-  const [autoScroll, setAutoScroll] = useState<boolean>(true);
+  const [autoScroll, setAutoScroll] = useState<boolean>(initialAutoScroll);
   const [expandedEvents, setExpandedEvents] = useState<Record<number, boolean>>({});
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const feedRef = useRef<HTMLDivElement | null>(null);
 
   const filteredEvents = useMemo(() => {
     return events.filter((e) => matchesFilter(e, filter));
   }, [events, filter]);
 
   useEffect(() => {
-    if (autoScroll && bottomRef.current) {
-      bottomRef.current.scrollIntoView({ behavior: 'smooth' });
+    if (autoScroll && feedRef.current) {
+      feedRef.current.scrollTop = feedRef.current.scrollHeight;
     }
   }, [filteredEvents, autoScroll]);
 
@@ -159,7 +171,7 @@ export function WorkflowTimeline({ scanId }: WorkflowTimelineProps) {
   };
 
   return (
-    <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-5 shadow-xl flex flex-col h-[520px]">
+    <div className="glass-panel flex flex-col" style={{ padding: '1.25rem', height: 520, borderRadius: 'var(--radius-lg)' }}>
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-800">
         <div className="flex items-center gap-2.5">
@@ -192,6 +204,8 @@ export function WorkflowTimeline({ scanId }: WorkflowTimelineProps) {
             <button
               suppressHydrationWarning
               key={cat}
+              type="button"
+              aria-pressed={isActive}
               onClick={() => setFilter(cat)}
               className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
                 isActive
@@ -216,7 +230,7 @@ export function WorkflowTimeline({ scanId }: WorkflowTimelineProps) {
       </div>
 
       {/* Events Stream Feed */}
-      <div className="flex-1 overflow-y-auto py-3 space-y-2.5 pr-1 font-mono text-xs">
+      <div ref={feedRef} className="flex-1 overflow-y-auto py-3 space-y-2.5 pr-1 font-mono text-xs" style={{ minHeight: 0, overflowY: 'auto' }}>
         {error && (
           <div className="p-3 bg-rose-950/50 border border-rose-800 text-rose-300 rounded-lg text-xs">
             {error}
@@ -232,7 +246,7 @@ export function WorkflowTimeline({ scanId }: WorkflowTimelineProps) {
           filteredEvents.map((evt) => {
             const badge = getEventBadgeStyle(evt.event_type);
             const isExpanded = !!expandedEvents[evt.id];
-            const hasPayload = evt.metadata_payload && Object.keys(evt.metadata_payload).length > 0;
+            const hasPayload = showPayload && evt.metadata_payload && Object.keys(evt.metadata_payload).length > 0;
             const timeStr = new Date(evt.created_at).toLocaleTimeString();
 
             return (
@@ -284,7 +298,6 @@ export function WorkflowTimeline({ scanId }: WorkflowTimelineProps) {
             );
           })
         )}
-        <div ref={bottomRef} />
       </div>
     </div>
   );

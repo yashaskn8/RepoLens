@@ -48,7 +48,7 @@ export interface PresetPickerProps {
 
 export const PresetPicker: React.FC<PresetPickerProps> = ({ onSelect, disabled = false }) => {
   return (
-    <div className="preset-bar" role="group" aria-label="Sample repositories quick selection">
+    <div className="preset-bar" role="group" aria-label="Sample repositories quick selection" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.4rem' }}>
       <span className="text-xs text-slate-400 font-medium mr-1 flex items-center gap-1">
         <span aria-hidden="true">💡</span> Quick Presets:
       </span>
@@ -59,6 +59,7 @@ export const PresetPicker: React.FC<PresetPickerProps> = ({ onSelect, disabled =
           disabled={disabled}
           onClick={() => onSelect(repo.url, repo.branch)}
           className="preset-chip"
+          style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', color: 'var(--text-primary)', padding: '0.3rem 0.5rem', cursor: disabled ? 'not-allowed' : 'pointer' }}
           title={`Load ${repo.name} (${repo.tag})`}
         >
           <span aria-hidden="true">{repo.icon}</span>

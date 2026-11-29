@@ -19,7 +19,7 @@ export const ScanTelemetryPanel: React.FC<ScanTelemetryPanelProps> = ({ telemetr
       }
       style={{ marginBottom: '2rem' }}
     >
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 mt-2">
+      <div className="grid grid-cols-2 md:grid-cols-3 gap-4 mt-2">
         <div className="metric-item">
           <div className="metric-label">DURATION</div>
           <div className="metric-value">
@@ -30,33 +30,34 @@ export const ScanTelemetryPanel: React.FC<ScanTelemetryPanelProps> = ({ telemetr
         </div>
         <div className="metric-item">
           <div className="metric-label">WORKFLOW EVENTS</div>
-          <div className="metric-value text-sky-400">{telemetry.event_count}</div>
+          <div className="metric-value text-sky-400">{telemetry.event_count ?? 'Not reported'}</div>
         </div>
         <div className="metric-item">
           <div className="metric-label">PIPELINE STAGES</div>
-          <div className="metric-value text-purple-400">{telemetry.stage_count}</div>
+          <div className="metric-value text-purple-400">{telemetry.stage_count ?? 'Not reported'}</div>
         </div>
         <div className="metric-item">
           <div className="metric-label">TOOLS (OK / FAIL / N/A)</div>
           <div className="metric-value text-sm">
-            <span className="text-emerald-400">{telemetry.tools_completed}</span>
+            <span className="text-emerald-400">{telemetry.tools_completed ?? 'Not reported'}</span>
             {' / '}
-            <span className="text-red-400">{telemetry.tools_failed}</span>
+            <span className="text-red-400">{telemetry.tools_failed ?? 'Not reported'}</span>
             {' / '}
-            <span className="text-slate-400">{telemetry.tools_unavailable}</span>
+            <span className="text-slate-400">{telemetry.tools_unavailable ?? 'Not reported'}</span>
           </div>
         </div>
         <div className="metric-item">
           <div className="metric-label">CONFIRMED FINDINGS</div>
-          <div className="metric-value text-amber-400">{telemetry.confirmed_findings}</div>
+          <div className="metric-value text-amber-400">{telemetry.confirmed_findings ?? 'Not reported'}</div>
         </div>
         <div className="metric-item">
           <div className="metric-label">REMEDIATION PATCHES</div>
-          <div className="metric-value text-emerald-400">{telemetry.patches_generated}</div>
+          <div className="metric-value text-emerald-400">{telemetry.patches_generated ?? 'Not reported'}</div>
         </div>
       </div>
 
-      {(telemetry.llm_retries != null ||
+      {(telemetry.llm_calls != null ||
+        telemetry.llm_retries != null ||
         telemetry.provider_fallbacks != null ||
         telemetry.total_tokens != null) && (
         <div className="mt-3 pt-3 border-t border-white/5 flex gap-4 text-xs text-slate-400 flex-wrap">

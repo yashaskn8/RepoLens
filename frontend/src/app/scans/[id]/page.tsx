@@ -16,6 +16,9 @@ import { fetchScan, fetchScanFindings, fetchScanTelemetry, explainChainBrainSign
 import { useAuth } from '@/context/AuthContext';
 import { useWorkflowStream } from '@/lib/useWorkflowStream';
 import { ScanReportAction } from '@/features/scan/ScanReportAction';
+import { ScanOverview } from '@/features/scan/ScanOverview';
+import { ScanTelemetryPanel } from '@/features/scan/ScanTelemetryPanel';
+import { WorkflowTimelineView } from '@/components/WorkflowTimeline';
 import { FindingCard } from '@/features/findings/FindingCard';
 import { Finding, Scan, ScanTelemetry, Severity } from '@/types/domain';
 import {
@@ -100,7 +103,7 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
   const [severityFilter, setSeverityFilter] = useState('ALL');
 
   // Streaming events for workflow
-  const { events } = useWorkflowStream(scanId, true);
+  const { events, status: streamStatus, error: streamError } = useWorkflowStream(scanId, true);
 
   useEffect(() => {
     let cancelled = false;
@@ -503,10 +506,13 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
 
         {/* A static example must never appear as scan-specific evidence. */}
         {activeTab === 'relationships' && (
-          <EmptyState
-            title="Scan-specific relationship graph unavailable"
-            description="This screen does not yet expose verified symbol nodes and dependency edges for this scan. No illustrative graph is presented as measured scan evidence."
-          />
+          <div>
+            {scan?.status === 'COMPLETED' && <ScanOverview scan={scan} />}
+            <EmptyState
+              title="Scan-specific relationship graph unavailable"
+              description="This screen does not yet expose verified symbol nodes and dependency edges for this scan. No illustrative graph is presented as measured scan evidence."
+            />
+          </div>
         )}
 
         {/* Tab 3: Dependencies */}
@@ -653,96 +659,10 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
         {/* Tab 4: Raw Details (Collapsible & Organized) */}
         {activeTab === 'raw_details' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-            {/* Telemetry Metrics */}
-            <Card style={{ padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <Activity size={18} style={{ color: 'var(--accent-primary)' }} />
-                <h3 style={{ fontSize: '1rem', fontWeight: 700, fontFamily: 'var(--font-display)', color: '#ffffff' }}>
-                  Pipeline Performance Telemetry
-                </h3>
-              </div>
-
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-                  gap: '1rem',
-                }}
-              >
-                <div style={{ padding: '0.85rem', background: 'rgba(5, 8, 18, 0.7)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Duration</div>
-                  <div style={{ fontSize: '1.125rem', fontWeight: 700, color: '#ffffff', marginTop: '0.2rem' }}>
-                    {telemetry?.total_duration_ms != null ? `${(telemetry.total_duration_ms / 1000).toFixed(2)}s` : 'Not reported'}
-                  </div>
-                </div>
-                <div style={{ padding: '0.85rem', background: 'rgba(5, 8, 18, 0.7)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Tools Completed</div>
-                  <div style={{ fontSize: '1.125rem', fontWeight: 700, color: '#ffffff', marginTop: '0.2rem' }}>
-                    {telemetry?.tools_completed ?? 'Not reported'}
-                  </div>
-                </div>
-                <div style={{ padding: '0.85rem', background: 'rgba(5, 8, 18, 0.7)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Token Consumption</div>
-                  <div style={{ fontSize: '1.125rem', fontWeight: 700, color: '#ffffff', marginTop: '0.2rem' }}>
-                    {telemetry?.total_tokens ?? 'Not reported'}
-                  </div>
-                </div>
-                <div style={{ padding: '0.85rem', background: 'rgba(5, 8, 18, 0.7)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Confirmed Findings</div>
-                  <div style={{ fontSize: '1.125rem', fontWeight: 700, color: 'var(--success-text)', marginTop: '0.2rem' }}>
-                    {telemetry?.confirmed_findings ?? (scan?.status === 'COMPLETED' && findingsLoaded ? findings.length : 'Not reported')}
-                  </div>
-                </div>
-              </div>
-            </Card>
-
-            {/* Workflow Log */}
-            <Card style={{ padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <Clock size={18} style={{ color: 'var(--accent-cyan)' }} />
-                <h3 style={{ fontSize: '1rem', fontWeight: 700, fontFamily: 'var(--font-display)', color: '#ffffff' }}>
-                  Execution Step Timeline ({events.length} steps)
-                </h3>
-              </div>
-
-              <div
-                style={{
-                  padding: '1rem',
-                  background: '#030611',
-                  border: '1px solid var(--border-subtle)',
-                  borderRadius: 'var(--radius-md)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '0.4rem',
-                  maxHeight: '18rem',
-                  overflowY: 'auto',
-                }}
-              >
-                {events.length === 0 ? (
-                  <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>No logged events recorded.</div>
-                ) : (
-                  events.map((ev) => (
-                    <div
-                      key={ev.id}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'baseline',
-                        gap: '0.65rem',
-                        fontSize: '0.75rem',
-                      }}
-                    >
-                      <span style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: '0.7rem' }}>
-                        {new Date(ev.created_at).toLocaleTimeString()}
-                      </span>
-                      <Badge variant="default" size="sm">
-                        {ev.event_type}
-                      </Badge>
-                      <span style={{ color: 'var(--text-code)' }}>{ev.message}</span>
-                    </div>
-                  ))
-                )}
-              </div>
-            </Card>
+            {telemetry ? <ScanTelemetryPanel telemetry={telemetry} /> : (
+              <EmptyState title="Execution telemetry unavailable" description="No telemetry was reported for this scan." />
+            )}
+            <WorkflowTimelineView events={events} status={streamStatus} error={streamError} autoScroll={false} showPayload={false} />
           </div>
         )}
       </div>

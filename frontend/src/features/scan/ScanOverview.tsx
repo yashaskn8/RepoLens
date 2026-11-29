@@ -1,8 +1,11 @@
-import React from 'react';
+'use client';
+
+import React, { useEffect, useRef, useState } from 'react';
 import { Scan } from '@/types/domain';
 import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
-import { getApiBaseUrl } from '@/lib/api';
+import { Button } from '@/components/ui/Button';
+import { downloadScanDataReport } from '@/lib/api';
 
 export interface ScanOverviewProps {
   scan: Scan;
@@ -20,56 +23,56 @@ export const ScanOverview: React.FC<ScanOverviewProps> = ({ scan }) => {
     ? details.frameworks.filter((value): value is string => typeof value === 'string')
     : [];
   const languages = details.languages && typeof details.languages === 'object' && !Array.isArray(details.languages)
-    ? details.languages as Record<string, number>
-    : {};
+    ? Object.entries(details.languages).filter((entry): entry is [string, number] =>
+        typeof entry[1] === 'number' && Number.isFinite(entry[1]) && entry[1] >= 0)
+    : [];
+  const [busy, setBusy] = useState<'markdown' | 'json' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const request = useRef<AbortController | null>(null);
 
-  const apiBase = getApiBaseUrl();
+  useEffect(() => () => request.current?.abort(), [scan.id]);
+
+  async function download(format: 'markdown' | 'json') {
+    if (scan.status !== 'COMPLETED' || request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(format);
+    setError(null);
+    try {
+      const blob = await downloadScanDataReport(scan.id, format, controller.signal);
+      if (controller.signal.aborted) return;
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'repolens-report-' + scan.id + (format === 'markdown' ? '.md' : '.json');
+      document.body.appendChild(anchor);
+      try { anchor.click(); } finally {
+        anchor.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : 'Report download failed.');
+    } finally {
+      if (request.current === controller) request.current = null;
+      if (!controller.signal.aborted) setBusy(null);
+    }
+  }
 
   return (
-    <Card
-      title="Repository Intelligence & Architecture"
-      badge={<Badge variant="tag">Mapper Analysis</Badge>}
-      style={{ marginBottom: '2rem' }}
-    >
-      {archOverview && (
-        <div className="mb-4 leading-relaxed text-slate-300 text-sm">
-          {archOverview}
-        </div>
+    <Card title="Repository Intelligence & Architecture" badge={<Badge variant="tag">Mapper Analysis</Badge>} style={{ marginBottom: '1rem' }}>
+      {archOverview && <p style={{ color: 'var(--text-secondary)' }}>{archOverview}</p>}
+      {!archOverview && !languages.length && !frameworks.length && (
+        <p style={{ color: 'var(--text-muted)' }}>Architecture summary was not reported for this scan.</p>
       )}
-
       <div className="flex gap-2 flex-wrap mt-3">
-        {Object.entries(languages).map(([lang, count]) => (
-          <span key={lang} className="pill-tag">
-            {lang}: {count} files
-          </span>
-        ))}
-        {frameworks.map((fw) => (
-          <span key={fw} className="pill-tag pill-tag-framework">
-            Framework: {fw}
-          </span>
-        ))}
+        {languages.map(([lang, count]) => <Badge key={lang} variant="tag">{lang}: {count} files</Badge>)}
+        {frameworks.map((fw, index) => <Badge key={fw + index} variant="tag">Framework: {fw}</Badge>)}
       </div>
-
-      <div className="mt-5 pt-4 border-t border-white/10 flex gap-3 flex-wrap">
-        <a
-          href={`${apiBase}/api/v1/scans/${scan.id}/report?format=markdown`}
-          download={`repolens-report-${scan.id}.md`}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="filter-btn text-emerald-400 bg-emerald-950/20 border-emerald-800/40 hover:bg-emerald-900/40"
-        >
-          <span aria-hidden="true">📄</span> Export Markdown Report
-        </a>
-        <a
-          href={`${apiBase}/api/v1/scans/${scan.id}/report?format=json`}
-          download={`repolens-report-${scan.id}.json`}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="filter-btn text-sky-400 bg-sky-950/20 border-sky-800/40 hover:bg-sky-900/40"
-        >
-          <span aria-hidden="true">📊</span> Export JSON Report
-        </a>
+      <div className="flex gap-2 flex-wrap mt-3">
+        <Button variant="secondary" size="sm" disabled={busy !== null || scan.status !== 'COMPLETED'} isLoading={busy === 'markdown'} onClick={() => void download('markdown')}>Export Markdown Report</Button>
+        <Button variant="secondary" size="sm" disabled={busy !== null || scan.status !== 'COMPLETED'} isLoading={busy === 'json'} onClick={() => void download('json')}>Export JSON Report</Button>
       </div>
+      {error && <p role="alert" style={{ color: 'var(--error-text)', marginTop: '0.75rem' }}>{error}</p>}
     </Card>
   );
 };

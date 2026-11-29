@@ -124,12 +124,25 @@ export function CommandPalette() {
 
   const filteredItems = items.filter((item) =>
     item.title.toLowerCase().includes(search.toLowerCase()) ||
-    item.category.toLowerCase().includes(search.toLowerCase())
+    item.category.toLowerCase().includes(search.toLowerCase()) ||
+    Boolean(item.shortcut?.toLowerCase().includes(search.toLowerCase().trim()))
   );
 
   useEffect(() => {
     setSelectedIndex(0);
   }, [search]);
+
+  function handleResultKey(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (!filteredItems.length) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      setSelectedIndex((index) => (index + step + filteredItems.length) % filteredItems.length);
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      filteredItems[selectedIndex]?.action();
+    }
+  }
 
   if (!isOpen) return null;
 
@@ -148,6 +161,7 @@ export function CommandPalette() {
       }}
       role="dialog"
       aria-modal="true"
+      aria-label="Quick find commands"
     >
       {/* Backdrop */}
       <div
@@ -192,7 +206,9 @@ export function CommandPalette() {
             type="text"
             autoFocus
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => { setSearch(e.target.value); setSelectedIndex(0); }}
+            onKeyDown={handleResultKey}
+            aria-label="Search commands"
             placeholder="Type a command or jump to page..."
             style={{
               flex: 1,
@@ -228,12 +244,16 @@ export function CommandPalette() {
             filteredItems.map((item, index) => {
               const isSelected = index === selectedIndex;
               return (
-                <div
+                <button
+                  type="button"
                   key={item.id}
                   onClick={item.action}
                   onMouseEnter={() => setSelectedIndex(index)}
                   style={{
                     display: 'flex',
+                    width: '100%',
+                    textAlign: 'left',
+                    color: 'inherit',
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     padding: '0.75rem 1rem',
@@ -287,7 +307,7 @@ export function CommandPalette() {
                     )}
                     {isSelected && <ArrowRight size={14} style={{ color: 'var(--accent-primary)' }} />}
                   </div>
-                </div>
+                </button>
               );
             })
           )}
@@ -306,7 +326,7 @@ export function CommandPalette() {
             background: 'rgba(5, 8, 18, 0.5)',
           }}
         >
-          <span>Navigate with arrows, select with Enter</span>
+          <span>Navigate with arrows, select with Enter; type a shortcut to find it</span>
           <span style={{ fontFamily: 'var(--font-mono)' }}>RepoLens Command v1.0</span>
         </div>
       </div>

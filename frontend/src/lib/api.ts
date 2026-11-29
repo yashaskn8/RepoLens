@@ -385,6 +385,23 @@ export async function downloadScanSarif(scanId: string): Promise<Blob> {
   return response.blob();
 }
 
+/** Download an owned scan's structured report using the normal authenticated API. */
+export async function downloadScanDataReport(
+  scanId: string,
+  format: 'markdown' | 'json',
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const response = await apiFetch(`/api/v1/scans/${encodeURIComponent(scanId)}/report/${format}`, {
+    cache: 'no-store', signal,
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response, 'Scan report download failed');
+  const expected = format === 'markdown' ? 'text/markdown' : 'application/json';
+  if (!response.headers.get('content-type')?.toLowerCase().startsWith(expected)) {
+    throw new Error('The scan server returned an unexpected report file type.');
+  }
+  return response.blob();
+}
+
 export async function fetchScanFindings(scanId: string): Promise<Finding[]> {
   // The server caps a page at 500. A single default request (100 findings)
   // silently discarded later verified results on large scans.

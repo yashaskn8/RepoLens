@@ -9,6 +9,7 @@ import { AuthModal } from '@/components/auth/AuthModal';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { ArchitectureGraph } from '@/components/visualization/ArchitectureGraph';
+import { PresetPicker } from '@/features/landing/PresetPicker';
 import {
   ArrowRight,
   ShieldCheck,
@@ -22,22 +23,17 @@ import {
   Layers,
 } from 'lucide-react';
 
-const PRESET_REPOS = [
-  { label: 'RepoLens', url: 'https://github.com/yashaskn8/RepoLens' },
-  { label: 'FastAPI', url: 'https://github.com/tiangolo/fastapi' },
-  { label: 'Express', url: 'https://github.com/expressjs/express' },
-];
-
 export default function LandingPage() {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [activePreviewTab, setActivePreviewTab] = useState<'relationships' | 'impact' | 'fixes'>('relationships');
   const [repoUrl, setRepoUrl] = useState('https://github.com/yashaskn8/RepoLens');
+  const [branch, setBranch] = useState('main');
   const router = useRouter();
 
   const handleAnalyze = (e: React.FormEvent) => {
     e.preventDefault();
     if (!repoUrl.trim()) return;
-    router.push(`/scan?repo=${encodeURIComponent(repoUrl.trim())}&branch=main`);
+    router.push(`/scan?repo=${encodeURIComponent(repoUrl.trim())}&branch=${encodeURIComponent(branch)}`);
   };
 
   return (
@@ -164,7 +160,7 @@ export default function LandingPage() {
                 type="url"
                 required
                 value={repoUrl}
-                onChange={(e) => setRepoUrl(e.target.value)}
+                onChange={(e) => { setRepoUrl(e.target.value); setBranch('main'); }}
                 placeholder="https://github.com/owner/repository"
                 style={{
                   flex: 1,
@@ -195,28 +191,10 @@ export default function LandingPage() {
                 fontSize: '0.8125rem',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', color: 'var(--text-muted)' }}>
-                <span>Try an example:</span>
-                {PRESET_REPOS.map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    onClick={() => setRepoUrl(preset.url)}
-                    style={{
-                      background: 'rgba(255, 255, 255, 0.05)',
-                      border: '1px solid var(--border-subtle)',
-                      borderRadius: 'var(--radius-sm)',
-                      color: 'var(--text-light)',
-                      padding: '0.2rem 0.5rem',
-                      fontSize: '0.75rem',
-                      cursor: 'pointer',
-                      transition: 'all var(--transition-fast)',
-                    }}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
+              <PresetPicker onSelect={(url, selectedBranch) => {
+                setRepoUrl(url);
+                setBranch(selectedBranch);
+              }} />
 
               <Link
                 href="/change-analysis"
