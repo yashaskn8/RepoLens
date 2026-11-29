@@ -119,6 +119,6 @@ export function OwnedChangeAnalysisStatus({ analysis, onOpenReport }: {
 }) {
   const { events, status, error } = useWorkflowStream(null, true, analysis.id);
   return <ChangeAnalysisStatus analysis={analysis}
-    isRunning={analysis.status === 'PENDING' || analysis.status === 'RUNNING'}
+    isRunning={analysis.status !== 'COMPLETED' && analysis.status !== 'FAILED'}
     workflowEvents={events} streamStatus={status} streamError={error} onOpenReport={onOpenReport} />;
 }

@@ -18,3 +18,8 @@ test('shared spinner is reachable and has actual CSS with reduced motion handlin
   assert.match(read('src/app/globals.css'), /\.repolens-spinner\s*\{/);
   assert.match(read('src/app/globals.css'), /prefers-reduced-motion: reduce\) \{ \.repolens-spinner/);
 });
+
+test('all nonterminal PR analysis stages are represented as in progress', () => {
+  const status = read('src/features/change-analysis/ChangeAnalysisStatus.tsx');
+  assert.match(status, /isRunning=\{analysis.status !== 'COMPLETED' && analysis.status !== 'FAILED'\}/);
+});
