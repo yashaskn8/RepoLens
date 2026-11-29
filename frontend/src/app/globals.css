@@ -692,3 +692,18 @@ a:focus-visible,
 .architecture-explorer .feature-glass-card { display: flex; flex-direction: column; gap: .75rem; }
 .architecture-explorer .feature-action-btn { margin-top: auto; text-align: left; }
 .architecture-explorer .view-top-bar { display: none; }
+
+
+/* Shared workspace controls and recorded evidence, used by both route generations. */
+.metric-item { padding: .65rem; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); min-width: 0; }
+.metric-label { font-size: .7rem; color: var(--text-muted); font-weight: 600; letter-spacing: .025em; }
+.metric-value, .metric-value-mono { margin-top: .25rem; font-size: .95rem; color: var(--text-primary); overflow-wrap: anywhere; }
+.metric-value-mono { font-family: var(--font-mono); }
+.status-badge { display: inline-flex; align-items: center; gap: .35rem; color: var(--text-secondary); }
+.role-badge-operator, .role-badge-user { padding: .15rem .4rem; border-radius: var(--radius-sm); font-size: .65rem; font-weight: 600; }
+.role-badge-operator { color: var(--operator-text); background: var(--operator-bg); }
+.role-badge-user { color: var(--user-text); background: var(--user-bg); }
+.progress-bar-container { height: .3rem; overflow: hidden; border-radius: var(--radius-full); background: var(--bg-surface); }
+.progress-bar-animated { height: 100%; width: 35%; background: var(--accent-cyan); animation: repolens-indeterminate 1.6s ease-in-out infinite alternate; }
+@keyframes repolens-indeterminate { from { transform: translateX(-100%); } to { transform: translateX(280%); } }
+@media (prefers-reduced-motion: reduce) { .progress-bar-animated { animation: none; } }

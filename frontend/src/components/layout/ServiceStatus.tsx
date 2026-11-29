@@ -18,17 +18,17 @@ export const ServiceStatus: React.FC<ServiceStatusProps> = ({ health, isLoading 
 
   if (health) {
     return (
-      <span className="status-badge" role="status" aria-label={`Backend service ${health.service} version ${health.version} online, database ${health.database}`}>
-        <span className="status-dot" aria-hidden="true" />
-        {health.service} v{health.version} ({health.database})
+      <span className="status-badge" role="status" aria-label={`Backend service ${health.service} version ${health.version} ${health.status}, database ${health.database}`}>
+        <span aria-hidden="true" style={{ color: health.status === 'healthy' ? 'var(--success-text)' : 'var(--warning-text)' }}>●</span>
+        {health.status === 'healthy' ? 'Healthy' : 'Degraded'} · {health.database}
       </span>
     );
   }
 
   return (
-    <span className="status-badge status-badge-offline" role="status" aria-label="Backend offline">
+    <span className="status-badge status-badge-offline" role="status" aria-label="Backend status unavailable">
       <span className="w-2 h-2 rounded-full bg-red-400" aria-hidden="true" />
-      Backend offline
+      Status unavailable
     </span>
   );
 };

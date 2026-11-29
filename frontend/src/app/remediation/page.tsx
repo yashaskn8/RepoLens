@@ -8,7 +8,7 @@ import { Alert } from '@/components/ui/Alert';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { CardSkeleton } from '@/components/ui/Skeleton';
-import { RemediationLifecycle } from '@/features/remediation/RemediationLifecycle';
+import { RemediationLifecycle } from '@/components/RemediationLifecycle';
 import { fetchFinding } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
 import type { Finding } from '@/types/domain';

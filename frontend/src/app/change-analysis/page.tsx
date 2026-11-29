@@ -8,6 +8,7 @@ import { useAuth } from '@/context/AuthContext';
 import { isCurrentAccountResponse } from '@/lib/accountRequest';
 import { describeChangeRisk } from '@/lib/changeRiskPresentation';
 import { parseExactChangeCommits } from '@/lib/exactChangeCommits';
+import { ChangeAnalysisFields } from '@/features/change-analysis/ChangeAnalysisInput';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
@@ -197,49 +198,9 @@ function ChangeAnalysisEntryContent() {
             </div>
           )}
 
-          {mode === 'pr' ? (
-            <Input
-              label="GitHub Pull Request URL or Reference"
-              required
-              placeholder="https://github.com/owner/repo/pull/42"
-              leftIcon={<GitPullRequest size={15} />}
-              value={prUrl}
-              onChange={(e) => setPrUrl(e.target.value)}
-              disabled={isSubmitting}
-            />
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              <Input
-                label="Repository URL"
-                required
-                placeholder="https://github.com/owner/repository"
-                leftIcon={<Terminal size={15} />}
-                value={repoUrl}
-                onChange={(e) => setRepoUrl(e.target.value)}
-                disabled={isSubmitting}
-              />
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
-                <Input
-                  label="Base commit SHA (40 hexadecimal characters)"
-                  required
-                  placeholder="40-character base commit SHA"
-                  leftIcon={<GitBranch size={15} />}
-                  value={baseRef}
-                  onChange={(e) => setBaseRef(e.target.value)}
-                  disabled={isSubmitting}
-                />
-                <Input
-                  label="Head commit SHA (40 hexadecimal characters)"
-                  required
-                  placeholder="40-character head commit SHA"
-                  leftIcon={<GitBranch size={15} />}
-                  value={headRef}
-                  onChange={(e) => setHeadRef(e.target.value)}
-                  disabled={isSubmitting}
-                />
-              </div>
-            </div>
-          )}
+          <ChangeAnalysisFields inputMode={mode === 'pr' ? 'PR' : 'EXACT'} prUrl={prUrl} onPrUrlChange={setPrUrl}
+            repoUrl={repoUrl} onRepoUrlChange={setRepoUrl} baseSha={baseRef} onBaseShaChange={setBaseRef}
+            headSha={headRef} onHeadShaChange={setHeadRef} disabled={isSubmitting || authLoading} />
 
           <div
             style={{

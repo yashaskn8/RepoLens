@@ -27,25 +27,25 @@ export const ScanStatusPanel: React.FC<ScanStatusPanelProps> = ({ scan }) => {
           {scan.status}
         </span>
       }
-      style={{ marginBottom: '2rem' }}
+      style={{ marginBottom: '0' }}
     >
-      <div className="grid-metrics">
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))', gap: '0.75rem' }}>
         <div className="metric-item">
           <div className="metric-label">SCAN ID</div>
-          <div className="metric-value-mono">{scan.id}</div>
+          <div className="metric-value-mono" style={{ overflowWrap: 'anywhere' }}>{scan.id}</div>
         </div>
         <div className="metric-item">
           <div className="metric-label">REPOSITORY</div>
-          <div className="metric-value text-sm truncate">{scan.repository_url}</div>
+          <div className="metric-value text-sm" style={{ overflowWrap: 'anywhere' }}>{scan.repository_url}</div>
         </div>
         <div className="metric-item">
           <div className="metric-label">COMMIT SHA</div>
-          <div className="metric-value-mono">{scan.commit_hash || 'Resolving...'}</div>
+          <div className="metric-value-mono">{scan.commit_hash || 'Not reported'}</div>
         </div>
         <div className="metric-item">
-          <div className="metric-label">VERIFIED FINDINGS</div>
+          <div className="metric-label">REPORTED FINDINGS</div>
           <div className="metric-value text-sky-400 font-bold">
-            {scan.status === 'COMPLETED' ? scan.findings_count : 'Not available'}
+            {scan.status === 'COMPLETED' ? (scan.findings_count ?? 'Not reported') : 'Not available'}
           </div>
         </div>
       </div>
@@ -56,7 +56,7 @@ export const ScanStatusPanel: React.FC<ScanStatusPanelProps> = ({ scan }) => {
             <div className="progress-bar-animated" />
           </div>
           <div className="text-xs text-slate-400 mt-2 text-center">
-            Executing shallow clone, deterministic parsing (Semgrep/Trivy/OSV), and LangGraph specialists...
+            Analysis is pending or running. Individual scanner availability is reported in the results.
           </div>
         </div>
       )}

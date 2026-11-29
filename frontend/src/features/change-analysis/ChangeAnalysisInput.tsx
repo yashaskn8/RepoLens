@@ -3,6 +3,7 @@ import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { Alert } from '@/components/ui/Alert';
+import { Input } from '@/components/ui/Input';
 
 export interface ChangeAnalysisInputProps {
   inputMode: 'PR' | 'EXACT';
@@ -23,6 +24,29 @@ export interface ChangeAnalysisInputProps {
   isSubmitting: boolean;
   isRunning: boolean;
   errorMsg: string | null;
+}
+
+export type ChangeAnalysisFieldsProps = Pick<ChangeAnalysisInputProps,
+  'inputMode' | 'prUrl' | 'onPrUrlChange' | 'repoUrl' | 'onRepoUrlChange' |
+  'baseSha' | 'onBaseShaChange' | 'headSha' | 'onHeadShaChange'> & { disabled?: boolean };
+
+export function ChangeAnalysisFields({ inputMode, prUrl, onPrUrlChange, repoUrl, onRepoUrlChange,
+  baseSha, onBaseShaChange, headSha, onHeadShaChange, disabled }: ChangeAnalysisFieldsProps) {
+  if (inputMode === 'PR') return <Input label="GitHub Pull Request URL or Reference" aria-label="GitHub Pull Request URL"
+    required value={prUrl} onChange={e => onPrUrlChange(e.target.value)} disabled={disabled}
+    placeholder="https://github.com/owner/repository/pull/42" />;
+  return (
+    <div style={{ display: 'grid', gap: '0.85rem' }}>
+      <Input label="Repository URL" aria-label="GitHub repository URL" required value={repoUrl}
+        onChange={e => onRepoUrlChange(e.target.value)} disabled={disabled} placeholder="https://github.com/owner/repository" />
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '0.85rem' }}>
+        <Input label="Base commit SHA (40 hexadecimal characters)" aria-label="Base commit SHA" required value={baseSha}
+          onChange={e => onBaseShaChange(e.target.value)} disabled={disabled} placeholder="40-character base commit SHA" />
+        <Input label="Head commit SHA (40 hexadecimal characters)" aria-label="Head commit SHA" required value={headSha}
+          onChange={e => onHeadShaChange(e.target.value)} disabled={disabled} placeholder="40-character head commit SHA" />
+      </div>
+    </div>
+  );
 }
 
 export const ChangeAnalysisInput: React.FC<ChangeAnalysisInputProps> = ({
@@ -78,16 +102,8 @@ export const ChangeAnalysisInput: React.FC<ChangeAnalysisInputProps> = ({
         {inputMode === 'PR' ? (
           <div className="flex flex-col gap-3">
             <div className="flex gap-3 flex-wrap">
-              <input
-                type="text"
-                className="search-input flex-1 min-w-[320px]"
-                value={prUrl}
-                onChange={(e) => onPrUrlChange(e.target.value)}
-                placeholder="https://github.com/owner/repository/pull/123"
-                aria-label="GitHub Pull Request URL"
-                disabled={isBusy}
-                required
-              />
+              <ChangeAnalysisFields inputMode={inputMode} prUrl={prUrl} onPrUrlChange={onPrUrlChange} repoUrl={repoUrl} onRepoUrlChange={onRepoUrlChange}
+                baseSha={baseSha} onBaseShaChange={onBaseShaChange} headSha={headSha} onHeadShaChange={onHeadShaChange} disabled={isBusy} />
               <Button
                 type="submit"
                 variant="primary"
@@ -131,38 +147,8 @@ export const ChangeAnalysisInput: React.FC<ChangeAnalysisInputProps> = ({
           </div>
         ) : (
           <div className="flex flex-col gap-3">
-            <input
-              type="text"
-              className="search-input w-full"
-              value={repoUrl}
-              onChange={(e) => onRepoUrlChange(e.target.value)}
-              placeholder="https://github.com/owner/repository"
-              aria-label="GitHub Repository URL"
-              disabled={isBusy}
-              required
-            />
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <input
-                type="text"
-                className="search-input w-full font-mono text-xs"
-                value={baseSha}
-                onChange={(e) => onBaseShaChange(e.target.value)}
-                placeholder="Base 40-character commit SHA"
-                aria-label="Base commit SHA"
-                disabled={isBusy}
-                required
-              />
-              <input
-                type="text"
-                className="search-input w-full font-mono text-xs"
-                value={headSha}
-                onChange={(e) => onHeadShaChange(e.target.value)}
-                placeholder="Head 40-character commit SHA"
-                aria-label="Head commit SHA"
-                disabled={isBusy}
-                required
-              />
-            </div>
+            <ChangeAnalysisFields inputMode={inputMode} prUrl={prUrl} onPrUrlChange={onPrUrlChange} repoUrl={repoUrl} onRepoUrlChange={onRepoUrlChange}
+              baseSha={baseSha} onBaseShaChange={onBaseShaChange} headSha={headSha} onHeadShaChange={onHeadShaChange} disabled={isBusy} />
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <input
                 type="text"

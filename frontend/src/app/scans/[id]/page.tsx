@@ -17,6 +17,7 @@ import { useAuth } from '@/context/AuthContext';
 import { useWorkflowStream } from '@/lib/useWorkflowStream';
 import { ScanReportAction } from '@/features/scan/ScanReportAction';
 import { ScanOverview } from '@/features/scan/ScanOverview';
+import { RouteContractCoverage } from '@/features/scan/RouteContractCoverage';
 import { ScanTelemetryPanel } from '@/features/scan/ScanTelemetryPanel';
 import { WorkflowTimelineView } from '@/components/WorkflowTimeline';
 import { FindingCard } from '@/features/findings/FindingCard';
@@ -507,7 +508,7 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
         {/* A static example must never appear as scan-specific evidence. */}
         {activeTab === 'relationships' && (
           <div>
-            {scan?.status === 'COMPLETED' && <ScanOverview scan={scan} />}
+            {scan?.status === 'COMPLETED' && <><ScanOverview scan={scan} /><RouteContractCoverage metadata={scan.model_metadata} /></>}
             <EmptyState
               title="Scan-specific relationship graph unavailable"
               description="This screen does not yet expose verified symbol nodes and dependency edges for this scan. No illustrative graph is presented as measured scan evidence."

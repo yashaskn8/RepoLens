@@ -10,6 +10,8 @@ import { Input } from '@/components/ui/Input';
 import { Badge } from '@/components/ui/Badge';
 import { startScan, fetchScan, listScans } from '@/lib/api';
 import { useWorkflowStream } from '@/lib/useWorkflowStream';
+import { RepositoryScanFields } from '@/features/scan/RepositoryScanForm';
+import { ScanStatusPanel } from '@/features/scan/ScanStatusPanel';
 import { reconcilePolledScan } from '@/lib/scanPolling';
 import { Scan } from '@/types/domain';
 import { useAuth } from '@/context/AuthContext';
@@ -336,27 +338,7 @@ function ScanWorkspaceContent() {
                 </div>
               )}
 
-              {/* URL & Branch Grid */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px', gap: '1rem' }}>
-                <Input
-                  label="Repository URL"
-                  required
-                  placeholder="https://github.com/owner/repository"
-                  leftIcon={<Terminal size={15} />}
-                  value={repoUrl}
-                  onChange={(e) => setRepoUrl(e.target.value)}
-                  disabled={isSubmitting || isScanning}
-                />
-
-                <Input
-                  label="Branch (optional)"
-                  placeholder="main"
-                  leftIcon={<GitBranch size={15} />}
-                  value={branch}
-                  onChange={(e) => setBranch(e.target.value)}
-                  disabled={isSubmitting || isScanning}
-                />
-              </div>
+              <RepositoryScanFields repoUrl={repoUrl} onRepoUrlChange={setRepoUrl} branch={branch} onBranchChange={setBranch} disabled={isSubmitting || isScanning} />
 
               {/* Progressive Disclosure: Analysis Engines */}
               <div style={{ border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)', overflow: 'hidden' }}>
@@ -529,39 +511,8 @@ function ScanWorkspaceContent() {
                 border: '1px solid var(--border-glass-hover)',
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '1rem' }}>
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.2rem' }}>
-                    <span style={{ fontSize: '1rem', fontWeight: 700, color: '#ffffff' }}>
-                      {activeScan.repository_url.split('/').slice(-2).join('/')}
-                    </span>
-                    <Badge
-                      variant={
-                        activeScan.status === 'COMPLETED'
-                          ? 'success'
-                          : activeScan.status === 'FAILED'
-                          ? 'error'
-                          : 'cyan'
-                      }
-                      size="sm"
-                    >
-                      {activeScan.status === 'COMPLETED' ? 'Analysis Complete' : activeScan.status}
-                    </Badge>
-                  </div>
-                  <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                    Branch: {activeScan.branch || 'main'}
-                  </span>
-                </div>
-
-                <Button
-                  variant="glow"
-                  size="sm"
-                  onClick={() => router.push(`/scans/${activeScan.id}`)}
-                  rightIcon={<ChevronRight size={14} />}
-                >
-                  View Results
-                </Button>
-              </div>
+              <ScanStatusPanel scan={activeScan} />
+              <Button variant="glow" size="sm" onClick={() => router.push(`/scans/${activeScan.id}`)} rightIcon={<ChevronRight size={14} />}>View Results</Button>
 
               {/* Streaming Event Feed */}
               <div>

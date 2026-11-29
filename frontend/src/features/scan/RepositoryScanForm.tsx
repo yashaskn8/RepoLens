@@ -4,6 +4,7 @@ import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { Alert } from '@/components/ui/Alert';
 import { PresetPicker } from '@/features/landing/PresetPicker';
+import { Input } from '@/components/ui/Input';
 
 export interface RepositoryScanFormProps {
   repoUrl: string;
@@ -14,6 +15,20 @@ export interface RepositoryScanFormProps {
   isSubmitting: boolean;
   isScanRunning: boolean;
   errorMsg: string | null;
+}
+
+export type RepositoryScanFieldsProps = Pick<RepositoryScanFormProps, 'repoUrl' | 'onRepoUrlChange' | 'branch' | 'onBranchChange'> & { disabled?: boolean };
+
+export function RepositoryScanFields({ repoUrl, onRepoUrlChange, branch, onBranchChange, disabled }: RepositoryScanFieldsProps) {
+  return (
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: '1rem' }}>
+      <Input label="Repository URL" aria-label="GitHub repository URL" required value={repoUrl}
+        onChange={e => onRepoUrlChange(e.target.value)} disabled={disabled}
+        placeholder="https://github.com/owner/repository" />
+      <Input label="Branch (optional)" aria-label="Repository branch" value={branch}
+        onChange={e => onBranchChange(e.target.value)} disabled={disabled} placeholder="main" />
+    </div>
+  );
 }
 
 export const RepositoryScanForm: React.FC<RepositoryScanFormProps> = ({
@@ -41,29 +56,7 @@ export const RepositoryScanForm: React.FC<RepositoryScanFormProps> = ({
     >
       <form onSubmit={onSubmit} className="flex flex-col gap-3">
         <div className="flex gap-3 flex-wrap items-center">
-          <div className="flex-1 min-w-[280px]">
-            <input
-              type="text"
-              className="search-input w-full"
-              value={repoUrl}
-              onChange={(e) => onRepoUrlChange(e.target.value)}
-              placeholder="https://github.com/owner/repository"
-              aria-label="GitHub Repository HTTPS URL"
-              disabled={isBusy}
-              required
-            />
-          </div>
-          <div className="w-[120px]">
-            <input
-              type="text"
-              className="search-input w-full"
-              value={branch}
-              onChange={(e) => onBranchChange(e.target.value)}
-              placeholder="main"
-              aria-label="Repository branch"
-              disabled={isBusy}
-            />
-          </div>
+          <RepositoryScanFields repoUrl={repoUrl} onRepoUrlChange={onRepoUrlChange} branch={branch} onBranchChange={onBranchChange} disabled={isBusy} />
           <Button
             type="submit"
             variant="primary"

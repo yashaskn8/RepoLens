@@ -1,7 +1,7 @@
 import React from 'react';
 import { PatchWorkflowResult } from '@/types/domain';
 import { Button } from '@/components/ui/Button';
-import { DiffViewer } from '@/features/diff/DiffViewer';
+import { DiffViewer } from '@/components/DiffViewer';
 
 export interface PatchCandidatePanelProps {
   diff: string;
@@ -26,7 +26,7 @@ export const PatchCandidatePanel: React.FC<PatchCandidatePanelProps> = ({
     <div className="rounded-lg border border-neutral-800 bg-neutral-900/40 p-4 space-y-4">
       <div className="flex items-center justify-between flex-wrap gap-2">
         <span className="text-xs font-semibold text-neutral-300 uppercase tracking-wider">
-          3. Proposed Patch & Sandbox Verification
+          3. Proposed Patch & Static Verification
         </span>
         <Button
           variant="filter"
@@ -40,7 +40,7 @@ export const PatchCandidatePanel: React.FC<PatchCandidatePanelProps> = ({
             ? 'Generating & Verifying...'
             : diff
             ? 'Regenerate Patch'
-            : 'Generate Safe Patch'}
+            : 'Generate Patch Candidate'}
         </Button>
       </div>
 
@@ -57,10 +57,10 @@ export const PatchCandidatePanel: React.FC<PatchCandidatePanelProps> = ({
             <div className="rounded-lg border border-neutral-800 bg-neutral-950 p-3 space-y-2 text-xs">
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <span className="font-semibold text-neutral-300">
-                  Deterministic 12-Point Sandbox Verification
+                  Recorded Static Verification
                 </span>
                 <span className="text-[10px] text-sky-400 font-mono">
-                  {workflowResult.verification_result.checks_passed.length} / 12 Checks Passed
+                  {workflowResult.verification_result.checks_passed.length} checks passed
                 </span>
               </div>
               <p className="text-[11px] text-neutral-400 leading-relaxed">

@@ -5,6 +5,8 @@ import Link from 'next/link';
 import { useAuth } from '@/context/AuthContext';
 import { HealthResponse } from '@/types/domain';
 import { StatusIndicator } from '@/components/ui/StatusIndicator';
+import { ServiceStatus } from './ServiceStatus';
+import { RoleBadge } from './RoleBadge';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import {
@@ -165,7 +167,7 @@ export function AppHeader({
             size="sm"
           />
           <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}>
-            {health?.database || 'engine:unknown'}
+            <ServiceStatus health={health ?? null} />
           </span>
         </div>
 
@@ -189,9 +191,7 @@ export function AppHeader({
               <span style={{ fontSize: '0.8125rem', fontWeight: 500, color: 'var(--text-primary)' }}>
                 {user.email.split('@')[0]}
               </span>
-              <Badge variant={isOperator ? 'operator' : 'user'} size="sm">
-                {user.role}
-              </Badge>
+              <RoleBadge role={user.role} />
             </Link>
             <Button
               variant="ghost"

@@ -8,6 +8,7 @@ export interface RoleBadgeProps {
 
 export const RoleBadge: React.FC<RoleBadgeProps> = ({ role, className = '' }) => {
   if (!role) return null;
+  if (role !== 'OPERATOR' && role !== 'USER') return <span className={className}>Unknown role</span>;
 
   if (role === 'OPERATOR') {
     return (
