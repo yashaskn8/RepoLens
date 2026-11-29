@@ -217,10 +217,12 @@ def revalidate_finding(
     changed_file_set = {str(path).replace("\\", "/") for path in changed_files}
     evidence_values = tuple(_value(finding, "evidences", ()) or ())
     evidence_paths = {str(_value(item, "file_path", "")).replace("\\", "/") for item in evidence_values}
+    # When discovery identifies the evidence file itself as modified, a
+    # matching snippet alone cannot prove its surrounding semantics are unchanged.
     if changed_file_set & evidence_paths:
-        # A changed evidence file may still be safely reused only when the
-        # exact snippet can be uniquely relocated and remains byte-identical.
-        pass
+        return ReuseDecision(False, "evidence file changed; fresh verification required")
+    changed_symbol_set = {str(item) for item in changed_symbols}
+    changed_dependency_set = {str(item).replace("\\", "/") for item in changed_dependencies}
     metadata = _value(finding, "model_metadata") or {}
     if hasattr(metadata, "model_dump"):
         metadata = metadata.model_dump(mode="json")
@@ -237,17 +239,17 @@ def revalidate_finding(
     known_dependency_ids = {str(item) for item in (provenance.get("dependency_ids", []) or [])}
     known_dependency_paths = {str(item).replace("\\", "/") for item in (provenance.get("dependency_paths", []) or [])}
     known_symbol_ids = {str(item) for item in (provenance.get("symbol_ids", []) or [])}
-    if changed_dependencies and not (known_dependency_ids or known_dependency_paths):
+    if changed_dependency_set and not (known_dependency_ids or known_dependency_paths):
         return ReuseDecision(False, "dependency neighborhood identity unavailable")
-    if changed_symbols and not known_symbol_ids:
+    if changed_symbol_set and not known_symbol_ids:
         return ReuseDecision(False, "referenced symbol identity unavailable")
     relevant_paths = set(provenance.get("dependency_paths", []) or []) if isinstance(provenance, Mapping) else set()
     relevant_paths |= set(provenance.get("contract_paths", []) or []) if isinstance(provenance, Mapping) else set()
     if changed_file_set & {str(path).replace("\\", "/") for path in relevant_paths}:
         return ReuseDecision(False, "relevant dependency or contract neighborhood changed")
-    if set(str(item) for item in changed_symbols) & known_symbol_ids:
+    if changed_symbol_set & known_symbol_ids:
         return ReuseDecision(False, "referenced symbol changed")
-    if set(str(item) for item in changed_dependencies) & known_dependency_ids:
+    if changed_dependency_set & (known_dependency_ids | known_dependency_paths):
         return ReuseDecision(False, "relevant dependency changed")
     relocated = tuple(
         value for item in evidence_values

@@ -1,4 +1,8 @@
-"""Durable scan dispatcher and startup recovery service.
+"""Legacy single-process scan dispatcher and recovery compatibility helpers.
+
+The application startup path uses DurableWorkDispatcher. Do not register this
+legacy runner as a second scheduler. It remains available for local compatibility
+and focused regression tests only.
 
 Provides a canonical in-process task registry to prevent duplicate scan executions,
 safely track active background scans, and recover/resume PENDING and RUNNING scans
@@ -55,6 +59,10 @@ class ScanDispatcher:
         - Automatically unregisters task upon completion or failure.
         - Wraps execution within MAX_SCAN_DURATION_SECONDS global timeout boundary.
         """
+        from app.ingestion.acquisition_boundary import acquisition_boundary_available
+
+        if not acquisition_boundary_available(get_settings()):
+            raise RuntimeError("Legacy scan recovery cannot run without the acquisition boundary")
         sid = str(scan_id)
         if cls.is_scan_active(sid):
             logger.warning(f"Scan '{sid}' is already actively executing in this process. Skipping duplicate dispatch.")

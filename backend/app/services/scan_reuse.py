@@ -8,6 +8,7 @@ new user-visible scan with explicit provenance; no LLM workflow is rerun.
 from __future__ import annotations
 
 from copy import deepcopy
+import re
 from typing import Any, Iterable
 from uuid import uuid4
 
@@ -17,6 +18,26 @@ from app.models.finding import EvidenceModel, FindingModel
 from app.models.scan import ScanModel
 from app.analysis.reuse import ReuseDecision, revalidate_finding
 from app.services.finding_grounding import is_canonical_confirmed_finding
+
+
+def _same_scan_scope(source: ScanModel, target: ScanModel) -> bool:
+    """Never let a direct reuse call trust an externally supplied tenant flag."""
+    return bool(
+        source.owner_user_id
+        and source.owner_user_id == target.owner_user_id
+        and source.repository_url
+        and source.repository_url == target.repository_url
+        and source.id != target.id
+        and source.status == "COMPLETED"
+        and re.fullmatch(r"[0-9a-fA-F]{40}", str(source.commit_hash or ""))
+        and re.fullmatch(r"[0-9a-fA-F]{40}", str(target.commit_hash or ""))
+    )
+
+
+def _recorded_authority(scan: ScanModel, key: str) -> str | None:
+    metadata = scan.model_metadata if isinstance(scan.model_metadata, dict) else {}
+    value = metadata.get(key)
+    return value if isinstance(value, str) and value else None
 
 
 def find_exact_reusable_scan(
@@ -57,6 +78,14 @@ def copy_exact_verified_findings(
     authority_fingerprint: str,
 ) -> int:
     """Copy only canonical verified findings while preserving immutable origin."""
+    if (
+        not _same_scan_scope(source_scan, target_scan)
+        or source_scan.commit_hash != target_scan.commit_hash
+        or not authority_fingerprint
+        or _recorded_authority(source_scan, "analysis_authority_fingerprint") != authority_fingerprint
+        or _recorded_authority(target_scan, "analysis_authority_fingerprint") != authority_fingerprint
+    ):
+        raise ValueError("Exact scan reuse requires matching recorded ownership, repository, commit and authority")
     copied = 0
     for finding in list(source_scan.findings or []):
         if not is_canonical_confirmed_finding(
@@ -200,6 +229,7 @@ def copy_incremental_verified_findings(
     previous_authority_fingerprint: str | None,
     current_authority_fingerprint: str | None,
     tenant_matches: bool = True,
+    scope_complete: bool = False,
 ) -> dict[str, Any]:
     """Copy only findings proven safe for a new commit.
 
@@ -207,6 +237,26 @@ def copy_incremental_verified_findings(
     fails any authority, dependency, symbol, or source-byte check is skipped
     and must be analyzed normally by the target workflow.
     """
+    # A dormant integration must not be activated using default empty change
+    # sets. The caller must attest complete change discovery and matching
+    # recorded compatibility identities before any source bytes are read.
+    if (
+        not scope_complete
+        or not tenant_matches
+        or not _same_scan_scope(source_scan, target_scan)
+        or source_scan.commit_hash == target_scan.commit_hash
+        or not previous_authority_fingerprint
+        or previous_authority_fingerprint != current_authority_fingerprint
+        or _recorded_authority(source_scan, "analysis_compatibility_fingerprint") != previous_authority_fingerprint
+        or _recorded_authority(target_scan, "analysis_compatibility_fingerprint") != current_authority_fingerprint
+    ):
+        raise ValueError("Incremental reuse requires matching recorded scope and complete change discovery")
+
+    # Iterators must not be consumed by the first finding and silently become
+    # empty for every subsequent finding.
+    changed_files = tuple(changed_files)
+    changed_symbols = tuple(changed_symbols)
+    changed_dependencies = tuple(changed_dependencies)
     copied = 0
     rejected = 0
     decisions: list[dict[str, Any]] = []
