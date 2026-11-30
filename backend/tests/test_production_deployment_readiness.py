@@ -469,6 +469,37 @@ def test_artifact_storage_preflight_checks_writable_paths_and_cleans_probe(tmp_p
     assert "secret mount path" not in str(raised.value)
 
 
+@pytest.mark.parametrize(
+    ("prefix", "message"),
+    [
+        (".repolens-store-probe-", "artifact storage probe cleanup failed"),
+        (".repolens-report-probe-", "report staging probe cleanup failed"),
+    ],
+)
+def test_artifact_storage_preflight_fails_closed_when_probe_cleanup_fails(
+    tmp_path, monkeypatch, prefix: str, message: str
+) -> None:
+    import shutil
+
+    settings = _production_settings(
+        REPORT_ARTIFACT_DIR=str(tmp_path / "reports"),
+        ARTIFACT_ROOT_DIR=str(tmp_path / "canonical"),
+        ARTIFACT_STORAGE_BACKEND="local",
+    )
+    original_rmtree = shutil.rmtree
+
+    def fail_selected_cleanup(path, *args, **kwargs):
+        if Path(path).name.startswith(prefix):
+            raise OSError("private mount path")
+        return original_rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", fail_selected_cleanup)
+        with pytest.raises(RuntimeError, match=message) as raised:
+            validate_production_artifact_storage(settings)
+        assert "private mount path" not in str(raised.value)
+
+
 def test_production_database_preflight_rejects_non_postgresql_without_leaking() -> None:
     class FakeBind:
         dialect = SimpleNamespace(name="sqlite")

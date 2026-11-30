@@ -94,7 +94,10 @@ def validate_production_artifact_storage(settings: Settings) -> None:
         finally:
             import shutil
 
-            shutil.rmtree(probe_parent, ignore_errors=False)
+            try:
+                shutil.rmtree(probe_parent)
+            except OSError:
+                raise RuntimeError("Production artifact storage probe cleanup failed.") from None
     else:
         raise RuntimeError("Production artifact storage mode is invalid or unsupported.")
 
@@ -174,7 +177,10 @@ def _probe_report_staging_directory(path: Path) -> None:
         if directory is not None:
             import shutil
 
-            shutil.rmtree(directory, ignore_errors=True)
+            try:
+                shutil.rmtree(directory)
+            except OSError:
+                raise RuntimeError("Production report staging probe cleanup failed.") from None
 
 
 __all__ = [
