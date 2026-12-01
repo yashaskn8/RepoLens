@@ -146,7 +146,9 @@ def configure_metrics(settings: Any | None = None, *, meter_provider: Any | None
     ):
         return False
     endpoint = str(
-        getattr(settings, "OTEL_EXPORTER_OTLP_ENDPOINT", "")
+        getattr(settings, "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
+        or os.getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
+        or getattr(settings, "OTEL_EXPORTER_OTLP_ENDPOINT", "")
         or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
     ).strip()
     if not endpoint:

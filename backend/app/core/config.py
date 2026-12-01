@@ -199,6 +199,7 @@ class Settings(BaseSettings):
     OTEL_SERVICE_NAME: str = Field(default="repolens", min_length=1, max_length=128)
     OTEL_SAMPLE_RATIO: float = Field(default=1.0, ge=0.0, le=1.0)
     OTEL_EXPORTER_OTLP_ENDPOINT: str = ""
+    OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: str = ""
     OTEL_EXPORTER_OTLP_HEADERS: str = ""
 
     # SQL-authoritative SLO evaluation. Objectives are intentionally empty by

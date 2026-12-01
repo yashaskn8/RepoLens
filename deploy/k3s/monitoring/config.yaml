@@ -1,0 +1,75 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: repolens-prometheus
+  namespace: repolens-private
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+    scrape_configs:
+      - job_name: prometheus
+        static_configs:
+          - targets: ["127.0.0.1:9090"]
+    rule_files: ["/etc/prometheus/rules.yml"]
+  rules.yml: |
+    groups:
+      - name: repolens
+        rules:
+          - alert: BackendMetricsMissing
+            expr: absent_over_time(http_server_request_duration_seconds_count[5m])
+            for: 2m
+            annotations:
+              summary: "RepoLens HTTP metrics missing"
+          - alert: BackendServerErrors
+            expr: sum(rate(http_server_request_duration_seconds_count{http_response_status_class="5xx"}[5m])) > 0.1
+            for: 5m
+            annotations:
+              summary: "RepoLens 5xx activity"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: repolens-grafana-datasources
+  namespace: repolens-private
+data:
+  datasource.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: RepoLens Prometheus
+        uid: repolens-prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus:9090
+        isDefault: true
+        editable: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: repolens-grafana-providers
+  namespace: repolens-private
+data:
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: RepoLens
+        type: file
+        disableDeletion: true
+        allowUiUpdates: false
+        options:
+          path: /etc/repolens-dashboards
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: repolens-grafana-dashboards
+  namespace: repolens-private
+data:
+  operations.json: |
+    {"uid":"repolens-operations","title":"RepoLens private operations","schemaVersion":39,"version":1,"editable":false,"refresh":"30s","panels":[
+    {"id":1,"title":"HTTP requests by status","type":"timeseries","datasource":{"uid":"repolens-prometheus","type":"prometheus"},"gridPos":{"x":0,"y":0,"w":12,"h":8},"targets":[{"refId":"A","expr":"sum by (http_response_status_class) (rate(http_server_request_duration_seconds_count[5m]))"}]},
+    {"id":2,"title":"HTTP duration p95 (seconds)","type":"timeseries","datasource":{"uid":"repolens-prometheus","type":"prometheus"},"gridPos":{"x":12,"y":0,"w":12,"h":8},"targets":[{"refId":"A","expr":"histogram_quantile(0.95, sum by (le) (rate(http_server_request_duration_seconds_bucket[5m])))"}]},
+    {"id":3,"title":"Observed HTTP requests","type":"stat","datasource":{"uid":"repolens-prometheus","type":"prometheus"},"gridPos":{"x":0,"y":8,"w":12,"h":5},"targets":[{"refId":"A","expr":"sum(http_server_request_duration_seconds_count)"}]}
+    ]}

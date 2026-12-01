@@ -11,7 +11,7 @@ COPY pyproject.toml uv.lock README.md ./
 COPY app ./app
 COPY alembic ./alembic
 COPY alembic.ini ./
-RUN uv sync --locked --no-dev --extra production --no-editable --no-cache
+RUN uv sync --locked --no-dev --extra production --extra observability --no-editable --no-cache
 RUN mkdir -p /data /tmp/repolens && chown 10001:10001 /data /tmp/repolens
 USER 10001:10001
 EXPOSE 8000
