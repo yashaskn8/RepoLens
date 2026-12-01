@@ -398,8 +398,38 @@ jobs:
           REDIS_URL: ${{ secrets.REPOLENS_REDIS_TEST_URL }}
         run: uv run --locked --extra dev python -m pytest tests/test_redis_service.py -m integration -q
 
+  release-capability:
+    if: ${{ github.ref == 'refs/heads/main' && inputs.smoke_mode == 'staging' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: 0.12.10
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Install production runtime
+        working-directory: backend
+        run: uv sync --locked --extra production
+      - name: Require production release capabilities at this commit
+        working-directory: backend
+        env:
+          ENVIRONMENT: production
+          DATABASE_URL: postgresql://repolens:offline-placeholder@localhost/repolens
+          AUTH_COOKIE_SECURE: "true"
+          CORS_ORIGINS: https://app.example.com
+          TRUSTED_HOSTS: app.example.com
+          ARTIFACT_DEPLOYMENT_MODE: single_persistent_local
+          ARTIFACT_STORAGE_BACKEND: local
+        run: uv run --locked --extra production python -m app.cli.production_preflight --release-gate
+
   deployment-smoke:
-    if: ${{ github.ref == 'refs/heads/main' && inputs.smoke_mode != 'skip' }}
+    needs: release-capability
+    if: ${{ always() && github.ref == 'refs/heads/main' && (inputs.smoke_mode == 'sandbox' || (inputs.smoke_mode == 'staging' && needs.release-capability.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
