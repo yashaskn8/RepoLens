@@ -8,6 +8,19 @@ mkdir -p "$out"
 backend=$(n get pod -l app=backend -o jsonpath='{.items[0].metadata.name}')
 frontend=$(n get pod -l app=frontend -o jsonpath='{.items[0].metadata.name}')
 db_ip=$(n get pod postgres-0 -o jsonpath='{.status.podIP}')
+# Verify the actual application login, including the absence of schema authority.
+n exec -i "$backend" -- python - <<'PY'
+import os, psycopg
+with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=10) as conn:
+    with conn.cursor() as cur:
+        cur.execute("SELECT current_user, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls FROM pg_roles WHERE rolname=current_user")
+        assert cur.fetchone() == ("repolens_runtime", False, False, False, False, False)
+        cur.execute("SELECT has_schema_privilege(current_user,'public','CREATE'), has_database_privilege(current_user,current_database(),'CREATE'), has_table_privilege(current_user,'public.alembic_version','UPDATE')")
+        assert cur.fetchone() == (False, False, False)
+        cur.execute("SELECT version_num FROM alembic_version")
+        assert cur.fetchone()
+PY
+printf '%s\n' '{"runtime_non_superuser":true,"schema_create_denied":true,"database_create_denied":true,"migration_history_update_denied":true,"migration_history_read_allowed":true}' > "$out/database-role.json"
 # Positive control: same destination and port, authorized backend must reach it.
 n exec "$backend" -- python -c 'import socket,sys; socket.create_connection((sys.argv[1],5432),timeout=5).close()' "$db_ip"
 # Negative control: a frontend without DB access must not reach the same endpoint.

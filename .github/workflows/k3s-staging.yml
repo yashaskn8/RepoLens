@@ -59,6 +59,9 @@ jobs:
           password=$(openssl rand -hex 24)
           echo "::add-mask::$password"
           k -n repolens-private create secret generic repolens-db --from-literal=password="$password" --from-literal=url="postgresql://repolens:$password@postgres:5432/repolens"
+          runtime_password=$(openssl rand -hex 24)
+          echo "::add-mask::$runtime_password"
+          k -n repolens-private create secret generic repolens-runtime-db --from-literal=password="$runtime_password" --from-literal=url="postgresql://repolens_runtime:$runtime_password@postgres:5432/repolens"
           k apply -f deploy/k3s/private/network.yaml -f deploy/k3s/private/config.yaml -f deploy/k3s/private/database.yaml -f deploy/k3s/private/guardrails.yaml
           k -n repolens-private rollout status statefulset/postgres --timeout=300s
           k apply -f deploy/k3s/private/migration.yaml

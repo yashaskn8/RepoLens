@@ -27,7 +27,7 @@ spec:
         - name: migration
           image: repolens-backend:local
           imagePullPolicy: Never
-          command: ["sh", "-ec", "python -m app.cli.production_preflight && python -m alembic upgrade head && python -m app.agents.checkpointer_cli setup"]
+          command: ["sh", "-ec", "python -m app.cli.production_preflight && python -m alembic upgrade head && python -m app.agents.checkpointer_cli setup && python -m app.cli.provision_staging_runtime_role"]
           envFrom:
             - configMapRef:
                 name: repolens-config
@@ -37,6 +37,11 @@ spec:
                 secretKeyRef:
                   name: repolens-db
                   key: url
+            - name: REPOLENS_RUNTIME_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: repolens-runtime-db
+                  key: password
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -61,8 +61,12 @@ configuration alone is not proof.
 
 Use the exact tested image digests and a private admin context on the
 host. First create the namespace and cluster-admin admission policy, a random DB secret with keys
-password and url, config, network and database resources. Wait for
-PostgreSQL. Render the migration Job with the verified backend image
+password and url for the dedicated database owner (repolens-db), and a
+separate independently generated hex credential and URL for repolens_runtime
+(repolens-runtime-db). The migration Job provisions that restricted runtime
+role after application and checkpoint migrations. The application consumes
+only the runtime URL, not the owner secret. Apply config, network and database
+resources. Wait for PostgreSQL. Render the migration Job with the verified backend image
 digest and pull policy IfNotPresent. Run it to completion before applying
 the application. For any new schema revision, repeat an explicitly
 approved migration and rehearse recovery before promotion. Do not store
@@ -125,3 +129,11 @@ exact built application images and creates CycloneDX SBOMs. Optional image
 publication requires a completed scan with zero HIGH/CRITICAL findings.
 Private staging results are not production certification; scanner coverage,
 database freshness, remediation and signed provenance still need review.
+
+Runtime role verification checks non-superuser attributes, no database/schema
+CREATE privileges, read access to migration history, and denial of mutation of
+migration history. The migration Job is trusted and retains owner authority.
+Flux has no direct Secret API grants; a workload writer can still indirectly
+request namespace Secrets through pod specifications, so Flux source and
+controller trust remain important. This is a single-tenant deployment profile,
+not a multitenant database isolation certification.

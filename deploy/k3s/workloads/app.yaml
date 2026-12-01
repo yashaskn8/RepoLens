@@ -40,7 +40,7 @@ spec:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: repolens-db
+                  name: repolens-runtime-db
                   key: url
           startupProbe:
             httpGet:
