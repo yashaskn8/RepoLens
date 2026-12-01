@@ -433,7 +433,8 @@ async def test_postgres_schema_setup_is_explicit(monkeypatch):
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
-    async def fake_open(**_kwargs):
+    async def fake_open(**kwargs):
+        assert kwargs["state_profile"] == "plain"
         yield saver
 
     monkeypatch.setattr("app.agents.checkpointer.get_analysis_checkpointer", fake_open)
@@ -568,3 +569,42 @@ async def test_default_sqlite_checkpoint_cannot_be_implicitly_memory_only():
             async with get_analysis_checkpointer():
                 pytest.fail("Implicit in-memory checkpoint storage must be rejected")
 
+
+
+def test_checkpoint_operator_import_does_not_load_analysis_graph():
+    import subprocess
+
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "import sys; import app.agents.checkpointer_cli; "
+         "assert 'app.agents.graph' not in sys.modules"],
+        capture_output=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0
+
+
+@pytest.mark.integration
+def test_production_checkpoint_operator_entrypoint():
+    import subprocess
+
+    url = os.environ.get("TEST_POSTGRES_URL")
+    if not url:
+        pytest.skip("TEST_POSTGRES_URL is not configured")
+    env = {**os.environ,
+           "ENVIRONMENT": "production",
+           "DATABASE_URL": url,
+           "CHECKPOINT_DATABASE_URL": url,
+           "CHECKPOINT_BACKEND": "POSTGRES",
+           "AUTH_COOKIE_SECURE": "true",
+           "CORS_ORIGINS": "https://repolens.invalid",
+           "TRUSTED_HOSTS": "repolens.invalid,localhost,127.0.0.1",
+           "ARTIFACT_DEPLOYMENT_MODE": "single_persistent_local",
+           "ARTIFACT_STORAGE_BACKEND": "local",
+           "REDIS_ENABLED": "false"}
+    result = subprocess.run(
+        [sys.executable, "-m", "app.agents.checkpointer_cli", "setup"],
+        env=env, capture_output=True, timeout=120, check=False,
+    )
+    # Do not include potentially sensitive process output in failure diagnostics.
+    assert result.returncode == 0, f"Checkpoint CLI exit {result.returncode}"
+    assert b"Initialized LangGraph checkpoint schema for backend=POSTGRES." in result.stdout

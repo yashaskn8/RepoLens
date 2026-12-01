@@ -24,6 +24,19 @@ def main() -> int:
             return 1
         if result.returncode:
             print(f"Migration stage {name}: failed (exit {result.returncode})", flush=True)
+            if name == "checkpointer":
+                categories = {
+                    10: "DEPENDENCY_IMPORT",
+                    11: "CHECKPOINT_CONFIGURATION_OR_CONNECTION",
+                    12: "FILESYSTEM_PERMISSION",
+                    13: "OS_ERROR",
+                    14: "DATABASE_PERMISSION",
+                    15: "DATABASE_SCHEMA_CONFLICT",
+                    16: "DATABASE_CONNECTION",
+                    17: "UNCLASSIFIED_SETUP_FAILURE",
+                }
+                print("Checkpoint failure category: " +
+                      categories.get(result.returncode, "ENTRYPOINT_FAILURE"), flush=True)
             return 1
         print(f"Migration stage {name}: complete", flush=True)
     return 0

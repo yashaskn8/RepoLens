@@ -26,3 +26,13 @@ def test_migration_failure_blocks_later_stages(monkeypatch, capsys):
     assert k3s_migrate.main() == 1
     assert calls == ["app.cli.production_preflight", "alembic"]
     assert "alembic: failed" in capsys.readouterr().out
+
+
+def test_checkpoint_failure_category_is_bounded(monkeypatch, capsys):
+    def fake_run(args, **kwargs):
+        return SimpleNamespace(returncode=14 if args[2] == "app.agents.checkpointer_cli" else 0)
+    monkeypatch.setattr(k3s_migrate.subprocess, "run", fake_run)
+    assert k3s_migrate.main() == 1
+    output = capsys.readouterr().out
+    assert "DATABASE_PERMISSION" in output
+    assert "runtime-role: starting" not in output

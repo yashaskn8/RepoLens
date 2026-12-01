@@ -37,6 +37,8 @@ spec:
                 secretKeyRef:
                   name: repolens-db
                   key: url
+            - name: TMPDIR
+              value: /tmp
             - name: REPOLENS_RUNTIME_DB_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -58,7 +60,7 @@ spec:
               ephemeral-storage: 256Mi
           volumeMounts:
             - name: tmp
-              mountPath: /tmp/repolens
+              mountPath: /tmp
       volumes:
         - name: tmp
           emptyDir:

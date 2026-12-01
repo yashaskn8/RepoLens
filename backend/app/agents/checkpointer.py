@@ -342,7 +342,9 @@ async def setup_analysis_checkpointer() -> CheckpointBackend:
     selected = resolve_checkpoint_backend(settings)
     if selected == CheckpointBackend.MEMORY_TEST_ONLY:
         raise CheckpointerConfigurationError("The in-memory backend has no persistent schema.")
-    async with get_analysis_checkpointer(backend=selected) as saver:
+    # Schema DDL is independent of application state serialization. Do not
+    # import finding/review models for this operator-only setup operation.
+    async with get_analysis_checkpointer(backend=selected, state_profile="plain") as saver:
         if selected == CheckpointBackend.POSTGRES:
             await saver.setup()  # type: ignore[attr-defined]
     return selected
