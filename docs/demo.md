@@ -28,13 +28,16 @@ By completing this demonstration, you will see how RepoLens:
 
 ## 3. Safe Environment Setup
 
-Ensure write feature flags remain disabled for standard demonstration:
+Enable the bounded, read-only Evidence Investigator for the local demonstration while keeping external writes disabled. Copy either development `.env.example` template to `backend/.env` if you do not already have one; otherwise update these settings in your existing local file:
 
 ```bash
 # In backend/.env:
+AGENT_INVESTIGATOR_ENABLED=true
 GITHUB_DELIVERY_ENABLED=false
 GITHUB_PR_REVIEW_WRITE_ENABLED=false
 ```
+
+With a configured model, an uncertain verifier result can enter the investigator's bounded decision loop, collecting evidence through authorized read-only tools before independent verification. Without a configured model, the uncertain path fails closed. The investigator cannot publish or modify repositories. See [Evidence Investigator](EVIDENCE_INVESTIGATOR.md) and [Agent Evaluation](AGENT_EVALUATION.md) for the runtime and evaluation contracts. This local opt-in is not production deployment or model-promotion evidence.
 
 > **Safety Notice**: In standard demos, RepoLens operates in safe preview mode. It generates full patch diffs, blast radius graphs, and formatted PR review comments without performing live external writes to public repositories.
 
