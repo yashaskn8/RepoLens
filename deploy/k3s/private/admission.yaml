@@ -1,0 +1,32 @@
+# Cluster-admin owned; not reconciled by the application or Flux identity.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: repolens-private-services
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["services"]
+  validations:
+    - expression: "object.spec.type == 'ClusterIP'"
+      message: "RepoLens private services must remain ClusterIP."
+    - expression: "!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0"
+      message: "RepoLens private services may not specify external IP addresses."
+    - expression: "!has(object.spec.publishNotReadyAddresses) || !object.spec.publishNotReadyAddresses"
+      message: "RepoLens private services may not publish unready addresses."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: repolens-private-services
+spec:
+  policyName: repolens-private-services
+  validationActions: ["Deny", "Audit"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: repolens-private

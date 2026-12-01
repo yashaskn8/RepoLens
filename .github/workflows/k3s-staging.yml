@@ -19,7 +19,7 @@ permissions:
   contents: read
 concurrency:
   group: repolens-k3s-staging
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   private-k3s:
     if: ${{ github.ref == 'refs/heads/main' && !github.event.repository.private }}
@@ -55,6 +55,7 @@ jobs:
           set -euo pipefail
           k() { sudo k3s kubectl "$@"; }
           k apply -f deploy/k3s/private/namespace.yaml
+          k apply -f deploy/k3s/private/admission.yaml
           password=$(openssl rand -hex 24)
           echo "::add-mask::$password"
           k -n repolens-private create secret generic repolens-db --from-literal=password="$password" --from-literal=url="postgresql://repolens:$password@postgres:5432/repolens"
@@ -64,15 +65,19 @@ jobs:
           k -n repolens-private wait --for=condition=complete job/repolens-migrate --timeout=300s
       - name: Deploy private application and verify safety and recovery
         run: |
-          sudo k3s kubectl apply -f deploy/k3s/private/app.yaml
+          sudo k3s kubectl apply -k deploy/k3s/workloads
           bash deploy/k3s/private/verify.sh k3s-evidence
           bash deploy/k3s/private/verify-operations.sh k3s-evidence
+          bash deploy/k3s/private/verify-admission.sh k3s-evidence
+      - name: Scan exact application images and create SBOMs
+        run: bash deploy/k3s/scan-images.sh k3s-evidence
       - name: Publish tested staging images only when explicitly requested
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_images }}
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          python3 -c 'import json; assert json.load(open("k3s-evidence/image-security.json"))["publication_eligible"] is True'
           base="ghcr.io/${GITHUB_REPOSITORY,,}"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT

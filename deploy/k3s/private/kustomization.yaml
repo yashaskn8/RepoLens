@@ -6,6 +6,6 @@ resources:
   - database.yaml
   - network.yaml
   - guardrails.yaml
-  - app.yaml
+  - ../workloads
 # Migration is deliberately separate; run once before application startup.
 # HPA is optional after a verified metrics-server and resource budget.

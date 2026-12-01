@@ -7,7 +7,8 @@ spec:
   interval: 10m
   retryInterval: 2m
   timeout: 5m
-  path: ./deploy/k3s/private
+  path: ./deploy/k3s/workloads
+  serviceAccountName: repolens-reconciler
   sourceRef:
     kind: GitRepository
     name: repolens

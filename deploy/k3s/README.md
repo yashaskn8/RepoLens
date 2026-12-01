@@ -21,7 +21,9 @@ restricted Pod Security, no API tokens, and default-deny network policies.
 The private verification script checks liveness, the expected failed
 production readiness, zero ready backend endpoints, private services, a
 20-request frontend latency sample, and recovery after deleting one
-frontend Pod. Evidence belongs to the exact Actions run, not this README.
+frontend Pod. Separate verification checks use the same database endpoint for
+allowed/denied network controls and restore a disposable PostgreSQL backup,
+checking migration revision and public table inventory. Evidence belongs to the exact Actions run, not this README.
 The cluster is deleted with the runner; it is NOT a permanent cloud host.
 
 A manual workflow input can publish tested ARM64 staging images to GHCR
@@ -58,7 +60,7 @@ configuration alone is not proof.
 ## Persistent private deployment and Flux
 
 Use the exact tested image digests and a private admin context on the
-host. First create the namespace, a random DB secret with keys
+host. First create the namespace and cluster-admin admission policy, a random DB secret with keys
 password and url, config, network and database resources. Wait for
 PostgreSQL. Render the migration Job with the verified backend image
 digest and pull policy IfNotPresent. Run it to completion before applying
@@ -71,7 +73,11 @@ and contain deliberately invalid image digests. Install Flux from a
 reviewed release, pin the Git source to the intended tested commit,
 substitute both verified GHCR image digests and confirm registry pull
 access before resuming reconciliation. Bootstrap the database and migration
-first; Flux does not run migrations automatically. Use a private kubeconfig,
+first; Flux does not run migrations automatically. Install the scoped RBAC
+from flux/rbac.yaml and initially apply the workload base in workloads/ as an
+administrator. Flux can only patch the existing named application workloads
+and services; it has no secret, admission or namespace policy authority.
+Use a private kubeconfig,
 read-only Git source and operator-approved promotion. Flux health checks
 cover PostgreSQL and frontend only; they cannot grant release eligibility.
 The backend uses one replica because the current local artifact authority
@@ -80,8 +86,7 @@ does not support a shared multi-host store. This is not HA.
 The optional frontend HPA is outside the default kustomization; apply only
 after metrics-server, CPU/memory headroom and scaling behavior are verified.
 Backend horizontal scaling, HTTPS public ingress, Prometheus/Grafana,
-off-host database/volume backups, restore verification, registry
-vulnerability scanning, signed provenance and real acquisition/scanner
+off-host database/volume backups, restore verification, signed provenance and real acquisition/scanner
 worker integration remain separate release requirements. Local-path
 storage is NOT a hard per-job disk or inode quota. No runtime class,
 proxy or storage claim for hostile repository work is automatically
@@ -104,3 +109,19 @@ See ../../docs/PRODUCTION_RELEASE_CHECKLIST.md and
 References: https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm
 and https://docs.k3s.io/installation/configuration and
 https://fluxcd.io/flux/installation/bootstrap/github/
+
+## Hardening verification
+
+The private namespace quota prohibits NodePort, LoadBalancer and Ingress
+creation and bounds workload resource allocations. A fail-closed CEL
+admission policy additionally rejects externalIPs and publishNotReadyAddresses.
+It is cluster-admin owned; the application and restricted Flux identity do
+not manage it. The disposable CI workflow tests both denials and a positive
+ClusterIP dry-run. The frontend PodDisruptionBudget protects against
+voluntary disruptions only; this single-node topology is not HA.
+
+The ARM64 CI lane also downloads a digest-pinned Trivy release, scans both
+exact built application images and creates CycloneDX SBOMs. Optional image
+publication requires a completed scan with zero HIGH/CRITICAL findings.
+Private staging results are not production certification; scanner coverage,
+database freshness, remediation and signed provenance still need review.

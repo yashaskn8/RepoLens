@@ -1,0 +1,47 @@
+# Operator-owned. Flux reconciles existing workloads only; it cannot alter
+# namespace policy, database settings, secrets, RBAC or admission policy.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: repolens-reconciler
+  namespace: flux-system
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: repolens-workload-reconciler
+  namespace: repolens-private
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["backend", "frontend"]
+    verbs: ["patch", "update"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames: ["backend", "frontend"]
+    verbs: ["patch", "update"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    resourceNames: ["postgres"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: repolens-workload-reconciler
+  namespace: repolens-private
+subjects:
+  - kind: ServiceAccount
+    name: repolens-reconciler
+    namespace: flux-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: repolens-workload-reconciler
