@@ -24,6 +24,19 @@ for attempt in $(seq 1 90); do
   fi
   sleep 2
 done
+# API readiness is not node registration. Explicitly wait for a node first.
+registered=false
+for attempt in $(seq 1 90); do
+  if [[ -n "$(sudo k3s kubectl get nodes -o name 2>/dev/null)" ]]; then
+    registered=true
+    break
+  fi
+  sleep 2
+done
+if [[ "$registered" != true ]]; then
+  echo "K3s node registration deadline exceeded" >&2
+  exit 1
+fi
 sudo k3s kubectl wait --for=condition=Ready node --all --timeout=180s
 # K3s creates packaged add-ons asynchronously after the node is Ready.
 for name in local-path-provisioner coredns; do

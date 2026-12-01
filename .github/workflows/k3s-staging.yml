@@ -65,7 +65,7 @@ jobs:
           k apply -f deploy/k3s/private/network.yaml -f deploy/k3s/private/config.yaml -f deploy/k3s/private/database.yaml -f deploy/k3s/private/guardrails.yaml
           k -n repolens-private rollout status statefulset/postgres --timeout=300s
           k apply -f deploy/k3s/private/migration.yaml
-          k -n repolens-private wait --for=condition=complete job/repolens-migrate --timeout=300s
+          bash deploy/k3s/private/wait-migration.sh
       - name: Deploy private application and verify safety and recovery
         run: |
           sudo k3s kubectl apply -k deploy/k3s/workloads
