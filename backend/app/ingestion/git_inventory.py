@@ -29,7 +29,11 @@ class GitInventory:
         self._batch_lock = threading.Lock()
 
     def _open(self, *args: str, input_pipe: bool = False):
-        env = dict(os.environ)
+        if os.environ.get("REPOLENS_STAGING_PUBLIC_GIT") == "1":
+            from app.ingestion.clone import safe_git_environment
+            env = safe_git_environment()
+        else:
+            env = dict(os.environ)
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                    GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
         return subprocess.Popen(

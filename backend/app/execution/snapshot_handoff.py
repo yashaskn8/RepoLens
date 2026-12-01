@@ -129,7 +129,8 @@ def publish_snapshot(repository_dir: str, binding: dict, output: Path) -> dict:
         with temp.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
         # Atomic, no-replacement publication on the same operator-owned volume.
-        os.chmod(temp, 0o400)
+        if os.name == "posix":
+            os.chmod(temp, 0o400)
         os.link(temp, output)
         return {"identity": binding, "sha256": digest, "files": len(records),
                 "source_bytes": total, "coverage": manifest["coverage"]}
@@ -200,7 +201,8 @@ def materialize_snapshot(bundle: Path, digest: str, binding: dict, destination: 
             target.parent.mkdir(parents=True, exist_ok=True)
             with target.open("xb") as f:
                 f.write(data)
-            target.chmod(0o400)
+            if os.name == "posix":
+                target.chmod(0o400)
         if expected != set(names):
             raise HandoffError("Undeclared artifact entries")
     return manifest

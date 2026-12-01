@@ -61,6 +61,8 @@ class OfflineTrivy(_OfflineMixin, TrivyAdapter):
 
 
 def acquire(args):
+    if os.environ.get("REPOLENS_STAGING_PUBLIC_GIT") != "1":
+        raise RuntimeError("Staging acquisition requires the restricted proxy transport")
     url = validate_github_url(args.repository)
     # Exact revision rehydration uses the existing canonical snapshot path.
     if args.commit:
@@ -117,9 +119,21 @@ def main():
         else:
             result = asyncio.run(scan(args))
             # Findings stay on a private operator-provisioned result volume.
-            with Path(args.output).open("x", encoding="utf-8") as f:
-                json.dump(result, f, sort_keys=True)
-            os.chmod(args.output, 0o400)
+            output = Path(args.output)
+            temp = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".result-",
+                                                 mode="w", encoding="utf-8", delete=False) as f:
+                    temp = Path(f.name)
+                    json.dump(result, f, sort_keys=True)
+                    f.flush()
+                    os.fsync(f.fileno())
+                if os.name == "posix":
+                    os.chmod(temp, 0o400)
+                os.link(temp, output)
+            finally:
+                if temp is not None:
+                    temp.unlink(missing_ok=True)
             print(json.dumps({"worker_result_written": True,
                               "production_certification": False}))
     except Exception:

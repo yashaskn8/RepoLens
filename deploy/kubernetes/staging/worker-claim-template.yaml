@@ -1,0 +1,15 @@
+# Operator-owned template, NOT included in kustomization.
+# Render separately for each required claim name; the chosen CSI provisioner
+# MUST independently enforce the actual per-filesystem byte/inode bounds.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: REPLACE_WITH_EXACT_WORKER_CLAIM
+  namespace: repolens-workers
+spec:
+  storageClassName: repolens-quota-verified
+  accessModes: ["ReadWriteOncePod"]
+  volumeMode: Filesystem
+  resources:
+    requests:
+      storage: 1Gi

@@ -1,0 +1,7 @@
+# Merge into the dedicated node pool's existing KubeletConfiguration through
+# the cluster administrator's supported provisioning mechanism.
+# This fragment is NOT a Kubernetes API object and is not applied by kustomize.
+# Verify actual kernel cgroup PID enforcement before running workers.
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+podPidsLimit: 128

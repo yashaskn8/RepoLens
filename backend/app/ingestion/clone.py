@@ -75,7 +75,9 @@ def safe_git_environment() -> dict[str, str]:
         "GIT_ASKPASS": "",
         "GIT_LFS_SKIP_SMUDGE": "1",
     })
-    if bool(getattr(get_settings(), "is_production", False)):
+    production = bool(getattr(get_settings(), "is_production", False))
+    staging_worker = not production and os.environ.get("REPOLENS_STAGING_PUBLIC_GIT") == "1"
+    if production or staging_worker:
         # Development fixtures use file:// repositories; production must only
         # contact the HTTPS GitHub transport selected by the admission gate.
         env.update({
@@ -95,6 +97,20 @@ def safe_git_environment() -> dict[str, str]:
                 "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
             }:
                 env.pop(key, None)
+        if staging_worker:
+            # The operator supplies the staging-only proxy service IP. Never
+            # inherit arbitrary proxy URLs or enable proxy use in production.
+            from ipaddress import IPv4Address
+            proxy = os.environ.get("REPOLENS_STAGING_GIT_PROXY", "")
+            try:
+                address = IPv4Address(proxy)
+                if (not address.is_private or address.is_loopback
+                        or address.is_link_local or address.is_unspecified
+                        or str(address) != proxy):
+                    raise ValueError
+            except ValueError:
+                raise IngestionError("Staging acquisition proxy is not configured") from None
+            env["HTTPS_PROXY"] = f"http://{address}:3128"
     return env
 
 
