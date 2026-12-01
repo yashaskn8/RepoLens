@@ -187,6 +187,9 @@ class BaseScannerAdapter(ABC):
             return Severity.INFO
         return Severity.INFO
 
+    def _process_environment(self) -> dict[str, str]:
+        return safe_scanner_environment()
+
     async def _execute_command(
         self,
         cmd: List[str],
@@ -217,7 +220,7 @@ class BaseScannerAdapter(ABC):
             process = process_tree.start(
                 cmd,
                 cwd=cwd,
-                env=safe_scanner_environment(),
+                env=self._process_environment(),
                 shell=False,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

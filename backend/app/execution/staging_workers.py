@@ -16,6 +16,7 @@ import tempfile
 
 from app.analysis.adapters.semgrep import SemgrepAdapter
 from app.analysis.adapters.trivy import TrivyAdapter
+from app.analysis.adapters.osv import OSVScannerAdapter
 from app.core.config import get_settings
 from app.execution.snapshot_handoff import identity, materialize_snapshot, publish_snapshot
 from app.ingestion.clone import clone_repository, validate_github_url
@@ -26,6 +27,12 @@ class _OfflineMixin:
     @property
     def is_enabled(self):
         return True
+
+    def _process_environment(self):
+        env = super()._process_environment()
+        env.update(HOME="/scratch", XDG_CACHE_HOME="/scratch/cache",
+                   OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY="/scratch/osv-cache")
+        return env
 
     async def _execute_command(self, cmd, cwd, timeout_seconds=None):
         # Do not let a repository become the process's config-discovery cwd.
@@ -60,6 +67,19 @@ class OfflineTrivy(_OfflineMixin, TrivyAdapter):
                 "--offline-scan", "--format", "json", "--quiet", repo_dir]
 
 
+class OfflineOSV(_OfflineMixin, OSVScannerAdapter):
+    @property
+    def tool_path(self):
+        return "/usr/local/bin/osv-scanner"
+
+    def _build_command(self, repo_dir):
+        if not Path("/scratch/osv-cache/osv-scalibr").is_dir():
+            raise RuntimeError("Offline database unavailable")
+        return [self.tool_path, "scan", "source", "--offline", "--no-resolve",
+                "--no-call-analysis=go", "--no-ignore", "--recursive",
+                "--config", "/opt/repolens/rules/osv.toml", "--format", "json", repo_dir]
+
+
 def acquire(args):
     if os.environ.get("REPOLENS_STAGING_PUBLIC_GIT") != "1":
         raise RuntimeError("Staging acquisition requires the restricted proxy transport")
@@ -84,7 +104,7 @@ async def scan(args):
         root = Path(tmp) / "source"
         root.mkdir(mode=0o700)
         manifest = materialize_snapshot(Path(args.bundle), args.digest, binding, root)
-        adapter = {"semgrep": OfflineSemgrep, "trivy": OfflineTrivy}[args.scanner]()
+        adapter = {"semgrep": OfflineSemgrep, "trivy": OfflineTrivy, "osv": OfflineOSV}[args.scanner]()
         result = await adapter.scan(str(root))
         # A successful tool process is not repository-wide clean coverage.
         return {"identity": binding, "snapshot_sha256": args.digest,
@@ -107,7 +127,7 @@ def main():
         else:
             p.add_argument("--bundle", required=True)
             p.add_argument("--digest", required=True)
-            p.add_argument("--scanner", choices=("semgrep", "trivy"), required=True)
+            p.add_argument("--scanner", choices=("semgrep", "trivy", "osv"), required=True)
     args = parser.parse_args()
     # Separate operator-only staging entrypoint; never alter existing gates.
     if get_settings().is_production:

@@ -48,7 +48,7 @@ def worker_job(*, profile, run_id, image, tenant, job, repository,
             branch = validate_git_branch_name(branch)
     else:
         if (branch is not None or proxy_ip is not None or commit is None
-                or scanner not in {"semgrep", "trivy"} or not isinstance(digest, str)
+                or scanner not in {"semgrep", "trivy", "osv"} or not isinstance(digest, str)
                 or not DIGEST.fullmatch(digest)):
             raise ValueError("Invalid scanner request")
     labels = {"app.kubernetes.io/name": "repolens-isolation-worker",

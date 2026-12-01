@@ -1,0 +1,115 @@
+# Optional staging-only overlay. Substitute an independently verified Squid
+# image digest and validate this policy before applying. Never expose publicly.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: repolens-egress
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.30
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: github-egress-policy
+  namespace: repolens-egress
+data:
+  squid.conf: |
+    http_port 3128
+    acl connect_method method CONNECT
+    acl tls_port port 443
+    acl github_host dstdomain -n github.com
+    acl blocked_ipv4 dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/3
+    acl blocked_ipv6 dst ::/0
+    http_access deny !connect_method
+    http_access deny !tls_port
+    http_access deny !github_host
+    http_access deny blocked_ipv4
+    http_access deny blocked_ipv6
+    http_access allow github_host connect_method tls_port
+    http_access deny all
+    cache deny all
+    access_log none
+    cache_log /dev/stderr
+    logfile_rotate 0
+    pid_filename /tmp/squid.pid
+    coredump_dir /tmp
+    connect_timeout 10 seconds
+    request_timeout 15 seconds
+    read_timeout 30 seconds
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: github-egress
+  namespace: repolens-egress
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: repolens-github-egress
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: repolens-github-egress
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: squid
+          # Deliberately non-pullable until the operator supplies an approved image.
+          image: invalid.invalid/repolens/squid@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          command: ["/usr/sbin/squid", "-N", "-f", "/policy/squid.conf"]
+          ports:
+            - containerPort: 3128
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            tcpSocket:
+              port: 3128
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+              ephemeral-storage: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+              ephemeral-storage: 128Mi
+          volumeMounts:
+            - name: policy
+              mountPath: /policy
+              readOnly: true
+            - name: scratch
+              mountPath: /tmp
+      volumes:
+        - name: policy
+          configMap:
+            name: github-egress-policy
+        - name: scratch
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: github-egress
+  namespace: repolens-egress
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: repolens-github-egress
+  ports:
+    - port: 3128
+      targetPort: 3128

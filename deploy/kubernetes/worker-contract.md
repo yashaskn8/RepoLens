@@ -3,7 +3,7 @@
 The repository now contains executable acquisition and offline scanner
 entrypoints, separate from the public API. **Not production-qualified.**
 Run only as an operator inside an independently isolated disposable
-environment; the existing probe Job generator does not yet schedule them.
+environment. The separate real-worker Job generator and broker submission method now connect these entrypoints to Kubernetes Jobs.
 
 - Acquisition: reuse canonical public GitHub clone or exact-SHA rehydration.
   Export tracked Git blob bytes into a bounded, deterministic ZIP_STORED
@@ -15,8 +15,8 @@ environment; the existing probe Job generator does not yet schedule them.
   scanner. Never allow workers to share application/database secrets.
 - Scanner: verifies the artifact digest and every blob before using canonical
   adapters for Semgrep with trusted local rules or Trivy vulnerability-only
-  scanning with preloaded offline data. Scanner results remain private.
-  OSV-Scanner v2 offline support is still outstanding.
+  scanning with preloaded offline data, or OSV-Scanner v2 with offline DB,
+  dependency resolution and Go call analysis disabled. Scanner results remain private.
 - Both workers use the existing local implementation settings intentionally;
   they are not callable by the production API and do not enable its gates.
 
@@ -25,7 +25,8 @@ Provide only approved public repository fixtures, UUID tenant and job
 identities, private output paths, and (for consumption) the independently
 recorded artifact digest and commit. The scanner image must supply the
 fixed binary paths, trusted configuration files under /opt/repolens/rules,
-and, for Trivy, a prepopulated per-worker /scratch/trivy-cache. Tool versions,
+and a prepopulated per-worker /scratch/trivy-cache or /scratch/osv-cache as
+appropriate. The worker image must not contain build toolchains. Tool versions,
 rules/database digests and image provenance need independent qualification.
 No automatic downloads are performed by the offline commands.
 
@@ -45,3 +46,34 @@ Focused tests: from backend, run
 `python -m pytest tests/test_snapshot_handoff.py tests/test_kubernetes_isolation.py -q`.
 These use real local Git fixtures and mocked Kubernetes control-plane calls;
 they do not certify a real cluster, external scanner binaries or networking.
+
+## Kubernetes real-worker scheduling
+
+Use `python -m app.execution.kubernetes_worker_jobs --help` to render the
+fixed actual-worker Job. The trusted in-cluster broker can also call
+`submit_worker`; its existing UID-bound status and cancellation functions
+apply. No arbitrary command or volume names are accepted.
+
+An administrator must create the per-run scratch and result claims and the
+per-job snapshot claim using the exact derived names in the rendered Job.
+The claim template and kubelet configuration fragment are not applied by
+Kustomize. The CSI driver must independently enforce filesystem byte and
+inode bounds; `ReadWriteOncePod` only controls attachment exclusivity.
+The kubelet PID configuration must be merged into the dedicated node pool
+and actual cgroup enforcement verified.
+
+The optional egress overlay contains a destination-restricted Squid
+CONNECT policy and NetworkPolicies. Its placeholder image is intentionally
+unusable until the operator substitutes a verified digest. A trusted
+administrator must validate Squid configuration, DNS, CNI behavior,
+Service IP routing and independent host firewall restrictions in staging.
+Only acquisition Jobs receive the proxy service IP; scanner Jobs remain
+default-deny. The Git helper restricts HTTPS transport and disables
+redirects without relaxing production gates.
+
+The CONNECT ACL is not a TLS application-layer attestation: it does not
+certify all possible TLS destinations on shared public addresses. Kubernetes
+NetworkPolicy also has implementation-specific node/host and Service
+translation behavior. Do not enable production based on these manifests.
+No live positive/negative network tests, hard quota proof, signed worker
+attestation or real cluster deployment has been executed.
