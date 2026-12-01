@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: repolens-private
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.30
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: repolens-app
+  namespace: repolens-private
+automountServiceAccountToken: false

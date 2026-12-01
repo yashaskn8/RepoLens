@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - config.yaml
+  - database.yaml
+  - network.yaml
+  - app.yaml
+# Migration is deliberately separate; run once before application startup.
+# HPA is optional after a verified metrics-server and resource budget.

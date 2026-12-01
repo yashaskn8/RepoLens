@@ -1,0 +1,58 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: repolens-migrate
+  namespace: repolens-private
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        repolens.io/db-client: "true"
+    spec:
+      serviceAccountName: repolens-app
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migration
+          image: repolens-backend:local
+          imagePullPolicy: Never
+          command: ["sh", "-ec", "python -m app.cli.production_preflight && python -m alembic upgrade head && python -m app.agents.checkpointer_cli setup"]
+          envFrom:
+            - configMapRef:
+                name: repolens-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: repolens-db
+                  key: url
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 150m
+              memory: 256Mi
+              ephemeral-storage: 64Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+              ephemeral-storage: 256Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp/repolens
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi

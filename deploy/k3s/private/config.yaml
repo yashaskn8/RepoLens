@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: repolens-config
+  namespace: repolens-private
+data:
+  ENVIRONMENT: production
+  AUTH_COOKIE_SECURE: "true"
+  CORS_ORIGINS: https://repolens.invalid
+  TRUSTED_HOSTS: repolens.invalid,localhost,127.0.0.1
+  ARTIFACT_DEPLOYMENT_MODE: single_persistent_local
+  ARTIFACT_STORAGE_BACKEND: local
+  ARTIFACT_ROOT_DIR: /data/artifacts
+  REPORT_ARTIFACT_DIR: /tmp/repolens/reports
+  TMPDIR: /tmp/repolens
+  CHECKPOINT_BACKEND: POSTGRES
+  AGENT_INVESTIGATOR_ENABLED: "true"
+  GITHUB_DELIVERY_ENABLED: "false"
+  GITHUB_PR_REVIEW_WRITE_ENABLED: "false"
+  GITHUB_APP_ENABLED: "false"
+  SEMGREP_ENABLED: "false"
+  TRIVY_ENABLED: "false"
+  OSV_SCANNER_ENABLED: "false"
+  LOCAL_EMBEDDING_ENABLED: "false"
+  LOCAL_LLM_ENABLED: "false"
+  REDIS_ENABLED: "false"
+  DATABASE_POOL_SIZE: "3"
+  DATABASE_MAX_OVERFLOW: "1"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: repolens-artifacts
+  namespace: repolens-private
+spec:
+  storageClassName: local-path
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
