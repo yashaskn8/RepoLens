@@ -118,4 +118,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   console.log(JSON.stringify(report.summary));
   for (const name of report.disconnected_modules) console.log('Disconnected module candidate: ' + name);
   for (const d of report.compiler_diagnostics.slice(0,40)) console.log(d.path + ':' + d.line + ' TS' + d.code + ' ' + d.message);
+  if (report.compiler_diagnostics.length) process.exitCode = 1;
 }

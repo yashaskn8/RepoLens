@@ -116,10 +116,6 @@ class GitHubReviewPublicationProvider(PullRequestReviewPublicationProvider):
         """Return True if GitHub review writing is administratively enabled."""
         return bool(self._write_enabled)
 
-    def _get_headers(self) -> Dict[str, str]:
-        """Build safe HTTP headers without leaking tokens in logs."""
-        return self.transport.get_headers()
-
     def _redact_error(self, message: str) -> str:
         """Redact tokens and secrets from error messages."""
         return redact_secrets(message)

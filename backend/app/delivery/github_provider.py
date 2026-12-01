@@ -64,10 +64,6 @@ class GitHubDeliveryProvider(RepositoryDeliveryProvider):
         """Return True only if delivery is enabled AND credentials are present."""
         return self.credentials_configured and self.delivery_enabled
 
-    def _get_headers(self) -> Dict[str, str]:
-        """Build safe HTTP headers for GitHub API requests without exposing tokens in logs."""
-        return self.transport.get_headers()
-
     async def _request(
         self,
         method: str,

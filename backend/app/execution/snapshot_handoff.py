@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import tempfile
 from uuid import UUID
-from zipfile import ZIP_STORED, ZipFile, ZipInfo
+from zipfile import BadZipFile, ZIP_STORED, ZipFile, ZipInfo
 
 from app.ingestion.git_inventory import GitInventory
 
@@ -35,9 +35,13 @@ class HandoffError(ValueError):
 
 def identity(tenant: str, job: str, repository: str, commit: str) -> dict:
     for value in (tenant, job):
-        if not isinstance(value, str) or str(UUID(value)) != value:
-            raise HandoffError("Invalid handoff identity")
-    if not _REPOSITORY.fullmatch(repository) or not _SHA.fullmatch(commit):
+        try:
+            if not isinstance(value, str) or str(UUID(value)) != value:
+                raise ValueError
+        except (ValueError, TypeError, AttributeError):
+            raise HandoffError("Invalid handoff identity") from None
+    if (not isinstance(repository, str) or not isinstance(commit, str)
+            or not _REPOSITORY.fullmatch(repository) or not _SHA.fullmatch(commit)):
         raise HandoffError("Invalid repository or commit")
     if any(p in {".", "..", ".git", "..git"} for p in repository.split("/")[-2:]):
         raise HandoffError("Invalid repository identity")
@@ -53,6 +57,34 @@ def _path(path: str) -> str:
             or any(ord(c) < 32 or ord(c) == 127 or c in "\\:" for c in path)):
         raise HandoffError("Unsupported source path")
     return path
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise HandoffError("Duplicate manifest key")
+        result[key] = value
+    return result
+
+
+def _register_path(path: str, files: set[str], directories: set[str], spelling: dict[str, str]) -> None:
+    """Reject ambiguous case aliases and file/directory collisions."""
+    parts = path.split("/")
+    for index in range(1, len(parts) + 1):
+        prefix = "/".join(parts[:index])
+        key = prefix.casefold()
+        if key in spelling and spelling[key] != prefix:
+            raise HandoffError("Ambiguous source path")
+        spelling[key] = prefix
+        if index < len(parts):
+            if key in files:
+                raise HandoffError("File/directory collision")
+            directories.add(key)
+        else:
+            if key in files or key in directories:
+                raise HandoffError("Duplicate or conflicting source path")
+            files.add(key)
 
 
 def _blob_sha(data: bytes) -> str:
@@ -83,7 +115,7 @@ def publish_snapshot(repository_dir: str, binding: dict, output: Path) -> dict:
         raise HandoffError("Artifact already exists")
     inventory = GitInventory(repository_dir)
     records, total, omitted, visited = [], 0, 0, 0
-    paths = set()
+    paths, directories, spelling = set(), set(), {}
     temp = None
     try:
         with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".handoff-", delete=False) as f:
@@ -111,7 +143,7 @@ def publish_snapshot(repository_dir: str, binding: dict, output: Path) -> dict:
                     total += len(data)
                     if total > MAX_SOURCE_BYTES:
                         raise HandoffError("Source byte budget exceeded")
-                    paths.add(path)
+                    _register_path(path, paths, directories, spelling)
                     records.append({"path": path, "bytes": len(data),
                                     "sha256": hashlib.sha256(data).hexdigest(),
                                     "git_blob": entry.object_id})
@@ -146,22 +178,30 @@ def materialize_snapshot(bundle: Path, digest: str, binding: dict, destination: 
     Destination must be an empty, private directory created by the worker.
     On any error the caller must discard it; no scanner may consume partial data.
     """
-    if identity(**binding) != binding or not _DIGEST.fullmatch(digest):
+    if identity(**binding) != binding or not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
         raise HandoffError("Invalid expected artifact identity")
     destination = Path(destination)
     if destination.is_symlink() or not destination.is_dir() or any(destination.iterdir()):
         raise HandoffError("Destination is not a fresh directory")
-    with Path(bundle).open("rb") as f:
+    bundle = Path(bundle)
+    if bundle.is_symlink() or not bundle.is_file():
+        raise HandoffError("Artifact must be a regular file")
+    with bundle.open("rb") as f:
         raw = f.read(MAX_BUNDLE_BYTES + 1)
     if len(raw) > MAX_BUNDLE_BYTES or hashlib.sha256(raw).hexdigest() != digest:
         raise HandoffError("Artifact digest or size mismatch")
-    with ZipFile(io.BytesIO(raw)) as z:
+    try:
+        archive = ZipFile(io.BytesIO(raw))
+    except BadZipFile:
+        raise HandoffError("Malformed source archive") from None
+    with archive as z:
         entries = z.infolist()
         names = [entry.filename for entry in entries]
         if len(entries) > MAX_FILES + 1 or len(names) != len(set(names)):
             raise HandoffError("Invalid artifact entry count")
         for entry in entries:
-            if (entry.is_dir() or entry.compress_type != ZIP_STORED
+            if (entry.orig_filename != entry.filename or entry.is_dir()
+                    or entry.compress_type != ZIP_STORED
                     or entry.flag_bits & 1
                     or entry.file_size > (MAX_MANIFEST_BYTES if entry.filename == "manifest.json"
                                           else MAX_FILE_BYTES)
@@ -169,8 +209,13 @@ def materialize_snapshot(bundle: Path, digest: str, binding: dict, destination: 
                 raise HandoffError("Unsupported artifact entry")
         if "manifest.json" not in names:
             raise HandoffError("Manifest missing")
-        manifest = json.loads(z.read("manifest.json"))
-        if (not isinstance(manifest, dict) or manifest.get("version") != 1
+        try:
+            manifest = json.loads(z.read("manifest.json"), object_pairs_hook=_unique_object)
+        except (ValueError, UnicodeError, BadZipFile, RuntimeError, RecursionError):
+            raise HandoffError("Invalid source manifest") from None
+        if (not isinstance(manifest, dict)
+                or set(manifest) != {"version", "identity", "coverage", "omitted_entries", "files"}
+                or type(manifest.get("version")) is not int or manifest["version"] != 1
                 or manifest.get("identity") != binding):
             raise HandoffError("Artifact binding mismatch")
         omitted = manifest.get("omitted_entries")
@@ -182,6 +227,8 @@ def materialize_snapshot(bundle: Path, digest: str, binding: dict, destination: 
             raise HandoffError("Invalid manifest inventory")
         expected = {"manifest.json"}
         total = 0
+        paths, directories, spelling = set(), set(), {}
+        verified = []
         for record in records:
             if not isinstance(record, dict) or set(record) != {"path", "bytes", "sha256", "git_blob"}:
                 raise HandoffError("Invalid manifest record")
@@ -190,19 +237,27 @@ def materialize_snapshot(bundle: Path, digest: str, binding: dict, destination: 
             if name in expected or name not in names:
                 raise HandoffError("Duplicate or missing source")
             expected.add(name)
-            data = z.read(name)
+            _register_path(path, paths, directories, spelling)
+            try:
+                data = z.read(name)
+            except (BadZipFile, RuntimeError, OSError):
+                raise HandoffError("Malformed source entry") from None
             total += len(data)
             if (total > MAX_SOURCE_BYTES or type(record["bytes"]) is not int
                     or len(data) != record["bytes"]
                     or hashlib.sha256(data).hexdigest() != record["sha256"]
                     or _blob_sha(data) != record["git_blob"]):
                 raise HandoffError("Source integrity mismatch")
+            verified.append((path, data))
+        if expected != set(names):
+            raise HandoffError("Undeclared artifact entries")
+        # Do not materialize any source until the entire inventory, bytes,
+        # coverage and name set have been verified.
+        for path, data in verified:
             target = destination / path
             target.parent.mkdir(parents=True, exist_ok=True)
             with target.open("xb") as f:
                 f.write(data)
             if os.name == "posix":
                 target.chmod(0o400)
-        if expected != set(names):
-            raise HandoffError("Undeclared artifact entries")
     return manifest

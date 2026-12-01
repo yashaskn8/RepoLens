@@ -83,3 +83,45 @@ def test_manifest_path_constraints():
     for value in ("../outside", "/outside", "x/.git/config", "x\\y", "x//y", "C:foo"):
         with pytest.raises(HandoffError):
             _path(value)
+
+
+def test_conflicting_paths_are_rejected():
+    from app.execution.snapshot_handoff import _register_path
+    for first, second in (("a", "a/b"), ("a/b", "a"), ("A/x", "a/y"), ("a", "A")):
+        paths, dirs, spelling = set(), set(), {}
+        _register_path(first, paths, dirs, spelling)
+        with pytest.raises(HandoffError):
+            _register_path(second, paths, dirs, spelling)
+
+
+def test_undeclared_entry_is_rejected_before_any_extraction(bundle, tmp_path):
+    from zipfile import ZipFile
+    from app.execution.snapshot_handoff import _write
+    _, binding, artifact, _ = bundle
+    modified = tmp_path / "extra.zip"
+    modified.write_bytes(artifact.read_bytes())
+    with ZipFile(modified, "a") as archive:
+        _write(archive, "source/undeclared.py", b"unverified")
+    digest = hashlib.sha256(modified.read_bytes()).hexdigest()
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    with pytest.raises(HandoffError, match="Undeclared"):
+        materialize_snapshot(modified, digest, binding, dst)
+    assert not list(dst.iterdir())
+
+
+def test_manifest_duplicate_keys_are_rejected():
+    from app.execution.snapshot_handoff import _unique_object
+    with pytest.raises(HandoffError, match="Duplicate"):
+        _unique_object([("version", 1), ("version", 1)])
+
+
+def test_non_zip_with_matching_digest_is_rejected(bundle, tmp_path):
+    _, binding, _, _ = bundle
+    artifact = tmp_path / "malformed.zip"
+    artifact.write_bytes(b"not an archive")
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    with pytest.raises(HandoffError, match="Malformed"):
+        materialize_snapshot(artifact, hashlib.sha256(artifact.read_bytes()).hexdigest(), binding, dst)
+    assert not list(dst.iterdir())

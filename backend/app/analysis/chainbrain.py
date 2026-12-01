@@ -144,17 +144,6 @@ def _line(text: str, needle: str) -> int:
     return 1
 
 
-def _origin(url: str) -> str:
-    # Store only a coarse indicator, never raw URLs/tokens/query parameters.
-    if url.startswith("http://"):
-        return "http"
-    if url.startswith("https://"):
-        return "https"
-    if url.startswith(("git+", "git:", "ssh:", "git@")):
-        return "git"
-    return "unknown"
-
-
 def _unsafe_origin(url: str) -> bool:
     if not isinstance(url, str) or len(url) > 4096:
         return True

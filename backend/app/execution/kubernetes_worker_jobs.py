@@ -16,7 +16,6 @@ from app.execution.kubernetes_isolation import _uuid, probe_job
 from app.execution.snapshot_handoff import identity
 from app.ingestion.clone import validate_github_url, validate_git_branch_name
 
-SHA = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 
 

@@ -163,6 +163,8 @@ def main() -> None:
         print(f"Parse failure: {item['path']}:{item['line']} ({item['kind']})")
     if any(item["path"].startswith("backend/app/") for item in report["parse_failures"]):
         raise SystemExit("Backend application parse failures must be investigated.")
+    if report["unreachable_statements"]:
+        raise SystemExit("Direct unreachable backend statements must be resolved.")
 
 
 if __name__ == "__main__":
