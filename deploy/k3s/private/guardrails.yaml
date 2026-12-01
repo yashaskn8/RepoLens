@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: repolens-private-budget
+  namespace: repolens-private
+spec:
+  hard:
+    pods: "10"
+    count/jobs.batch: "5"
+    requests.cpu: "3"
+    limits.cpu: "6"
+    requests.memory: 4Gi
+    limits.memory: 8Gi
+    requests.ephemeral-storage: 1Gi
+    limits.ephemeral-storage: 2Gi
+    persistentvolumeclaims: "3"
+    requests.storage: 10Gi
+    services.loadbalancers: "0"
+    services.nodeports: "0"
+    count/ingresses.networking.k8s.io: "0"
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: frontend
+  namespace: repolens-private
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: frontend

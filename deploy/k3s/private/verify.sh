@@ -2,6 +2,7 @@
 # Disposable cluster only. Admin port-forward bypass is for verification,
 # not exposure to users. Never treats a blocked readiness probe as healthy.
 set -euo pipefail
+[[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]
 k() { sudo k3s kubectl "$@"; }
 n() { k -n repolens-private "$@"; }
 out="${1:-k3s-evidence}"
@@ -62,6 +63,7 @@ PY
 old=$(n get pod -l app=frontend -o jsonpath='{.items[0].metadata.name}')
 n delete pod "$old" --wait=true --timeout=120s
 n rollout status deploy/frontend --timeout=240s
+n wait --for=condition=Ready pod -l app=frontend --timeout=180s
 n get pod -l app=frontend -o json > "$out/frontend-recovered.json"
 python3 - "$out/frontend-recovered.json" "$old" <<'PY'
 import json, sys

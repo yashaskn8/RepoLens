@@ -17,7 +17,7 @@ curl --fail --silent --show-error --location --retry 3 "$base/$sums" -o "$work/c
 sudo install -m 0755 "$work/$binary" /usr/local/bin/k3s
 sudo systemd-run --unit=repolens-ci-k3s /usr/local/bin/k3s server \
   --disable traefik --disable servicelb --secrets-encryption \
-  --kubelet-arg=pod-max-pids=256 --write-kubeconfig-mode=0600
+  --kubelet-arg=pod-max-pids=256 --kubelet-arg=seccomp-default=true --write-kubeconfig-mode=0600
 for attempt in $(seq 1 90); do
   if sudo k3s kubectl get --raw=/readyz >/dev/null 2>&1; then
     break
@@ -25,4 +25,10 @@ for attempt in $(seq 1 90); do
   sleep 2
 done
 sudo k3s kubectl wait --for=condition=Ready node --all --timeout=180s
-sudo k3s kubectl -n kube-system rollout status deployment/local-path-provisioner --timeout=180s
+# K3s creates packaged add-ons asynchronously after the node is Ready.
+for name in local-path-provisioner coredns; do
+  sudo k3s kubectl -n kube-system wait --for=create "deployment/$name" --timeout=180s
+  sudo k3s kubectl -n kube-system rollout status "deployment/$name" --timeout=180s
+done
+sudo k3s kubectl wait --for=create storageclass/local-path --timeout=180s
+sudo k3s secrets-encrypt status

@@ -58,7 +58,7 @@ jobs:
           password=$(openssl rand -hex 24)
           echo "::add-mask::$password"
           k -n repolens-private create secret generic repolens-db --from-literal=password="$password" --from-literal=url="postgresql://repolens:$password@postgres:5432/repolens"
-          k apply -f deploy/k3s/private/network.yaml -f deploy/k3s/private/config.yaml -f deploy/k3s/private/database.yaml
+          k apply -f deploy/k3s/private/network.yaml -f deploy/k3s/private/config.yaml -f deploy/k3s/private/database.yaml -f deploy/k3s/private/guardrails.yaml
           k -n repolens-private rollout status statefulset/postgres --timeout=300s
           k apply -f deploy/k3s/private/migration.yaml
           k -n repolens-private wait --for=condition=complete job/repolens-migrate --timeout=300s
@@ -66,6 +66,7 @@ jobs:
         run: |
           sudo k3s kubectl apply -f deploy/k3s/private/app.yaml
           bash deploy/k3s/private/verify.sh k3s-evidence
+          bash deploy/k3s/private/verify-operations.sh k3s-evidence
       - name: Publish tested staging images only when explicitly requested
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_images }}
         env:
@@ -87,6 +88,7 @@ jobs:
           mkdir -p k3s-evidence
           sudo k3s kubectl -n repolens-private get pods,job,pvc -o wide > k3s-evidence/final-workloads.txt 2>/dev/null || true
           sudo k3s kubectl -n repolens-private get events --sort-by=.metadata.creationTimestamp > k3s-evidence/events.txt 2>/dev/null || true
+          sudo k3s kubectl -n kube-system get pods -o wide > k3s-evidence/system-pods.txt 2>/dev/null || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
