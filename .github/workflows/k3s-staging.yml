@@ -52,6 +52,21 @@ jobs:
           docker build --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$GITHUB_SHA" -t repolens-backend:local backend
           docker build --build-arg NODE_BASE="$node" --build-arg SOURCE_COMMIT="$GITHUB_SHA" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend
           docker image inspect --format '{{.Id}} {{.Architecture}}' repolens-backend:local repolens-frontend:local > k3s-evidence/application-images.txt
+      - name: Verify checkpoint entrypoint in exact read-only runtime image
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=32m,mode=1777 \
+            --cap-drop ALL --security-opt no-new-privileges \
+            -e ENVIRONMENT=production \
+            -e AUTH_COOKIE_SECURE=true \
+            -e CORS_ORIGINS=https://repolens.invalid \
+            -e TRUSTED_HOSTS=repolens.invalid,localhost,127.0.0.1 \
+            -e DATABASE_URL=postgresql://repolens:offline-placeholder@postgres/repolens \
+            -e ARTIFACT_DEPLOYMENT_MODE=single_persistent_local \
+            -e ARTIFACT_STORAGE_BACKEND=local \
+            -e CHECKPOINT_BACKEND=POSTGRES \
+            repolens-backend:local python -c 'from app.agents.checkpointer import _strict_serializer, CheckpointBackend, resolve_checkpoint_backend; from app.core.config import get_settings; assert resolve_checkpoint_backend(get_settings()) == CheckpointBackend.POSTGRES; _strict_serializer("plain")'
       - name: Start actual ephemeral K3s
         run: bash deploy/k3s/ci-install.sh
       - name: Import images into K3s containerd

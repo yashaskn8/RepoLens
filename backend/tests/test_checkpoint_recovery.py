@@ -577,7 +577,8 @@ def test_checkpoint_operator_import_does_not_load_analysis_graph():
     result = subprocess.run(
         [sys.executable, "-c",
          "import sys; import app.agents.checkpointer_cli; "
-         "assert 'app.agents.graph' not in sys.modules"],
+         "assert 'app.agents.graph' not in sys.modules; "
+         "assert 'app.agents.checkpointer' not in sys.modules"],
         capture_output=True, timeout=30, check=False,
     )
     assert result.returncode == 0
@@ -608,3 +609,15 @@ def test_production_checkpoint_operator_entrypoint():
     # Do not include potentially sensitive process output in failure diagnostics.
     assert result.returncode == 0, f"Checkpoint CLI exit {result.returncode}"
     assert b"Initialized LangGraph checkpoint schema for backend=POSTGRES." in result.stdout
+
+
+def test_checkpoint_cli_handles_missing_dependencies_without_reimport(monkeypatch, capsys):
+    from app.agents import checkpointer_cli
+
+    async def fail(_command):
+        raise ModuleNotFoundError("private diagnostic must not be printed")
+
+    monkeypatch.setattr(checkpointer_cli, "_run", fail)
+    monkeypatch.setattr(sys, "argv", ["checkpoint", "setup"])
+    assert checkpointer_cli.main() == 10
+    assert "private diagnostic" not in capsys.readouterr().out

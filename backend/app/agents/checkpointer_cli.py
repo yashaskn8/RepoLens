@@ -23,11 +23,10 @@ def main() -> int:
     except Exception as exc:
         # The migration supervisor reports only this exit code. No database
         # connection string, server message or traceback is emitted.
-        from app.agents.checkpointer import CheckpointerConfigurationError
-
         if isinstance(exc, ImportError):
             return 10
-        if isinstance(exc, CheckpointerConfigurationError):
+        if (type(exc).__module__ == "app.agents.checkpointer"
+                and type(exc).__name__ == "CheckpointerConfigurationError"):
             return 11
         if isinstance(exc, PermissionError):
             return 12

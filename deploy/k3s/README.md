@@ -137,3 +137,13 @@ Flux has no direct Secret API grants; a workload writer can still indirectly
 request namespace Secrets through pod specifications, so Flux source and
 controller trust remain important. This is a single-tenant deployment profile,
 not a multitenant database isolation certification.
+
+### Checkpoint bootstrap regression
+
+The CI integration lane exercises the checkpoint operator entrypoint with
+validated production settings and real PostgreSQL. The ARM64 lane separately
+checks imports, backend selection and serializer initialization in the exact
+read-only runtime image, before starting K3s. The migration job still must
+complete actual PostgreSQL checkpoint schema initialization and runtime-role
+provisioning. Exit categories are bounded and never echo raw driver errors.
+Passing these checks does not waive the acquisition or scanner release gates.
