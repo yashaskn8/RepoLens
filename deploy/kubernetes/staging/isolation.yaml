@@ -1,0 +1,38 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-all-worker-traffic
+  namespace: repolens-workers
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress: []
+---
+# No acquisition exception is installed here. Both probe profiles are offline.
+# A separately qualified GitHub-only proxy policy is required for acquisition.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: isolation-probes
+  namespace: repolens-workers
+spec:
+  hard:
+    pods: "8"
+    count/jobs.batch: "16"
+    requests.cpu: "2"
+    limits.cpu: "4"
+    requests.memory: 1Gi
+    limits.memory: 2Gi
+    requests.ephemeral-storage: 256Mi
+    limits.ephemeral-storage: 1Gi
+    persistentvolumeclaims: "0"
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: repolens-sandbox
+handler: runsc
+scheduling:
+  nodeSelector:
+    repolens.io/isolation: staging
