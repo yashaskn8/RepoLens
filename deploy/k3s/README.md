@@ -1,0 +1,106 @@
+# RepoLens private ARM64 K3s deployment
+
+**Scope: private production-configured staging, not public production scanning.**
+The acquisition and scanner isolation gates are still blocked. The backend
+must remain unready (HTTP 503) and have no ready Service endpoints. No public
+ingress or LoadBalancer is defined. Do not publish or route traffic to this
+unqualified application or replace the readiness probe with liveness.
+
+## Automated real Kubernetes exercise
+
+The ARM64 K3s private deployment Actions workflow builds the locked Python
+backend and Next.js frontend in a standard public-repository ARM64 runner,
+records base-image digests, verifies an upstream K3s release checksum, starts
+native K3s, imports both application images into its containerd, deploys
+PostgreSQL with a local-path persistent claim, and performs a separate
+Alembic and PostgreSQL LangGraph checkpoint migration. It deploys the actual
+application with production configuration, two frontend replicas, one backend
+replica (the current single-host artifact authority), probes, limits,
+restricted Pod Security, no API tokens, and default-deny network policies.
+
+The private verification script checks liveness, the expected failed
+production readiness, zero ready backend endpoints, private services, a
+20-request frontend latency sample, and recovery after deleting one
+frontend Pod. Evidence belongs to the exact Actions run, not this README.
+The cluster is deleted with the runner; it is NOT a permanent cloud host.
+
+A manual workflow input can publish tested ARM64 staging images to GHCR
+after successful checks. Confirm package visibility and applicable quotas
+before using that option. The frontend image is built for
+https://repolens.invalid, intentionally not a live public hostname.
+Record image digests, not mutable tags. No local Docker or Kubernetes
+installation is needed.
+
+## Persistent Oracle Cloud target (not provisioned here)
+
+The Terraform directory at ../oci targets one VM.Standard.A1.Flex instance
+with 2 OCPUs, 12 GB RAM and 50 GB boot storage, and a dedicated VCN. Only the
+administrator's SSH IPv4 /32 is allowed inbound. No public application,
+control-plane port, load balancer, paid shape, or additional volume is
+created by the template. It is not a cost guarantee. Review free-tier
+eligibility, existing allocations, region/capacity, IPv4/storage charges,
+and the complete Terraform plan through an authorized account before apply.
+Do not upgrade to a paid tenancy for this project without separate approval.
+
+Use a supported ARM Linux image, an existing authorized OCI configuration,
+and a public SSH key. Never send private keys, API credentials, kubeconfigs,
+or cloud tokens in chat or commit them. Terraform state stays private.
+No automatic Terraform apply or credentials workflow is installed.
+
+After the operator creates and verifies the VM, the reviewed
+host/install.sh provisions the pinned K3s binary on a fresh dedicated
+ARM64 node, with encrypted Kubernetes Secrets, private administration, and
+a configured PID ceiling. It refuses an existing cluster. The OCI firewall
+does not permit external Kubernetes access. Independently verify the
+host firewall and cloud security policy. Verify actual cgroup PID limits;
+configuration alone is not proof.
+
+## Persistent private deployment and Flux
+
+Use the exact tested image digests and a private admin context on the
+host. First create the namespace, a random DB secret with keys
+password and url, config, network and database resources. Wait for
+PostgreSQL. Render the migration Job with the verified backend image
+digest and pull policy IfNotPresent. Run it to completion before applying
+the application. For any new schema revision, repeat an explicitly
+approved migration and rehearse recovery before promotion. Do not store
+the Secret in Git or use the disposable Actions database credentials.
+
+The Flux GitRepository and Kustomization templates in flux/ are suspended
+and contain deliberately invalid image digests. Install Flux from a
+reviewed release, pin the Git source to the intended tested commit,
+substitute both verified GHCR image digests and confirm registry pull
+access before resuming reconciliation. Bootstrap the database and migration
+first; Flux does not run migrations automatically. Use a private kubeconfig,
+read-only Git source and operator-approved promotion. Flux health checks
+cover PostgreSQL and frontend only; they cannot grant release eligibility.
+The backend uses one replica because the current local artifact authority
+does not support a shared multi-host store. This is not HA.
+
+The optional frontend HPA is outside the default kustomization; apply only
+after metrics-server, CPU/memory headroom and scaling behavior are verified.
+Backend horizontal scaling, HTTPS public ingress, Prometheus/Grafana,
+off-host database/volume backups, restore verification, registry
+vulnerability scanning, signed provenance and real acquisition/scanner
+worker integration remain separate release requirements. Local-path
+storage is NOT a hard per-job disk or inode quota. No runtime class,
+proxy or storage claim for hostile repository work is automatically
+enabled in this private application deployment.
+
+## Evidence and truthful claims
+
+- GitHub Actions success: "Deployed and tested RepoLens on an ephemeral
+  ARM64 K3s cluster in CI; verified private workload recovery and blocked
+  production readiness."
+- Persistent OCI staging evidence: additionally claim OCI-hosted K3s only
+  after the VM and cluster are actually provisioned and tested.
+- Public production: not eligible until all acquisition and scanner
+  boundaries, live integration, backup/restore and production acceptance
+  gates pass. Do not claim production traffic or infrastructure HA.
+
+See ../../docs/PRODUCTION_RELEASE_CHECKLIST.md and
+../kubernetes/worker-contract.md for the unresolved isolation requirements.
+
+References: https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm
+and https://docs.k3s.io/installation/configuration and
+https://fluxcd.io/flux/installation/bootstrap/github/

@@ -1,0 +1,13 @@
+# Apply after installing a separately reviewed Flux release.
+# Keep suspended until the operator pins a verified commit and images.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: repolens
+  namespace: flux-system
+spec:
+  interval: 5m
+  url: https://github.com/yashaskn8/RepoLens.git
+  ref:
+    branch: main
+  suspend: true

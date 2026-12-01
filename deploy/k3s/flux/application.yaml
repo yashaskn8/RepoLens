@@ -1,0 +1,48 @@
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: repolens-private
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 5m
+  path: ./deploy/k3s/private
+  sourceRef:
+    kind: GitRepository
+    name: repolens
+  suspend: true
+  prune: false
+  wait: false
+  # A healthy frontend does not certify the backend's blocked readiness.
+  healthChecks:
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: frontend
+      namespace: repolens-private
+    - apiVersion: apps/v1
+      kind: StatefulSet
+      name: postgres
+      namespace: repolens-private
+  images:
+    - name: repolens-backend
+      newName: ghcr.io/yashaskn8/repolens/backend
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    - name: repolens-frontend
+      newName: ghcr.io/yashaskn8/repolens/frontend
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  patches:
+    - target:
+        kind: Deployment
+        name: backend
+      patch: |-
+        - op: replace
+          path: /spec/template/spec/containers/0/imagePullPolicy
+          value: IfNotPresent
+    - target:
+        kind: Deployment
+        name: frontend
+      patch: |-
+        - op: replace
+          path: /spec/template/spec/containers/0/imagePullPolicy
+          value: IfNotPresent

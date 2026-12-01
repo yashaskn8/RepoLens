@@ -1,0 +1,9 @@
+# Private single-node ARM64 staging profile; no public application ingress.
+write-kubeconfig-mode: "0600"
+secrets-encryption: true
+disable:
+  - servicelb
+  - traefik
+kubelet-arg:
+  - "pod-max-pids=256"
+  - "seccomp-default=true"

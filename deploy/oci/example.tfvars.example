@@ -1,0 +1,7 @@
+region                  = "REPLACE"
+compartment_ocid        = "REPLACE"
+availability_domain     = "REPLACE"
+arm_linux_image_ocid     = "REPLACE"
+ssh_public_key           = "REPLACE_WITH_PUBLIC_KEY"
+admin_cidr               = "REPLACE_WITH_IPV4_32"
+acknowledge_cost_review  = false
