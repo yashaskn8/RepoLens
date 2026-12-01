@@ -1,0 +1,132 @@
+"""Real passive acquisition and offline scanner entrypoints for staging.
+
+Invoke only from an operator-controlled isolated worker. The public API never
+calls this module. Development settings are required by the existing local
+acquisition/scanner authorities; this does not authorize production use.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+
+from app.analysis.adapters.semgrep import SemgrepAdapter
+from app.analysis.adapters.trivy import TrivyAdapter
+from app.core.config import get_settings
+from app.execution.snapshot_handoff import identity, materialize_snapshot, publish_snapshot
+from app.ingestion.clone import clone_repository, validate_github_url
+from app.ingestion.snapshot import RepositorySnapshotService
+
+
+class _OfflineMixin:
+    @property
+    def is_enabled(self):
+        return True
+
+    async def _execute_command(self, cmd, cwd, timeout_seconds=None):
+        # Do not let a repository become the process's config-discovery cwd.
+        return await super()._execute_command(cmd, str(Path(cwd).parent), timeout_seconds)
+
+
+class OfflineSemgrep(_OfflineMixin, SemgrepAdapter):
+    @property
+    def tool_path(self):
+        return "/usr/local/bin/semgrep"
+
+    def _build_command(self, repo_dir):
+        rules = Path("/opt/repolens/rules/semgrep.yml")
+        if not rules.is_file():
+            raise RuntimeError("Offline rules unavailable")
+        return [self.tool_path, "scan", "--json", "--config", str(rules),
+                "--quiet", "--no-git-ignore", "--metrics=off", "--disable-version-check", repo_dir]
+
+
+class OfflineTrivy(_OfflineMixin, TrivyAdapter):
+    @property
+    def tool_path(self):
+        return "/usr/local/bin/trivy"
+
+    def _build_command(self, repo_dir):
+        cache = Path("/scratch/trivy-cache")
+        if not (cache / "db/trivy.db").is_file():
+            raise RuntimeError("Offline database unavailable")
+        return [self.tool_path, "fs", "--config", "/opt/repolens/rules/trivy.yaml",
+                "--cache-dir", str(cache), "--scanners", "vuln",
+                "--skip-db-update", "--skip-java-db-update", "--skip-check-update",
+                "--offline-scan", "--format", "json", "--quiet", repo_dir]
+
+
+def acquire(args):
+    url = validate_github_url(args.repository)
+    # Exact revision rehydration uses the existing canonical snapshot path.
+    if args.commit:
+        service = RepositorySnapshotService()
+        workspace = service.materialize_snapshot_from_metadata(url, args.commit, args.branch)
+        commit = args.commit.lower()
+    else:
+        workspace, commit = clone_repository(url, args.branch)
+    try:
+        return publish_snapshot(workspace, identity(args.tenant, args.job, url, commit.lower()),
+                                Path(args.output))
+    finally:
+        shutil.rmtree(workspace, ignore_errors=False)
+
+
+async def scan(args):
+    binding = identity(args.tenant, args.job, validate_github_url(args.repository), args.commit)
+    with tempfile.TemporaryDirectory(prefix="offline-scan-") as tmp:
+        root = Path(tmp) / "source"
+        root.mkdir(mode=0o700)
+        manifest = materialize_snapshot(Path(args.bundle), args.digest, binding, root)
+        adapter = {"semgrep": OfflineSemgrep, "trivy": OfflineTrivy}[args.scanner]()
+        result = await adapter.scan(str(root))
+        # A successful tool process is not repository-wide clean coverage.
+        return {"identity": binding, "snapshot_sha256": args.digest,
+                "coverage": manifest["coverage"], "production_certification": False,
+                "result": result.model_dump(mode="json")}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action in ("acquire", "scan"):
+        p = sub.add_parser(action)
+        p.add_argument("--tenant", required=True)
+        p.add_argument("--job", required=True)
+        p.add_argument("--repository", required=True)
+        p.add_argument("--commit", required=action == "scan")
+        p.add_argument("--output", required=True)
+        if action == "acquire":
+            p.add_argument("--branch")
+        else:
+            p.add_argument("--bundle", required=True)
+            p.add_argument("--digest", required=True)
+            p.add_argument("--scanner", choices=("semgrep", "trivy"), required=True)
+    args = parser.parse_args()
+    # Separate operator-only staging entrypoint; never alter existing gates.
+    if get_settings().is_production:
+        parser.error("Staging worker cannot run with production settings")
+    try:
+        if args.action == "acquire":
+            # Only content-free artifact metadata is printed.
+            print(json.dumps(acquire(args), sort_keys=True))
+        else:
+            result = asyncio.run(scan(args))
+            # Findings stay on a private operator-provisioned result volume.
+            with Path(args.output).open("x", encoding="utf-8") as f:
+                json.dump(result, f, sort_keys=True)
+            os.chmod(args.output, 0o400)
+            print(json.dumps({"worker_result_written": True,
+                              "production_certification": False}))
+    except Exception:
+        print("Staging worker failed; result is not authoritative.")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

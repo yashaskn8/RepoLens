@@ -1,0 +1,206 @@
+"""Bounded, digest-pinned source-only handoff for isolated staging workers.
+
+This format is not a Git repository, authorization token or storage service.
+The trusted controller must independently bind tenant, job, repository, commit
+and the returned digest to its durable record before scheduling consumption.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+from uuid import UUID
+from zipfile import ZIP_STORED, ZipFile, ZipInfo
+
+from app.ingestion.git_inventory import GitInventory
+
+MAX_FILES = 5000
+MAX_FILE_BYTES = 1024 * 1024
+MAX_SOURCE_BYTES = 50 * 1024 * 1024
+MAX_BUNDLE_BYTES = 64 * 1024 * 1024
+MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+MAX_TREE_ENTRIES = 20000
+_SHA = re.compile(r"[0-9a-f]{40}\Z")
+_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_REPOSITORY = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git\Z")
+
+
+class HandoffError(ValueError):
+    """Invalid, incomplete or mismatched source artifact."""
+
+
+def identity(tenant: str, job: str, repository: str, commit: str) -> dict:
+    for value in (tenant, job):
+        if not isinstance(value, str) or str(UUID(value)) != value:
+            raise HandoffError("Invalid handoff identity")
+    if not _REPOSITORY.fullmatch(repository) or not _SHA.fullmatch(commit):
+        raise HandoffError("Invalid repository or commit")
+    if any(p in {".", "..", ".git", "..git"} for p in repository.split("/")[-2:]):
+        raise HandoffError("Invalid repository identity")
+    return {"tenant": tenant, "job": job, "repository": repository, "commit": commit}
+
+
+def _path(path: str) -> str:
+    if not isinstance(path, str) or not path or len(path.encode("utf-8")) > 2048:
+        raise HandoffError("Unsupported source path")
+    parts = path.split("/")
+    if (len(parts) > 32 or any(not p or p in {".", ".."} or p.casefold() == ".git"
+                               or len(p.encode("utf-8")) > 255 for p in parts)
+            or any(ord(c) < 32 or ord(c) == 127 or c in "\\:" for c in path)):
+        raise HandoffError("Unsupported source path")
+    return path
+
+
+def _blob_sha(data: bytes) -> str:
+    return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data,
+                        usedforsecurity=False).hexdigest()
+
+
+def _json(value: dict) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True).encode("ascii")
+
+
+def _write(z: ZipFile, name: str, data: bytes) -> None:
+    # Stable timestamps, stored data and regular-file metadata.
+    info = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+    info.compress_type = ZIP_STORED
+    info.create_system = 3
+    info.external_attr = 0o100400 << 16
+    z.writestr(info, data)
+
+
+def publish_snapshot(repository_dir: str, binding: dict, output: Path) -> dict:
+    """Export exact tracked regular blobs, never repository files or symlinks."""
+    if identity(**binding) != binding:
+        raise HandoffError("Invalid binding")
+    output = Path(output)
+    if output.exists():
+        raise HandoffError("Artifact already exists")
+    inventory = GitInventory(repository_dir)
+    records, total, omitted, visited = [], 0, 0, 0
+    paths = set()
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".handoff-", delete=False) as f:
+            temp = Path(f.name)
+        with ZipFile(temp, "w", compression=ZIP_STORED, allowZip64=False) as z:
+            def walk(tree: str, prefix: str = "") -> None:
+                nonlocal total, omitted, visited
+                for entry in inventory.entries(tree):
+                    visited += 1
+                    if visited > MAX_TREE_ENTRIES:
+                        raise HandoffError("Tree entry budget exceeded")
+                    path = _path(prefix + entry.name)
+                    if entry.kind == "tree" and entry.mode == "040000":
+                        walk(entry.object_id, path + "/")
+                        continue
+                    if entry.kind != "blob" or entry.mode not in {"100644", "100755"}:
+                        # Git links and symlinks are never materialized.
+                        omitted += 1
+                        continue
+                    if len(records) >= MAX_FILES or path in paths:
+                        raise HandoffError("File budget or identity violation")
+                    data = inventory.read_object(entry.object_id, kind="blob", max_bytes=MAX_FILE_BYTES)
+                    if _blob_sha(data) != entry.object_id:
+                        raise HandoffError("Git blob identity mismatch")
+                    total += len(data)
+                    if total > MAX_SOURCE_BYTES:
+                        raise HandoffError("Source byte budget exceeded")
+                    paths.add(path)
+                    records.append({"path": path, "bytes": len(data),
+                                    "sha256": hashlib.sha256(data).hexdigest(),
+                                    "git_blob": entry.object_id})
+                    _write(z, "source/" + path, data)
+            walk(inventory.root_tree(binding["commit"]))
+            manifest = {"version": 1, "identity": binding,
+                        "coverage": "PARTIAL" if omitted else "REGULAR_BLOBS_ONLY",
+                        "omitted_entries": omitted, "files": records}
+            encoded = _json(manifest)
+            if len(encoded) > MAX_MANIFEST_BYTES:
+                raise HandoffError("Manifest budget exceeded")
+            _write(z, "manifest.json", encoded)
+        if temp.stat().st_size > MAX_BUNDLE_BYTES:
+            raise HandoffError("Bundle budget exceeded")
+        with temp.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        # Atomic, no-replacement publication on the same operator-owned volume.
+        os.chmod(temp, 0o400)
+        os.link(temp, output)
+        return {"identity": binding, "sha256": digest, "files": len(records),
+                "source_bytes": total, "coverage": manifest["coverage"]}
+    finally:
+        inventory.close()
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def materialize_snapshot(bundle: Path, digest: str, binding: dict, destination: Path) -> dict:
+    """Verify the complete artifact and extract only regular, declared files.
+
+    Destination must be an empty, private directory created by the worker.
+    On any error the caller must discard it; no scanner may consume partial data.
+    """
+    if identity(**binding) != binding or not _DIGEST.fullmatch(digest):
+        raise HandoffError("Invalid expected artifact identity")
+    destination = Path(destination)
+    if destination.is_symlink() or not destination.is_dir() or any(destination.iterdir()):
+        raise HandoffError("Destination is not a fresh directory")
+    with Path(bundle).open("rb") as f:
+        raw = f.read(MAX_BUNDLE_BYTES + 1)
+    if len(raw) > MAX_BUNDLE_BYTES or hashlib.sha256(raw).hexdigest() != digest:
+        raise HandoffError("Artifact digest or size mismatch")
+    with ZipFile(io.BytesIO(raw)) as z:
+        entries = z.infolist()
+        names = [entry.filename for entry in entries]
+        if len(entries) > MAX_FILES + 1 or len(names) != len(set(names)):
+            raise HandoffError("Invalid artifact entry count")
+        for entry in entries:
+            if (entry.is_dir() or entry.compress_type != ZIP_STORED
+                    or entry.flag_bits & 1
+                    or entry.file_size > (MAX_MANIFEST_BYTES if entry.filename == "manifest.json"
+                                          else MAX_FILE_BYTES)
+                    or (entry.external_attr >> 16) != 0o100400):
+                raise HandoffError("Unsupported artifact entry")
+        if "manifest.json" not in names:
+            raise HandoffError("Manifest missing")
+        manifest = json.loads(z.read("manifest.json"))
+        if (not isinstance(manifest, dict) or manifest.get("version") != 1
+                or manifest.get("identity") != binding):
+            raise HandoffError("Artifact binding mismatch")
+        omitted = manifest.get("omitted_entries")
+        if (type(omitted) is not int or not 0 <= omitted <= MAX_TREE_ENTRIES
+                or manifest.get("coverage") != ("PARTIAL" if omitted else "REGULAR_BLOBS_ONLY")):
+            raise HandoffError("Invalid coverage metadata")
+        records = manifest.get("files")
+        if not isinstance(records, list) or len(records) > MAX_FILES:
+            raise HandoffError("Invalid manifest inventory")
+        expected = {"manifest.json"}
+        total = 0
+        for record in records:
+            if not isinstance(record, dict) or set(record) != {"path", "bytes", "sha256", "git_blob"}:
+                raise HandoffError("Invalid manifest record")
+            path = _path(record["path"])
+            name = "source/" + path
+            if name in expected or name not in names:
+                raise HandoffError("Duplicate or missing source")
+            expected.add(name)
+            data = z.read(name)
+            total += len(data)
+            if (total > MAX_SOURCE_BYTES or type(record["bytes"]) is not int
+                    or len(data) != record["bytes"]
+                    or hashlib.sha256(data).hexdigest() != record["sha256"]
+                    or _blob_sha(data) != record["git_blob"]):
+                raise HandoffError("Source integrity mismatch")
+            target = destination / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as f:
+                f.write(data)
+            target.chmod(0o400)
+        if expected != set(names):
+            raise HandoffError("Undeclared artifact entries")
+    return manifest
