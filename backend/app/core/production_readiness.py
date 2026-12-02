@@ -25,6 +25,29 @@ from app.artifacts.store import (
 from app.core.config import Settings
 
 
+def production_isolation_blockers(settings: Settings) -> tuple[str, ...]:
+    """Evaluate mandatory isolation authorities without exposing their details."""
+    if not settings.is_production:
+        return ()
+
+    from app.analysis.base import external_scanner_execution_allowed
+    from app.ingestion.acquisition_boundary import acquisition_boundary_available
+
+    checks = (
+        ("ACQUISITION_HARD_QUOTA_EGRESS_UNAVAILABLE", acquisition_boundary_available),
+        ("EXTERNAL_SCANNER_ISOLATION_UNAVAILABLE", external_scanner_execution_allowed),
+    )
+    blocked = []
+    for code, check in checks:
+        try:
+            available = check(settings) is True
+        except Exception:
+            available = False
+        if not available:
+            blocked.append(code)
+    return tuple(blocked)
+
+
 def validate_production_database_schema(session_factory: Callable[[], Session]) -> None:
     """Require PostgreSQL connectivity, current migrations, and all ORM tables."""
     from app.observability.operations import schema_readiness
@@ -184,6 +207,7 @@ def _probe_report_staging_directory(path: Path) -> None:
 
 
 __all__ = [
+    "production_isolation_blockers",
     "validate_production_artifact_storage",
     "validate_production_database_schema",
 ]

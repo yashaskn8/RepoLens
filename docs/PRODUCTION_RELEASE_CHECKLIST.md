@@ -23,6 +23,9 @@ tests required to unblock acquisition, consult
   in production is likewise disabled until independently isolated.
 - The service readiness endpoint now returns HTTP 503 for those unsupported
   production capabilities, even when database connectivity is healthy.
+- Readiness and the release preflight share the same isolation assessment.
+  An unavailable isolation authority blocks readiness with the same minimal
+  public HTTP 503 response. The preflight emits the specific blocker code.
 - The staging smoke refuses to submit work unless /health/ready returns HTTP
   200 with status=ready. Smoke does not publish externally without an
   explicit two-control opt-in.

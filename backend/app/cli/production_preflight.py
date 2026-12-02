@@ -110,17 +110,11 @@ def check_production_release_capabilities(settings: Settings) -> ProductionRelea
     These predicates must only return True after a real resource and egress
     enforcement integration has been implemented and independently tested.
     """
-    from app.analysis.base import external_scanner_execution_allowed
-    from app.ingestion.acquisition_boundary import acquisition_boundary_available
+    from app.core.production_readiness import production_isolation_blockers
 
-    blocked: list[str] = []
     if not settings.is_production:
-        blocked.append("PRODUCTION_CONFIGURATION_REQUIRED")
-    if not acquisition_boundary_available(settings):
-        blocked.append("ACQUISITION_HARD_QUOTA_EGRESS_UNAVAILABLE")
-    if not external_scanner_execution_allowed(settings):
-        blocked.append("EXTERNAL_SCANNER_ISOLATION_UNAVAILABLE")
-    return ProductionReleaseCapabilityResult(tuple(blocked))
+        return ProductionReleaseCapabilityResult(("PRODUCTION_CONFIGURATION_REQUIRED",))
+    return ProductionReleaseCapabilityResult(production_isolation_blockers(settings))
 
 
 def main() -> int:

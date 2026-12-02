@@ -765,6 +765,38 @@ async def test_production_readiness_fails_closed_without_acquisition_and_scanner
     assert result == {"status": "not_ready"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unavailable", ["acquisition", "scanner"])
+async def test_release_gate_and_readiness_block_independent_isolation_outages(monkeypatch, unavailable):
+    from app.analysis import base as scanner
+    from app.api.routes import health
+    from app.ingestion import acquisition_boundary
+
+    settings = _production_settings()
+    monkeypatch.setattr(health, "get_settings", lambda: settings)
+
+    def unavailable_authority(_settings):
+        raise OSError("private provider detail")
+
+    monkeypatch.setattr(
+        acquisition_boundary, "acquisition_boundary_available",
+        unavailable_authority if unavailable == "acquisition" else lambda _settings: True,
+    )
+    monkeypatch.setattr(
+        scanner, "external_scanner_execution_allowed",
+        unavailable_authority if unavailable == "scanner" else lambda _settings: True,
+    )
+    response = Response()
+    result = await health.readiness(response, db=None)
+    assert response.status_code == 503
+    assert result == {"status": "not_ready"}
+    code = {
+        "acquisition": "ACQUISITION_HARD_QUOTA_EGRESS_UNAVAILABLE",
+        "scanner": "EXTERNAL_SCANNER_ISOLATION_UNAVAILABLE",
+    }[unavailable]
+    assert check_production_release_capabilities(settings).blocked_codes == (code,)
+
+
 def test_offline_production_release_capability_gate_fails_closed_without_isolation() -> None:
     """Green imports cannot certify a service that cannot acquire safely."""
     config = _production_settings()

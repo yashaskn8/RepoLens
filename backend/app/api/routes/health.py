@@ -48,14 +48,10 @@ async def readiness(response: Response, db: Session = Depends(get_db)) -> dict[s
     # Database/checkpointer health is insufficient for an acquisition service:
     # the production worker currently lacks enforced disk quotas/egress control.
     # Never advertise a deployable scanner while those boundaries are absent.
-    from app.ingestion.acquisition_boundary import acquisition_boundary_available
-    from app.analysis.base import external_scanner_execution_allowed
+    from app.core.production_readiness import production_isolation_blockers
 
     active_settings = get_settings()
-    if not (
-        acquisition_boundary_available(active_settings)
-        and external_scanner_execution_allowed(active_settings)
-    ):
+    if production_isolation_blockers(active_settings):
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return {"status": "not_ready"}
 
@@ -70,7 +66,7 @@ async def readiness(response: Response, db: Session = Depends(get_db)) -> dict[s
         schema = {"ready": False}
     checkpointer = {"ready": False}
     if database_ready and bool(schema.get("ready")):
-        checkpointer = await check_checkpointer_readiness(get_settings())
+        checkpointer = await check_checkpointer_readiness(active_settings)
     ready = database_ready and bool(schema["ready"]) and bool(checkpointer["ready"])
     if not ready:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
