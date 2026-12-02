@@ -6,6 +6,8 @@ import hashlib
 import importlib
 import inspect
 import ast
+import re
+import subprocess
 from pathlib import Path
 from typing import Any, Iterable, Literal
 
@@ -291,6 +293,25 @@ def context_policy_identity_digest() -> str:
     ])
 
 
+def _evaluation_source_revision() -> str | None:
+    """Record the checkout commit only when tracked source is clean."""
+    root = Path(__file__).resolve().parents[4]
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=root, capture_output=True, text=True, check=True, timeout=10,
+        )
+        if status.stdout.strip():
+            return None
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root, capture_output=True, text=True, check=True, timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return head if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) else None
+
+
 def build_agent_system_identity(
     *,
     provider: LLMProvider | str | None,
@@ -305,6 +326,8 @@ def build_agent_system_identity(
     """Derive a stable identity from canonical runtime contracts and sources."""
     if not model or len(model) > 256:
         raise ValueError("model identifier must be non-empty and bounded")
+    if source_revision is None and scope == "FULL_ANALYSIS_GRAPH":
+        source_revision = _evaluation_source_revision()
     configured = settings or get_settings()
     canonical_router = router or get_llm_router()
     capability_gateway = canonical_router._capability_gateway

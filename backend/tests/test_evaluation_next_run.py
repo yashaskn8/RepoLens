@@ -1,0 +1,78 @@
+"""Next-run readiness and local smoke must not bypass candidate policy."""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.evaluation.campaign import local_smoke, preflight
+from app.evaluation.system import cli
+from app.llm.evaluation_route import apply_evaluation_model_route
+from app.llm.types import LLMProvider, ModelCapability, LLMResponse
+from app.schemas.metadata import ModelExecutionMetadata
+
+
+def test_full_readiness_rejects_capability_warnings_before_graph(monkeypatch, capsys):
+    monkeypatch.setattr(preflight, "run_campaign_preflight", lambda _arms: SimpleNamespace(
+        candidate_readiness=[SimpleNamespace(
+            status="READY_WITH_CAPABILITY_WARNINGS",
+            capability_gaps=["REPOSITORY_ANALYSIS"],
+        )],
+    ))
+    async def forbidden(**kwargs):
+        raise AssertionError("graph must not execute")
+    monkeypatch.setattr(cli, "run_full_analysis_evaluation", forbidden)
+    assert cli.main([
+        "run", "--scope", "full-analysis", "--mode", "live", "--allow-live",
+        "--provider", "ollama", "--model", "local", "--require-full-capabilities",
+    ]) == 2
+    assert "REPOSITORY_ANALYSIS" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_local_smoke_requires_explicit_live_permission():
+    with pytest.raises(ValueError, match="allow-live"):
+        await local_smoke.run_local_smoke("local")
+
+
+@pytest.mark.asyncio
+async def test_local_smoke_rejects_unregistered_identity(monkeypatch):
+    monkeypatch.setattr(local_smoke, "get_settings", lambda: SimpleNamespace(
+        LOCAL_LLM_ENABLED=True, OLLAMA_MODEL="local",
+    ))
+    with pytest.raises(ValueError, match="configured local model"):
+        await local_smoke.run_local_smoke("other", allow_live=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_model,expected_status", [("local", "PASSED"), ("other", "FAILED")])
+async def test_local_smoke_pins_one_permitted_request(monkeypatch, response_model, expected_status):
+    monkeypatch.setattr(local_smoke, "get_settings", lambda: SimpleNamespace(
+        LOCAL_LLM_ENABLED=True, OLLAMA_MODEL="local", OLLAMA_TIMEOUT=60,
+    ))
+    spec = SimpleNamespace(
+        enabled=True, max_output_tokens=2048, context_window_tokens=8192,
+        supports=lambda capability: capability == ModelCapability.STRUCTURED_EXTRACTION,
+    )
+    async def generate(request):
+        routed = apply_evaluation_model_route(request)
+        assert routed.provider == LLMProvider.OLLAMA
+        assert routed.model == "local"
+        assert routed.capability == ModelCapability.STRUCTURED_EXTRACTION
+        assert routed.budget.max_ai_calls == 1
+        assert not routed.allow_escalation
+        assert routed.cache_mode == "disabled"
+        return LLMResponse(
+            provider=LLMProvider.OLLAMA, model=response_model,
+            content='{"color":"blue","count":3}',
+            metadata=ModelExecutionMetadata(provider="ollama", model_name=response_model),
+        )
+    router = SimpleNamespace(
+        _capability_gateway=SimpleNamespace(registry=SimpleNamespace(get=lambda *_: spec)),
+        generate=AsyncMock(side_effect=generate),
+    )
+    monkeypatch.setattr(local_smoke, "get_llm_router", lambda: router)
+    report = await local_smoke.run_local_smoke("local", allow_live=True)
+    assert report["status"] == expected_status
+    assert report["full_analysis_accuracy_measured"] is False
+    assert router.generate.await_count == 1

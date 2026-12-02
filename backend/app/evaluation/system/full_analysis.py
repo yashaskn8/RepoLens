@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import re
-import subprocess
 import tempfile
 import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -302,25 +301,6 @@ def _canonical_evaluation_rule_id(rule_id: str) -> str:
     if re.fullmatch(r"iac\.security\.hardcoded-[a-z_][a-z0-9_]*", rule_id):
         return "HARDCODED_CREDENTIAL"
     return rule_id
-
-
-def _evaluation_source_revision() -> str | None:
-    """Record the checkout commit only when tracked source is clean."""
-    root = Path(__file__).resolve().parents[4]
-    try:
-        status = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=no"],
-            cwd=root, capture_output=True, text=True, check=True, timeout=10,
-        )
-        if status.stdout.strip():
-            return None
-        head = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=root, capture_output=True, text=True, check=True, timeout=10,
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return head if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) else None
 
 
 def _evaluated_findings(
@@ -1358,7 +1338,6 @@ async def run_full_analysis_evaluation(
             model=selected_model,
             registry=identity_fixture.registry,
             scope="FULL_ANALYSIS_GRAPH",
-            source_revision=_evaluation_source_revision(),
             prompt_overlay=prompt_overlay,
         )
         if context_tool_overlay is not None:

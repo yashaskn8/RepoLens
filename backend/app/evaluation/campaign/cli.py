@@ -68,6 +68,10 @@ def build_parser() -> argparse.ArgumentParser:
     preflight = commands.add_parser("preflight", help="Check registered model readiness without provider calls.")
     preflight.add_argument("--arm", action="append", required=True, metavar="ID=PROVIDER:MODEL")
 
+    local_smoke = commands.add_parser("local-smoke", help="Run one local structured extraction through the canonical gateway; non-scoring.")
+    local_smoke.add_argument("--model", required=True)
+    local_smoke.add_argument("--allow-live", action="store_true")
+
     plan = commands.add_parser("plan", help="Freeze the exact model/system/public-DEV identities; no model calls.")
     plan.add_argument("--arm", action="append", required=True, metavar="ID=PROVIDER:MODEL")
     plan.add_argument("--baseline", required=True, help="Candidate ID used as the paired baseline.")
@@ -155,6 +159,10 @@ async def _run(args: argparse.Namespace) -> object:
         )
         return {"report": report.model_dump(mode="json"), "artifact": str(artifact)}
 
+    if args.command == "local-smoke":
+        from app.evaluation.campaign.local_smoke import run_local_smoke
+        return await run_local_smoke(args.model, allow_live=args.allow_live)
+
     if args.command == "preflight":
         return run_campaign_preflight(_parse_candidates(args.arm))
 
@@ -235,6 +243,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         result = asyncio.run(_run(args))
         print(_json(result), end="")
+        if args.command == "local-smoke" and result["status"] != "PASSED":
+            return 1
         return 0
     except (ValueError, OSError) as exc:
         print(f"model campaign failed: {exc}", file=sys.stderr)

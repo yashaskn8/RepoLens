@@ -902,9 +902,9 @@ def test_source_revision_is_recorded_only_for_clean_tracked_checkout(monkeypatch
         calls.append(args)
         return SimpleNamespace(stdout="" if args[1] == "status" else revision + "\n")
 
-    monkeypatch.setattr(full_analysis_module.subprocess, "run", run)
-    assert full_analysis_module._evaluation_source_revision() == revision
+    monkeypatch.setattr(identity_module.subprocess, "run", run)
+    assert identity_module._evaluation_source_revision() == revision
     assert len(calls) == 2
-    monkeypatch.setattr(full_analysis_module.subprocess, "run",
+    monkeypatch.setattr(identity_module.subprocess, "run",
                         lambda *args, **kwargs: SimpleNamespace(stdout=" M app.py\n"))
-    assert full_analysis_module._evaluation_source_revision() is None
+    assert identity_module._evaluation_source_revision() is None
