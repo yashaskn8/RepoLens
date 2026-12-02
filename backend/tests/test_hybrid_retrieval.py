@@ -506,7 +506,8 @@ def test_rrf_deduplicates_replayed_ids_within_one_channel():
     indexed = {chunk_id: (score, channels) for chunk_id, score, channels in fused}
     assert indexed["one"][0] == pytest.approx(2.0 / 61.0)
     assert indexed["one"][1] == [RetrievalChannel.EXACT, RetrievalChannel.DENSE]
-    assert indexed["two"][0] == pytest.approx(1.0 / 63.0)
+    # Replayed postings cannot consume rank positions of unique evidence.
+    assert indexed["two"][0] == pytest.approx(1.0 / 62.0)
 
 
 def test_rrf_rejects_negative_smoothing_constants():
