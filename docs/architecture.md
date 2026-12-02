@@ -16,6 +16,13 @@ RepoLens treats all submitted codebases as untrusted data, enforcing strict cont
 
 ## 2. Design Principles
 
+When a persistent snapshot is available, workflow initialization selects
+specialist candidates from that snapshot's indexed projections. Workflows
+without a persistent snapshot build candidates from the in-memory chunks and
+graph. Both paths supply the same candidate contracts to admission and the
+specialist nodes. See the [engineering qualification](benchmarks/engineering-qualification.md)
+for the measured effect on indexed initialization.
+
 1. **Deterministic Evidence Precedes Model Reasoning**: Structural AST parsing (Tree-sitter), static vulnerability analysis (Semgrep, Trivy, OSV), and dependency graph modeling execute prior to agentic reasoning. Models reason only over verified machine facts.
 2. **Untrusted Repository Confinement**: Submitted repositories are passive data. RepoLens never executes arbitrary repository code, never runs test suites, never imports dynamic reflection modules, and never triggers external build scripts or Makefiles.
 3. **Cross-Layer Contract Parity**: Frontend HTTP client calls, backend API routes, Pydantic schemas, database models, and migration steps are cross-referenced across architectural boundaries to detect contract breaks.

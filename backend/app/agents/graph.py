@@ -931,15 +931,6 @@ async def run_analysis_workflow(
             "ambiguous_count": getattr(contract_report, "ambiguous_count", 0),
             "payload_mismatch_count": getattr(contract_report, "payload_mismatch_count", 0),
         }
-        deterministic_correctness = build_bug_candidates(runtime.chunks)
-        deterministic_security_flows = build_security_flow_candidates(
-            evidence_store.manifest,
-            runtime.chunks,
-        )
-        deterministic_architecture = build_architecture_candidates(
-            runtime.repository_graph,
-            runtime.chunks,
-        )
         if persistent_index is not None:
             from app.indexing.facts import select_candidates, select_architecture_candidates
             deterministic_correctness = select_candidates(persistent_index, "bug")
@@ -964,6 +955,16 @@ async def run_analysis_workflow(
                 "unresolved_frontier": unresolved_frontier,
                 "query_truncated": query_truncated,
             })
+        else:
+            deterministic_correctness = build_bug_candidates(runtime.chunks)
+            deterministic_security_flows = build_security_flow_candidates(
+                evidence_store.manifest,
+                runtime.chunks,
+            )
+            deterministic_architecture = build_architecture_candidates(
+                runtime.repository_graph,
+                runtime.chunks,
+            )
         summary = {
             **summary,
             "index_authority": index_authority,

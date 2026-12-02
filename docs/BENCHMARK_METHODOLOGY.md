@@ -12,6 +12,10 @@ runner. Exported JSON is an audit artifact, not a signed execution attestation;
 reloading it cannot recreate official authority. Report validation also checks
 the pinned case inventory and recomputes aggregate metrics from case results.
 
+The [engineering qualification](benchmarks/engineering-qualification.md) records
+the indexed workflow benchmark and the synthetic API, retrieval, recovery, and
+analysis results. Each result states which path and environment were exercised.
+
 ---
 
 ## 1. Executive Summary & Purpose

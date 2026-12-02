@@ -512,9 +512,20 @@ async def test_fresh_workflow_checkpoints_current_index_authority(indexed_reposi
     store.persistent_index = index
     runtime = await ScanIntelligenceRuntime.build(store)
     app = SimpleNamespace(ainvoke=AsyncMock(side_effect=lambda payload, **kwargs: payload))
-    with patch("app.agents.graph.build_analysis_graph", return_value=app):
+    with (
+        patch("app.agents.graph.build_analysis_graph", return_value=app),
+        patch("app.agents.graph.build_bug_candidates") as build_bug,
+        patch("app.agents.graph.build_security_flow_candidates") as build_security,
+        patch("app.agents.graph.build_architecture_candidates") as build_architecture,
+    ):
         result = await run_analysis_workflow(store, "scan", str(repo),
             context_engine=runtime.context_engine, repository_graph=runtime.repository_graph)
+    build_bug.assert_not_called()
+    build_security.assert_not_called()
+    build_architecture.assert_not_called()
+    assert [item["candidate_kind"] for item in result["deterministic_correctness_candidates"]] == [
+        "ASYNC_BLOCKING_CALL"
+    ]
     assert result["manifest_summary"]["index_authority"]["snapshot_id"] == index.snapshot_id
     assert result["manifest_summary"]["index_authority"]["tenant_id"] == index.tenant_id
     assert not result["manifest_summary"]["graph_coverage"]["complete"]
@@ -888,7 +899,17 @@ def test_raw_secret_literals_are_not_persisted_in_facts_or_postings(indexed_repo
 def test_known_async_calls_returned_or_scheduled_are_not_unawaited_defects(indexed_repository):
     from app.indexing.facts import select_candidates
     repo, git, _, factory = indexed_repository
-    (repo / "a.py").write_text("async def fetch():\n    return 1\ndef forwarded():\n    return fetch()\ndef scheduled():\n    asyncio.create_task(fetch())\ndef discarded():\n    fetch()\n", encoding="utf-8")
+    (repo / "a.py").write_text(
+        "async def fetch():\n    return 1\n"
+        "def forwarded():\n    return fetch()\n"
+        "def scheduled():\n    asyncio.create_task(fetch())\n"
+        "def discarded():\n    fetch()\n"
+        "def parameter_shadow(fetch):\n    fetch()\n"
+        "async def decode():\n    return 1\n"
+        "def decode():\n    return 2\n"
+        "def replacement():\n    decode()\n",
+        encoding="utf-8",
+    )
     git("add", "a.py")
     git("commit", "-qm", "coroutine ownership")
     index = factory()

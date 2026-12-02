@@ -110,10 +110,10 @@ def build_bug_candidates(
                 strength=CandidateStrength.STRONG,
                 metadata={"source_line": guard.start_line, "semantic_fact_id": guard.fact_id},
             ))
-    async_targets = {}
+    functions_by_name = {}
     for function in program.functions:
-        if function.is_async:
-            async_targets.setdefault((function.file_path, function.name), {})[function.symbol] = function
+        functions_by_name.setdefault((function.file_path, function.name), {})[function.symbol] = function
+    python_paths = {chunk.file_path for chunk in chunk_list if chunk.language == "python"}
     for call in program.calls:
         enclosing = functions_by_symbol.get(call.symbol)
         callee = call.callee.lower()
@@ -128,11 +128,18 @@ def build_bug_candidates(
                 strength=CandidateStrength.STRONG,
                 metadata={"callee": callee, "source_line": call.start_line, "semantic_fact_id": call.fact_id},
             ))
-        short_callee = call.callee.rsplit(".", 1)[-1]
-        targets = list(async_targets.get((call.file_path, short_callee), {}).values())
-        if (len(targets) == 1 and "." not in call.callee and not call.awaited and call.result_discarded
-                and any(chunk.file_path == call.file_path and chunk.language == "python" for chunk in chunk_list)):
-            reason = f"The result of a call to same-file async function {short_callee!r} is discarded without awaiting."
+        targets = list(functions_by_name.get((call.file_path, call.callee), {}).values())
+        if (
+            len(targets) == 1
+            and targets[0].is_async
+            and enclosing is not None
+            and call.callee not in enclosing.parameter_names
+            and "." not in call.callee
+            and not call.awaited
+            and call.result_discarded
+            and call.file_path in python_paths
+        ):
+            reason = f"The result of a call to same-file async function {call.callee!r} is discarded without awaiting."
             refs = list(dict.fromkeys([call.evidence_id, targets[0].evidence_id]))
             candidates.append(AnalysisCandidate(
                 candidate_id=_candidate_id("UNAWAITED_ASYNC_CALL", refs, reason),
