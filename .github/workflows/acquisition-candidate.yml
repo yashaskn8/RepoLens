@@ -19,7 +19,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 13d8ebdcf946c981e92191684ee273817860215c
+      CANDIDATE_SHA: bf0fb77fc69cd9cac626000a397c4c49cd46e61b
       TESTING: "true"
       ENVIRONMENT: "development"
       GITHUB_DELIVERY_ENABLED: "false"
@@ -45,6 +45,9 @@ jobs:
         run: |
           uv sync --locked --extra dev --extra observability
           uv run --locked --extra dev --extra observability alembic upgrade head
+      - name: Verify byte-exact public security corpus
+        working-directory: backend
+        run: uv run --locked --extra dev --extra observability python -m pytest -q tests/test_agent_security_harness.py::test_fixed_public_corpus_is_digest_bound_paired_and_bounded
       - name: Focused acquisition regressions
         working-directory: backend
         run: |
@@ -62,4 +65,4 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: 13d8ebdcf946c981e92191684ee273817860215c
+      candidate_sha: bf0fb77fc69cd9cac626000a397c4c49cd46e61b
