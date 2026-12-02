@@ -956,7 +956,7 @@ async def run_analysis_workflow(
                 "query_truncated": query_truncated,
             })
         else:
-            deterministic_correctness = build_bug_candidates(runtime.chunks)
+            deterministic_correctness = build_bug_candidates(runtime.chunks, manifest=evidence_store.manifest)
             deterministic_security_flows = build_security_flow_candidates(
                 evidence_store.manifest,
                 runtime.chunks,

@@ -33,6 +33,13 @@ scratch, absence of an API token and denied network access to the disposable
 database. The same destination is checked from an authorized pod before and
 after the denial. The hosted job uses synthetic data and checks the scanner
 probe's actual containerd runtime against a checksum-pinned gVisor release.
+It checks scanner admission with one matched and one mismatched digest against
+the same read-only fixture and a mocked offline adapter. Separate gVisor Jobs
+apply the shipped acquisition egress selector to disposable in-cluster HTTP
+receivers. The controls verify reachability before and after the worker Jobs,
+and distinguish the authorized proxy selector and port from another Pod and
+port. A timed-out Job also checks termination without restart and removal of
+the Job and Pod through the Kubernetes TTL controller.
 Persistent runsc nodes, quota-enforcing CSI, approved acquisition egress and
 independently bound production receipts each require qualification.
 

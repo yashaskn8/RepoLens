@@ -1,0 +1,168 @@
+"""Exercise the shipped acquisition egress selector on disposable hosted K3s."""
+
+import ipaddress
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+WORKERS = "repolens-workers"
+EGRESS = "repolens-egress"
+CONTROL = "repolens-control"
+CANARY_LABEL = "app.kubernetes.io/name"
+CANARY_NAME = "repolens-github-egress"
+SERVER = """
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
+class Marker(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(204)
+        self.send_header('X-RepoLens-Canary', 'disposable')
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+
+with ExitStack() as context:
+    secondary = context.enter_context(HTTPServer(('0.0.0.0', 3129), Marker))
+    primary = context.enter_context(HTTPServer(('0.0.0.0', 3128), Marker))
+    Thread(target=secondary.serve_forever, daemon=True).start()
+    primary.serve_forever()
+"""
+CLIENT = """
+from http.client import HTTPConnection
+import json, sys
+
+mode, allowed, other = sys.argv[1:]
+expected = {'control': [True, True, True], 'acquisition': [True, False, False],
+            'scanner': [False, False, False]}[mode]
+observed = []
+for ip, port in ((allowed, 3128), (allowed, 3129), (other, 3128)):
+    connection = HTTPConnection(ip, port, timeout=3)
+    try:
+        connection.request('GET', '/')
+        response = connection.getresponse()
+        assert response.status == 204 and response.getheader('X-RepoLens-Canary') == 'disposable'
+        observed.append(True)
+    except (TimeoutError, ConnectionRefusedError):
+        observed.append(False)
+    finally:
+        connection.close()
+assert observed == expected, (mode, expected, observed)
+print(json.dumps(dict(zip(('selected_port', 'other_port', 'other_pod'), observed))))
+"""
+
+
+def kubectl(*args, body=None):
+    return subprocess.run(
+        ["sudo", "k3s", "kubectl", *args], input=json.dumps(body) if body else None,
+        check=True, text=True, stdout=subprocess.PIPE, timeout=110,
+    ).stdout
+
+
+def pod_template(name, namespace, command, labels, *, readiness=False):
+    container = {
+        "name": "probe", "image": "repolens-backend:local", "imagePullPolicy": "Never",
+        "command": ["python", "-I", "-B", "-c", *command],
+        "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                            "capabilities": {"drop": ["ALL"]}},
+        "resources": {
+            "requests": {"cpu": "50m", "memory": "32Mi", "ephemeral-storage": "1Mi"},
+            "limits": {"cpu": "200m", "memory": "64Mi", "ephemeral-storage": "8Mi"},
+        },
+    }
+    if readiness:
+        container["readinessProbe"] = {"tcpSocket": {"port": 3128}, "periodSeconds": 1}
+    spec = {
+        "runtimeClassName": "repolens-sandbox", "automountServiceAccountToken": False,
+        "enableServiceLinks": False, "restartPolicy": "Never", "terminationGracePeriodSeconds": 2,
+        "securityContext": {"runAsNonRoot": True, "runAsUser": 10001, "runAsGroup": 10001,
+                            "seccompProfile": {"type": "RuntimeDefault"}},
+        "containers": [container],
+    }
+    if namespace == WORKERS:
+        spec["serviceAccountName"] = "repolens-worker"
+    return {"metadata": {"name": name, "namespace": namespace, "labels": labels}, "spec": spec}
+
+
+def create_job(name, namespace, command, profile, *, deadline=80, ttl=300):
+    template = pod_template(name, namespace, command, {"repolens.io/workload": profile})
+    kubectl("create", "-f", "-", body={
+        "apiVersion": "batch/v1", "kind": "Job", "metadata": template["metadata"],
+        "spec": {"activeDeadlineSeconds": deadline, "ttlSecondsAfterFinished": ttl,
+                 "backoffLimit": 0, "template": {"metadata": {"labels": template["metadata"]["labels"]},
+                                                "spec": template["spec"]}},
+    })
+
+
+def run_probe(mode, namespace, allowed, other, *, suffix=""):
+    name = f"worker-egress-{mode}{suffix}"
+    create_job(name, namespace, [CLIENT, mode, allowed, other], mode)
+    kubectl("-n", namespace, "wait", "--for=condition=complete", f"job/{name}", "--timeout=85s")
+    return json.loads(kubectl("-n", namespace, "logs", f"job/{name}"))
+
+
+def deadline_evidence():
+    name = "worker-job-deadline"
+    create_job(name, WORKERS, ["import time; print('started', flush=True); time.sleep(60)"],
+               "scanner", deadline=20, ttl=20)
+    kubectl("-n", WORKERS, "wait", "--for=condition=failed", f"job/{name}", "--timeout=65s")
+    conditions = json.loads(kubectl("-n", WORKERS, "get", "job", name, "-o", "json"))["status"]["conditions"]
+    assert any(item["type"] == "Failed" and item["status"] == "True" and item["reason"] == "DeadlineExceeded"
+               for item in conditions), conditions
+    pods = json.loads(kubectl("-n", WORKERS, "get", "pods", "-l", f"batch.kubernetes.io/job-name={name}",
+                              "-o", "json"))["items"]
+    assert len(pods) == 1 and pods[0]["status"]["containerStatuses"][0]["restartCount"] == 0
+    pod = pods[0]["metadata"]["name"]
+    assert kubectl("-n", WORKERS, "logs", pod).strip() == "started"
+    started = time.monotonic()
+    for resource in (f"job/{name}", f"pod/{pod}"):
+        while kubectl("-n", WORKERS, "get", resource, "--ignore-not-found", "-o", "name").strip():
+            assert time.monotonic() - started < 55, f"TTL cleanup left {resource}"
+            time.sleep(1)
+    return {"termination_reason": "DeadlineExceeded", "pod_restarts": 0,
+            "job_and_pod_removed": True, "configured_deadline_seconds": 20, "configured_ttl_seconds": 20,
+            "cleanup_observation_seconds": round(time.monotonic() - started, 3)}
+
+
+def main(out):
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise SystemExit("Only run on the disposable GitHub-hosted K3s runner")
+    kubectl("create", "-f", "-", body={"apiVersion": "v1", "kind": "Namespace", "metadata": {
+        "name": EGRESS, "labels": {"pod-security.kubernetes.io/enforce": "restricted"},
+    }})
+    # The receiver namespace has no ingress policy. Isolate worker egress
+    # from the proxy's separate ingress rules, using the exact shipped policy.
+    contents = Path("deploy/kubernetes/egress/policies.yaml").read_text()
+    policies = [doc for doc in contents.split("\n---\n") if "name: acquisition-to-github-proxy-only\n" in doc]
+    assert len(policies) == 1
+    subprocess.run(["sudo", "k3s", "kubectl", "create", "-f", "-"], input=policies[0],
+                   check=True, text=True, timeout=30)
+    try:
+        addresses = []
+        for name, label in (("allowed-proxy-canary", CANARY_NAME), ("unselected-proxy-canary", "unselected")):
+            kubectl("create", "-f", "-", body={"apiVersion": "v1", "kind": "Pod",
+                    **pod_template(name, EGRESS, [SERVER], {CANARY_LABEL: label}, readiness=True)})
+            kubectl("-n", EGRESS, "wait", "--for=condition=ready", f"pod/{name}", "--timeout=65s")
+            addresses.append(str(ipaddress.IPv4Address(kubectl("-n", EGRESS, "get", "pod", name,
+                                                                "-o", "jsonpath={.status.podIP}"))))
+        profiles = {mode: run_probe(mode, namespace, *addresses) for mode, namespace in (
+            ("control", CONTROL), ("acquisition", WORKERS), ("scanner", WORKERS),
+        )}
+        profiles["control_after"] = run_probe("control", CONTROL, *addresses, suffix="-after")
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "worker-egress.json").write_text(json.dumps({"reached": profiles,
+            "destination": "synthetic_in_cluster_canaries", "production_certification": False}, indent=2) + "\n")
+        (out / "worker-job-cleanup.json").write_text(json.dumps({**deadline_evidence(),
+            "production_certification": False}, indent=2) + "\n")
+    finally:
+        kubectl("-n", WORKERS, "delete", "networkpolicy", "acquisition-to-github-proxy-only", "--ignore-not-found")
+        kubectl("delete", "namespace", EGRESS, "--wait=false")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

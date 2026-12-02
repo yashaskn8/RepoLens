@@ -59,9 +59,9 @@ jobs:
           printf '%s\n' "$source_sha" > k3s-evidence/source-revision.txt
           printf '%s\n' "$GITHUB_SHA" > k3s-evidence/workflow-revision.txt
           docker pull python:3.12-slim
-          docker pull node:22-bookworm-slim
+          docker pull node:22-trixie-slim
           py=$(docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}')
-          node=$(docker image inspect node:22-bookworm-slim --format '{{index .RepoDigests 0}}')
+          node=$(docker image inspect node:22-trixie-slim --format '{{index .RepoDigests 0}}')
           printf '%s\n%s\n' "$py" "$node" > k3s-evidence/base-images.txt
           docker build --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$source_sha" -t repolens-backend:local backend
           docker build --build-arg NODE_BASE="$node" --build-arg SOURCE_COMMIT="$source_sha" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend
@@ -118,8 +118,10 @@ jobs:
         name: Scan exact application images and create SBOMs
         run: bash deploy/k3s/scan-images.sh k3s-evidence
       - &verify_worker_boundaries
-        name: Verify synthetic worker quotas and read-only input
-        run: bash deploy/k3s/private/verify-worker-boundaries.sh k3s-evidence
+        name: Verify worker quotas, read-only input, egress and cleanup
+        run: |
+          bash deploy/k3s/private/verify-worker-boundaries.sh k3s-evidence
+          python3 deploy/k3s/private/verify-worker-egress.py k3s-evidence
       - name: Publish tested staging images only when explicitly requested
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_images }}
         env:
@@ -144,6 +146,8 @@ jobs:
           sudo k3s kubectl -n repolens-private get pods,job,pvc -o wide > k3s-evidence/final-workloads.txt 2>/dev/null || true
           sudo k3s kubectl -n repolens-private get events --sort-by=.metadata.creationTimestamp > k3s-evidence/events.txt 2>/dev/null || true
           sudo k3s kubectl -n kube-system get pods -o wide > k3s-evidence/system-pods.txt 2>/dev/null || true
+          sudo k3s kubectl -n repolens-workers get pods,job,networkpolicy -o wide > k3s-evidence/worker-workloads.txt 2>/dev/null || true
+          sudo k3s kubectl -n repolens-workers get events --sort-by=.metadata.creationTimestamp > k3s-evidence/worker-events.txt 2>/dev/null || true
       - &upload_evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()

@@ -174,6 +174,47 @@ def test_only_discarded_coroutines_are_unawaited(body, discard_is_unawaited):
     )
 
 
+@pytest.mark.parametrize(
+    ("header", "caller", "category", "expected"),
+    [
+        ("from time import sleep as delay", "async def run():\n    delay(1)", "ASYNC_BLOCKING_CALL", True),
+        ("import time as clock", "async def run():\n    clock.sleep(1)", "ASYNC_BLOCKING_CALL", True),
+        ("from time import sleep as delay", "async def run(delay):\n    delay(1)", "ASYNC_BLOCKING_CALL", False),
+        ("from time import sleep as delay", "async def run():\n    from asyncio import sleep as delay\n    delay(1)", "ASYNC_BLOCKING_CALL", False),
+        ("from time import sleep as delay\nfrom asyncio import sleep as delay", "async def run():\n    delay(1)", "ASYNC_BLOCKING_CALL", False),
+        ("from time import sleep as delay\ndelay = str", "async def run():\n    delay(1)", "ASYNC_BLOCKING_CALL", False),
+        ("from .time import sleep as delay", "async def run():\n    delay(1)", "ASYNC_BLOCKING_CALL", False),
+        ("async def submit():\n    return 1", "def run():\n    send = submit\n    send()", "UNAWAITED_ASYNC_CALL", True),
+        ("async def submit():\n    yield 1", "def run():\n    send = submit\n    send()", "UNAWAITED_ASYNC_CALL", False),
+        ("async def submit():\n    return 1", "def run(submit):\n    send = submit\n    send()", "UNAWAITED_ASYNC_CALL", False),
+        ("async def submit():\n    return 1", "def run(flag):\n    if flag:\n        send = submit\n    send()", "UNAWAITED_ASYNC_CALL", False),
+        ("async def submit():\n    return 1", "async def run():\n    send = submit\n    await send()", "UNAWAITED_ASYNC_CALL", False),
+        ("async def submit():\n    return 1", "def run():\n    send = submit\n    send = str\n    send()", "UNAWAITED_ASYNC_CALL", False),
+        ("async def submit():\n    return 1", "def run():\n    send()\n    send = submit", "UNAWAITED_ASYNC_CALL", False),
+        ("async def submit():\n    return 1", "def run():\n    send = (submit,)\n    send()", "UNAWAITED_ASYNC_CALL", False),
+        ("async def submit():\n    return 1", "def run():\n    send = submit\n    for send in (str,):\n        send()", "UNAWAITED_ASYNC_CALL", False),
+        ("async def submit():\n    return 1\nsubmit = str", "def run():\n    send = submit\n    send()", "UNAWAITED_ASYNC_CALL", False),
+    ],
+)
+def test_python_correctness_resolves_unambiguous_aliases(header, caller, category, expected):
+    from app.indexing.chunker import chunk_file
+    from app.ingestion.parser import parse_file_with_calls
+
+    source = f"{header}\n\n{caller}\n"
+    path = "alias_contract.py"
+    symbols, calls = parse_file_with_calls(path, "python", source.encode())
+    revision = "a" * 40
+    entry = FileEntry(path=path, language="python", lines_count=len(source.splitlines()), symbols=symbols, calls=calls)
+    manifest = RepositoryManifest(repository_url="https://github.com/example/repo", commit_hash=revision, files=[entry])
+    candidates = build_bug_candidates(chunk_file(entry, revision, source), manifest=manifest)
+    matches = [candidate for candidate in candidates if candidate.candidate_kind == category]
+    if expected:
+        assert [candidate.metadata["source_line"] for candidate in matches] == [len(source.splitlines())]
+        assert len(matches[0].evidence_refs) >= (2 if category == "UNAWAITED_ASYNC_CALL" else 1)
+    else:
+        assert not matches
+
+
 def test_security_flow_candidate_carries_guard_counter_evidence():
     source = "def download(path):\n    safe = resolve_safe_path(root, path)\n    return open(safe)"
     chunk = _chunk("chunk:download", source, symbol="download")

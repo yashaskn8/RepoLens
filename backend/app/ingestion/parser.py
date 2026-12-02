@@ -3,6 +3,7 @@
 import ast
 import hashlib
 import re
+from collections import Counter
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 from tree_sitter import Language, Node, Parser
@@ -80,12 +81,32 @@ def _join_route_paths(prefix: str, path: str) -> str:
     return f"{prefix.rstrip('/')}/{path.lstrip('/')}"
 
 
-def _python_contract_metadata(source_bytes: bytes) -> tuple[dict[str, str], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+def python_scope_bindings(statements: list[ast.stmt]) -> Counter[str]:
+    """Count lexical binding sites, including deletions and dynamic declarations."""
+    bindings: Counter[str] = Counter()
+    pending: list[ast.AST] = list(statements)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings[node.name] += 1
+            pending.extend(child for child in ast.iter_child_nodes(node) if not isinstance(child, ast.stmt))
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bindings[node.id] += 1
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            bindings.update(alias.asname or alias.name.partition(".")[0] for alias in node.names)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            bindings.update(node.names)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            bindings[node.name] += 1
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bindings[node.rest] += 1
+        pending.extend(ast.iter_child_nodes(node))
+    return bindings
+
+
+def _python_contract_metadata(tree: ast.Module) -> tuple[dict[str, str], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     """Extract FastAPI router prefixes, Pydantic fields, and handler body schemas."""
-    try:
-        tree = ast.parse(source_bytes.decode("utf-8", errors="ignore"))
-    except (SyntaxError, ValueError):
-        return {}, {}, {}
 
     router_prefixes: dict[str, str] = {}
     schemas: dict[str, dict[str, Any]] = {}
@@ -369,7 +390,31 @@ def _extract_python_symbols_and_calls(
     """Extract functions, classes, imports, FastAPI routes, and resolvable call sites from Python AST."""
     symbols: List[ParsedSymbol] = []
     calls: List[ParsedCall] = []
-    router_prefixes, schema_contracts, handler_contracts = _python_contract_metadata(source_bytes)
+    try:
+        tree = ast.parse(source_bytes.decode("utf-8", errors="ignore"))
+    except (SyntaxError, ValueError):
+        tree = ast.Module(body=[], type_ignores=[])
+    router_prefixes, schema_contracts, handler_contracts = _python_contract_metadata(tree)
+    module_bindings = python_scope_bindings(tree.body)
+    dynamic_globals = {name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names}
+    unique_bindings = {name for name, count in module_bindings.items() if count == 1 and name not in dynamic_globals}
+    import_aliases = {}
+    unique_async_definitions = set()
+    if "*" not in module_bindings:
+        for statement in tree.body:
+            if isinstance(statement, (ast.Import, ast.ImportFrom)):
+                prefix = ""
+                if isinstance(statement, ast.ImportFrom):
+                    if statement.level or not statement.module:
+                        continue
+                    prefix = statement.module + "."
+                aliases = {alias.asname: prefix + alias.name for alias in statement.names
+                           if alias.asname and alias.asname in unique_bindings}
+                if aliases:
+                    import_aliases[(statement.lineno, statement.col_offset)] = aliases
+            elif isinstance(statement, ast.AsyncFunctionDef) and not statement.decorator_list:
+                if statement.name in unique_bindings:
+                    unique_async_definitions.add((statement.lineno, statement.name))
 
     def visit(node: Node, caller_ctx: Optional[Dict[str, Any]] = None):
         # 1. Decorated definitions (FastAPI / Flask routes)
@@ -479,6 +524,9 @@ def _extract_python_symbols_and_calls(
                 )
             )
 
+            if node.start_point[1] == 0 and (start_l, name) in unique_async_definitions:
+                symbols[-1].details["unique_module_coroutine_binding"] = True
+
             new_ctx = {"name": name, "kind": kind.value, "start_line": start_l}
             for child in node.children:
                 visit(child, new_ctx)
@@ -542,6 +590,9 @@ def _extract_python_symbols_and_calls(
         elif node.type in ("import_statement", "import_from_statement"):
             import_text = _node_text(node, source_bytes).strip()
             import_details = _parse_python_import_details(node, source_bytes)
+            aliases = import_aliases.get((node.start_point[0] + 1, node.start_point[1]))
+            if aliases:
+                import_details["unique_module_aliases"] = aliases
 
             symbols.append(
                 ParsedSymbol(

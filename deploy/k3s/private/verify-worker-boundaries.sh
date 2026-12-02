@@ -86,7 +86,22 @@ spec:
     - name: prepare-source
       image: repolens-backend:local
       imagePullPolicy: Never
-      command: ["python", "-I", "-B", "-c", "from pathlib import Path; Path('/scan-input/fixture').write_bytes(b'synthetic')"]
+      command:
+        - python
+        - -I
+        - -B
+        - -c
+        - |
+          import json
+          from pathlib import Path
+          root = Path('/scan-input/repository')
+          root.mkdir()
+          (root / 'fixture').write_bytes(b'synthetic')
+          binding = {'tenant': '11111111-1111-4111-8111-111111111111',
+                     'job': '22222222-2222-4222-8222-222222222222',
+                     'repository': 'https://github.com/example/synthetic.git', 'commit': 'a' * 40}
+          Path('/scan-input/ready.json').write_text(json.dumps({'identity': binding,
+              'snapshot_sha256': 'b' * 64, 'coverage': 'REGULAR_BLOBS_ONLY'}))
       securityContext: &restricted
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -105,11 +120,13 @@ spec:
         - -B
         - -c
         - |
-          import errno, json, os, socket
+          import asyncio, errno, json, os, socket
           from pathlib import Path
-          from app.execution.staging_workers import _mounted_read_only
-          source = Path('/scan-input/fixture')
-          assert _mounted_read_only(source) and source.read_bytes() == b'synthetic'
+          from types import SimpleNamespace
+          from unittest.mock import AsyncMock, Mock, patch
+          from app.execution import staging_workers
+          source = Path('/scan-input/repository/fixture')
+          assert staging_workers._mounted_read_only(source) and source.read_bytes() == b'synthetic'
           try:
               source.write_bytes(b'changed')
           except OSError as exc:
@@ -125,9 +142,29 @@ spec:
               pass
           else:
               raise RuntimeError('Worker reached the private canary')
+          marker = json.loads(Path('/scan-input/ready.json').read_text())
+          args = SimpleNamespace(**marker['identity'], digest='c' * 64, scanner='semgrep')
+          result = Mock()
+          result.model_dump.return_value = {'findings': []}
+          adapter = SimpleNamespace(scan=AsyncMock(return_value=result))
+          with patch.object(staging_workers, 'OfflineSemgrep', return_value=adapter) as constructor:
+              try:
+                  asyncio.run(staging_workers.scan(args))
+              except RuntimeError as exc:
+                  assert str(exc) == 'Prepared scanner binding does not match'
+              else:
+                  raise RuntimeError('Scanner admitted a mismatched digest')
+              constructor.assert_not_called()
+              args.digest = marker['snapshot_sha256']
+              admitted = asyncio.run(staging_workers.scan(args))
+              constructor.assert_called_once()
+              adapter.scan.assert_awaited_once_with(str(source.parent))
+              assert admitted['snapshot_sha256'] == args.digest
           print(json.dumps({'mount_read_only': True, 'source_write_errno': errno.EROFS,
                             'scratch_writable': True, 'service_token_absent': True,
                             'credential_environment_absent': True, 'database_canary_denied': True,
+                            'mismatched_digest_rejected_before_adapter': True,
+                            'matched_digest_admitted_to_mock_adapter': True,
                             'production_certification': False}))
       securityContext: *restricted
       resources: *bounds
