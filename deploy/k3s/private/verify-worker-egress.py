@@ -217,9 +217,9 @@ def memory_cgroups(name, pod):
         member = root / cgroup.lstrip("/")
         assert ".." not in member.parts
         groups[label] = member
-        for parent in (member, *member.parents):
-            if parent.name in pod_names:
-                groups["pod"] = parent
+    pod_group, = [parent for parent in (groups["sandbox"], *groups["sandbox"].parents) if parent.name in pod_names]
+    assert groups["workload"].is_relative_to(pod_group)
+    groups["pod"] = pod_group
     return actual, groups
 
 
@@ -243,6 +243,21 @@ def memory_stats(groups):
     return samples
 
 
+def pod_kernel_oom_events(log, pod_cgroup):
+    """Retain only memory-controller kills limited to and inside the exact Pod."""
+    root = "/" + pod_cgroup
+    events = []
+    for line in log.splitlines():
+        _, marker, record = line.partition("oom-kill:constraint=CONSTRAINT_MEMCG,")
+        if not marker:
+            continue
+        fields = dict(item.split("=", 1) for item in record.split(",") if "=" in item)
+        limit, task = fields.get("oom_memcg", ""), fields.get("task_memcg", "")
+        if all(value == root or value.startswith(root + "/") for value in (limit, task)):
+            events.append({"limit_cgroup": limit, "task_cgroup": task})
+    return events
+
+
 def run_memory_probe(runtime, target, limit):
     name = f"worker-memory-{runtime}-{target}-{limit}"
     template = pod_template(name, WORKERS, [MEMORY_LOAD, str(target)], {"repolens.io/workload": "scanner"})
@@ -251,6 +266,7 @@ def run_memory_probe(runtime, target, limit):
     spec["containers"][0]["resources"]["limits"]["memory"] = f"{limit}Mi"
     if runtime == "runc":
         spec.pop("runtimeClassName")
+    since = f"@{int(time.time())}"
     kubectl("create", "-f", "-", body={"apiVersion": "v1", "kind": "Pod", **template})
     try:
         kubectl("-n", WORKERS, "wait", "--for=condition=Ready", f"pod/{name}", "--timeout=40s")
@@ -259,7 +275,7 @@ def run_memory_probe(runtime, target, limit):
         assert actual == {"gvisor": "io.containerd.runsc.v1", "runc": "io.containerd.runc.v2"}[runtime], actual
         samples = {"before": memory_stats(groups)}
         deadline = time.monotonic() + 38
-        while True:
+        while time.monotonic() < deadline:
             pod = json.loads(kubectl("-n", WORKERS, "get", "pod", name, "-o", "json"))
             status = pod["status"]
             if "at_readback" not in samples:
@@ -268,16 +284,18 @@ def run_memory_probe(runtime, target, limit):
                     samples["at_readback"] = memory_stats(groups)
             if status["phase"] in {"Succeeded", "Failed"}:
                 break
-            assert time.monotonic() < deadline, "Memory workload did not terminate"
             time.sleep(0.7)
         container = status["containerStatuses"][0]
-        ended = container["state"]["terminated"]
+        ended = container["state"].get("terminated", {})
         samples["terminal"] = memory_stats(groups)
+        cgroups = {label: str(path.relative_to("/sys/fs/cgroup")) for label, path in groups.items()}
+        kernel_events = pod_kernel_oom_events(host("journalctl", "-k", "-b", "--since", since,
+                                                 "--no-pager", "-o", "cat"), cgroups["pod"])
         return {"runtime": actual, "touched_target_mib": target, "limit_mib": limit, "phase": status["phase"],
-                "reason": ended["reason"], "exit_code": ended["exitCode"], "restarts": container["restartCount"],
+                "reason": ended.get("reason", "ObservationTimeout"), "exit_code": ended.get("exitCode"),
+                "restarts": container["restartCount"],
                 "markers": [json.loads(line) for line in logs.splitlines() if line.startswith("{")],
-                "host_cgroups": {label: str(path.relative_to("/sys/fs/cgroup")) for label, path in groups.items()},
-                "host_samples": samples}
+                "host_cgroups": cgroups, "host_samples": samples, "kernel_memcg_oom": kernel_events}
     finally:
         kubectl("-n", WORKERS, "delete", "pod", name, "--wait=true", "--timeout=30s")
 
@@ -288,22 +306,33 @@ def memory_acceptance(result):
     markers = [marker["stage"] for marker in result["markers"]]
     if result["restarts"] != 0 or not markers or markers[0] != "allocation-started":
         return False
+    samples = result["host_samples"]
+    if samples["before"].get("pod", {}).get("memory.max") != limit * 1024 * 1024:
+        return False
+    if any(swap != 0 for sample in samples.values() for node in sample.values()
+           if (swap := node.get("memory.swap.current")) is not None):
+        return False
     if target > limit:
-        pods = result["host_samples"]["terminal"].get("pod", {})
+        pods = samples["terminal"].get("pod", {})
+        oom = pods.get("memory.events", {}).get("oom_kill", 0) > 0 or bool(result["kernel_memcg_oom"])
         return (result["phase"] == "Failed" and result["reason"] == "OOMKilled"
-                and result["exit_code"] == 137 and markers == ["allocation-started"]
-                and pods.get("memory.events", {}).get("oom_kill", 0) > 0)
+                and result["exit_code"] == 137 and markers == ["allocation-started"] and oom)
     return (result["phase"] == "Succeeded" and result["exit_code"] == 0
             and markers == ["allocation-started", "readback-complete"]
-            and result["markers"][-1]["bytes"] == target * 1024 * 1024)
+            and result["markers"][-1]["bytes"] == target * 1024 * 1024
+            and samples.get("at_readback", {}).get("pod", {}).get("memory.swap.current") == 0)
 
 
 def verify_memory(out):
     result = {"scope": "disposable matched ARM64 workloads", "production_certification": False,
               "host_swap_configured": len(Path("/proc/swaps").read_text().splitlines()) > 1, "probes": []}
     path = out / "worker-memory.json"
+    path.write_text(json.dumps(result, indent=2) + "\n")
+    assert not result["host_swap_configured"], "The disposable worker node must have no active swap"
     for runtime in ("runc", "gvisor"):
-        for target, limit in ((24, 64), (48, 64), (96, 192), (96, 64)):
+        # Under the 64 MiB limit, runsc itself was charged about 31 MiB and runc about 9 MiB.
+        near = 28 if runtime == "gvisor" else 48
+        for target, limit in ((16, 64), (near, 64), (96, 192), (96, 64)):
             try:
                 observation = run_memory_probe(runtime, target, limit)
                 observation["passed"] = memory_acceptance(observation)
@@ -313,6 +342,7 @@ def verify_memory(out):
                                "error": type(exc).__name__, "passed": False}
             result["probes"].append(observation)
             path.write_text(json.dumps(result, indent=2) + "\n")
+    assert len(Path("/proc/swaps").read_text().splitlines()) == 1, "Swap activated during qualification"
     assert all(item["passed"] for item in result["probes"]), "Matched memory enforcement failed, see worker-memory.json"
 
 

@@ -43,9 +43,14 @@ sudo tee /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl > /dev/nu
     ConfigPath = "/var/lib/rancher/k3s/agent/etc/containerd/runsc.toml"
 TOML
 
+# The runsc sandbox may use host swap even when Kubernetes requests NoSwap.
+# Enforce this on the disposable node before starting any worker.
+sudo swapoff --all
+[[ "$(wc -l < /proc/swaps)" -eq 1 ]]
 sudo systemd-run --unit=repolens-ci-k3s /usr/local/bin/k3s server \
   --disable traefik --disable servicelb --secrets-encryption \
-  --kubelet-arg=pod-max-pids=256 --kubelet-arg=seccomp-default=true --write-kubeconfig-mode=0600
+  --kubelet-arg=fail-swap-on=true --kubelet-arg=pod-max-pids=256 \
+  --kubelet-arg=seccomp-default=true --write-kubeconfig-mode=0600
 for attempt in $(seq 1 90); do
   if sudo k3s kubectl get --raw=/readyz >/dev/null 2>&1; then
     break

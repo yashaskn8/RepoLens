@@ -45,8 +45,12 @@ that its own scratch mount is empty and writable.
 Matched gVisor and default-runtime Pods write and verify each page of
 bounded workloads below, near and above the declared memory ceiling.
 The qualification requires the above-ceiling Pod to be reported OOMKilled
-and the kernel to report a kill in its cgroup. It records host current and
-peak memory, shared memory and swap usage for the sandbox and workload.
+and the kernel to report a memory-controller kill in its exact cgroup. It
+records host current and peak memory, shared memory and swap usage for the
+sandbox and workload. The disposable runner disables host swap before K3s
+starts and checks that swap stays off. An earlier ARM64 run measured 10.1 MiB
+of swap charged to a runsc Pod during a 48 MiB readback with a 64 MiB Pod
+limit. The near-ceiling inputs account for measured runtime overhead.
 Staging scanner jobs require operator-pinned SHA-256 digests for the selected
 executable and configuration and verify their read-only files before
 execution. The hosted fixture exercises the admission checks with a mock
