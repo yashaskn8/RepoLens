@@ -59,9 +59,9 @@ jobs:
           printf '%s\n' "$source_sha" > k3s-evidence/source-revision.txt
           printf '%s\n' "$GITHUB_SHA" > k3s-evidence/workflow-revision.txt
           docker pull python:3.12-slim
-          docker pull node:22-trixie-slim
+          docker pull node:22-bookworm-slim
           py=$(docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}')
-          node=$(docker image inspect node:22-trixie-slim --format '{{index .RepoDigests 0}}')
+          node=$(docker image inspect node:22-bookworm-slim --format '{{index .RepoDigests 0}}')
           printf '%s\n%s\n' "$py" "$node" > k3s-evidence/base-images.txt
           docker build --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$source_sha" -t repolens-backend:local backend
           docker build --build-arg NODE_BASE="$node" --build-arg SOURCE_COMMIT="$source_sha" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend

@@ -108,24 +108,32 @@ def run_probe(mode, namespace, allowed, other, *, suffix=""):
 
 def deadline_evidence():
     name = "worker-job-deadline"
+    deadline_seconds = 30
     create_job(name, WORKERS, ["import time; print('started', flush=True); time.sleep(60)"],
-               "scanner", deadline=20, ttl=20)
+               "scanner", deadline=deadline_seconds, ttl=20)
+    started = time.monotonic()
+    while True:
+        pods = json.loads(kubectl("-n", WORKERS, "get", "pods", "-l", f"batch.kubernetes.io/job-name={name}",
+                                  "-o", "json"))["items"]
+        assert len(pods) <= 1
+        if pods and pods[0]["status"]["phase"] == "Running":
+            pod = pods[0]["metadata"]["name"]
+            assert pods[0]["status"]["containerStatuses"][0]["restartCount"] == 0
+            if kubectl("-n", WORKERS, "logs", pod).strip() == "started":
+                break
+        assert time.monotonic() - started < deadline_seconds - 5, "Deadline Job never reached Running"
+        time.sleep(1)
     kubectl("-n", WORKERS, "wait", "--for=condition=failed", f"job/{name}", "--timeout=65s")
     conditions = json.loads(kubectl("-n", WORKERS, "get", "job", name, "-o", "json"))["status"]["conditions"]
     assert any(item["type"] == "Failed" and item["status"] == "True" and item["reason"] == "DeadlineExceeded"
                for item in conditions), conditions
-    pods = json.loads(kubectl("-n", WORKERS, "get", "pods", "-l", f"batch.kubernetes.io/job-name={name}",
-                              "-o", "json"))["items"]
-    assert len(pods) == 1 and pods[0]["status"]["containerStatuses"][0]["restartCount"] == 0
-    pod = pods[0]["metadata"]["name"]
-    assert kubectl("-n", WORKERS, "logs", pod).strip() == "started"
     started = time.monotonic()
-    for resource in (f"job/{name}", f"pod/{pod}"):
-        while kubectl("-n", WORKERS, "get", resource, "--ignore-not-found", "-o", "name").strip():
-            assert time.monotonic() - started < 55, f"TTL cleanup left {resource}"
+    for resource in ((f"job/{name}",), (f"pod/{pod}",), ("pods", "-l", f"batch.kubernetes.io/job-name={name}")):
+        while kubectl("-n", WORKERS, "get", *resource, "--ignore-not-found", "-o", "name").strip():
+            assert time.monotonic() - started < 55, f"TTL cleanup left {' '.join(resource)}"
             time.sleep(1)
-    return {"termination_reason": "DeadlineExceeded", "pod_restarts": 0,
-            "job_and_pod_removed": True, "configured_deadline_seconds": 20, "configured_ttl_seconds": 20,
+    return {"termination_reason": "DeadlineExceeded", "pod_restarts_at_start": 0,
+            "job_and_pod_removed": True, "configured_deadline_seconds": deadline_seconds, "configured_ttl_seconds": 20,
             "cleanup_observation_seconds": round(time.monotonic() - started, 3)}
 
 
