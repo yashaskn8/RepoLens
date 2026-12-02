@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 0bab7b7d1b00db1c9266c51d20a16472d849473f
+      CANDIDATE_SHA: b40cedb5745229e45a08042be9ea30ddd195be43
       TESTING: "true"
       ENVIRONMENT: "development"
       GITHUB_DELIVERY_ENABLED: "false"
@@ -43,7 +43,7 @@ jobs:
       - name: Focused acquisition regressions
         working-directory: backend
         run: |
-          uv run --locked --extra dev --extra observability python -m pytest -q tests/test_safe_clone.py tests/test_snapshot_rehydration.py tests/test_acquisition_admission.py tests/test_verifier_rigor.py tests/test_verifier_attestation_bounds.py tests/test_finding_grounding.py tests/test_hybrid_retrieval.py --junitxml=../acquisition.xml
+          uv run --locked --extra dev --extra observability python -m pytest -q tests/test_safe_clone.py tests/test_snapshot_rehydration.py tests/test_acquisition_admission.py tests/test_verifier_rigor.py tests/test_verifier_attestation_bounds.py tests/test_finding_grounding.py tests/test_hybrid_retrieval.py tests/test_ollama_adapter.py tests/test_phase4_observability_release_gate.py --junitxml=../acquisition.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
