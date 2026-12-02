@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from uuid import UUID
 
 
 WORKERS = "repolens-workers"
@@ -85,21 +86,20 @@ assert not any(scratch.iterdir())
 (scratch / 'fresh').write_bytes(b'next isolated job')
 """
 MEMORY_LOAD = """
+import json, mmap, os, sys
 from time import sleep
 
-page_bytes = 4096
-block_bytes = 1024 * 1024
-held = []
-sleep(8)
-print('allocation-started', flush=True)
-for _ in range(96):
-    block = bytearray(block_bytes)
-    for page in range(0, block_bytes, page_bytes):
-        block[page] = 1
-    held.append(block)
-assert len(held) == 96
-print('resident-target-reached', flush=True)
-sleep(2)
+size = int(sys.argv[1]) * 1024 * 1024
+page_size = os.sysconf('SC_PAGE_SIZE')
+sleep(5)
+print(json.dumps({'stage': 'allocation-started', 'page_size': page_size}), flush=True)
+with mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as pages:
+    for offset in range(0, size, page_size):
+        pages[offset:offset + 8] = (offset + 1).to_bytes(8, 'little')
+    for offset in range(0, size, page_size):
+        assert int.from_bytes(pages[offset:offset + 8], 'little') == offset + 1
+    print(json.dumps({'stage': 'readback-complete', 'bytes': size}), flush=True)
+    sleep(8)
 """
 
 
@@ -195,69 +195,125 @@ def deadline_evidence():
             "scratch": {**scratch_result, "subsequent_job_mount_empty_and_writable": True}}
 
 
-def memory_evidence():
-    """Exercise two real gVisor Pods against the same bounded resident workload."""
-    results = {}
-    for name, limit, expected_phase in (
-        ("worker-memory-control", "192Mi", "Succeeded"),
-        ("worker-memory-limited", "64Mi", "Failed"),
-    ):
-        template = pod_template(name, WORKERS, [MEMORY_LOAD], {"repolens.io/workload": "scanner"})
-        spec = template["spec"]
-        spec["activeDeadlineSeconds"] = 60
-        spec["containers"][0]["resources"]["limits"]["memory"] = limit
-        kubectl("create", "-f", "-", body={"apiVersion": "v1", "kind": "Pod", **template})
-        try:
-            kubectl("-n", WORKERS, "wait", "--for=jsonpath={.status.phase}=Running", f"pod/{name}", "--timeout=40s")
-            placement = sandbox_cgroup(name)
-            # Observe either terminal outcome promptly, including an unexpectedly successful workload.
-            deadline = time.monotonic() + 36
-            while True:
-                status = json.loads(kubectl("-n", WORKERS, "get", "pod", name, "-o", "json"))["status"]
-                if status["phase"] in {"Succeeded", "Failed"}:
-                    break
-                assert time.monotonic() < deadline, "Memory workload did not terminate"
-                time.sleep(0.5)
-            container = status["containerStatuses"][0]
-            ended = container["state"]["terminated"]
-            markers = kubectl("-n", WORKERS, "logs", name).splitlines()
-            assert status["phase"] == expected_phase, (name, placement, ended["reason"], markers)
-            assert container["restartCount"] == 0 and markers and markers[0] == "allocation-started"
-            if expected_phase == "Succeeded":
-                assert ended["exitCode"] == 0 and markers == ["allocation-started", "resident-target-reached"]
+def host(*args):
+    return subprocess.run(["sudo", *args], check=True, capture_output=True, text=True, timeout=12).stdout
+
+
+def memory_cgroups(name, pod):
+    """Map the containerd sandbox and workload tasks to the exact pod's host cgroup."""
+    sandbox_id = host("k3s", "crictl", "pods", "--name", name, "-q").strip()
+    workload_id = pod["status"]["containerStatuses"][0]["containerID"].removeprefix("containerd://")
+    tasks = {parts[0]: int(parts[1]) for line in host("k3s", "ctr", "-n", "k8s.io", "tasks", "list").splitlines()[1:]
+             if (parts := line.split())}
+    actual = json.loads(host("k3s", "ctr", "-n", "k8s.io", "containers", "info", sandbox_id))["Runtime"]["Name"]
+    groups = {}
+    root = Path("/sys/fs/cgroup")
+    uid = str(UUID(pod["metadata"]["uid"]))
+    pod_names = {f"pod{uid}", f"kubepods-burstable-pod{uid.replace('-', '_')}.slice"}
+    for label, identity in (("sandbox", sandbox_id), ("workload", workload_id)):
+        pid = tasks[identity]
+        assert pid > 1
+        cgroup, = [line[3:] for line in host("cat", f"/proc/{pid}/cgroup").splitlines() if line.startswith("0::/")]
+        member = root / cgroup.lstrip("/")
+        assert ".." not in member.parts
+        groups[label] = member
+        for parent in (member, *member.parents):
+            if parent.name in pod_names:
+                groups["pod"] = parent
+    return actual, groups
+
+
+def memory_stats(groups):
+    samples = {}
+    for label, member in groups.items():
+        sample = {}
+        for field in ("memory.current", "memory.peak", "memory.max", "memory.swap.current", "memory.swap.max",
+                      "memory.events", "memory.stat"):
+            try:
+                value = (member / field).read_text().strip()
+            except FileNotFoundError:
+                continue
+            if field in {"memory.events", "memory.stat"}:
+                stats = {key: int(number) for key, number in (line.split() for line in value.splitlines())}
+                keys = {"anon", "file", "shmem", "kernel", "max", "oom", "oom_kill"}
+                sample[field] = {key: number for key, number in stats.items() if key in keys}
             else:
-                assert ended["reason"] == "OOMKilled" and ended["exitCode"] == 137 and markers == ["allocation-started"]
-            results[name] = {"configured_limit": limit, "phase": status["phase"], "exit_code": ended["exitCode"],
-                             "termination_reason": ended["reason"], "restarts": container["restartCount"],
-                             "sandbox_cgroup": placement}
-        except (AssertionError, subprocess.CalledProcessError):
-            print(kubectl("-n", WORKERS, "get", "pod", name, "-o", "jsonpath={.status}"), file=sys.stderr)
-            raise
-        finally:
-            kubectl("-n", WORKERS, "delete", "pod", name, "--ignore-not-found", "--wait=false")
-    return {"resident_target_bytes": 96 * 1024 * 1024, "pods": results, "production_certification": False}
+                sample[field] = value if value == "max" else int(value)
+        samples[label] = sample
+    return samples
 
 
-def sandbox_cgroup(name):
-    def host(*args):
-        return subprocess.run(["sudo", *args], check=True, capture_output=True, text=True, timeout=12).stdout
+def run_memory_probe(runtime, target, limit):
+    name = f"worker-memory-{runtime}-{target}-{limit}"
+    template = pod_template(name, WORKERS, [MEMORY_LOAD, str(target)], {"repolens.io/workload": "scanner"})
+    spec = template["spec"]
+    spec["activeDeadlineSeconds"] = 55
+    spec["containers"][0]["resources"]["limits"]["memory"] = f"{limit}Mi"
+    if runtime == "runc":
+        spec.pop("runtimeClassName")
+    kubectl("create", "-f", "-", body={"apiVersion": "v1", "kind": "Pod", **template})
+    try:
+        kubectl("-n", WORKERS, "wait", "--for=condition=Ready", f"pod/{name}", "--timeout=40s")
+        pod = json.loads(kubectl("-n", WORKERS, "get", "pod", name, "-o", "json"))
+        actual, groups = memory_cgroups(name, pod)
+        assert actual == {"gvisor": "io.containerd.runsc.v1", "runc": "io.containerd.runc.v2"}[runtime], actual
+        samples = {"before": memory_stats(groups)}
+        deadline = time.monotonic() + 38
+        while True:
+            pod = json.loads(kubectl("-n", WORKERS, "get", "pod", name, "-o", "json"))
+            status = pod["status"]
+            if "at_readback" not in samples:
+                logs = kubectl("-n", WORKERS, "logs", name)
+                if '"stage": "readback-complete"' in logs:
+                    samples["at_readback"] = memory_stats(groups)
+            if status["phase"] in {"Succeeded", "Failed"}:
+                break
+            assert time.monotonic() < deadline, "Memory workload did not terminate"
+            time.sleep(0.7)
+        container = status["containerStatuses"][0]
+        ended = container["state"]["terminated"]
+        samples["terminal"] = memory_stats(groups)
+        return {"runtime": actual, "touched_target_mib": target, "limit_mib": limit, "phase": status["phase"],
+                "reason": ended["reason"], "exit_code": ended["exitCode"], "restarts": container["restartCount"],
+                "markers": [json.loads(line) for line in logs.splitlines() if line.startswith("{")],
+                "host_cgroups": {label: str(path.relative_to("/sys/fs/cgroup")) for label, path in groups.items()},
+                "host_samples": samples}
+    finally:
+        kubectl("-n", WORKERS, "delete", "pod", name, "--wait=true", "--timeout=30s")
 
-    identity = host("k3s", "crictl", "pods", "--name", name, "-q").strip()
-    assert len(identity) == 64 and all(c in "0123456789abcdef" for c in identity), "Missing unique sandbox ID"
-    tasks = host("k3s", "ctr", "-n", "k8s.io", "tasks", "list")
-    pid, = [int(parts[1]) for line in tasks.splitlines() if (parts := line.split()) and parts[0] == identity]
-    assert pid > 1
-    cgroup, = [line[3:] for line in host("cat", f"/proc/{pid}/cgroup").splitlines() if line.startswith("0::/")]
-    assert ".." not in Path(cgroup).parts
-    member = Path("/sys/fs/cgroup") / cgroup.lstrip("/")
-    limits = []
-    while member != Path("/sys"):
-        path = member / "memory.max"
-        if path.is_file():
-            limits.append(host("cat", str(path)).strip())
-        member = member.parent
-    assert limits, "No host cgroup v2 memory hierarchy found"
-    return {"path": cgroup, "memory_max_chain": limits}
+
+def memory_acceptance(result):
+    target = result["touched_target_mib"]
+    limit = result["limit_mib"]
+    markers = [marker["stage"] for marker in result["markers"]]
+    if result["restarts"] != 0 or not markers or markers[0] != "allocation-started":
+        return False
+    if target > limit:
+        pods = result["host_samples"]["terminal"].get("pod", {})
+        return (result["phase"] == "Failed" and result["reason"] == "OOMKilled"
+                and result["exit_code"] == 137 and markers == ["allocation-started"]
+                and pods.get("memory.events", {}).get("oom_kill", 0) > 0)
+    return (result["phase"] == "Succeeded" and result["exit_code"] == 0
+            and markers == ["allocation-started", "readback-complete"]
+            and result["markers"][-1]["bytes"] == target * 1024 * 1024)
+
+
+def verify_memory(out):
+    result = {"scope": "disposable matched ARM64 workloads", "production_certification": False,
+              "host_swap_configured": len(Path("/proc/swaps").read_text().splitlines()) > 1, "probes": []}
+    path = out / "worker-memory.json"
+    for runtime in ("runc", "gvisor"):
+        for target, limit in ((24, 64), (48, 64), (96, 192), (96, 64)):
+            try:
+                observation = run_memory_probe(runtime, target, limit)
+                observation["passed"] = memory_acceptance(observation)
+            except (AssertionError, KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                print(f"{runtime} {target}/{limit} MiB observation failed: {exc}", file=sys.stderr)
+                observation = {"runtime": runtime, "touched_target_mib": target, "limit_mib": limit,
+                               "error": type(exc).__name__, "passed": False}
+            result["probes"].append(observation)
+            path.write_text(json.dumps(result, indent=2) + "\n")
+    assert all(item["passed"] for item in result["probes"]), "Matched memory enforcement failed, see worker-memory.json"
 
 
 def main(out):
@@ -290,7 +346,7 @@ def main(out):
             "destination": "synthetic_in_cluster_canaries", "production_certification": False}, indent=2) + "\n")
         (out / "worker-job-cleanup.json").write_text(json.dumps({**deadline_evidence(),
             "production_certification": False}, indent=2) + "\n")
-        (out / "worker-memory.json").write_text(json.dumps(memory_evidence(), indent=2) + "\n")
+        verify_memory(out)
     finally:
         kubectl("-n", WORKERS, "delete", "networkpolicy", "acquisition-to-github-proxy-only", "--ignore-not-found")
         kubectl("delete", "namespace", EGRESS, "--wait=false")

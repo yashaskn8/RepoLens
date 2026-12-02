@@ -42,11 +42,11 @@ port. A Job fills a dedicated memory-backed scratch mount to its byte limit
 and verifies that another write fails with ENOSPC. The same Job checks
 deadline termination and removal of its Job and Pod. A subsequent Job checks
 that its own scratch mount is empty and writable.
-Two additional gVisor Pods touch the same bounded resident memory workload.
-The qualification requires the higher-limit Pod to complete and the
-lower-limit Pod to be reported OOMKilled before it reaches the target.
-The hosted run configures runsc's systemd cgroup driver and records the
-sandbox task's host cgroup memory-limit hierarchy for both control Pods.
+Matched gVisor and default-runtime Pods write and verify each page of
+bounded workloads below, near and above the declared memory ceiling.
+The qualification requires the above-ceiling Pod to be reported OOMKilled
+and the kernel to report a kill in its cgroup. It records host current and
+peak memory, shared memory and swap usage for the sandbox and workload.
 Persistent runsc nodes, quota-enforcing CSI, approved acquisition egress and
 independently bound production receipts each require qualification.
 
