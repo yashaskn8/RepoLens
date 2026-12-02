@@ -13,15 +13,31 @@ n wait --for=condition=complete job/repolens-migrate --timeout=300s
 n rollout status deploy/frontend --timeout=240s
 n wait --for=jsonpath='{.status.phase}'=Running pod -l app=backend --timeout=240s
 pod=$(n get pod -l app=backend -o jsonpath='{.items[0].metadata.name}')
+# Running only means the container process exists. Wait for its startup
+# probe, not Pod Ready: production readiness is deliberately blocked here.
+n wait --for=jsonpath='{.status.containerStatuses[0].started}'=true "pod/$pod" --timeout=240s
 n port-forward --address 127.0.0.1 "pod/$pod" 18000:8000 > "$out/backend-port-forward.log" 2>&1 &
 bp=$!
 n port-forward --address 127.0.0.1 svc/frontend 13000:3000 > "$out/frontend-port-forward.log" 2>&1 &
 fp=$!
 trap 'kill "$bp" "$fp" 2>/dev/null || true' EXIT
+live=false
 for i in $(seq 1 90); do
-  if curl --silent --fail --max-time 2 http://127.0.0.1:18000/health/live > "$out/liveness.json"; then break; fi
+  if ! kill -0 "$bp" 2>/dev/null; then
+    echo "Backend port-forward exited before liveness verification" >&2
+    cat "$out/backend-port-forward.log" >&2
+    exit 1
+  fi
+  if curl --silent --fail --max-time 2 http://127.0.0.1:18000/health/live > "$out/liveness.json"; then
+    live=true
+    break
+  fi
   sleep 2
 done
+if [[ "$live" != true ]]; then
+  echo "Backend liveness probe did not return HTTP success before deadline" >&2
+  exit 1
+fi
 python3 - "$out/liveness.json" <<'PY'
 import json, sys
 assert json.load(open(sys.argv[1])) == {"status": "alive"}
