@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 309b57b025b888c0f2fad33ec1ccdc94b02974e3
+      CANDIDATE_SHA: 0bab7b7d1b00db1c9266c51d20a16472d849473f
       TESTING: "true"
       ENVIRONMENT: "development"
       GITHUB_DELIVERY_ENABLED: "false"
