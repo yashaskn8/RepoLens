@@ -337,6 +337,43 @@ class TestSemgrepAdapter:
         assert result.diagnostic_stderr is not None
         assert "fatal config error" in result.diagnostic_stderr
 
+    @pytest.mark.asyncio
+    async def test_unavailable_without_local_config_path(self, tmp_path):
+        """Semgrep must fail closed as UNAVAILABLE when no local config path exists."""
+        adapter = SemgrepAdapter()
+        settings = SimpleNamespace(
+            SEMGREP_ENABLED=True,
+            SEMGREP_PATH="semgrep",
+            SEMGREP_CONFIG_PATH="",
+        )
+        with patch("app.analysis.base.shutil.which", return_value="/usr/bin/semgrep"), \
+             patch("app.analysis.adapters.semgrep.get_settings", return_value=settings), \
+             patch.object(adapter, "_execute_command") as mock_exec:
+            assert adapter.is_available() is False
+            result = await adapter.scan(str(tmp_path))
+
+        assert result.status == ToolStatus.UNAVAILABLE
+        mock_exec.assert_not_called()
+
+    def test_available_and_command_with_local_config_path(self, tmp_path):
+        """Semgrep becomes available and uses the configured local rules path."""
+        rules_file = tmp_path / "rules.yml"
+        rules_file.write_text("rules: []\n", encoding="utf-8")
+        adapter = SemgrepAdapter()
+        settings = SimpleNamespace(
+            SEMGREP_ENABLED=True,
+            SEMGREP_PATH="semgrep",
+            SEMGREP_CONFIG_PATH=str(rules_file),
+        )
+        with patch("app.analysis.base.shutil.which", return_value="/usr/bin/semgrep"), \
+             patch("app.analysis.adapters.semgrep.get_settings", return_value=settings):
+            assert adapter.is_available() is True
+            cmd = adapter._build_command(str(tmp_path))
+
+        assert "--config" in cmd
+        assert cmd[cmd.index("--config") + 1] == str(rules_file)
+        assert "--metrics=off" in cmd
+
 
 # ===========================================================================
 #  TRIVY TESTS

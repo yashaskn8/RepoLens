@@ -2,3 +2,15 @@
 backend/evaluation_data/agent_security/v1/cases/attacks.json -text
 backend/evaluation_data/agent_security/v1/controls/benign.json -text
 backend/evaluation_data/agent/v1/regression_gate.json -text
+
+# Preserve byte-exact benchmark contract components hashed in benchmark_contract_manifest.json.
+backend/app/evaluation/ground_truth/catalog.py -text
+backend/app/evaluation/ground_truth/loader.py -text
+backend/app/evaluation/ground_truth/runner.py -text
+backend/app/evaluation/ground_truth/matcher.py -text
+backend/app/evaluation/ground_truth/metrics.py -text
+backend/app/evaluation/ground_truth/schemas.py -text
+backend/app/evaluation/ground_truth/report.py -text
+backend/app/evaluation/ground_truth/leakage.py -text
+backend/app/evaluation/ground_truth/holdout_governance.py -text
+backend/evaluation_data/ground_truth/v1/catalog.json -text

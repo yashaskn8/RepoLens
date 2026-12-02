@@ -117,7 +117,12 @@ def _safe_read(root: str, rel_path: str, expected_sha: str | None) -> str:
         if current.is_symlink() or not current.is_dir():
             raise ChainBrainInputError("Unsafe metadata directory")
     filename = current / path.parts[-1]
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(filename, flags)
         try:

@@ -836,3 +836,15 @@ def test_patch_verification_copy_rejects_linked_workspace_root(tmp_path, monkeyp
     with pytest.raises(ValueError, match="regular directory"):
         PatchVerificationService()._copy_repo_to_temp(str(source), str(dest))
     assert list(dest.iterdir()) == []
+
+
+def test_patch_verification_copy_preserves_crlf_bytes(tmp_path):
+    source = tmp_path / "src"
+    dest = tmp_path / "dst"
+    source.mkdir()
+    dest.mkdir()
+    crlf_bytes = b"def divide(a, b):\r\n    return a / b\r\n"
+    (source / "main.py").write_bytes(crlf_bytes)
+
+    PatchVerificationService()._copy_repo_to_temp(str(source), str(dest))
+    assert (dest / "main.py").read_bytes() == crlf_bytes

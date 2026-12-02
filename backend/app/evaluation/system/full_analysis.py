@@ -286,18 +286,38 @@ def _finding_value(finding: Any, name: str, default: Any = None) -> Any:
     return getattr(finding, name, default)
 
 
+_CANONICAL_EVALUATION_RULES: dict[str, str] = {
+    "python.security.client-controlled-tenant-isolation": "CLIENT_CONTROLLED_AUTH_HEADER",
+    "python.security.client-controlled-authorization": "CLIENT_CONTROLLED_AUTH_HEADER",
+    "python.security.client-controlled-user-identity": "CLIENT_CONTROLLED_AUTH_HEADER",
+    "python.security.command-injection-shell": "INTERPROCEDURAL_FLOW_CMDI",
+    "INPUT_TO_COMMAND": "INTERPROCEDURAL_FLOW_CMDI",
+    "python.security.sql-injection-dynamic": "INTERPROCEDURAL_FLOW_SQLI",
+    "INPUT_TO_DATABASE": "INTERPROCEDURAL_FLOW_SQLI",
+    "INPUT_TO_FILESYSTEM": "INTERPROCEDURAL_FLOW_PATH_TRAVERSAL",
+    "ASYNC_BLOCKING_CALL": "BLOCKING_API_IN_ASYNC",
+    "BLOCKING_CALL_IN_ASYNC": "BLOCKING_API_IN_ASYNC",
+    "BROAD_EXCEPTION_SWALLOW": "BROAD_EXCEPTION_SWALLOW",
+    "UNAWAITED_ASYNC_CALL": "UNAWAITED_ASYNC_CALL",
+}
+_VERIFIED_FLOW_SINK_KINDS: dict[str, str] = {
+    "python.security.command-injection-shell": "INPUT_TO_COMMAND",
+    "INPUT_TO_COMMAND": "INPUT_TO_COMMAND",
+    "python.security.sql-injection-dynamic": "INPUT_TO_DATABASE",
+    "INPUT_TO_DATABASE": "INPUT_TO_DATABASE",
+    "INPUT_TO_FILESYSTEM": "INPUT_TO_FILESYSTEM",
+}
+
+
 def _canonical_evaluation_rule_id(rule_id: str) -> str:
     """Translate native detector IDs using the published capability catalog.
 
     This is evaluation-only: do not alter finding IDs, verifier decisions, or
     source locations. Unrelated rules must not match by substring.
     """
-    if rule_id in {
-        "python.security.client-controlled-tenant-isolation",
-        "python.security.client-controlled-authorization",
-        "python.security.client-controlled-user-identity",
-    }:
-        return "CLIENT_CONTROLLED_AUTH_HEADER"
+    mapped = _CANONICAL_EVALUATION_RULES.get(rule_id)
+    if mapped is not None:
+        return mapped
     if re.fullmatch(r"iac\.security\.hardcoded-[a-z_][a-z0-9_]*", rule_id):
         return "HARDCODED_CREDENTIAL"
     return rule_id
@@ -332,28 +352,36 @@ def _evaluated_findings(
     finding_key = "candidate_findings" if stage == EvaluationStage.ANALYSIS_CANDIDATE else "verified_findings"
     for finding in state.get(finding_key, [])[:128]:
         evidences = _finding_value(finding, "evidences", []) or []
+        raw_rule = str(
+            _finding_value(finding, "rule_id")
+            or _finding_value(finding, "detector_id")
+            or _finding_value(finding, "source_tool")
+            or "UNCLASSIFIED"
+        )
+        severity = _finding_value(finding, "severity")
+        model_metadata = _finding_value(finding, "model_metadata")
+        extra_metadata = (_finding_value(model_metadata, "extra_metadata", {}) or {}) if model_metadata is not None else {}
+        structural_facts: dict[str, Any] = {
+            "category": str(_finding_value(finding, "category") or "")[:128],
+            "severity": str(getattr(severity, "value", severity) or "")[:32],
+            "verification_verdict": str(_finding_value(finding, "verification_verdict") or "")[:32],
+        }
+        flow_sink_kind = _VERIFIED_FLOW_SINK_KINDS.get(raw_rule) or extra_metadata.get("sink_kind")
+        if flow_sink_kind:
+            structural_facts["sink_kind"] = str(flow_sink_kind)[:64]
+            structural_facts["flow_required"] = True
         for evidence in evidences[:8]:
             path = _finding_value(evidence, "file_path", "")
             if not path:
                 continue
-            severity = _finding_value(finding, "severity")
             output.append(EvaluatedFinding(
-                rule_id=_canonical_evaluation_rule_id(str(
-                    _finding_value(finding, "rule_id")
-                    or _finding_value(finding, "detector_id")
-                    or _finding_value(finding, "source_tool")
-                    or "UNCLASSIFIED"
-                ))[:256],
+                rule_id=_canonical_evaluation_rule_id(raw_rule)[:256],
                 file_path=str(path)[:1024],
                 symbol=None,
                 start_line=_finding_value(evidence, "start_line"),
                 end_line=_finding_value(evidence, "end_line"),
                 stage=stage,
-                structural_facts={
-                    "category": str(_finding_value(finding, "category") or "")[:128],
-                    "severity": str(getattr(severity, "value", severity) or "")[:32],
-                    "verification_verdict": str(_finding_value(finding, "verification_verdict") or "")[:32],
-                },
+                structural_facts=dict(structural_facts),
             ))
     return output
 

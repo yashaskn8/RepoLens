@@ -214,6 +214,10 @@ async def run_bug_agent(
             model_metadata=response.metadata,
             evidence_index=evidence_index,
             candidate_evidence=candidate_evidence_authority(specialist_context.slices),
+            candidate_metadata={
+                item.candidate_id: {"candidate_kind": item.candidate_kind, **item.candidate_metadata}
+                for item in specialist_context.slices
+            },
         )
         if response_payload is None:
             model_invalid_output = True

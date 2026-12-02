@@ -99,7 +99,11 @@ def _bounded_manifest_bytes(
         if not stat.S_ISREG(initial.st_mode) or initial.st_size > max_file_bytes:
             return None
         descriptor = os.open(
-            path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
         )
         with os.fdopen(descriptor, "rb") as source:
             opened = os.fstat(source.fileno())

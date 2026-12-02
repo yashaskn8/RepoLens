@@ -15,7 +15,7 @@ def _scan(root: Path, entries: dict[str, str], *, truncated=False):
     for path, content in entries.items():
         target = root / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        target.write_bytes(content.encode("utf-8"))
         files.append(FileEntry(
             path=path, language="json", size_bytes=len(content.encode()),
             lines_count=len(content.splitlines()),

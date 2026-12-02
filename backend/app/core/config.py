@@ -247,6 +247,7 @@ class Settings(BaseSettings):
 
     # Deterministic Scanner Settings
     SEMGREP_PATH: str = "semgrep"
+    SEMGREP_CONFIG_PATH: str = ""
     TRIVY_PATH: str = "trivy"
     OSV_SCANNER_PATH: str = "osv-scanner"
     SCANNER_TIMEOUT_SECONDS: int = 60

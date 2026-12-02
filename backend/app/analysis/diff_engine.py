@@ -40,7 +40,12 @@ def _extract_and_normalize_symbol_lines(file_path: Optional[str], start_line: in
     if limit < 1:
         raise ValueError("Structural diff source byte limit is invalid.")
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         descriptor = os.open(file_path, flags)
         with os.fdopen(descriptor, "rb") as source:
             size = os.fstat(source.fileno())
@@ -420,7 +425,12 @@ class ChangeDiffEngine:
         """
         if not isinstance(max_size, int) or max_size < 1:
             return None
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         try:
             # Check the opened descriptor, not a separate pre-open stat that
             # an untrusted workspace can swap between calls.

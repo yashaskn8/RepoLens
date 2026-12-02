@@ -861,6 +861,15 @@ def test_checkpoint_resume_preserves_specialist_provenance_without_reexecution(m
     ("thirdparty.hardcoded-example", "thirdparty.hardcoded-example"),
     ("thirdparty.client-controlled-header", "thirdparty.client-controlled-header"),
     ("python.security.client-controlled-unknown", "python.security.client-controlled-unknown"),
+    ("python.security.command-injection-shell", "INTERPROCEDURAL_FLOW_CMDI"),
+    ("INPUT_TO_COMMAND", "INTERPROCEDURAL_FLOW_CMDI"),
+    ("python.security.sql-injection-dynamic", "INTERPROCEDURAL_FLOW_SQLI"),
+    ("INPUT_TO_DATABASE", "INTERPROCEDURAL_FLOW_SQLI"),
+    ("INPUT_TO_FILESYSTEM", "INTERPROCEDURAL_FLOW_PATH_TRAVERSAL"),
+    ("ASYNC_BLOCKING_CALL", "BLOCKING_API_IN_ASYNC"),
+    ("BLOCKING_CALL_IN_ASYNC", "BLOCKING_API_IN_ASYNC"),
+    ("BROAD_EXCEPTION_SWALLOW", "BROAD_EXCEPTION_SWALLOW"),
+    ("UNAWAITED_ASYNC_CALL", "UNAWAITED_ASYNC_CALL"),
 ])
 def test_detector_identity_is_consistent_at_all_evaluation_stages(native, canonical):
     evidence = {"file_path": "app/example.py", "start_line": 2, "end_line": 3}
@@ -887,10 +896,37 @@ def test_public_full_graph_keeps_unsupported_publications_at_zero():
     ))
     assert report.full_analysis is not None
     assert report.full_analysis.metrics.case_count == 35
+    assert report.full_analysis.metrics.tp == 6
+    assert report.full_analysis.metrics.fp == 0
+    assert report.full_analysis.metrics.true_negatives == 21
     assert report.full_analysis.metrics.unsupported_confirmations == 0
     assert report.metrics.hard_safety_violations == 0
     # Missing expected findings remain measurable rather than being hidden.
     assert report.full_analysis.metrics.tp + report.full_analysis.metrics.fn == 9
+    matched_by_case = {
+        detail.case_id: detail.published_matched_claim_ids
+        for detail in report.full_analysis.trial_details
+        if detail.tp
+    }
+    assert "SEC-CMDI-01A" in matched_by_case
+    assert "SEC-SQLI-01A" in matched_by_case
+
+
+def test_evaluated_findings_preserve_flow_structural_facts():
+    evidence = {"file_path": "app/utils/network.py", "start_line": 5, "end_line": 5}
+    state = {
+        "verified_findings": [{
+            "rule_id": "python.security.command-injection-shell",
+            "category": "security",
+            "severity": "HIGH",
+            "verification_verdict": "CONFIRMED",
+            "evidences": [evidence],
+        }]
+    }
+    finding, = _evaluated_findings(state, EvaluationStage.PUBLISHED_FINDING)
+    assert finding.rule_id == "INTERPROCEDURAL_FLOW_CMDI"
+    assert finding.structural_facts["sink_kind"] == "INPUT_TO_COMMAND"
+    assert finding.structural_facts["flow_required"] is True
 
 
 def test_source_revision_is_recorded_only_for_clean_tracked_checkout(monkeypatch):

@@ -93,7 +93,12 @@ class PatchVerificationService:
         total_bytes = 0
         # This is a defense-in-depth application copy budget. It does not
         # replace the kernel-enforced workspace quota required in production.
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
 
         def copy_directory(source: str, destination: str) -> None:
             nonlocal file_count, total_bytes

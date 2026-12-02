@@ -44,7 +44,7 @@ def test_config_read_error_is_not_silently_treated_as_removal(tmp_path, monkeypa
     original = diff_engine._read_bounded_snapshot_file
 
     def reject_head(path, max_bytes):
-        if path.endswith("/head/.env"):
+        if path.replace("\\", "/").endswith("/head/.env"):
             raise OSError("injected source read failure")
         return original(path, max_bytes)
 

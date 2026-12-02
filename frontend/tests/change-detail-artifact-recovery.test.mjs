@@ -6,7 +6,7 @@ import test from 'node:test';
 import ts from 'typescript';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const source = readFileSync(join(root, 'src/app/changes/[id]/page.tsx'), 'utf8');
+const source = readFileSync(join(root, 'src/app/changes/[id]/page.tsx'), 'utf8').replace(/\r\n/g, '\n');
 const effectStart = source.indexOf('  useEffect(() => {\n    let cancelled = false;');
 const retryStart = source.indexOf('  const retryMissingArtifacts =', effectStart);
 const retryEnd = source.indexOf('  const handleGeneratePreview', retryStart);

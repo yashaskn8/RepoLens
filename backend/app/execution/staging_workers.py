@@ -44,6 +44,10 @@ class OfflineSemgrep(_OfflineMixin, SemgrepAdapter):
     def tool_path(self):
         return "/usr/local/bin/semgrep"
 
+    @property
+    def config_path(self):
+        return "/opt/repolens/rules/semgrep.yml"
+
     def _build_command(self, repo_dir):
         rules = Path("/opt/repolens/rules/semgrep.yml")
         if not rules.is_file():

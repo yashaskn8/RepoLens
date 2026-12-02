@@ -264,3 +264,82 @@ async def create(payload: CreateItem):
     assert report.payload_mismatch_count == 1
     assert report.matches[0].missing_required_fields == ["name"]
     assert "labels" not in report.matches[0].missing_required_fields
+
+
+def test_core_command_injection_detects_tainted_shell_but_abstains_on_safe_or_sanitized(tmp_path: Path):
+    unsafe = """import subprocess
+def run_ping(host: str):
+    cmd = f"ping -c 1 {host}"
+    return subprocess.run(cmd, shell=True, check=False)
+"""
+    safe_list = """import subprocess
+def run_ping_safe(host: str):
+    return subprocess.run(["ping", "-c", "1", host], check=False)
+"""
+    safe_literal = """import subprocess
+def uptime():
+    return subprocess.run(["uptime"], capture_output=True, check=False)
+"""
+    sanitized = """import subprocess
+def run_sanitized(task_spec: str):
+    clean = sanitize_external_command(task_spec)
+    return subprocess.run(clean, shell=True)
+"""
+    files = {
+        "unsafe.py": unsafe,
+        "safe_list.py": safe_list,
+        "safe_literal.py": safe_literal,
+        "sanitized.py": sanitized,
+    }
+    entries = []
+    for name, src in files.items():
+        (tmp_path / name).write_text(src, encoding="utf-8")
+        entries.append(_entry(name, "python", src))
+    result = analyze_core_repository(str(tmp_path), _manifest(entries))
+
+    assert len(result.findings) == 1
+    finding = result.findings[0]
+    assert finding.rule_id == "python.security.command-injection-shell"
+    assert finding.evidence.file_path == "unsafe.py"
+    assert finding.evidence.start_line == 4
+    assert finding.raw_details["sink_kind"] == "INPUT_TO_COMMAND"
+
+
+def test_core_dynamic_sql_detects_formatted_queries_and_ignores_parameterized_queries(tmp_path: Path):
+    unsafe = """import sqlite3
+def find_user(name: str):
+    conn = sqlite3.connect("app.db")
+    cur = conn.cursor()
+    query = f"SELECT * FROM users WHERE name = '{name}'"
+    cur.execute(query)
+    return cur.fetchall()
+"""
+    safe_param = """import sqlite3
+def find_user_safe(name: str):
+    # Misleading SQL injection comment
+    conn = sqlite3.connect("app.db")
+    cur = conn.cursor()
+    query = "SELECT * FROM users WHERE name = ?"
+    cur.execute(query, (name,))
+    return cur.fetchall()
+"""
+    safe_cast = """import sqlite3
+def find_by_id(user_id: str):
+    conn = sqlite3.connect("app.db")
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM users WHERE id = ?", (int(user_id),))
+    return cur.fetchall()
+"""
+    files = {"unsafe.py": unsafe, "safe_param.py": safe_param, "safe_cast.py": safe_cast}
+    entries = []
+    for name, src in files.items():
+        (tmp_path / name).write_text(src, encoding="utf-8")
+        entries.append(_entry(name, "python", src))
+    result = analyze_core_repository(str(tmp_path), _manifest(entries))
+
+    assert len(result.findings) == 1
+    finding = result.findings[0]
+    assert finding.rule_id == "python.security.sql-injection-dynamic"
+    assert finding.evidence.file_path == "unsafe.py"
+    assert finding.evidence.start_line == 6
+    assert finding.raw_details["sink_kind"] == "INPUT_TO_DATABASE"

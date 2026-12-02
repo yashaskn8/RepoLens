@@ -263,12 +263,24 @@ def build_security_flow_candidates(
 
     program = semantic_program if semantic_program is not None else build_semantic_program(manifest, chunk_list)
     flows = analyze_security_flows(program)
+    covered_sql_sinks: set[tuple[str, int]] = set()
     for flow in flows:
-        # Only framework-derived route sources are sufficiently authoritative
-        # to create a repository security hypothesis. Other parameters remain
-        # available as POSSIBLE facts for contextual reasoning.
-        if flow.source.certainty != SemanticCertainty.PROVEN:
+        # Framework-derived route sources are always admitted; non-route flows
+        # are admitted for unsanitized command sinks or multi-hop database sinks
+        # without opaque transformation calls (single-function non-route dynamic
+        # SQL is handled by DYNAMIC_SQL_CONSTRUCTION below).
+        unsanitized_high_risk_flow = (
+            (
+                flow.sink.sink_kind == "INPUT_TO_COMMAND"
+                or (flow.sink.sink_kind == "INPUT_TO_DATABASE" and flow.call_depth > 0)
+            )
+            and not flow.sanitizers
+            and not any(t.startswith("OPAQUE_CALL:") for t in flow.transformations)
+        )
+        if flow.source.certainty != SemanticCertainty.PROVEN and not unsanitized_high_risk_flow:
             continue
+        if flow.sink.sink_kind == "INPUT_TO_DATABASE":
+            covered_sql_sinks.add((flow.sink.evidence_id, flow.sink.start_line))
         evidence_refs = list(dict.fromkeys(flow.evidence_refs))[:16]
         guard_refs = list(dict.fromkeys(guard.evidence_id for guard in flow.guards))[:8]
         sanitizer_refs = list(dict.fromkeys(item.evidence_id for item in flow.sanitizers))[:8]
@@ -280,8 +292,9 @@ def build_security_flow_candidates(
             if flow.certainty == SemanticCertainty.PROVEN
             else FlowCertainty.POSSIBLE_EDGE
         )
+        source_label = "Route input" if flow.source.certainty == SemanticCertainty.PROVEN else "Function parameter"
         reason = (
-            f"Route input {flow.source.name!r} has a bounded semantic flow to "
+            f"{source_label} {flow.source.name!r} has a bounded semantic flow to "
             f"{flow.sink.name!r} ({flow.sink.sink_kind})."
         )
         candidates.append(AnalysisCandidate(
@@ -323,6 +336,21 @@ def build_security_flow_candidates(
             tree = ast.parse(textwrap.dedent(chunk.content))
         except (SyntaxError, ValueError, TypeError):
             continue
+        dynamic_vars: set[str] = set()
+        for stmt in ast.walk(tree):
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+                is_dyn = isinstance(stmt.value, (ast.JoinedStr, ast.BinOp)) or (
+                    isinstance(stmt.value, ast.Call)
+                    and isinstance(stmt.value.func, ast.Attribute)
+                    and stmt.value.func.attr == "format"
+                )
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        if is_dyn:
+                            dynamic_vars.add(target.id)
+                        else:
+                            dynamic_vars.discard(target.id)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -371,11 +399,17 @@ def build_security_flow_candidates(
                     )
 
             if callee.endswith(".execute") or callee in {"execute", "executemany", "executescript"}:
+                if (evidence_ref, source_line) in covered_sql_sinks:
+                    continue
                 query = node.args[0] if node.args else None
-                dynamic_query = isinstance(query, (ast.JoinedStr, ast.BinOp)) or (
-                    isinstance(query, ast.Call)
-                    and isinstance(query.func, ast.Attribute)
-                    and query.func.attr == "format"
+                dynamic_query = (
+                    isinstance(query, (ast.JoinedStr, ast.BinOp))
+                    or (
+                        isinstance(query, ast.Call)
+                        and isinstance(query.func, ast.Attribute)
+                        and query.func.attr == "format"
+                    )
+                    or (isinstance(query, ast.Name) and query.id in dynamic_vars)
                 )
                 if dynamic_query:
                     reason = (
@@ -391,6 +425,7 @@ def build_security_flow_candidates(
                             related_symbol=chunk.symbol,
                             strength=CandidateStrength.STRONG,
                             metadata={
+                                "file_path": chunk.file_path,
                                 "sink": callee,
                                 "flow_certainty": FlowCertainty.POSSIBLE_EDGE.value,
                                 "source_line": source_line,

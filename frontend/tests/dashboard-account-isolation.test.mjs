@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const source = readFileSync(join(root, 'src/app/dashboard/page.tsx'), 'utf8');
+const source = readFileSync(join(root, 'src/app/dashboard/page.tsx'), 'utf8').replace(/\r\n/g, '\n');
 const start = source.indexOf('  // Private dashboard summaries');
 const end = source.indexOf('\n  return (', start);
 assert.ok(start >= 0 && end > start, 'Dashboard account-scoped effect must exist');

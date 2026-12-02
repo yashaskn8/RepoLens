@@ -66,6 +66,74 @@ def _deterministic_finding(value: Any) -> bool:
     return bool(source in {"semgrep", "trivy", "osv", "static_scanner"} or "scanner" in detector) and _has_locator(value)
 
 
+def _norm_path(path: Any) -> str:
+    return str(path or "").replace("\\", "/").strip().lstrip("/").lower()
+
+
+def _static_coverage_keys(static_findings: list[Any]) -> tuple[set[tuple[str, str]], set[tuple[str, int]]]:
+    sink_keys: set[tuple[str, str]] = set()
+    line_keys: set[tuple[str, int]] = set()
+    for item in static_findings:
+        if isinstance(item, Mapping):
+            evidence = item.get("evidence") or {}
+            raw_details = item.get("raw_details") or {}
+            rule_id = str(item.get("rule_id") or "")
+        else:
+            evidence = getattr(item, "evidence", None)
+            raw_details = getattr(item, "raw_details", None) or {}
+            rule_id = str(getattr(item, "rule_id", "") or "")
+        file_path = evidence.get("file_path") if isinstance(evidence, Mapping) else getattr(evidence, "file_path", None)
+        start_line = evidence.get("start_line") if isinstance(evidence, Mapping) else getattr(evidence, "start_line", None)
+        norm_file = _norm_path(file_path)
+        if not norm_file:
+            continue
+        sink_kind = raw_details.get("sink_kind") if isinstance(raw_details, Mapping) else None
+        if not sink_kind:
+            if rule_id == "python.security.command-injection-shell":
+                sink_kind = "INPUT_TO_COMMAND"
+            elif rule_id == "python.security.sql-injection-dynamic":
+                sink_kind = "INPUT_TO_DATABASE"
+        if sink_kind:
+            sink_keys.add((norm_file, str(sink_kind)))
+        if isinstance(start_line, int) and not isinstance(start_line, bool):
+            line_keys.add((norm_file, start_line))
+    return sink_keys, line_keys
+
+
+def uncovered_security_flow_candidates(
+    flow_candidates: list[Any],
+    static_findings: list[Any],
+) -> list[Any]:
+    """Return flow hypotheses not already covered by authoritative static scanner findings."""
+    if not static_findings or not flow_candidates:
+        return list(flow_candidates)
+    sink_keys, line_keys = _static_coverage_keys(static_findings)
+    if not sink_keys and not line_keys:
+        return list(flow_candidates)
+    uncovered: list[Any] = []
+    for candidate in flow_candidates:
+        if isinstance(candidate, Mapping):
+            kind = str(candidate.get("candidate_kind") or "")
+            meta = candidate.get("metadata") or {}
+        else:
+            kind = str(getattr(candidate, "candidate_kind", "") or "")
+            meta = getattr(candidate, "metadata", None) or {}
+        effective_kind = "INPUT_TO_DATABASE" if kind == "DYNAMIC_SQL_CONSTRUCTION" else kind
+        source = str(meta.get("source") or "") if isinstance(meta, Mapping) else ""
+        if source.startswith("route_parameter:"):
+            uncovered.append(candidate)
+            continue
+        file_path = _norm_path(meta.get("file_path") if isinstance(meta, Mapping) else None)
+        source_line = meta.get("source_line") if isinstance(meta, Mapping) else None
+        if file_path and (
+            (file_path, effective_kind) in sink_keys
+            or (isinstance(source_line, int) and (file_path, source_line) in line_keys)
+        ):
+            continue
+        uncovered.append(candidate)
+    return uncovered
+
+
 def _output_budget(evidence_count: int) -> int:
     # Structured findings are intentionally small.  This is a deterministic
     # cap, not a promise that a model will use the entire allowance.
@@ -136,7 +204,11 @@ def build_admission_plan(state: Mapping[str, Any], specialist: str) -> AIAdmissi
             max_output_tokens=0,
         )
 
-    security_flow_candidates = state.get("deterministic_security_flow_candidates") or []
+    raw_security_flow_candidates = state.get("deterministic_security_flow_candidates") or []
+    security_flow_candidates = uncovered_security_flow_candidates(
+        list(raw_security_flow_candidates),
+        static_findings,
+    )
     if (
         specialist == "security"
         and static_findings
@@ -262,4 +334,5 @@ __all__ = [
     "admission_for_state",
     "build_admission_map",
     "build_admission_plan",
+    "uncovered_security_flow_candidates",
 ]

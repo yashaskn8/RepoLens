@@ -417,3 +417,76 @@ async def test_security_agent_passes_possible_flow_and_guard_to_specialist():
     assert "POSSIBLE_EDGE" in user_prompt
     assert "resolve_safe_path" in user_prompt
     assert candidate.evidence_refs[0] in user_prompt
+
+
+def test_security_flow_candidates_admit_unsanitized_cmdi_and_dynamic_sql_variable():
+    cmdi_chunk = _chunk(
+        "chunk:cmdi",
+        "def ping(host):\n    cmd = f'ping -c 1 {host}'\n    return subprocess.run(cmd, shell=True)",
+        file_path="app/net.py",
+        symbol="ping",
+    )
+    sanitized_cmdi = _chunk(
+        "chunk:sanitized-cmdi",
+        "def run_safe(spec):\n    clean = sanitize_external_command(spec)\n    return subprocess.run(clean, shell=True)",
+        file_path="app/safe_net.py",
+        symbol="run_safe",
+    )
+    sqli_chunk = _chunk(
+        "chunk:sqli-var",
+        "def search(name):\n    query = f\"SELECT * FROM t WHERE n = '{name}'\"\n    cursor.execute(query)",
+        file_path="app/db.py",
+        symbol="search",
+    )
+    manifest = RepositoryManifest(
+        repository_url="https://github.com/org/repo",
+        commit_hash="a" * 40,
+        files=[],
+    )
+
+    candidates = build_security_flow_candidates(manifest, [cmdi_chunk, sanitized_cmdi, sqli_chunk])
+    kinds = {(item.candidate_kind, item.metadata.get("file_path")) for item in candidates}
+    assert ("INPUT_TO_COMMAND", "app/net.py") in kinds
+    assert ("DYNAMIC_SQL_CONSTRUCTION", "app/db.py") in kinds
+    assert all(item.metadata.get("file_path") != "app/safe_net.py" for item in candidates)
+
+
+def test_parse_llm_findings_binds_candidate_kind_to_rule_id():
+    metadata = ModelExecutionMetadata(model_name="test-model", provider="test")
+    evidence_index = {
+        "chunk:one": {
+            "kind": "chunk",
+            "file_path": "app/workers/event_consumer.py",
+            "start_line": 3,
+            "end_line": 6,
+            "code_snippet": "async def handle(): time.sleep(2.0)",
+        }
+    }
+    payload = {
+        "confidence": 0.9,
+        "findings": [{
+            "candidate_id": "candidate:one",
+            "title": "Blocking call in async function",
+            "description": "Calls time.sleep inside async def.",
+            "severity": "MEDIUM",
+            "category": "correctness",
+            "evidence_refs": ["chunk:one"],
+            "source_behavior": "handle is async",
+            "trigger_condition": "handle is awaited",
+            "failure_mechanism": "time.sleep blocks event loop",
+            "impact_claim": "stalls concurrent tasks",
+            "counter_evidence_considered": [],
+        }],
+    }
+    findings = parse_llm_findings(
+        json.dumps(payload),
+        uuid4(),
+        "correctness",
+        metadata,
+        evidence_index,
+        candidate_evidence={"candidate:one": {"chunk:one"}},
+        candidate_metadata={"candidate:one": {"candidate_kind": "ASYNC_BLOCKING_CALL"}},
+    )
+    assert len(findings) == 1
+    assert findings[0].rule_id == "ASYNC_BLOCKING_CALL"
+    assert findings[0].model_metadata.extra_metadata["candidate_kind"] == "ASYNC_BLOCKING_CALL"

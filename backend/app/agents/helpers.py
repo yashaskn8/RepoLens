@@ -120,6 +120,7 @@ def parse_llm_findings(
     model_metadata: ModelExecutionMetadata,
     evidence_index: EvidenceIndex,
     candidate_evidence: Mapping[str, Set[str]] | None = None,
+    candidate_metadata: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> List[Finding]:
     """Parse only exactly cited, deterministically grounded model findings."""
     findings: List[Finding] = []
@@ -174,7 +175,30 @@ def parse_llm_findings(
             raw_sev = str(item.get("severity", "MEDIUM")).upper()
             severity = Severity[raw_sev] if raw_sev in Severity.__members__ else Severity.MEDIUM
             category = item.get("category", default_category)
+            candidate_id = str(item.get("candidate_id") or "")
+            bound_candidate_meta = (
+                candidate_metadata.get(candidate_id)
+                if candidate_metadata and candidate_id
+                else None
+            )
+            bound_candidate_kind = (
+                str(bound_candidate_meta.get("candidate_kind") or "")
+                if bound_candidate_meta
+                else ""
+            )
             rule_id = item.get("rule_id")
+            primary_ref = item.get("primary_evidence_ref")
+            primary_anchor = evidence_index.get(primary_ref) if primary_ref else None
+            primary_kind = (
+                primary_anchor.get("kind")
+                if isinstance(primary_anchor, Mapping)
+                else getattr(primary_anchor, "kind", None)
+            )
+            if primary_anchor is not None:
+                if primary_kind != "static_finding" and bound_candidate_kind:
+                    rule_id = rule_id or bound_candidate_kind
+            elif not rule_id and bound_candidate_kind:
+                rule_id = bound_candidate_kind
             mitigation = item.get("mitigation_guidance") or item.get("mitigation")
 
             file_path = item.get("file_path", "unknown")
@@ -200,9 +224,7 @@ def parse_llm_findings(
             if candidate_evidence is not None and not has_complete_atomic_contract(atomic_claims):
                 continue
             if atomic_claims:
-                candidate_id = str(item.get("candidate_id") or "")
-                execution_metadata.extra_metadata = {
-                    **execution_metadata.extra_metadata,
+                extra_updates: dict[str, Any] = {
                     "atomic_claims": [claim.model_dump(mode="json") for claim in atomic_claims],
                     "atomic_contract_required": candidate_evidence is not None,
                     "candidate_id": candidate_id or None,
@@ -213,6 +235,15 @@ def parse_llm_findings(
                         start_line=evidence.start_line,
                         end_line=evidence.end_line,
                     ),
+                }
+                if bound_candidate_kind:
+                    extra_updates["candidate_kind"] = bound_candidate_kind
+                if bound_candidate_kind in {"INPUT_TO_COMMAND", "INPUT_TO_DATABASE", "INPUT_TO_FILESYSTEM"}:
+                    extra_updates["sink_kind"] = bound_candidate_kind
+                    extra_updates["flow_required"] = True
+                execution_metadata.extra_metadata = {
+                    **execution_metadata.extra_metadata,
+                    **extra_updates,
                 }
 
             finding = Finding(

@@ -32,6 +32,15 @@ class SemgrepAdapter(BaseScannerAdapter):
         return get_settings().SEMGREP_ENABLED
 
     @property
+    def config_path(self) -> str:
+        return get_settings().SEMGREP_CONFIG_PATH.strip()
+
+    def is_available(self) -> bool:
+        # Semgrep 1.x rejects '--config auto' when '--metrics=off' (exit code 2),
+        # and offline execution requires an explicit local rules path.
+        return super().is_available() and bool(self.config_path and os.path.exists(self.config_path))
+
+    @property
     def _accepted_exit_codes(self) -> FrozenSet[int]:
         return frozenset({0, 1})
 
@@ -40,7 +49,7 @@ class SemgrepAdapter(BaseScannerAdapter):
             self.tool_path,
             "--json",
             "--config",
-            "auto",
+            self.config_path or "auto",
             "--quiet",
             "--no-git-ignore",
             "--metrics=off",

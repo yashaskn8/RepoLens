@@ -318,3 +318,37 @@ async def test_ollama_rejects_explicitly_incomplete_reply():
     with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=response)):
         with pytest.raises(LLMError, match="invalid chat response"):
             await adapter.generate(request)
+
+
+@pytest.mark.asyncio
+async def test_ollama_requests_configured_context_window_and_disables_thinking_for_json() -> None:
+    adapter = OllamaAdapter(enabled=True, model="local-test", context_window_tokens=8192)
+    response = MagicMock(status_code=200)
+    response.json.return_value = {
+        "model": "local-test",
+        "message": {"role": "assistant", "content": '{"ok":true}'},
+        "done": True,
+        "done_reason": "stop",
+        "prompt_eval_count": 10,
+        "eval_count": 5,
+    }
+    schema_request = LLMRequest(
+        messages=[LLMMessage(role="user", content="Extract")],
+        output_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
+        max_tokens=128,
+    )
+    plain_request = LLMRequest(
+        messages=[LLMMessage(role="user", content="Summarize")],
+        max_tokens=128,
+    )
+    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=response)) as post:
+        await adapter.generate(schema_request)
+        schema_payload = post.await_args.kwargs["json"]
+        assert schema_payload["options"]["num_ctx"] == 8192
+        assert schema_payload["format"] == "json"
+        assert schema_payload["think"] is False
+
+        await adapter.generate(plain_request)
+        plain_payload = post.await_args.kwargs["json"]
+        assert plain_payload["options"]["num_ctx"] == 8192
+        assert "think" not in plain_payload

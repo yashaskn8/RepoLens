@@ -317,7 +317,7 @@ async def test_patch_service_read_only_isolation():
         calc_path = os.path.join(tmpdir, "app", "calc.py")
         os.makedirs(os.path.dirname(calc_path), exist_ok=True)
         original_content = "def divide(a, b):\n    return a / b\n"
-        with open(calc_path, "w", encoding="utf-8") as f:
+        with open(calc_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(original_content)
 
         manifest = RepositoryManifest(

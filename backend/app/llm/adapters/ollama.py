@@ -65,6 +65,7 @@ class OllamaAdapter(BaseLLMAdapter):
         model: str | None = None,
         timeout: float | None = None,
         failure_cooldown_seconds: float | None = None,
+        context_window_tokens: int | None = None,
     ) -> None:
         settings = get_settings()
         self.enabled = settings.LOCAL_LLM_ENABLED if enabled is None else enabled
@@ -80,6 +81,12 @@ class OllamaAdapter(BaseLLMAdapter):
             failure_cooldown_seconds
             if failure_cooldown_seconds is not None
             else settings.OLLAMA_FAILURE_COOLDOWN_SECONDS
+        )
+        self.context_window_tokens = max(
+            1,
+            context_window_tokens
+            if context_window_tokens is not None
+            else settings.OLLAMA_CONTEXT_WINDOW_TOKENS,
         )
         self._cooldown_until = 0.0
 
@@ -102,13 +109,19 @@ class OllamaAdapter(BaseLLMAdapter):
             "model": model,
             "messages": [message.model_dump() for message in request.messages],
             "stream": False,
-            "options": {"temperature": request.temperature},
+            "options": {
+                "temperature": request.temperature,
+                "num_ctx": self.context_window_tokens,
+            },
         }
         payload["options"]["num_predict"] = (
             request.max_tokens if request.max_tokens is not None else request.budget.max_output_tokens
         )
         if request.json_mode:
             payload["format"] = "json"
+            # Disable hidden chain-of-thought preamble on thinking-capable local
+            # models so structured JSON occupies message.content within num_predict.
+            payload["think"] = False
 
         started = time.perf_counter()
         try:

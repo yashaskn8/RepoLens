@@ -11,7 +11,7 @@ from app.agents.specialist_provenance import build_specialist_opportunity
 from app.context.runtime import AnalysisRuntimeContext, get_scan_context_engine, resolve_analysis_llm_router
 from app.context.slices import build_specialist_context, candidate_evidence_authority, required_candidate_evidence_refs
 from app.agents.grounding import build_evidence_index
-from app.llm.admission import AdmissionDecision, admission_for_state
+from app.llm.admission import AdmissionDecision, admission_for_state, uncovered_security_flow_candidates
 from app.llm.budgets import SECURITY_ANALYSIS_BUDGET
 from app.llm.execution import ExecutionFailureStage, infer_execution_failure_stage, record_execution_exception
 from app.llm.router import get_llm_router
@@ -85,6 +85,7 @@ async def run_security_agent(
             context_engine.retrieval_service.chunks_by_id.values(),
         )
         candidate_source = "LOCAL_BUILDER" if flow_hypotheses else "NONE"
+    flow_hypotheses = uncovered_security_flow_candidates(flow_hypotheses, static_findings)
     if not flow_hypotheses or not context_engine:
         reason = (
             "NO_CONTEXT_OR_CANDIDATES"
@@ -233,6 +234,10 @@ async def run_security_agent(
             model_metadata=response.metadata,
             evidence_index=evidence_index,
             candidate_evidence=candidate_evidence_authority(specialist_context.slices),
+            candidate_metadata={
+                item.candidate_id: {"candidate_kind": item.candidate_kind, **item.candidate_metadata}
+                for item in specialist_context.slices
+            },
         )
         deterministic_keys = {
             (
@@ -242,6 +247,14 @@ async def run_security_agent(
                 finding.evidences[0].start_line if finding.evidences else None,
             )
             for finding in candidate_findings
+        }
+        deterministic_locations = {
+            (
+                str(finding.evidences[0].file_path).replace("\\", "/").lstrip("/").lower(),
+                finding.evidences[0].start_line,
+            )
+            for finding in candidate_findings
+            if finding.evidences
         }
         candidate_findings.extend(
             finding
@@ -253,6 +266,12 @@ async def run_security_agent(
                 finding.evidences[0].start_line if finding.evidences else None,
             )
             not in deterministic_keys
+            and (
+                str(finding.evidences[0].file_path).replace("\\", "/").lstrip("/").lower()
+                if finding.evidences else None,
+                finding.evidences[0].start_line if finding.evidences else None,
+            )
+            not in deterministic_locations
         )
         if response_payload is None:
             model_invalid_output = True
