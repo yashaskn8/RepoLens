@@ -1,4 +1,5 @@
 import hashlib
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -90,3 +91,54 @@ async def test_scanner_refuses_to_start_with_writable_or_mismatched_prepared_inp
     assert result["production_certification"] is False
     assert result["scanner_artifacts"] == {"binary_sha256": args.binary_sha256, "config_sha256": args.config_sha256}
     run.assert_awaited_once_with(str(tmp_path / "repository"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool, databases", [
+    ("trivy", {"db/metadata.json": b"verified metadata", "db/trivy.db": b"test vulnerability index"}),
+    ("osv", {"osv-scalibr/PyPI/all.zip": b"test offline index", "osv-scalibr/npm/all.zip": b"test index"}),
+])
+async def test_offline_scanner_starts_only_with_approved_database_bytes(tmp_path, monkeypatch, tool, databases):
+    database = tmp_path / "database"
+    for relative, data in databases.items():
+        path = database / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    expected = hashlib.sha256(json.dumps({path: hashlib.sha256(data).hexdigest() for path, data in databases.items()},
+                                         sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    executable = tmp_path / "scanner"
+    rules = tmp_path / "rules"
+    executable.write_bytes(b"fixed binary")
+    rules.write_bytes(b"fixed rules")
+    adapter = {"trivy": staging_workers.OfflineTrivy, "osv": staging_workers.OfflineOSV}[tool]
+    monkeypatch.setattr(adapter, "tool_path", str(executable))
+    monkeypatch.setattr(adapter, "config_path", str(rules))
+    monkeypatch.setattr(adapter, "database_path", database, raising=False)
+    monkeypatch.setattr(staging_workers, "_SCAN_INPUT", tmp_path)
+    monkeypatch.setattr(staging_workers, "materialize_snapshot", Mock(return_value={"coverage": "PARTIAL"}))
+    monkeypatch.setattr(staging_workers, "_mounted_read_only", lambda path: True)
+    result = Mock()
+    result.model_dump.return_value = {"findings": []}
+    run = AsyncMock(return_value=result)
+    monkeypatch.setattr(adapter, "scan", run)
+    args = SimpleNamespace(tenant=str(uuid4()), job=str(uuid4()), repository="https://github.com/example/repo.git",
+                           commit="a" * 40, digest="b" * 64, scanner=tool, bundle=tmp_path / "source.zip",
+                           binary_sha256=hashlib.sha256(executable.read_bytes()).hexdigest(),
+                           config_sha256=hashlib.sha256(rules.read_bytes()).hexdigest(), database_sha256=None)
+    staging_workers.prepare_scan(args)
+    with pytest.raises(RuntimeError, match="database.*digest"):
+        await staging_workers.scan(args)
+    args.database_sha256 = expected
+    test_file = database / next(iter(databases))
+    test_file.write_bytes(b"changed data")
+    with pytest.raises(RuntimeError, match="database.*digest"):
+        await staging_workers.scan(args)
+    test_file.write_bytes(next(iter(databases.values())))
+    monkeypatch.setattr(staging_workers, "_mounted_read_only", lambda path: path != test_file)
+    with pytest.raises(RuntimeError, match="database.*read-only"):
+        await staging_workers.scan(args)
+    run.assert_not_awaited()
+    monkeypatch.setattr(staging_workers, "_mounted_read_only", lambda path: True)
+    admitted = await staging_workers.scan(args)
+    assert admitted["scanner_artifacts"]["database_sha256"] == expected
+    run.assert_awaited_once()

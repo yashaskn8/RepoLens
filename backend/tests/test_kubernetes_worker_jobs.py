@@ -71,3 +71,14 @@ def test_scan_requires_exact_revision_and_digest():
         worker_job(**request("scanner"), scanner="trivy")
     with pytest.raises(ValueError):
         worker_job(**request("scanner"), scanner="trivy", commit="a" * 40, digest="b" * 64)
+
+
+@pytest.mark.parametrize("tool", ["trivy", "osv"])
+def test_vulnerability_scanner_requires_database_digest_in_worker_command(tool):
+    args = {**request("scanner"), "scanner": tool, "commit": "a" * 40, "digest": "b" * 64,
+            "binary_sha256": "c" * 64, "config_sha256": "d" * 64}
+    with pytest.raises(ValueError):
+        worker_job(**args)
+    worker = worker_job(**args, database_sha256="e" * 64)["spec"]["template"]["spec"]["containers"][0]
+    index = worker["command"].index("--database-sha256")
+    assert worker["command"][index + 1] == "e" * 64

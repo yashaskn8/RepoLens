@@ -64,13 +64,7 @@ def _canonical(value: dict) -> bytes:
 
 
 def _manifest(request: WorkerRequest, options: Mapping[str, str]) -> dict:
-    database = options.get("database_sha256")
-    if request.scanner in {"trivy", "osv"}:
-        require_digest(database)
-    elif database is not None:
-        raise ValueError("Database identity does not apply to this worker")
-    return worker_job(**request.model_dump(), **{key: value for key, value in options.items()
-                                                 if key != "database_sha256"})
+    return worker_job(**request.model_dump(), **options)
 
 
 def _receipt_bytes(manifest: dict, database: str | None, controls: str, issued: int, expires: int) -> bytes:

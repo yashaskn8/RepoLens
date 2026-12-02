@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import hashlib
 import hmac
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,8 @@ from app.ingestion.snapshot import RepositorySnapshotService
 _SCAN_INPUT = Path("/scan-input")
 _SCAN_MARKER_BYTES = 4096
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_DATABASE_BYTES = 2 * 1024**3
+_OSV_ECOSYSTEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,63}\Z")
 
 
 class _OfflineMixin:
@@ -37,8 +40,7 @@ class _OfflineMixin:
 
     def _process_environment(self):
         env = super()._process_environment()
-        env.update(HOME="/scratch", XDG_CACHE_HOME="/scratch/cache",
-                   OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY="/scratch/osv-cache")
+        env.update(HOME="/scratch", XDG_CACHE_HOME="/scratch/cache")
         return env
 
     async def _execute_command(self, cmd, cwd, timeout_seconds=None):
@@ -65,31 +67,34 @@ class OfflineSemgrep(_OfflineMixin, SemgrepAdapter):
 
 class OfflineTrivy(_OfflineMixin, TrivyAdapter):
     config_path = "/opt/repolens/rules/trivy.yaml"
+    database_path = Path("/opt/repolens/scanner-data/trivy")
 
     @property
     def tool_path(self):
         return "/usr/local/bin/trivy"
 
     def _build_command(self, repo_dir):
-        cache = Path("/scratch/trivy-cache")
-        if not (cache / "db/trivy.db").is_file():
-            raise RuntimeError("Offline database unavailable")
         return [self.tool_path, "fs", "--config", self.config_path,
-                "--cache-dir", str(cache), "--scanners", "vuln",
+                "--cache-dir", str(self.database_path), "--cache-backend", "memory", "--scanners", "vuln",
                 "--skip-db-update", "--skip-java-db-update", "--skip-check-update",
                 "--offline-scan", "--format", "json", "--quiet", repo_dir]
 
 
 class OfflineOSV(_OfflineMixin, OSVScannerAdapter):
     config_path = "/opt/repolens/rules/osv.toml"
+    database_path = Path("/opt/repolens/scanner-data/osv")
 
     @property
     def tool_path(self):
         return "/usr/local/bin/osv-scanner"
 
+    def _process_environment(self):
+        env = super()._process_environment()
+        env["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"] = str(self.database_path)
+        env["OSV_SCALIBR_LOCAL_DB_CACHE_DIRECTORY"] = str(self.database_path)
+        return env
+
     def _build_command(self, repo_dir):
-        if not Path("/scratch/osv-cache/osv-scalibr").is_dir():
-            raise RuntimeError("Offline database unavailable")
         return [self.tool_path, "scan", "source", "--offline", "--no-resolve",
                 "--no-call-analysis=go", "--no-ignore", "--recursive",
                 "--config", self.config_path, "--format", "json", repo_dir]
@@ -128,18 +133,62 @@ def _mounted_read_only(path: Path) -> bool:
     return os.name == "posix" and bool(os.statvfs(path).f_flag & os.ST_RDONLY)
 
 
-def _verify_scanner_asset(path: Path, digest: str, label: str, max_bytes: int) -> str:
-    if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
-        raise RuntimeError(f"Approved scanner {label} digest is required")
+def _hash_scanner_asset(path: Path, label: str, max_bytes: int) -> tuple[str, int]:
     if path.is_symlink() or not path.is_file() or not _mounted_read_only(path):
         raise RuntimeError(f"Scanner {label} requires a regular, read-only file")
     with path.open("rb") as stream:
-        if not 0 < os.fstat(stream.fileno()).st_size <= max_bytes:
+        size = os.fstat(stream.fileno()).st_size
+        if not 0 < size <= max_bytes:
             raise RuntimeError(f"Scanner {label} size is outside its bounds")
-        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        return hashlib.file_digest(stream, "sha256").hexdigest(), size
+
+
+def _verify_scanner_digest(actual: str, digest: str, label: str) -> str:
+    if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+        raise RuntimeError(f"Approved scanner {label} digest is required")
     if not hmac.compare_digest(actual, digest):
         raise RuntimeError(f"Scanner {label} digest does not match")
     return actual
+
+
+def _verify_scanner_asset(path: Path, digest: str, label: str, max_bytes: int) -> str:
+    actual, _ = _hash_scanner_asset(path, label, max_bytes)
+    return _verify_scanner_digest(actual, digest, label)
+
+
+def _immutable_directory(path: Path) -> None:
+    if path.is_symlink() or not path.is_dir() or not _mounted_read_only(path):
+        raise RuntimeError("Scanner database requires a read-only directory")
+
+
+def scanner_database_digest(tool: str, root: Path) -> str:
+    """Hash the exact immutable database files read by the approved offline profile."""
+    _immutable_directory(root)
+    if tool == "trivy":
+        _immutable_directory(root / "db")
+        files = [root / "db/trivy.db", root / "db/metadata.json"]
+        java = root / "java-db"
+        if java.exists() or java.is_symlink():
+            _immutable_directory(java)
+            files += [java / "trivy-java.db", java / "metadata.json"]
+    elif tool == "osv":
+        cache = root / "osv-scalibr"
+        _immutable_directory(cache)
+        ecosystems = list(islice(cache.iterdir(), 49))
+        if not 1 <= len(ecosystems) <= 48 or any(not _OSV_ECOSYSTEM.fullmatch(path.name) for path in ecosystems):
+            raise RuntimeError("Scanner database ecosystem set is invalid")
+        for path in ecosystems:
+            _immutable_directory(path)
+        files = [path / "all.zip" for path in ecosystems]
+    else:
+        raise ValueError("Unknown scanner database profile")
+    hashes = {}
+    remaining = _DATABASE_BYTES
+    for path in files:
+        digest, size = _hash_scanner_asset(path, "database", remaining)
+        hashes[path.relative_to(root).as_posix()] = digest
+        remaining -= size
+    return hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 async def scan(args):
@@ -165,6 +214,12 @@ async def scan(args):
         "binary_sha256": _verify_scanner_asset(Path(adapter.tool_path), args.binary_sha256, "binary", 256 * 1024**2),
         "config_sha256": _verify_scanner_asset(Path(adapter.config_path), args.config_sha256, "configuration", 8 * 1024**2),
     }
+    if args.scanner in {"trivy", "osv"}:
+        database = getattr(args, "database_sha256", None)
+        if not isinstance(database, str) or not _SHA256.fullmatch(database):
+            raise RuntimeError("Approved scanner database digest is required")
+        actual = scanner_database_digest(args.scanner, adapter.database_path)
+        scanner_artifacts["database_sha256"] = _verify_scanner_digest(actual, database, "database")
     result = await adapter.scan(str(root))
     return {**marker, "scanner_artifacts": scanner_artifacts,
             "production_certification": False, "result": result.model_dump(mode="json")}
@@ -191,6 +246,7 @@ def main():
             p.add_argument("--scanner", choices=("semgrep", "trivy", "osv"), required=True)
             p.add_argument("--binary-sha256", required=True)
             p.add_argument("--config-sha256", required=True)
+            p.add_argument("--database-sha256")
     args = parser.parse_args()
     # Separate operator-only staging entrypoint; never alter existing gates.
     if get_settings().is_production:

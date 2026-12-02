@@ -27,11 +27,15 @@ environment. The separate real-worker Job generator and broker submission method
 The entrypoint is `python -m app.execution.staging_workers --help`.
 Provide only approved public repository fixtures, UUID tenant and job
 identities, private output paths, and (for consumption) the independently
-recorded artifact digest and commit. The scanner image must supply the
-fixed binary paths, trusted configuration files under /opt/repolens/rules,
-and a prepopulated per-worker /scratch/trivy-cache or /scratch/osv-cache as
-appropriate. The worker image must not contain build toolchains. Tool versions,
-rules/database digests and image provenance need independent qualification.
+recorded artifact digest and commit. The scanner image must supply the fixed
+binary paths, trusted configuration under `/opt/repolens/rules`, and populated
+read-only databases under `/opt/repolens/scanner-data/trivy` or
+`/opt/repolens/scanner-data/osv` as appropriate. Trivy and OSV verify the
+aggregate SHA-256 of the approved input files before spawning a scanner. The
+digest is computed from a compact, sorted JSON mapping of relative POSIX paths
+to per-file SHA-256 digests. The worker image must not contain build toolchains.
+Tool versions, rules/database digests and image provenance need independent
+qualification.
 No automatic downloads are performed by the offline commands.
 
 The handoff is source-only: it does not reconstruct Git object storage or
@@ -67,8 +71,8 @@ Kubernetes request. Keep the signing key, provisioning map and ledger out of
 the API and worker accounts. An ambiguous submission is never retried with
 the same receipt. `worker_admission_socket` implements a bounded local packet
 transport that verifies Linux peer UIDs in both directions. This path still
-requires a separately provisioned listener and issuer, verification of actual
-scanner database bytes, and migration of the canonical production callers.
+requires a separately provisioned listener and issuer, live qualification with
+approved scanner artifacts, and migration of the canonical production callers.
 
 An administrator must create the per-run scratch, extracted input and result
 claims and the per-job snapshot claim using the exact derived names in the

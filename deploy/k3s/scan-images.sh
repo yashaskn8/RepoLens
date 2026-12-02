@@ -30,16 +30,24 @@ frontend_image=$(docker image inspect --format '{{.Id}}' repolens-frontend:local
 {
   printf 'image_id=%s\n' "$frontend_image"
   docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-    --entrypoint /bin/sh "$frontend_image" -e -c '
-      printf "installed_zlib_package\n"
-      dpkg-query -W zlib1g
-      printf "installed_minizip_packages\n"
-      dpkg-query -W | grep -i minizip || test "$?" -eq 1
-      printf "minizip_named_files\n"
-      find /usr/lib /usr/local/lib /app -iname "*minizip*" -print
-      printf "node_zlib_version\n"
-      node -p process.versions.zlib
+    --entrypoint /nodejs/bin/node "$frontend_image" -e '
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const metadata = "/var/lib/dpkg/status.d";
+      const packages = fs.readdirSync(metadata).filter(name =>
+        !name.endsWith(".md5sums") && /^(zlib1g|.*minizip.*)$/i.test(name));
+      console.log("installed_packages", packages.sort().map(name => {
+        const data = fs.readFileSync(path.join(metadata, name), "utf8");
+        return {name, version: /^Version: (.+)$/m.exec(data)?.[1]};
+      }));
+      const names = ["/usr/lib", "/usr/local/lib", "/app"].filter(dir => fs.existsSync(dir))
+        .flatMap(dir => fs.readdirSync(dir, {recursive: true}).filter(name => /minizip/i.test(path.basename(name)))
+          .map(name => path.join(dir, name)));
+      console.log("minizip_named_files", names.sort());
+      console.log("node_version", process.version);
+      console.log("node_zlib_version", process.versions.zlib);
     '
+  docker image inspect --format 'size_bytes={{.Size}}' "$frontend_image"
 } > "$out/frontend-minizip-inventory.txt"
 # Publish gate considers all reported HIGH/CRITICAL vulnerabilities, including
 # unfixed issues. CI's private deployment may still run for diagnosis.
