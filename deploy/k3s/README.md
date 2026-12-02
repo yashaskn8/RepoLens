@@ -31,9 +31,10 @@ inode limits inside a private mount namespace. A synthetic restricted pod
 then tests a writable init mount, a read-only scanner mount, separate writable
 scratch, absence of an API token and denied network access to the disposable
 database. The same destination is checked from an authorized pod before and
-after the denial. The proof uses the hosted runner's default runtime and
-synthetic data. Dedicated runsc nodes, quota-enforcing CSI, approved acquisition
-egress and independently bound production receipts each require qualification.
+after the denial. The hosted job uses synthetic data and checks the scanner
+probe's actual containerd runtime against a checksum-pinned gVisor release.
+Persistent runsc nodes, quota-enforcing CSI, approved acquisition egress and
+independently bound production receipts each require qualification.
 
 A manual workflow input can publish tested ARM64 staging images to GHCR
 after successful checks. Confirm package visibility and applicable quotas

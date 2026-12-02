@@ -73,6 +73,7 @@ spec:
   serviceAccountName: repolens-worker
   automountServiceAccountToken: false
   enableServiceLinks: false
+  runtimeClassName: repolens-sandbox
   restartPolicy: Never
   activeDeadlineSeconds: 90
   securityContext:
@@ -127,7 +128,7 @@ spec:
           print(json.dumps({'mount_read_only': True, 'source_write_errno': errno.EROFS,
                             'scratch_writable': True, 'service_token_absent': True,
                             'credential_environment_absent': True, 'database_canary_denied': True,
-                            'runtime_class': 'hosted_default', 'production_certification': False}))
+                            'production_certification': False}))
       securityContext: *restricted
       resources: *bounds
       volumeMounts:
@@ -145,3 +146,10 @@ fi
 positive
 k -n repolens-workers logs scanner-source-boundary-probe -c scanner > "$out/worker-source-boundary.json"
 python3 -m json.tool "$out/worker-source-boundary.json" > /dev/null
+pod_id=$(sudo k3s crictl pods --name scanner-source-boundary-probe -q)
+[[ "$pod_id" =~ ^[a-f0-9]{64}$ ]]
+runtime=$(sudo k3s ctr -n k8s.io containers info "$pod_id" | jq -r '.Runtime.Name')
+[[ "$runtime" == io.containerd.runsc.v1 ]]
+runsc --version > "$out/worker-runtime-version.txt"
+jq -n --arg runtime "$runtime" '{containerd_runtime: $runtime, production_certification: false}' \
+  > "$out/worker-runtime.json"
