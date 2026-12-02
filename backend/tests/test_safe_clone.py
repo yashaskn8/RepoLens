@@ -338,8 +338,10 @@ def test_git_process_tree_guard_stops_descendants(tmp_path, parent_exit_before_c
         else:
             process_tree.terminate()
             process.wait(timeout=5)
-        stopped_size = marker.stat().st_size
+        # The guard owns the descendants until close returns; taking the
+        # size before close races with a still-running child after parent exit.
         process_tree.close()
+        stopped_size = marker.stat().st_size
         time.sleep(0.1)
         assert marker.stat().st_size == stopped_size
     finally:
