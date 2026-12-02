@@ -19,7 +19,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: eecf5e80828165959545c753ab385ad2d4ce1c8c
+      CANDIDATE_SHA: d1caee46902a0d7ce0dd5bd71de8bfc68e8535d7
       TESTING: "true"
       ENVIRONMENT: "development"
       GITHUB_DELIVERY_ENABLED: "false"
@@ -62,4 +62,4 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: eecf5e80828165959545c753ab385ad2d4ce1c8c
+      candidate_sha: d1caee46902a0d7ce0dd5bd71de8bfc68e8535d7

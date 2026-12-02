@@ -262,11 +262,25 @@ jobs:
           cache-dependency-glob: backend/uv.lock
       - name: Install test dependencies from lock
         working-directory: backend
-        run: uv sync --locked --extra dev
+        run: uv sync --locked --extra dev --extra observability
+      - name: Verify locked Windows SDK and cold import
+        working-directory: backend
+        run: uv run --locked --extra dev --extra observability python -c "import opentelemetry.sdk; import app.patching.verification"
+      - name: Bootstrap Windows lifecycle database
+        working-directory: backend
+        run: uv run --locked --extra dev --extra observability alembic upgrade head
+      - name: Windows remediation lifecycle and observability
+        working-directory: backend
+        run: >-
+          uv run --locked --extra dev --extra observability python -m pytest
+          tests/test_phase4_observability_release_gate.py
+          tests/test_observability.py
+          tests/test_cold_imports.py
+          -q
       - name: Exercise Windows reparse-point handling
         working-directory: backend
         run: >-
-          uv run --locked --extra dev python -m pytest
+          uv run --locked --extra dev --extra observability python -m pytest
           tests/test_manifest_builder.py::test_manifest_skips_symlink_file_without_reading_external_target
           tests/test_agent_security_harness.py::test_corpus_loader_rejects_linked_case_file
           tests/test_agent_tool_remediation.py::test_post_registration_symlink_swap_fails_closed
