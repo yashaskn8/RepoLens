@@ -237,7 +237,7 @@ def test_exact_sha_rehydration_success(monkeypatch):
         # Mock git commands
         if "fetch" in cmd:
             command_order.append("fetch")
-            assert "--filter=blob:none" in cmd
+            assert not any(arg.startswith("--filter=") for arg in cmd)
             assert "--tags" not in cmd
         elif "checkout --detach" in cmd_str:
             command_order.append("checkout")

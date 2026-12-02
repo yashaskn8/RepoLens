@@ -130,7 +130,9 @@ def has_complete_atomic_contract(claims: list[AtomicClaim]) -> bool:
         AtomicClaimType.IMPACT,
         AtomicClaimType.SEVERITY,
     }
-    if not required.issubset(by_type):
+    if (len(by_type) != len(claims)
+            or len({claim.claim_id for claim in claims}) != len(claims)
+            or not required.issubset(by_type)):
         return False
     return (
         not by_type[AtomicClaimType.SOURCE_BEHAVIOR].depends_on

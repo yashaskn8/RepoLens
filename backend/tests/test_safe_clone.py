@@ -58,7 +58,7 @@ def test_clone_repository_invokes_git_safely():
             command_order.append("clone")
             assert "--depth" in cmd
             assert "1" in cmd
-            assert "--filter=blob:none" in cmd
+            assert not any(arg.startswith("--filter=") for arg in cmd)
             assert "--no-tags" in cmd
             assert "--no-checkout" in cmd
             assert "--no-recurse-submodules" in cmd
@@ -66,6 +66,8 @@ def test_clone_repository_invokes_git_safely():
             assert "core.autocrlf=false" in cmd
         else:
             assert "checkout" in cmd
+            assert env["GIT_NO_LAZY_FETCH"] == "1"
+            assert env["GIT_ALLOW_PROTOCOL"] == ""
             assert kwargs["cwd"] == "/tmp/test_dir"
             command_order.append("checkout")
         return CompletedGitProcess()
@@ -336,8 +338,10 @@ def test_git_process_tree_guard_stops_descendants(tmp_path, parent_exit_before_c
         else:
             process_tree.terminate()
             process.wait(timeout=5)
-        stopped_size = marker.stat().st_size
+        # The guard owns the descendants until close returns; taking the
+        # size before close races with a still-running child after parent exit.
         process_tree.close()
+        stopped_size = marker.stat().st_size
         time.sleep(0.1)
         assert marker.stat().st_size == stopped_size
     finally:
@@ -545,3 +549,21 @@ def test_invalid_git_branch_never_allocates_a_clone_workspace(invalid_branch):
 def test_git_branch_validator_accepts_ordinary_names(valid_branch):
     from app.ingestion.clone import validate_git_branch_name
     assert validate_git_branch_name(valid_branch) == valid_branch
+
+def test_tree_budget_offline_even_with_promisor_config(tmp_path):
+    """A complete local pack must be inspectable without contacting its remote."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / "sample.py").write_bytes(b"answer = 42\n")
+    subprocess.run(["git", "add", "sample.py"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+         "commit", "-qm", "fixture"], cwd=repo, check=True,
+    )
+    subprocess.run(["git", "config", "remote.origin.promisor", "true"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "remote.origin.url", str(tmp_path / "absent")], cwd=repo, check=True)
+    assert validate_repository_tree_budget(
+        str(repo), "HEAD", max_files=2, max_file_bytes=100,
+        max_total_bytes=100, max_git_object_bytes=1024 * 1024,
+    ) == (1, 12)

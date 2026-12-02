@@ -523,9 +523,9 @@ def validate_repository_tree_budget(
 ) -> tuple[int, int]:
     """Inspect a commit tree before checkout and reject over-budget blob sets.
 
-    Partial clone leaves source blobs unmaterialized until checkout. This
-    bounded `ls-tree` pass admits the exact tree only when file-count, per-blob,
-    aggregate bytes, and metadata output fit ingestion policy.
+    Acquisition materializes a bounded pack before this offline `ls-tree`
+    pass. Admit the exact tree only when file-count, per-blob, aggregate
+    bytes, and metadata output fit ingestion policy.
     """
     metadata_limit = max(64 * 1024, max_files * (_MAX_GIT_PATH_BYTES + 128))
     if max_git_object_bytes is None:
@@ -533,11 +533,13 @@ def validate_repository_tree_budget(
     if _git_object_store_bytes(repository_dir) > max_git_object_bytes:
         raise RepositoryResourceLimitError("Git object-store exceeds its configured byte limit")
     command = ["git", "-c", "core.symlinks=false", "-c", "core.autocrlf=false", "ls-tree", "-r", "-l", "-z", commit_ref]
+    environment = safe_git_environment()
+    environment.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     process_tree = _GitProcessTreeGuard()
     process = process_tree.start(
         command,
         cwd=repository_dir,
-        env=safe_git_environment(),
+        env=environment,
         shell=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -753,7 +755,7 @@ def clone_repository(
         "--depth",
         "1",
         "--no-tags",
-        "--filter=blob:none",
+        # Acquire one bounded shallow pack; size inspection must not fetch blobs individually.
         "--no-checkout",
         "--no-recurse-submodules",
         "--config",
@@ -800,7 +802,7 @@ def clone_repository(
 
         checkout_result = _run_clone_with_object_budget(
             ["git", "checkout", "--detach", "HEAD"],
-            environment=env,
+            environment={**env, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
             repository_dir=dest_dir,
             cwd=dest_dir,
             timeout_seconds=timeout,

@@ -27,13 +27,13 @@ def reciprocal_rank_fusion(
 
     for channel, ranked_items in channel_rankings.items():
         seen_in_channel: set[str] = set()
-        for rank_idx, (chunk_id, _channel_score) in enumerate(ranked_items):
+        for chunk_id, _channel_score in ranked_items:
             if chunk_id in seen_in_channel:
                 # A duplicate vector/lexical posting must not earn another
                 # vote from the same evidence channel.
                 continue
             seen_in_channel.add(chunk_id)
-            rank = rank_idx + 1  # 1-indexed rank
+            rank = len(seen_in_channel)  # Rank unique evidence, not duplicate postings.
             rrf_score = 1.0 / (k + rank)
             rrf_scores[chunk_id] += rrf_score
             if channel not in contributing_channels[chunk_id]:

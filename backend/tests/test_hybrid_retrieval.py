@@ -506,9 +506,48 @@ def test_rrf_deduplicates_replayed_ids_within_one_channel():
     indexed = {chunk_id: (score, channels) for chunk_id, score, channels in fused}
     assert indexed["one"][0] == pytest.approx(2.0 / 61.0)
     assert indexed["one"][1] == [RetrievalChannel.EXACT, RetrievalChannel.DENSE]
-    assert indexed["two"][0] == pytest.approx(1.0 / 63.0)
+    # Replayed postings cannot consume rank positions of unique evidence.
+    assert indexed["two"][0] == pytest.approx(1.0 / 62.0)
 
 
 def test_rrf_rejects_negative_smoothing_constants():
     with pytest.raises(ValueError, match="must not be negative"):
         reciprocal_rank_fusion({RetrievalChannel.EXACT: [("one", 1.0)]}, k=-1)
+
+
+def test_duplicate_postings_do_not_shift_unique_rrf_ranks():
+    channel = RetrievalChannel.LEXICAL
+    clean = {channel: [("a", 1.0), ("b", 0.5)]}
+    duplicated = {channel: [("a", 1.0), ("a", 1.0), ("b", 0.5)]}
+    assert reciprocal_rank_fusion(clean) == reciprocal_rank_fusion(duplicated)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply,top_k,expected,method", [
+    ([("b", -0.9)], 1, ["b"], "neural"),
+    ([("b", -0.9)], 2, ["a", "b"], "rrf"),
+    ([("b", 0.9), ("b", 0.8)], 1, ["a"], "rrf"),
+    ([("unknown", 0.9)], 1, ["a"], "rrf"),
+    ([("b", float("nan"))], 1, ["a"], "rrf"),
+])
+async def test_retrieval_never_compares_partial_neural_scores_with_rrf(
+    reply, top_k, expected, method,
+):
+    chunks = [
+        CodeChunk(
+            chunk_id=cid, commit_sha="a" * 40, file_path=f"src/{cid}.py",
+            language="python", symbol=cid, symbol_kind=ChunkSymbolKind.FUNCTION,
+            start_line=1, end_line=1, content=f"def {cid}(): pass",
+            content_hash=content_hash(cid), index_version=INDEX_VERSION,
+        )
+        for cid in ("a", "b")
+    ]
+    reranker = MagicMock()
+    reranker.rerank = AsyncMock(return_value=reply)
+    service = RetrievalService(chunks=chunks, reranker=reranker)
+    service._search_exact = MagicMock(return_value=[("a", 1.0), ("b", 0.5)])
+    service._search_lexical = MagicMock(return_value=[])
+    service._search_dense = AsyncMock(return_value=[])
+    results = await service.retrieve(RetrievalQuery(query="target", top_k=top_k))
+    assert [result.chunk_id for result in results] == expected
+    assert all(result.provenance["ranking_method"] == method for result in results)
