@@ -104,6 +104,8 @@ class RepositorySnapshotService:
             "GIT_TRACE_PACKET": "",
             "GIT_TRACE_SETUP": "",
         })
+        if args and args[0] == "checkout":
+            env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
         if askpass is not None:
             script_path, token = askpass
             env["GIT_ASKPASS"] = f'"{sys.executable}" "{script_path}"'
@@ -199,9 +201,8 @@ class RepositorySnapshotService:
             def run_git(
                 args: list[str], *, cwd: str, timeout: int, object_budgeted: bool = False
             ) -> Tuple[int, str, str]:
-                # Checkout can trigger lazy blob retrieval in a partial clone;
-                # preserve GitHub App askpass for that transport as well.
-                uses_transport = bool(args and args[0] in {"fetch", "checkout"})
+                # Only bounded fetch may use network credentials; checkout is offline.
+                uses_transport = bool(args and args[0] == "fetch")
                 return self._run_git_cmd(
                     args,
                     cwd=cwd,
@@ -225,7 +226,7 @@ class RepositorySnapshotService:
 
             # 5. Fetch specific commit SHA (shallow depth=1)
             fetch_code, fetch_out, fetch_err = run_git(
-                ["fetch", "--filter=blob:none", "--depth=1", "--no-recurse-submodules", "origin", cleaned_sha],
+                ["fetch", "--depth=1", "--no-recurse-submodules", "origin", cleaned_sha],
                 cwd=workspace_path,
                 timeout=timeout,
                 object_budgeted=True,
@@ -246,7 +247,7 @@ class RepositorySnapshotService:
                         cleaned_branch = None
                     if cleaned_branch is not None:
                         fallback_code, _, _ = run_git(
-                            ["fetch", "--filter=blob:none", "--depth=50", "--no-recurse-submodules", "origin", cleaned_branch],
+                            ["fetch", "--depth=50", "--no-recurse-submodules", "origin", cleaned_branch],
                             cwd=workspace_path,
                             timeout=timeout,
                             object_budgeted=True,
