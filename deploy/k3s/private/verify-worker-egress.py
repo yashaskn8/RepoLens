@@ -90,6 +90,7 @@ from time import sleep
 page_bytes = 4096
 block_bytes = 1024 * 1024
 held = []
+sleep(8)
 print('allocation-started', flush=True)
 for _ in range(96):
     block = bytearray(block_bytes)
@@ -207,26 +208,56 @@ def memory_evidence():
         spec["containers"][0]["resources"]["limits"]["memory"] = limit
         kubectl("create", "-f", "-", body={"apiVersion": "v1", "kind": "Pod", **template})
         try:
-            # A real failure state, start marker and kernel kill are all required.
-            kubectl("-n", WORKERS, "wait", f"--for=jsonpath={{.status.phase}}={expected_phase}",
-                    f"pod/{name}", "--timeout=70s")
-            status = json.loads(kubectl("-n", WORKERS, "get", "pod", name, "-o", "json"))["status"]
+            kubectl("-n", WORKERS, "wait", "--for=jsonpath={.status.phase}=Running", f"pod/{name}", "--timeout=40s")
+            placement = sandbox_cgroup(name)
+            # Observe either terminal outcome promptly, including an unexpectedly successful workload.
+            deadline = time.monotonic() + 36
+            while True:
+                status = json.loads(kubectl("-n", WORKERS, "get", "pod", name, "-o", "json"))["status"]
+                if status["phase"] in {"Succeeded", "Failed"}:
+                    break
+                assert time.monotonic() < deadline, "Memory workload did not terminate"
+                time.sleep(0.5)
             container = status["containerStatuses"][0]
             ended = container["state"]["terminated"]
             markers = kubectl("-n", WORKERS, "logs", name).splitlines()
+            assert status["phase"] == expected_phase, (name, placement, ended["reason"], markers)
             assert container["restartCount"] == 0 and markers and markers[0] == "allocation-started"
             if expected_phase == "Succeeded":
                 assert ended["exitCode"] == 0 and markers == ["allocation-started", "resident-target-reached"]
             else:
                 assert ended["reason"] == "OOMKilled" and ended["exitCode"] == 137 and markers == ["allocation-started"]
             results[name] = {"configured_limit": limit, "phase": status["phase"], "exit_code": ended["exitCode"],
-                             "termination_reason": ended["reason"], "restarts": container["restartCount"]}
+                             "termination_reason": ended["reason"], "restarts": container["restartCount"],
+                             "sandbox_cgroup": placement}
         except (AssertionError, subprocess.CalledProcessError):
             print(kubectl("-n", WORKERS, "get", "pod", name, "-o", "jsonpath={.status}"), file=sys.stderr)
             raise
         finally:
             kubectl("-n", WORKERS, "delete", "pod", name, "--ignore-not-found", "--wait=false")
     return {"resident_target_bytes": 96 * 1024 * 1024, "pods": results, "production_certification": False}
+
+
+def sandbox_cgroup(name):
+    def host(*args):
+        return subprocess.run(["sudo", *args], check=True, capture_output=True, text=True, timeout=12).stdout
+
+    identity = host("k3s", "crictl", "pods", "--name", name, "-q").strip()
+    assert len(identity) == 64 and all(c in "0123456789abcdef" for c in identity), "Missing unique sandbox ID"
+    tasks = host("k3s", "ctr", "-n", "k8s.io", "tasks", "list")
+    pid, = [int(parts[1]) for line in tasks.splitlines() if (parts := line.split()) and parts[0] == identity]
+    assert pid > 1
+    cgroup, = [line[3:] for line in host("cat", f"/proc/{pid}/cgroup").splitlines() if line.startswith("0::/")]
+    assert ".." not in Path(cgroup).parts
+    member = Path("/sys/fs/cgroup") / cgroup.lstrip("/")
+    limits = []
+    while member != Path("/sys"):
+        path = member / "memory.max"
+        if path.is_file():
+            limits.append(host("cat", str(path)).strip())
+        member = member.parent
+    assert limits, "No host cgroup v2 memory hierarchy found"
+    return {"path": cgroup, "memory_max_chain": limits}
 
 
 def main(out):

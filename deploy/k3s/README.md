@@ -45,6 +45,8 @@ that its own scratch mount is empty and writable.
 Two additional gVisor Pods touch the same bounded resident memory workload.
 The qualification requires the higher-limit Pod to complete and the
 lower-limit Pod to be reported OOMKilled before it reaches the target.
+The hosted run configures runsc's systemd cgroup driver and records the
+sandbox task's host cgroup memory-limit hierarchy for both control Pods.
 Persistent runsc nodes, quota-enforcing CSI, approved acquisition egress and
 independently bound production receipts each require qualification.
 
