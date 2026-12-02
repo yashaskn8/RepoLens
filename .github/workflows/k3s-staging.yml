@@ -23,6 +23,10 @@ on:
         description: Publish tested ARM64 staging images to GHCR (verify package visibility and quota first)
         type: boolean
         default: false
+      qualify_revision:
+        description: Full application SHA to qualify on a qualification tag
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -30,7 +34,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   private-k3s:
-    if: ${{ github.ref == 'refs/heads/main' && !github.event.repository.private }}
+    if: ${{ github.ref == 'refs/heads/main' && !github.event.repository.private && !inputs.qualify_revision }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     permissions:
@@ -40,19 +44,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Build actual ARM64 application images
+      - name: Verify exact staging revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - &build_images
+        name: Build actual ARM64 application images
         run: |
           set -euo pipefail
           mkdir -p k3s-evidence
+          source_sha=$(git rev-parse HEAD)
+          printf '%s\n' "$source_sha" > k3s-evidence/source-revision.txt
+          printf '%s\n' "$GITHUB_SHA" > k3s-evidence/workflow-revision.txt
           docker pull python:3.12-slim
           docker pull node:22-bookworm-slim
           py=$(docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}')
           node=$(docker image inspect node:22-bookworm-slim --format '{{index .RepoDigests 0}}')
           printf '%s\n%s\n' "$py" "$node" > k3s-evidence/base-images.txt
-          docker build --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$GITHUB_SHA" -t repolens-backend:local backend
-          docker build --build-arg NODE_BASE="$node" --build-arg SOURCE_COMMIT="$GITHUB_SHA" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend
+          docker build --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$source_sha" -t repolens-backend:local backend
+          docker build --build-arg NODE_BASE="$node" --build-arg SOURCE_COMMIT="$source_sha" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend
           docker image inspect --format '{{.Id}} {{.Architecture}}' repolens-backend:local repolens-frontend:local > k3s-evidence/application-images.txt
-      - name: Verify checkpoint entrypoint in exact read-only runtime image
+      - &verify_checkpoint
+        name: Verify checkpoint entrypoint in exact read-only runtime image
         run: |
           set -euo pipefail
           docker run --rm --network none --read-only \
@@ -67,13 +78,16 @@ jobs:
             -e ARTIFACT_STORAGE_BACKEND=local \
             -e CHECKPOINT_BACKEND=POSTGRES \
             repolens-backend:local python -c 'from app.agents.checkpointer import _strict_serializer, CheckpointBackend, resolve_checkpoint_backend; from app.core.config import get_settings; assert resolve_checkpoint_backend(get_settings()) == CheckpointBackend.POSTGRES; _strict_serializer("plain")'
-      - name: Start actual ephemeral K3s
+      - &start_k3s
+        name: Start actual ephemeral K3s
         run: bash deploy/k3s/ci-install.sh
-      - name: Import images into K3s containerd
+      - &import_images
+        name: Import images into K3s containerd
         run: |
           set -euo pipefail
           docker save repolens-backend:local repolens-frontend:local | sudo k3s ctr images import -
-      - name: Deploy private database and bootstrap schema
+      - &bootstrap_private_database
+        name: Deploy private database and bootstrap schema
         run: |
           set -euo pipefail
           k() { sudo k3s kubectl "$@"; }
@@ -89,13 +103,15 @@ jobs:
           k -n repolens-private rollout status statefulset/postgres --timeout=300s
           k apply -f deploy/k3s/private/migration.yaml
           bash deploy/k3s/private/wait-migration.sh
-      - name: Deploy private application and verify safety and recovery
+      - &verify_private_application
+        name: Deploy private application and verify safety and recovery
         run: |
           sudo k3s kubectl apply -k deploy/k3s/workloads
           bash deploy/k3s/private/verify.sh k3s-evidence
           bash deploy/k3s/private/verify-operations.sh k3s-evidence
           bash deploy/k3s/private/verify-admission.sh k3s-evidence
-      - name: Scan exact application images and create SBOMs
+      - &scan_images
+        name: Scan exact application images and create SBOMs
         run: bash deploy/k3s/scan-images.sh k3s-evidence
       - name: Publish tested staging images only when explicitly requested
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_images }}
@@ -113,16 +129,53 @@ jobs:
             docker push "$ref"
             docker image inspect "$ref" --format '{{index .RepoDigests 0}}' >> k3s-evidence/published-images.txt
           done
-      - name: Collect bounded diagnostics
+      - &collect_diagnostics
+        name: Collect bounded diagnostics
         if: always()
         run: |
           mkdir -p k3s-evidence
           sudo k3s kubectl -n repolens-private get pods,job,pvc -o wide > k3s-evidence/final-workloads.txt 2>/dev/null || true
           sudo k3s kubectl -n repolens-private get events --sort-by=.metadata.creationTimestamp > k3s-evidence/events.txt 2>/dev/null || true
           sudo k3s kubectl -n kube-system get pods -o wide > k3s-evidence/system-pods.txt 2>/dev/null || true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - &upload_evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: k3s-private-evidence
           path: k3s-evidence
           retention-days: 7
+  qualify-k3s:
+    if: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/qualification-') && !github.event.repository.private && inputs.qualify_revision != '' && inputs.publish_images != true }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify and check out the exact application revision
+        env:
+          QUALIFY_REVISION: ${{ inputs.qualify_revision }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_REF" = "refs/tags/qualification-${GITHUB_SHA:0:12}"
+          [[ "$QUALIFY_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$QUALIFY_REVISION" != "$GITHUB_SHA" ]]; then
+            # A workflow-only child can qualify its parent during the initial rollout.
+            test "$(git rev-parse HEAD^)" = "$QUALIFY_REVISION"
+            test "$(git diff --name-only "$QUALIFY_REVISION" "$GITHUB_SHA")" = '.github/workflows/k3s-staging.yml'
+            git checkout --detach "$QUALIFY_REVISION"
+          fi
+          test "$(git rev-parse HEAD)" = "$QUALIFY_REVISION"
+      - *build_images
+      - *verify_checkpoint
+      - *start_k3s
+      - *import_images
+      - *bootstrap_private_database
+      - *verify_private_application
+      - *scan_images
+      - *collect_diagnostics
+      - *upload_evidence
