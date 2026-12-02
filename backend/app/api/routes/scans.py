@@ -112,23 +112,33 @@ def _commit_scan_execution(db: Session, *, scan_id: str, tenant_id: str) -> None
     db.commit()
 
 
-def _scan_resource(db: Session, scan_model: ScanModel) -> Scan:
+def _scan_finding_counts(db: Session, scans: list[ScanModel]) -> dict[str, int]:
+    commits = {scan.id: scan.commit_hash or "__missing_commit__" for scan in scans}
+    counts = dict.fromkeys(commits, 0)
+    if not counts:
+        return counts
+
     candidate_findings = (
         db.query(FindingModel)
+        .options(selectinload(FindingModel.evidences))
         .filter(
-            FindingModel.scan_id == scan_model.id,
+            FindingModel.scan_id.in_(list(commits)),
             FindingModel.verification_verdict == VerificationVerdict.CONFIRMED.value,
         )
-        .all()
+        .yield_per(250)
     )
-    findings_count = sum(
-        1
-        for finding in candidate_findings
+    for finding in candidate_findings:
         if is_canonical_confirmed_finding(
             finding,
-            expected_commit_sha=scan_model.commit_hash or "__missing_commit__",
-        )
-    )
+            expected_commit_sha=commits[finding.scan_id],
+        ):
+            counts[finding.scan_id] += 1
+    return counts
+
+
+def _scan_resource(db: Session, scan_model: ScanModel, *, findings_count: int | None = None) -> Scan:
+    if findings_count is None:
+        findings_count = _scan_finding_counts(db, [scan_model])[scan_model.id]
     metadata = scan_model.model_metadata if isinstance(scan_model.model_metadata, dict) else {}
     requested_branch = metadata.get("requested_branch")
     resolved_branch = metadata.get("resolved_branch_or_ref")
@@ -1076,7 +1086,8 @@ def list_scans(
         .limit(limit)
         .all()
     )
-    return [_scan_resource(db, row) for row in rows]
+    counts = _scan_finding_counts(db, rows)
+    return [_scan_resource(db, row, findings_count=counts[row.id]) for row in rows]
 
 
 @router.get("/{scan_id}", response_model=Scan)

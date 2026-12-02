@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 import pytest
+from sqlalchemy import event
 
 from app.models.finding import EvidenceModel, FindingModel
 from app.models.scan import ScanModel
@@ -193,6 +194,63 @@ def test_list_scans_returns_only_current_users_scans(client, db_session):
     returned_ids = {scan["id"] for scan in response.json()}
     assert owned_scan.id in returned_ids
     assert other_scan.id not in returned_ids
+
+
+@pytest.mark.parametrize(("grounded_findings", "evidence_reads"), [(1, 1), (250, 2)])
+def test_scan_history_counts_grounded_findings_in_bounded_queries(
+    client, db_session, grounded_findings, evidence_reads
+):
+    created_at = datetime(2025, 2, 1, tzinfo=timezone.utc)
+    scan_ids = [str(uuid4()) for _ in range(4)]
+    for index, scan_id in enumerate(scan_ids):
+        db_session.add(ScanModel(
+            id=scan_id,
+            owner_user_id=str(uuid4()) if index == 3 else None,
+            repository_url="https://github.com/example/fixture.git",
+            status=ScanStatus.COMPLETED.value,
+            commit_hash="a" * 40,
+            created_at=created_at + timedelta(seconds=index),
+        ))
+        valid_count = grounded_findings if index == 1 else int(index > 1)
+        for evidence_commit in ("a" * 40,) * valid_count + ("b" * 40,):
+            finding = FindingModel(
+                id=str(uuid4()), scan_id=scan_id, title="Reviewed arithmetic", description="Synthetic evidence",
+                verification_verdict=VerificationVerdict.CONFIRMED.value,
+            )
+            snippet = "total = units + 1"
+            finding.evidences.append(EvidenceModel(
+                id=str(uuid4()), file_path="fixture.py", start_line=1, end_line=1, code_snippet=snippet,
+                context_notes=build_grounding_context_notes(
+                    commit_sha=evidence_commit, file_path="fixture.py", start_line=1, end_line=1,
+                    file_sha256=hashlib.sha256(snippet.encode()).hexdigest(),
+                    snippet_sha256=hashlib.sha256(snippet.encode()).hexdigest(),
+                ),
+            ))
+            db_session.add(finding)
+    db_session.commit()
+    db_session.expire_all()
+
+    queries = []
+
+    def record_read(_conn, _cursor, statement, parameters, _context, _many):
+        queries.append((" ".join(statement.lower().split()), parameters))
+
+    connection = db_session.get_bind()
+    event.listen(connection, "before_cursor_execute", record_read)
+    try:
+        response = client.get("/api/v1/scans?limit=2&offset=1")
+    finally:
+        event.remove(connection, "before_cursor_execute", record_read)
+
+    assert response.status_code == 200
+    assert [(item["id"], item["findings_count"]) for item in response.json()] == [
+        (scan_ids[1], grounded_findings), (scan_ids[0], 0),
+    ]
+    assert all(item["findings"] == [] for item in response.json())
+    finding_reads = [params for query, params in queries if " from findings " in query]
+    assert len(finding_reads) == 1
+    assert set(finding_reads[0]) == {scan_ids[1], scan_ids[0], VerificationVerdict.CONFIRMED.value}
+    assert sum(" from evidences " in query for query, _ in queries) == evidence_reads
 
 
 def test_get_scan_not_found(client):
