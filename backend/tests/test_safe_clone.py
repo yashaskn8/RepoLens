@@ -479,6 +479,9 @@ def test_safe_git_environment_blocks_redirects_and_external_protocols(monkeypatc
     from app.ingestion.clone import safe_git_environment
     monkeypatch.setenv("GIT_CONFIG_COUNT", "5")
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file:ssh:ext")
+    monkeypatch.setenv("GIT_SSL_NO_VERIFY", "true")
+    monkeypatch.setenv("SSL_CERT_DIR", "/unapproved")
+    monkeypatch.setenv("CURL_CA_BUNDLE", "/unapproved/roots")
     monkeypatch.setattr(
         "app.ingestion.clone.get_settings",
         lambda: SimpleNamespace(is_production=True),
@@ -488,7 +491,10 @@ def test_safe_git_environment_blocks_redirects_and_external_protocols(monkeypatc
     assert env["GIT_PROTOCOL_FROM_USER"] == "0"
     assert env["GIT_CONFIG_KEY_0"] == "http.followRedirects"
     assert env["GIT_CONFIG_VALUE_0"] == "false"
-    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_CONFIG_KEY_1"] == "http.sslVerify"
+    assert env["GIT_CONFIG_VALUE_1"] == "true"
+    assert env["GIT_CONFIG_COUNT"] == "2"
+    assert not {"GIT_SSL_NO_VERIFY", "SSL_CERT_DIR", "CURL_CA_BUNDLE"} & env.keys()
 
 
 def test_production_git_environment_does_not_inherit_proxy_credentials(monkeypatch):

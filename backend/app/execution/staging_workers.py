@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 
@@ -24,6 +27,7 @@ from app.ingestion.snapshot import RepositorySnapshotService
 
 _SCAN_INPUT = Path("/scan-input")
 _SCAN_MARKER_BYTES = 4096
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class _OfflineMixin:
@@ -60,6 +64,8 @@ class OfflineSemgrep(_OfflineMixin, SemgrepAdapter):
 
 
 class OfflineTrivy(_OfflineMixin, TrivyAdapter):
+    config_path = "/opt/repolens/rules/trivy.yaml"
+
     @property
     def tool_path(self):
         return "/usr/local/bin/trivy"
@@ -68,13 +74,15 @@ class OfflineTrivy(_OfflineMixin, TrivyAdapter):
         cache = Path("/scratch/trivy-cache")
         if not (cache / "db/trivy.db").is_file():
             raise RuntimeError("Offline database unavailable")
-        return [self.tool_path, "fs", "--config", "/opt/repolens/rules/trivy.yaml",
+        return [self.tool_path, "fs", "--config", self.config_path,
                 "--cache-dir", str(cache), "--scanners", "vuln",
                 "--skip-db-update", "--skip-java-db-update", "--skip-check-update",
                 "--offline-scan", "--format", "json", "--quiet", repo_dir]
 
 
 class OfflineOSV(_OfflineMixin, OSVScannerAdapter):
+    config_path = "/opt/repolens/rules/osv.toml"
+
     @property
     def tool_path(self):
         return "/usr/local/bin/osv-scanner"
@@ -84,7 +92,7 @@ class OfflineOSV(_OfflineMixin, OSVScannerAdapter):
             raise RuntimeError("Offline database unavailable")
         return [self.tool_path, "scan", "source", "--offline", "--no-resolve",
                 "--no-call-analysis=go", "--no-ignore", "--recursive",
-                "--config", "/opt/repolens/rules/osv.toml", "--format", "json", repo_dir]
+                "--config", self.config_path, "--format", "json", repo_dir]
 
 
 def acquire(args):
@@ -120,6 +128,20 @@ def _mounted_read_only(path: Path) -> bool:
     return os.name == "posix" and bool(os.statvfs(path).f_flag & os.ST_RDONLY)
 
 
+def _verify_scanner_asset(path: Path, digest: str, label: str, max_bytes: int) -> str:
+    if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+        raise RuntimeError(f"Approved scanner {label} digest is required")
+    if path.is_symlink() or not path.is_file() or not _mounted_read_only(path):
+        raise RuntimeError(f"Scanner {label} requires a regular, read-only file")
+    with path.open("rb") as stream:
+        if not 0 < os.fstat(stream.fileno()).st_size <= max_bytes:
+            raise RuntimeError(f"Scanner {label} size is outside its bounds")
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if not hmac.compare_digest(actual, digest):
+        raise RuntimeError(f"Scanner {label} digest does not match")
+    return actual
+
+
 async def scan(args):
     binding = identity(args.tenant, args.job, validate_github_url(args.repository), args.commit)
     root = _SCAN_INPUT / "repository"
@@ -139,8 +161,13 @@ async def scan(args):
             or marker.get("coverage") not in ("PARTIAL", "REGULAR_BLOBS_ONLY")):
         raise RuntimeError("Prepared scanner binding does not match")
     adapter = {"semgrep": OfflineSemgrep, "trivy": OfflineTrivy, "osv": OfflineOSV}[args.scanner]()
+    scanner_artifacts = {
+        "binary_sha256": _verify_scanner_asset(Path(adapter.tool_path), args.binary_sha256, "binary", 256 * 1024**2),
+        "config_sha256": _verify_scanner_asset(Path(adapter.config_path), args.config_sha256, "configuration", 8 * 1024**2),
+    }
     result = await adapter.scan(str(root))
-    return {**marker, "production_certification": False, "result": result.model_dump(mode="json")}
+    return {**marker, "scanner_artifacts": scanner_artifacts,
+            "production_certification": False, "result": result.model_dump(mode="json")}
 
 
 def main():
@@ -162,6 +189,8 @@ def main():
             p.add_argument("--bundle", required=True)
         if action == "scan":
             p.add_argument("--scanner", choices=("semgrep", "trivy", "osv"), required=True)
+            p.add_argument("--binary-sha256", required=True)
+            p.add_argument("--config-sha256", required=True)
     args = parser.parse_args()
     # Separate operator-only staging entrypoint; never alter existing gates.
     if get_settings().is_production:

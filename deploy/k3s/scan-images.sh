@@ -24,6 +24,23 @@ for component in backend frontend; do
   "$work/trivy" --cache-dir "$work/cache" image --image-src docker --skip-db-update --format cyclonedx --timeout 5m \
     --output "$out/$component-sbom.json" "$image"
 done
+# Inventory the exact frontend image for independent review of the MiniZip
+# finding. This evidence is separate from the publication gate below.
+frontend_image=$(docker image inspect --format '{{.Id}}' repolens-frontend:local)
+{
+  printf 'image_id=%s\n' "$frontend_image"
+  docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --entrypoint /bin/sh "$frontend_image" -e -c '
+      printf "installed_zlib_package\n"
+      dpkg-query -W zlib1g
+      printf "installed_minizip_packages\n"
+      dpkg-query -W | grep -i minizip || test "$?" -eq 1
+      printf "minizip_named_files\n"
+      find /usr/lib /usr/local/lib /app -iname "*minizip*" -print
+      printf "node_zlib_version\n"
+      node -p process.versions.zlib
+    '
+} > "$out/frontend-minizip-inventory.txt"
 # Publish gate considers all reported HIGH/CRITICAL vulnerabilities, including
 # unfixed issues. CI's private deployment may still run for diagnosis.
 python3 - "$out" <<'PY'

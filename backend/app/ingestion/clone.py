@@ -84,17 +84,20 @@ def safe_git_environment() -> dict[str, str]:
             "GIT_ALLOW_PROTOCOL": "https",
             "GIT_PROTOCOL_FROM_USER": "0",
             "GIT_NO_REPLACE_OBJECTS": "1",
-            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_COUNT": "2",
             "GIT_CONFIG_KEY_0": "http.followRedirects",
             "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_KEY_1": "http.sslVerify",
+            "GIT_CONFIG_VALUE_1": "true",
         })
         # Production Git transport must not inherit ambient proxy credentials
-        # or host-user Git credentials. The isolated worker's network policy,
-        # not application-process environment, must enforce egress.
+        # or host-user Git credentials and trust roots. Use the worker image
+        # trust store and enforce destination policy at its network boundary.
         for key in tuple(env):
             if key.upper() in {
                 "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                 "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+                "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
             }:
                 env.pop(key, None)
         if staging_worker:

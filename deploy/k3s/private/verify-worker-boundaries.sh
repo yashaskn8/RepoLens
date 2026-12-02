@@ -97,6 +97,8 @@ spec:
           root = Path('/scan-input/repository')
           root.mkdir()
           (root / 'fixture').write_bytes(b'synthetic')
+          Path('/scan-input/probe-binary').write_bytes(b'synthetic executable marker')
+          Path('/scan-input/probe-config').write_bytes(b'synthetic rules marker')
           binding = {'tenant': '11111111-1111-4111-8111-111111111111',
                      'job': '22222222-2222-4222-8222-222222222222',
                      'repository': 'https://github.com/example/synthetic.git', 'commit': 'a' * 40}
@@ -120,7 +122,7 @@ spec:
         - -B
         - -c
         - |
-          import asyncio, errno, json, os, socket
+          import asyncio, errno, hashlib, json, os, socket
           from pathlib import Path
           from types import SimpleNamespace
           from unittest.mock import AsyncMock, Mock, patch
@@ -143,10 +145,13 @@ spec:
           else:
               raise RuntimeError('Worker reached the private canary')
           marker = json.loads(Path('/scan-input/ready.json').read_text())
-          args = SimpleNamespace(**marker['identity'], digest='c' * 64, scanner='semgrep')
+          args = SimpleNamespace(**marker['identity'], digest='c' * 64, scanner='semgrep',
+              binary_sha256=hashlib.sha256(b'synthetic executable marker').hexdigest(),
+              config_sha256=hashlib.sha256(b'synthetic rules marker').hexdigest())
           result = Mock()
           result.model_dump.return_value = {'findings': []}
-          adapter = SimpleNamespace(scan=AsyncMock(return_value=result))
+          adapter = SimpleNamespace(scan=AsyncMock(return_value=result),
+              tool_path='/scan-input/probe-binary', config_path='/scan-input/probe-config')
           with patch.object(staging_workers, 'OfflineSemgrep', return_value=adapter) as constructor:
               try:
                   asyncio.run(staging_workers.scan(args))
@@ -156,14 +161,26 @@ spec:
                   raise RuntimeError('Scanner admitted a mismatched digest')
               constructor.assert_not_called()
               args.digest = marker['snapshot_sha256']
+              try:
+                  asyncio.run(staging_workers.scan(SimpleNamespace(**{**vars(args), 'binary_sha256': 'd' * 64})))
+              except RuntimeError as exc:
+                  assert str(exc) == 'Scanner binary digest does not match'
+              else:
+                  raise RuntimeError('Scanner admitted a mismatched binary')
+              adapter.scan.assert_not_awaited()
+              constructor.reset_mock()
               admitted = asyncio.run(staging_workers.scan(args))
               constructor.assert_called_once()
               adapter.scan.assert_awaited_once_with(str(source.parent))
               assert admitted['snapshot_sha256'] == args.digest
+              assert admitted['scanner_artifacts'] == {'binary_sha256': args.binary_sha256,
+                  'config_sha256': args.config_sha256}
           print(json.dumps({'mount_read_only': True, 'source_write_errno': errno.EROFS,
                             'scratch_writable': True, 'service_token_absent': True,
                             'credential_environment_absent': True, 'database_canary_denied': True,
                             'mismatched_digest_rejected_before_adapter': True,
+                            'mismatched_binary_rejected_before_execution': True,
+                            'read_only_scanner_asset_digests_verified': True,
                             'matched_digest_admitted_to_mock_adapter': True,
                             'production_certification': False}))
       securityContext: *restricted

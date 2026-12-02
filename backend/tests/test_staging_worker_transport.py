@@ -1,3 +1,4 @@
+import hashlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -14,12 +15,16 @@ def test_staging_git_proxy_does_not_inherit_ambient_proxies(monkeypatch):
     monkeypatch.setenv("REPOLENS_STAGING_GIT_PROXY", "10.96.0.20")
     monkeypatch.setenv("ALL_PROXY", "http://unexpected.invalid:3128")
     monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("SSL_CERT_FILE", "/unapproved/roots")
     env = clone.safe_git_environment()
     assert env["HTTPS_PROXY"] == "http://10.96.0.20:3128"
     assert env["GIT_ALLOW_PROTOCOL"] == "https"
     assert env["GIT_CONFIG_KEY_0"] == "http.followRedirects"
     assert env["GIT_CONFIG_VALUE_0"] == "false"
+    assert env["GIT_CONFIG_KEY_1"] == "http.sslVerify"
+    assert env["GIT_CONFIG_VALUE_1"] == "true"
     assert "ALL_PROXY" not in env and "NO_PROXY" not in env
+    assert "SSL_CERT_FILE" not in env
 
 
 def test_production_never_accepts_staging_proxy(monkeypatch):
@@ -44,6 +49,14 @@ async def test_scanner_refuses_to_start_with_writable_or_mismatched_prepared_inp
                            repository="https://github.com/example/repo.git",
                            commit="a" * 40, digest="b" * 64,
                            scanner="semgrep", bundle=tmp_path / "source.zip")
+    executable = tmp_path / "scanner"
+    rules = tmp_path / "rules"
+    executable.write_bytes(b"offline executable")
+    rules.write_bytes(b"offline rules")
+    args.binary_sha256 = hashlib.sha256(executable.read_bytes()).hexdigest()
+    args.config_sha256 = hashlib.sha256(rules.read_bytes()).hexdigest()
+    monkeypatch.setattr(staging_workers.OfflineSemgrep, "tool_path", str(executable))
+    monkeypatch.setattr(staging_workers.OfflineSemgrep, "config_path", str(rules))
     monkeypatch.setattr(staging_workers, "_SCAN_INPUT", tmp_path)
     materialize = Mock(return_value={"coverage": "PARTIAL"})
     monkeypatch.setattr(staging_workers, "materialize_snapshot", materialize)
@@ -59,10 +72,21 @@ async def test_scanner_refuses_to_start_with_writable_or_mismatched_prepared_inp
     readonly.return_value = True
     with pytest.raises(RuntimeError, match="binding"):
         await staging_workers.scan(SimpleNamespace(**{**vars(args), "digest": "c" * 64}))
+    rules.write_bytes(b"unexpected rules")
+    with pytest.raises(RuntimeError, match="configuration digest"):
+        await staging_workers.scan(args)
+    rules.write_bytes(b"offline rules")
+    readonly.side_effect = lambda path: path != executable
+    with pytest.raises(RuntimeError, match="binary.*read-only"):
+        await staging_workers.scan(args)
+    readonly.side_effect = None
+    with pytest.raises(RuntimeError, match="binary digest"):
+        await staging_workers.scan(SimpleNamespace(**{**vars(args), "binary_sha256": "c" * 64}))
     run.assert_not_awaited()
     run.return_value.model_dump = Mock(return_value={"findings": []})
     result = await staging_workers.scan(args)
     assert result["coverage"] == "PARTIAL"
     assert result["snapshot_sha256"] == args.digest
     assert result["production_certification"] is False
+    assert result["scanner_artifacts"] == {"binary_sha256": args.binary_sha256, "config_sha256": args.config_sha256}
     run.assert_awaited_once_with(str(tmp_path / "repository"))

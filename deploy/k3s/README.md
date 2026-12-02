@@ -47,6 +47,11 @@ bounded workloads below, near and above the declared memory ceiling.
 The qualification requires the above-ceiling Pod to be reported OOMKilled
 and the kernel to report a kill in its cgroup. It records host current and
 peak memory, shared memory and swap usage for the sandbox and workload.
+Staging scanner jobs require operator-pinned SHA-256 digests for the selected
+executable and configuration and verify their read-only files before
+execution. The hosted fixture exercises the admission checks with a mock
+scanner. Image evidence includes the exact frontend package and file
+inventory for independent review of the MiniZip finding.
 Persistent runsc nodes, quota-enforcing CSI, approved acquisition egress and
 independently bound production receipts each require qualification.
 
