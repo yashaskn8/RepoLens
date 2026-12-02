@@ -1,7 +1,36 @@
 """Byte-bounded source cache for a pinned persistent intelligence snapshot."""
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Mapping
+from contextlib import contextmanager
+
+from sqlalchemy import event
+
+from app.models.intelligence import IndexEntryModel, IndexSnapshotModel
+
+
+@contextmanager
+def retain_snapshot_metadata(index):
+    """Keep bounded references to immutable tree entries during retrieval."""
+    if index is None or index.building:
+        yield
+        return
+    retained = deque(maxlen=384)
+
+    def remember(_session, row):
+        if isinstance(row, IndexEntryModel) or (
+            isinstance(row, IndexSnapshotModel) and row.id == index.snapshot_id
+        ):
+            retained.append(row)
+
+    # Keep SQLAlchemy's normal identity-map and transaction semantics. Holding
+    # references during this query avoids repeated loads between graph hops.
+    event.listen(index.db, "loaded_as_persistent", remember)
+    try:
+        yield
+    finally:
+        event.remove(index.db, "loaded_as_persistent", remember)
+        retained.clear()
 
 
 class LazyChunks(Mapping):

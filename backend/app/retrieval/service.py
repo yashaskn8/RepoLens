@@ -393,6 +393,7 @@ class RetrievalService:
     async def retrieve(self, query: RetrievalQuery) -> List[RetrievalResult]:
         """Retrieve under a content-free span; source/query content never becomes an attribute."""
         from app.observability import span
+        from app.retrieval.lazy_chunks import retain_snapshot_metadata
 
         with span(
             "retrieval.retrieve",
@@ -402,7 +403,7 @@ class RetrievalService:
                 "repolens.retrieval.analysis_intent": query.analysis_intent,
                 "repolens.retrieval.reranker_requested": query.use_reranker,
             },
-        ) as retrieval_span:
+        ) as retrieval_span, retain_snapshot_metadata(self.persistent_index):
             results = await self._retrieve(query)
             retrieval_span.set_attribute("repolens.retrieval.result_count", len(results))
             retrieval_span.set_attribute("repolens.retrieval.source_bytes", int(self.last_query_coverage.get("source_bytes_loaded", 0)))

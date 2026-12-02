@@ -1,5 +1,6 @@
 """Exercise the shipped acquisition egress selector on disposable hosted K3s."""
 
+import errno
 import ipaddress
 import json
 import os
@@ -55,6 +56,34 @@ for ip, port in ((allowed, 3128), (allowed, 3129), (other, 3128)):
 assert observed == expected, (mode, expected, observed)
 print(json.dumps(dict(zip(('selected_port', 'other_port', 'other_pod'), observed))))
 """
+FILL_SCRATCH = """
+import errno, json, os, time
+from pathlib import Path
+
+scratch = Path('/scratch')
+budget = 1024 * 1024
+volume = os.statvfs(scratch)
+assert volume.f_blocks * volume.f_frsize == budget
+marker = scratch / 'quota-marker'
+with marker.open('xb', buffering=0) as stream:
+    assert stream.write(b'x' * budget) == budget
+    try:
+        stream.write(b'x')
+    except OSError as exc:
+        assert exc.errno == errno.ENOSPC
+    else:
+        raise RuntimeError('Job scratch allowed a write above its limit')
+assert marker.stat().st_size == budget
+print(json.dumps({'scratch_limit_bytes': budget, 'overflow_errno': errno.ENOSPC}), flush=True)
+time.sleep(60)
+"""
+FRESH_SCRATCH = """
+from pathlib import Path
+
+scratch = Path('/scratch')
+assert not any(scratch.iterdir())
+(scratch / 'fresh').write_bytes(b'next isolated job')
+"""
 
 
 def kubectl(*args, body=None):
@@ -89,8 +118,13 @@ def pod_template(name, namespace, command, labels, *, readiness=False):
     return {"metadata": {"name": name, "namespace": namespace, "labels": labels}, "spec": spec}
 
 
-def create_job(name, namespace, command, profile, *, deadline=80, ttl=300):
+def create_job(name, namespace, command, profile, *, deadline=80, ttl=300, scratch=False):
     template = pod_template(name, namespace, command, {"repolens.io/workload": profile})
+    if scratch:
+        pod = template["spec"]
+        pod["securityContext"]["fsGroup"] = 10001
+        pod["volumes"] = [{"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}}]
+        pod["containers"][0]["volumeMounts"] = [{"name": "scratch", "mountPath": "/scratch"}]
     kubectl("create", "-f", "-", body={
         "apiVersion": "batch/v1", "kind": "Job", "metadata": template["metadata"],
         "spec": {"activeDeadlineSeconds": deadline, "ttlSecondsAfterFinished": ttl,
@@ -109,8 +143,7 @@ def run_probe(mode, namespace, allowed, other, *, suffix=""):
 def deadline_evidence():
     name = "worker-job-deadline"
     deadline_seconds = 30
-    create_job(name, WORKERS, ["import time; print('started', flush=True); time.sleep(60)"],
-               "scanner", deadline=deadline_seconds, ttl=20)
+    create_job(name, WORKERS, [FILL_SCRATCH], "scanner", deadline=deadline_seconds, ttl=20, scratch=True)
     started = time.monotonic()
     while True:
         pods = json.loads(kubectl("-n", WORKERS, "get", "pods", "-l", f"batch.kubernetes.io/job-name={name}",
@@ -119,7 +152,10 @@ def deadline_evidence():
         if pods and pods[0]["status"]["phase"] == "Running":
             pod = pods[0]["metadata"]["name"]
             assert pods[0]["status"]["containerStatuses"][0]["restartCount"] == 0
-            if kubectl("-n", WORKERS, "logs", pod).strip() == "started":
+            logs = kubectl("-n", WORKERS, "logs", pod).strip()
+            if logs:
+                scratch_result = json.loads(logs)
+                assert scratch_result == {"scratch_limit_bytes": 1024 * 1024, "overflow_errno": errno.ENOSPC}
                 break
         assert time.monotonic() - started < deadline_seconds - 5, "Deadline Job never reached Running"
         time.sleep(1)
@@ -132,9 +168,14 @@ def deadline_evidence():
         while kubectl("-n", WORKERS, "get", *resource, "--ignore-not-found", "-o", "name").strip():
             assert time.monotonic() - started < 55, f"TTL cleanup left {' '.join(resource)}"
             time.sleep(1)
+    cleanup_seconds = round(time.monotonic() - started, 3)
+    next_job = "worker-job-fresh-scratch"
+    create_job(next_job, WORKERS, [FRESH_SCRATCH], "scanner", ttl=20, scratch=True)
+    kubectl("-n", WORKERS, "wait", "--for=condition=complete", f"job/{next_job}", "--timeout=85s")
     return {"termination_reason": "DeadlineExceeded", "pod_restarts_at_start": 0,
             "job_and_pod_removed": True, "configured_deadline_seconds": deadline_seconds, "configured_ttl_seconds": 20,
-            "cleanup_observation_seconds": round(time.monotonic() - started, 3)}
+            "cleanup_observation_seconds": cleanup_seconds,
+            "scratch": {**scratch_result, "subsequent_job_mount_empty_and_writable": True}}
 
 
 def main(out):

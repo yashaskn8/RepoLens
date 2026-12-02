@@ -706,6 +706,54 @@ async def test_graph_retrieval_reuses_neighbor_chunks_only_within_each_query(ind
 
 
 @pytest.mark.asyncio
+async def test_persistent_retrieval_reuses_snapshot_metadata_without_changing_evidence(indexed_repository):
+    from contextlib import nullcontext
+    from sqlalchemy import event
+    from app.graph.persistent import PersistentRepositoryGraph
+    from app.retrieval.schemas import RetrievalQuery
+    from app.retrieval.service import RetrievalService
+
+    repo, git, _, factory = indexed_repository
+    (repo / "b.py").write_text(
+        "from a import load\n\ndef first(value):\n    return load(value)\n"
+        "\ndef second(value):\n    return load(value)\n", encoding="utf-8",
+    )
+    git("add", "b.py")
+    git("commit", "-qm", "shared graph source")
+    index = factory()
+    index.build_manifest()
+    query = RetrievalQuery(query="b.py", use_reranker=False, analysis_intent="bug")
+    statements = []
+
+    def record(_conn, _cursor, statement, _params, _context, _many):
+        if "FROM index_entries" in statement:
+            statements.append(statement)
+
+    engine = index.db.get_bind()
+    retained = RetrievalService(chunks=[], persistent_index=index, repository_graph=PersistentRepositoryGraph(index))
+    control = RetrievalService(chunks=[], persistent_index=index, repository_graph=PersistentRepositoryGraph(index))
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        with patch("app.retrieval.lazy_chunks.retain_snapshot_metadata", return_value=nullcontext()):
+            before = await control.retrieve(query)
+        before_count = len(statements)
+        statements.clear()
+        after = await retained.retrieve(query)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert [row.model_dump() for row in after] == [row.model_dump() for row in before]
+    assert 0 < len(statements) < before_count
+
+    # Failures must also detach the temporary SQLAlchemy event listener.
+    with (patch("app.retrieval.lazy_chunks.event.remove", wraps=event.remove) as removed,
+          patch.object(retained, "_search_exact", side_effect=RuntimeError("test read interrupted"))):
+        with pytest.raises(RuntimeError, match="test read interrupted"):
+            await retained.retrieve(query)
+    removed.assert_called_once()
+    assert not event.contains(*removed.call_args.args)
+
+
+@pytest.mark.asyncio
 async def test_complete_graph_supports_persistent_chunk_retrieval(indexed_repository):
     from app.analysis.store import EvidenceStore
     from app.context.runtime import ScanIntelligenceRuntime

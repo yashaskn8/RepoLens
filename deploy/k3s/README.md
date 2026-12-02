@@ -38,8 +38,10 @@ the same read-only fixture and a mocked offline adapter. Separate gVisor Jobs
 apply the shipped acquisition egress selector to disposable in-cluster HTTP
 receivers. The controls verify reachability before and after the worker Jobs,
 and distinguish the authorized proxy selector and port from another Pod and
-port. A timed-out Job also checks termination without restart and removal of
-the Job and Pod through the Kubernetes TTL controller.
+port. A Job fills a dedicated memory-backed scratch mount to its byte limit
+and verifies that another write fails with ENOSPC. The same Job checks
+deadline termination and removal of its Job and Pod. A subsequent Job checks
+that its own scratch mount is empty and writable.
 Persistent runsc nodes, quota-enforcing CSI, approved acquisition egress and
 independently bound production receipts each require qualification.
 
