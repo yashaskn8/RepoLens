@@ -692,11 +692,17 @@ async def test_graph_retrieval_reuses_neighbor_chunks_only_within_each_query(ind
     query = RetrievalQuery(query="b.py", use_reranker=False, analysis_intent="bug")
 
     for _ in range(2):
-        with patch.object(index, "file_facts", wraps=index.file_facts) as facts:
+        graph = runtime.repository_graph
+        with (
+            patch.object(index, "file_facts", wraps=index.file_facts) as facts,
+            patch.object(graph, "get_node", wraps=graph.get_node) as get_node,
+        ):
             hits = await runtime.retrieval_service.retrieve(query)
         assert any(hit.chunk.file_path == "a.py" and RetrievalChannel.GRAPH in hit.source_channels for hit in hits)
         target_reads = [call for call in facts.call_args_list if call.args == ("a.py", "CHUNK")]
         assert len(target_reads) == 1
+        neighbor_reads = [call for call in get_node.call_args_list if call.args == ("symbol:a.py:FUNCTION:load:1",)]
+        assert len(neighbor_reads) == 1
 
 
 @pytest.mark.asyncio

@@ -317,6 +317,7 @@ class RetrievalService:
         seed_channel = {chunk_id: channel for chunk_id, channel in seeds}
         neighbor_chunks: Dict[str, float] = {}
         graph_provenance: Dict[str, Dict[str, Any]] = {}
+        neighbor_locations: Dict[str, Tuple[str, str]] = {}
         for chunk_id, channel in seeds:
             chunk = self.chunks_by_id[chunk_id]
             symbol_nodes = self._graph_nodes_by_file_symbol.get((chunk.file_path, chunk.symbol), [])
@@ -340,15 +341,21 @@ class RetrievalService:
                     adjacent,
                     key=lambda item: (item[0].kind.value, item[1], item[2]),
                 )[: self.MAX_GRAPH_EDGES_PER_NODE]:
-                    neighbor = self.repository_graph.get_node(neighbor_id)
-                    if not neighbor or not neighbor.file_path:
-                        continue
+                    location = neighbor_locations.get(neighbor_id)
+                    if location is None:
+                        neighbor = self.repository_graph.get_node(neighbor_id)
+                        if not neighbor or not neighbor.file_path:
+                            continue
+                        location = (neighbor.file_path, neighbor.label)
+                        if len(neighbor_locations) < 64:
+                            neighbor_locations[neighbor_id] = location
+                    file_path, label = location
                     direction_factor = 1.0 if direction == "outgoing" else 0.95
                     score = self._graph_weight(analysis_intent, edge.kind) * direction_factor
-                    candidate_ids = self.chunk_ids_by_file.get(neighbor.file_path, [])
+                    candidate_ids = self.chunk_ids_by_file.get(file_path, [])
                     if index is not None:
-                        chunks = indexed_chunks(neighbor.file_path)
-                        matching = [item for item in chunks if item[0] == neighbor.label]
+                        chunks = indexed_chunks(file_path)
+                        matching = [item for item in chunks if item[0] == label]
                         candidate_ids = [identifier for _, identifier in (matching or chunks)[:4]]
                     for candidate_id in candidate_ids:
                         if candidate_id in seed_ids:
