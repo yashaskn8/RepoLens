@@ -43,6 +43,20 @@ The read-only reachability script parsed 639 Python files, including 404 backend
 
 The remaining public misses are `BUG-ASYNC-BLOCK-01A`, `BUG-EXCEPT-01A` and `BUG-UNAWAITED-01A`. All three reached the bug specialist with locatable source evidence. The controlled router returned a valid empty finding list in each case. No corresponding finding reached validation or publication. The public deterministic corpus has informed engineering decisions. Independent evaluation is required to measure unseen generalization. [OpenAI agent evaluation](https://developers.openai.com/api/docs/guides/agent-evals), [evaluation best practices](https://developers.openai.com/api/docs/guides/evaluation-best-practices), [OWASP Benchmark](https://owasp.org/projects/benchmark)
 
+The Python name-binding change was evaluated at hypothesis generation. On 15
+passive development snippets it removed three false positives caused by
+parameters, direct local assignments and module-level exception classes.
+Four true positives retained their source lines and two misses remained.
+A separate 12-case fixture exposed a discarded async generator being treated
+as a discarded coroutine. The fix uses the presence of `yield` in the
+function's own scope, keeping nested bodies separate and accounting for
+default expressions evaluated in the surrounding scope. The same fixture
+then produced four true positives, eight true negatives and zero misses.
+A 120-file SQLite benchmark ran three paired cold and warm trials. Keeping the
+assignment binding flag in memory restored incremental database growth to
+16 KiB in every arm. Cold and warm timing ranges overlapped. Changes to the
+analysis producer require the existing versioned index refresh.
+
 ## Backend performance and retrieval
 
 One workload measures the real indexed initialization function up to its first LangGraph invocation. It uses a generated Git snapshot, in-memory SQLite, warm persisted projections, a fresh graph facade per trial, concurrency 1, two warmups and seven measured trials per size. No provider is configured for this workload. The table records the first optimization in a paired comparison on Windows 11 and CPython 3.14.10. Timing ranges show observed variation. SQL counts are identical within each arm and candidate inventory hashes match across both arms.

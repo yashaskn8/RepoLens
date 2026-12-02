@@ -91,6 +91,89 @@ def test_bug_candidates_detect_blocking_call_only_inside_async_function():
     assert candidates[0].metadata["callee"] == "time.sleep"
 
 
+def test_python_correctness_candidates_honor_shadowed_names():
+    from app.indexing.chunker import chunk_file
+    from app.ingestion.parser import parse_file_with_calls
+    from app.semantics import build_semantic_program
+
+    source = """import time
+
+async def scheduled():
+    time.sleep(1)
+
+async def injected_clock(time):
+    time.sleep(2)
+
+async def send():
+    return 1
+
+def handle():
+    send()
+
+def stringify():
+    send = str
+    send(1)
+
+class Exception(ValueError):
+    pass
+
+def recover():
+    try:
+        work()
+    except Exception:
+        pass
+
+def ignore_all():
+    try:
+        work()
+    except:
+        pass
+"""
+    path = "binding_checks.py"
+    symbols, calls = parse_file_with_calls(path, "python", source.encode())
+    entry = FileEntry(path=path, language="python", lines_count=len(source.splitlines()), symbols=symbols, calls=calls)
+    revision = "a" * 40
+    manifest = RepositoryManifest(repository_url="https://github.com/example/repo", commit_hash=revision, files=[entry])
+    chunks = chunk_file(entry, revision, source)
+    program = build_semantic_program(manifest, chunks)
+    assert any(assignment.binds_python_name for assignment in program.assignments)
+    assert all("binds_python_name" not in assignment.model_dump() for assignment in program.assignments)
+    candidates = build_bug_candidates(chunks, manifest=manifest, semantic_program=program)
+    assert {(candidate.candidate_kind, candidate.metadata["source_line"]) for candidate in candidates} == {
+        ("ASYNC_BLOCKING_CALL", 4),
+        ("UNAWAITED_ASYNC_CALL", 13),
+        ("BROAD_EXCEPTION_SWALLOW", 31),
+    }
+
+
+@pytest.mark.parametrize(
+    ("body", "discard_is_unawaited"),
+    [
+        ("    yield 1", False),
+        ("    if False:\n        yield 1", False),
+        ("    async def nested():\n        yield 1\n    return 2", True),
+        ("    callback = lambda: (yield 1)\n    return callback", True),
+        ("    def nested(value=(yield 1)):\n        return value", False),
+        ("    return 2", True),
+    ],
+)
+def test_only_discarded_coroutines_are_unawaited(body, discard_is_unawaited):
+    from app.indexing.chunker import chunk_file
+    from app.ingestion.parser import parse_file_with_calls
+
+    source = f"async def make_values():\n{body}\n\ndef handle():\n    make_values()"
+    path = "result_contract.py"
+    symbols, calls = parse_file_with_calls(path, "python", source.encode())
+    entry = FileEntry(path=path, language="python", lines_count=len(source.splitlines()), symbols=symbols, calls=calls)
+    revision = "a" * 40
+    manifest = RepositoryManifest(repository_url="https://github.com/example/repo", commit_hash=revision, files=[entry])
+    candidates = build_bug_candidates(chunk_file(entry, revision, source), manifest=manifest)
+    assert [candidate.metadata["source_line"] for candidate in candidates
+            if candidate.candidate_kind == "UNAWAITED_ASYNC_CALL"] == (
+        [len(source.splitlines())] if discard_is_unawaited else []
+    )
+
+
 def test_security_flow_candidate_carries_guard_counter_evidence():
     source = "def download(path):\n    safe = resolve_safe_path(root, path)\n    return open(safe)"
     chunk = _chunk("chunk:download", source, symbol="download")

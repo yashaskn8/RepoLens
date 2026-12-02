@@ -30,6 +30,7 @@ class SemanticFunction(SemanticFact):
     name: str
     parameter_names: list[str] = Field(default_factory=list, max_length=64)
     is_async: bool = False
+    is_async_generator: bool = Field(default=False, exclude=True)
     is_route_handler: bool = False
 
 
@@ -49,6 +50,7 @@ class SemanticCallSite(SemanticFact):
 
 class SemanticAssignment(SemanticFact):
     target: str
+    binds_python_name: bool = Field(default=False, exclude=True)
     source_names: list[str] = Field(default_factory=list, max_length=32)
     is_call: bool = False
     callee: str | None = None

@@ -94,12 +94,34 @@ def build_bug_candidates(
 
     program = semantic_program if semantic_program is not None else build_semantic_program(manifest, chunk_list)
     functions_by_symbol = {function.symbol: function for function in program.functions}
+    python_bindings = {
+        function.symbol: set(function.parameter_names)
+        for function in program.functions if function.language == "python"
+    }
+    for assignment in program.assignments:
+        if assignment.binds_python_name and assignment.symbol in python_bindings:
+            python_bindings[assignment.symbol].add(assignment.target)
+    shadowed_exceptions = {
+        (file.path, symbol.name)
+        for file in (manifest.files if manifest is not None else [])
+        if file.language == "python"
+        for symbol in file.symbols
+        if symbol.kind == SymbolKind.CLASS and symbol.start_column == 0
+        and symbol.name in {"Exception", "BaseException"}
+    }
     for guard in program.guards:
         if (
             guard.guard_kind == "EXCEPTION_HANDLER"
             and guard.metadata.get("broad") is True
             and guard.metadata.get("empty") is True
         ):
+            if guard.language == "python" and guard.referenced_names:
+                exception_name = guard.referenced_names[0]
+                if (
+                    (guard.file_path, exception_name) in shadowed_exceptions
+                    or exception_name in python_bindings.get(guard.symbol, ())
+                ):
+                    continue
             reason = "A broad exception handler deterministically discards the exception without handling it."
             candidates.append(AnalysisCandidate(
                 candidate_id=_candidate_id("BROAD_EXCEPTION_SWALLOW", [guard.evidence_id], reason),
@@ -117,7 +139,11 @@ def build_bug_candidates(
     for call in program.calls:
         enclosing = functions_by_symbol.get(call.symbol)
         callee = call.callee.lower()
-        if enclosing and enclosing.is_async and callee in blocking_calls:
+        root_name = call.callee.partition(".")[0]
+        if (
+            enclosing and enclosing.is_async and callee in blocking_calls
+            and root_name not in python_bindings.get(call.symbol, ())
+        ):
             reason = f"Async function {enclosing.name!r} structurally calls known blocking API {callee!r}."
             candidates.append(AnalysisCandidate(
                 candidate_id=_candidate_id("ASYNC_BLOCKING_CALL", [call.evidence_id], reason),
@@ -132,8 +158,9 @@ def build_bug_candidates(
         if (
             len(targets) == 1
             and targets[0].is_async
+            and not targets[0].is_async_generator
             and enclosing is not None
-            and call.callee not in enclosing.parameter_names
+            and call.callee not in python_bindings.get(call.symbol, enclosing.parameter_names)
             and "." not in call.callee
             and not call.awaited
             and call.result_discarded
@@ -168,6 +195,7 @@ def build_bug_candidates(
             if isinstance(node, ast.ExceptHandler):
                 broad = node.type is None or (
                     isinstance(node.type, ast.Name) and node.type.id in {"Exception", "BaseException"}
+                    and (chunk.file_path, node.type.id) not in shadowed_exceptions
                 )
                 swallowed = bool(node.body) and all(isinstance(statement, ast.Pass) for statement in node.body)
                 if broad and swallowed:
@@ -186,11 +214,17 @@ def build_bug_candidates(
                     )
 
             if isinstance(node, ast.AsyncFunctionDef):
+                arguments = node.args
+                parameters = {argument.arg for argument in (
+                    *arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs,
+                    arguments.vararg, arguments.kwarg,
+                ) if argument is not None}
                 for descendant in ast.walk(node):
                     if not isinstance(descendant, ast.Call):
                         continue
-                    callee = _call_name(descendant).lower()
-                    if callee not in blocking_calls:
+                    raw_callee = _call_name(descendant)
+                    callee = raw_callee.lower()
+                    if callee not in blocking_calls or raw_callee.partition(".")[0] in parameters:
                         continue
                     reason = (
                         f"Async function {node.name!r} structurally calls known blocking API {callee!r}."

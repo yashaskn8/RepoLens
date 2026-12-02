@@ -167,6 +167,22 @@ def _function_node(root: Node) -> Node | None:
     return next((node for node in _walk(root) if node.type in _FUNCTION_NODES), None)
 
 
+def _python_function_has_yield(function: Node) -> bool:
+    body = function.child_by_field_name("body")
+    pending = [body] if body is not None else []
+    while pending:
+        node = pending.pop()
+        if node.type == "yield":
+            return True
+        # Nested definitions evaluate their headers in the outer scope. Their
+        # bodies run in a different scope and cannot make this a generator.
+        nested_body = node.child_by_field_name("body") if node.type in {
+            "function_definition", "class_definition", "lambda",
+        } else None
+        pending.extend(child for child in node.named_children if child != nested_body)
+    return False
+
+
 def build_semantic_program(
     manifest: RepositoryManifest | None,
     chunks: Iterable[CodeChunk],
@@ -223,6 +239,10 @@ def build_semantic_program(
             name=function_name,
             parameter_names=parameter_names,
             is_async=is_async,
+            is_async_generator=(
+                language == "python" and is_async and function_node is not None
+                and _python_function_has_yield(function_node)
+            ),
             is_route_handler=is_route,
         ))
         for position, name in enumerate(parameter_names):
@@ -318,6 +338,9 @@ def build_semantic_program(
                     append(program.assignments, SemanticAssignment(
                         **base,
                         target=targets[0],
+                        binds_python_name=(
+                            language == "python" and target is not None and target.type == "identifier"
+                        ),
                         source_names=_identifiers(value, source)[:32],
                         is_call=is_call_val,
                         callee=callee_val,
