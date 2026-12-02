@@ -63,6 +63,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Opt in to bounded evaluator-only corrective replay (DEV full-analysis scope only).",
     )
+    run.add_argument(
+        "--require-full-capabilities", action="store_true",
+        help="For full-analysis live runs, fail before graph execution unless the exact model is fully ready.",
+    )
     run.add_argument("--output", type=Path)
 
     compare = commands.add_parser("compare", help="Compare two completed, compatible live reports.")
@@ -91,6 +95,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError("scripted runs do not accept provider, model, or --allow-live options")
             if args.counterfactual_replay and args.scope != "full-analysis":
                 raise ValueError("--counterfactual-replay requires --scope full-analysis")
+            if args.require_full_capabilities:
+                if mode != SystemEvalMode.LIVE or args.scope != "full-analysis":
+                    raise ValueError("--require-full-capabilities requires live full-analysis scope")
+                from app.evaluation.campaign.preflight import run_campaign_preflight
+
+                readiness = run_campaign_preflight([
+                    ("candidate", args.provider, args.model),
+                ]).candidate_readiness[0]
+                if readiness.status != "READY":
+                    print(
+                        f"Full-analysis model blocked: {readiness.status}; "
+                        f"capability gaps: {', '.join(readiness.capability_gaps) or 'none'}. "
+                        "No graph trials or provider calls started.",
+                        file=sys.stderr,
+                    )
+                    return 2
             if args.scope == "full-analysis":
                 if args.dataset_root != DEFAULT_DATASET_ROOT:
                     raise ValueError("--dataset-root applies only to investigator scope")
