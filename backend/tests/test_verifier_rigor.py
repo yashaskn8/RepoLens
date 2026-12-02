@@ -758,3 +758,46 @@ async def test_attested_deterministic_detectors_do_not_depend_on_an_llm(workspac
     assert contract.severity == Severity.INFO
     assert contract.mitigation_guidance is None
     assert "Catastrophic remote compromise" not in contract.title
+
+
+def test_new_atomic_verification_cannot_reuse_previous_support():
+    finding = _finding_with_atomic_claims()
+    raw_claims = finding.model_metadata.extra_metadata["atomic_claims"]
+    for claim in raw_claims:
+        claim["verification_state"] = "SUPPORTED"
+    verdict, _, _ = _apply_atomic_claim_constraints(
+        finding, {"claims": []}, raw_verdict="CONFIRMED",
+        justified_severity="HIGH", reason="No new claim evidence.",
+    )
+    assert verdict == "POSSIBLE"
+    assert all(claim["verification_state"] == "INSUFFICIENT"
+               for claim in finding.model_metadata.extra_metadata["atomic_claims"])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflicting_atomic_verifier_decisions_never_confirm(reverse):
+    finding = _finding_with_atomic_claims()
+    decisions = [
+        {"claim_type": kind.value, "state": "SUPPORTED"}
+        for kind in AtomicClaimType if kind != AtomicClaimType.MITIGATION
+    ]
+    decisions.append({"claim_type": "TRIGGER", "state": "CONTRADICTED"})
+    if reverse:
+        decisions.reverse()
+    verdict, _, _ = _apply_atomic_claim_constraints(
+        finding, {"claims": decisions}, raw_verdict="CONFIRMED",
+        justified_severity="HIGH", reason="Conflicting decisions.",
+    )
+    assert verdict == "REJECTED"
+
+
+def test_duplicate_atomic_contract_is_not_confirmation_evidence():
+    finding = _finding_with_atomic_claims()
+    claims = finding.model_metadata.extra_metadata["atomic_claims"]
+    claims.append(dict(claims[0]))
+    verdict, severity, _ = _apply_atomic_claim_constraints(
+        finding, {"claims": []}, raw_verdict="CONFIRMED",
+        justified_severity="HIGH", reason="Ambiguous claim identity.",
+    )
+    assert verdict == "POSSIBLE"
+    assert severity == "MEDIUM"

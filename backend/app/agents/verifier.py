@@ -119,19 +119,38 @@ def _apply_atomic_claim_constraints(
         return raw_verdict, justified_severity, reason
 
     allowed = {claim.claim_type: claim for claim in claims}
+    # A new independent decision must not inherit prior positive states.
+    # Conflicting duplicate decisions are not independent corroboration.
+    for claim in claims:
+        claim.verification_state = ClaimVerificationState.INSUFFICIENT
+        claim.verification_reason = None
     raw_claim_evaluations = evaluation.get("claims", [])
+    seen: set[AtomicClaimType] = set()
     if isinstance(raw_claim_evaluations, list):
         for raw in raw_claim_evaluations:
             if not isinstance(raw, dict):
                 continue
             try:
                 claim_type = AtomicClaimType(str(raw.get("claim_type")))
-                state = ClaimVerificationState(str(raw.get("state")))
             except ValueError:
                 continue
             claim = allowed.get(claim_type)
             if claim is None:
                 continue
+            try:
+                state = ClaimVerificationState(str(raw.get("state")))
+            except ValueError:
+                state = ClaimVerificationState.INSUFFICIENT
+            if claim_type in seen:
+                # Contradiction is never erased by a later positive response.
+                if (claim.verification_state == ClaimVerificationState.CONTRADICTED
+                        or state == ClaimVerificationState.CONTRADICTED):
+                    claim.verification_state = ClaimVerificationState.CONTRADICTED
+                else:
+                    claim.verification_state = ClaimVerificationState.INSUFFICIENT
+                claim.verification_reason = "Duplicate verifier decisions require independent resolution."
+                continue
+            seen.add(claim_type)
             claim.verification_state = state
             raw_claim_reason = raw.get("reason")
             claim.verification_reason = (
