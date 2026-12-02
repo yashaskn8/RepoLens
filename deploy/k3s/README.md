@@ -26,6 +26,15 @@ allowed/denied network controls and restore a disposable PostgreSQL backup,
 checking migration revision and public table inventory. Evidence belongs to the exact Actions run, not this README.
 The cluster is deleted with the runner; it is NOT a permanent cloud host.
 
+The worker-boundary exercise checks separate kernel-enforced tmpfs byte and
+inode limits inside a private mount namespace. A synthetic restricted pod
+then tests a writable init mount, a read-only scanner mount, separate writable
+scratch, absence of an API token and denied network access to the disposable
+database. The same destination is checked from an authorized pod before and
+after the denial. The proof uses the hosted runner's default runtime and
+synthetic data. Dedicated runsc nodes, quota-enforcing CSI, approved acquisition
+egress and independently bound production receipts each require qualification.
+
 A manual workflow input can publish tested ARM64 staging images to GHCR
 after successful checks. Confirm package visibility and applicable quotas
 before using that option. The frontend image is built for

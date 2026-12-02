@@ -22,6 +22,9 @@ from app.execution.snapshot_handoff import identity, materialize_snapshot, publi
 from app.ingestion.clone import clone_repository, validate_github_url
 from app.ingestion.snapshot import RepositorySnapshotService
 
+_SCAN_INPUT = Path("/scan-input")
+_SCAN_MARKER_BYTES = 4096
+
 
 class _OfflineMixin:
     @property
@@ -102,35 +105,62 @@ def acquire(args):
         shutil.rmtree(workspace, ignore_errors=False)
 
 
+def prepare_scan(args) -> None:
+    """Validate and extract in the init container before the scanner starts."""
+    binding = identity(args.tenant, args.job, validate_github_url(args.repository), args.commit)
+    root = _SCAN_INPUT / "repository"
+    root.mkdir(mode=0o700)
+    manifest = materialize_snapshot(Path(args.bundle), args.digest, binding, root)
+    marker = {"identity": binding, "snapshot_sha256": args.digest, "coverage": manifest["coverage"]}
+    with (_SCAN_INPUT / "ready.json").open("x", encoding="utf-8") as stream:
+        json.dump(marker, stream, sort_keys=True)
+
+
+def _mounted_read_only(path: Path) -> bool:
+    return os.name == "posix" and bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+
+
 async def scan(args):
     binding = identity(args.tenant, args.job, validate_github_url(args.repository), args.commit)
-    with tempfile.TemporaryDirectory(prefix="offline-scan-") as tmp:
-        root = Path(tmp) / "source"
-        root.mkdir(mode=0o700)
-        manifest = materialize_snapshot(Path(args.bundle), args.digest, binding, root)
-        adapter = {"semgrep": OfflineSemgrep, "trivy": OfflineTrivy, "osv": OfflineOSV}[args.scanner]()
-        result = await adapter.scan(str(root))
-        # A successful tool process is not repository-wide clean coverage.
-        return {"identity": binding, "snapshot_sha256": args.digest,
-                "coverage": manifest["coverage"], "production_certification": False,
-                "result": result.model_dump(mode="json")}
+    root = _SCAN_INPUT / "repository"
+    if root.is_symlink() or not root.is_dir() or not _mounted_read_only(root):
+        raise RuntimeError("Prepared scanner source requires a read-only mount")
+    marker_path = _SCAN_INPUT / "ready.json"
+    if marker_path.is_symlink() or not marker_path.is_file() or not _mounted_read_only(marker_path):
+        raise RuntimeError("Prepared scanner binding is unavailable")
+    with marker_path.open("rb") as stream:
+        encoded = stream.read(_SCAN_MARKER_BYTES + 1)
+    if len(encoded) > _SCAN_MARKER_BYTES:
+        raise RuntimeError("Prepared scanner binding exceeds its size limit")
+    marker = json.loads(encoded)
+    if (not isinstance(marker, dict) or set(marker) != {"identity", "snapshot_sha256", "coverage"}
+            or marker.get("identity") != binding
+            or marker.get("snapshot_sha256") != args.digest
+            or marker.get("coverage") not in ("PARTIAL", "REGULAR_BLOBS_ONLY")):
+        raise RuntimeError("Prepared scanner binding does not match")
+    adapter = {"semgrep": OfflineSemgrep, "trivy": OfflineTrivy, "osv": OfflineOSV}[args.scanner]()
+    result = await adapter.scan(str(root))
+    return {**marker, "production_certification": False, "result": result.model_dump(mode="json")}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    for action in ("acquire", "scan"):
+    for action in ("acquire", "prepare-scan", "scan"):
         p = sub.add_parser(action)
         p.add_argument("--tenant", required=True)
         p.add_argument("--job", required=True)
         p.add_argument("--repository", required=True)
-        p.add_argument("--commit", required=action == "scan")
-        p.add_argument("--output", required=True)
+        p.add_argument("--commit", required=action != "acquire")
+        if action != "prepare-scan":
+            p.add_argument("--output", required=True)
         if action == "acquire":
             p.add_argument("--branch")
         else:
-            p.add_argument("--bundle", required=True)
             p.add_argument("--digest", required=True)
+        if action == "prepare-scan":
+            p.add_argument("--bundle", required=True)
+        if action == "scan":
             p.add_argument("--scanner", choices=("semgrep", "trivy", "osv"), required=True)
     args = parser.parse_args()
     # Separate operator-only staging entrypoint; never alter existing gates.
@@ -140,6 +170,8 @@ def main():
         if args.action == "acquire":
             # Only content-free artifact metadata is printed.
             print(json.dumps(acquire(args), sort_keys=True))
+        elif args.action == "prepare-scan":
+            prepare_scan(args)
         else:
             result = asyncio.run(scan(args))
             # Findings stay on a private operator-provisioned result volume.

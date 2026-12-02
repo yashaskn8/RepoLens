@@ -29,16 +29,30 @@ def test_actual_acquisition_job_has_fixed_proxy_and_private_claims():
     assert {"name": "REPOLENS_STAGING_GIT_PROXY", "value": "10.96.0.20"} in worker["env"]
 
 
-def test_scanner_job_cannot_write_snapshot_or_access_proxy():
+def test_scanner_job_separates_writable_preparation_from_read_only_source():
     args = request("scanner")
     manifest = worker_job(**args, commit="a" * 40, digest="b" * 64, scanner="semgrep")
     pod = manifest["spec"]["template"]["spec"]
     worker = pod["containers"][0]
+    prepare, = pod["initContainers"]
+    assert prepare["command"][4:6] == ["app.execution.staging_workers", "prepare-scan"]
     assert worker["command"][4:6] == ["app.execution.staging_workers", "scan"]
-    assert worker["volumeMounts"][1]["readOnly"] is True
-    assert pod["volumes"][1]["persistentVolumeClaim"]["readOnly"] is True
-    assert pod["volumes"][2]["persistentVolumeClaim"]["claimName"].startswith("rl-result-")
-    assert "PROXY" not in json.dumps(worker["env"])
+    assert "--bundle" not in worker["command"]
+    assert prepare["volumeMounts"] == [
+        {"name": "snapshot", "mountPath": "/snapshot", "readOnly": True},
+        {"name": "input", "mountPath": "/scan-input"},
+    ]
+    assert worker["volumeMounts"] == [
+        {"name": "scratch", "mountPath": "/scratch"},
+        {"name": "input", "mountPath": "/scan-input", "readOnly": True},
+        {"name": "result", "mountPath": "/result"},
+    ]
+    volumes = {volume["name"]: volume["persistentVolumeClaim"] for volume in pod["volumes"]}
+    assert volumes["snapshot"]["readOnly"] is True
+    assert volumes["input"]["claimName"].startswith("rl-input-")
+    assert volumes["result"]["claimName"].startswith("rl-result-")
+    assert "PROXY" not in json.dumps([prepare["env"], worker["env"]])
+    assert prepare["securityContext"] == worker["securityContext"]
     assert "hostPath" not in json.dumps(pod)
     with pytest.raises(ValueError):
         worker_job(**args, commit="a"*40, digest="b"*64, scanner="semgrep", proxy_ip="10.96.0.20")

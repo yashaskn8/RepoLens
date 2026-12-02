@@ -113,6 +113,9 @@ jobs:
       - &scan_images
         name: Scan exact application images and create SBOMs
         run: bash deploy/k3s/scan-images.sh k3s-evidence
+      - &verify_worker_boundaries
+        name: Verify synthetic worker quotas and read-only input
+        run: bash deploy/k3s/private/verify-worker-boundaries.sh k3s-evidence
       - name: Publish tested staging images only when explicitly requested
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_images }}
         env:
@@ -177,5 +180,6 @@ jobs:
       - *bootstrap_private_database
       - *verify_private_application
       - *scan_images
+      - *verify_worker_boundaries
       - *collect_diagnostics
       - *upload_evidence

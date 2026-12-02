@@ -60,11 +60,11 @@ def worker_job(*, profile, run_id, image, tenant, job, repository,
     worker = pod["containers"][0]
     worker["name"] = profile
     worker["workingDir"] = "/scratch"
-    cmd = ["python3", "-I", "-B", "-m", "app.execution.staging_workers",
-           "acquire" if profile == "acquisition" else "scan",
-           "--tenant", tenant, "--job", job, "--repository", repository]
+    entrypoint = ["python3", "-I", "-B", "-m", "app.execution.staging_workers"]
+    binding = ["--tenant", tenant, "--job", job, "--repository", repository]
     if commit is not None:
-        cmd += ["--commit", commit]
+        binding += ["--commit", commit]
+    cmd = [*entrypoint, "acquire" if profile == "acquisition" else "scan", *binding]
     worker["env"] = [
         {"name": "ENVIRONMENT", "value": "development"},
         {"name": "DATABASE_URL", "value": "sqlite:////scratch/worker.db"},
@@ -99,11 +99,27 @@ def worker_job(*, profile, run_id, image, tenant, job, repository,
             {"name": "REPOLENS_STAGING_GIT_PROXY", "value": proxy_ip},
         ]
     else:
-        cmd += ["--bundle", "/snapshot/source.zip", "--digest", digest,
-                "--scanner", scanner, "--output", "/result/result.json"]
+        pod["initContainers"] = [{
+            **worker,
+            "name": "prepare-source",
+            "command": [*entrypoint, "prepare-scan", *binding,
+                        "--bundle", "/snapshot/source.zip", "--digest", digest],
+            "workingDir": "/scan-input",
+            "env": [{"name": "ENVIRONMENT", "value": "development"}],
+            "volumeMounts": [
+                {"name": "snapshot", "mountPath": "/snapshot", "readOnly": True},
+                {"name": "input", "mountPath": "/scan-input"},
+            ],
+        }]
+        cmd += ["--digest", digest, "--scanner", scanner, "--output", "/result/result.json"]
+        pod["volumes"].append({"name": "input", "persistentVolumeClaim": {
+            "claimName": _claim("rl-input-", run_id)}})
         pod["volumes"].append({"name": "result", "persistentVolumeClaim": {
             "claimName": _claim("rl-result-", run_id)}})
-        worker["volumeMounts"].append({"name": "result", "mountPath": "/result"})
+        worker["volumeMounts"][1:] = [
+            {"name": "input", "mountPath": "/scan-input", "readOnly": True},
+            {"name": "result", "mountPath": "/result"},
+        ]
     worker["command"] = cmd
     return manifest
 

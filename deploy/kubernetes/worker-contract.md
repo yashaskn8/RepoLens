@@ -13,8 +13,12 @@ environment. The separate real-worker Job generator and broker submission method
   scanner. The artifact is not an authorization credential. Use a private
   operator-provisioned volume, write once, then mount read-only in the
   scanner. Never allow workers to share application/database secrets.
-- Scanner: verifies the artifact digest and every blob before using canonical
-  adapters for Semgrep with trusted local rules or Trivy vulnerability-only
+- Scanner: a restricted init container verifies the archive digest, job binding
+  and every blob. It writes the extracted files and a completion record into
+  the per-run input claim. The scanner container mounts that claim read-only
+  and checks the mount and binding before it launches a scanner. It has separate
+  writable scratch and results claims. Canonical adapters support Semgrep with
+  trusted local rules or Trivy vulnerability-only
   scanning with preloaded offline data, or OSV-Scanner v2 with offline DB,
   dependency resolution and Go call analysis disabled. Scanner results remain private.
 - Both workers use the existing local implementation settings intentionally;
@@ -54,8 +58,9 @@ fixed actual-worker Job. The trusted in-cluster broker can also call
 `submit_worker`; its existing UID-bound status and cancellation functions
 apply. No arbitrary command or volume names are accepted.
 
-An administrator must create the per-run scratch and result claims and the
-per-job snapshot claim using the exact derived names in the rendered Job.
+An administrator must create the per-run scratch, extracted input and result
+claims and the per-job snapshot claim using the exact derived names in the
+rendered Job. The input claim must start empty and is required for scanners.
 The claim template and kubelet configuration fragment are not applied by
 Kustomize. The CSI driver must independently enforce filesystem byte and
 inode bounds; `ReadWriteOncePod` only controls attachment exclusivity.

@@ -1,8 +1,11 @@
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 
 from app.ingestion import clone
+from app.execution import staging_workers
 
 
 def test_staging_git_proxy_does_not_inherit_ambient_proxies(monkeypatch):
@@ -33,3 +36,33 @@ def test_staging_missing_proxy_fails_closed(monkeypatch):
     monkeypatch.delenv("REPOLENS_STAGING_GIT_PROXY", raising=False)
     with pytest.raises(clone.IngestionError):
         clone.safe_git_environment()
+
+
+@pytest.mark.asyncio
+async def test_scanner_refuses_to_start_with_writable_or_mismatched_prepared_input(tmp_path, monkeypatch):
+    args = SimpleNamespace(tenant=str(uuid4()), job=str(uuid4()),
+                           repository="https://github.com/example/repo.git",
+                           commit="a" * 40, digest="b" * 64,
+                           scanner="semgrep", bundle=tmp_path / "source.zip")
+    monkeypatch.setattr(staging_workers, "_SCAN_INPUT", tmp_path)
+    materialize = Mock(return_value={"coverage": "PARTIAL"})
+    monkeypatch.setattr(staging_workers, "materialize_snapshot", materialize)
+    run = AsyncMock()
+    monkeypatch.setattr(staging_workers.OfflineSemgrep, "scan", run)
+    staging_workers.prepare_scan(args)
+    materialize.assert_called_once()
+
+    readonly = Mock(return_value=False)
+    monkeypatch.setattr(staging_workers, "_mounted_read_only", readonly)
+    with pytest.raises(RuntimeError, match="read-only"):
+        await staging_workers.scan(args)
+    readonly.return_value = True
+    with pytest.raises(RuntimeError, match="binding"):
+        await staging_workers.scan(SimpleNamespace(**{**vars(args), "digest": "c" * 64}))
+    run.assert_not_awaited()
+    run.return_value.model_dump = Mock(return_value={"findings": []})
+    result = await staging_workers.scan(args)
+    assert result["coverage"] == "PARTIAL"
+    assert result["snapshot_sha256"] == args.digest
+    assert result["production_certification"] is False
+    run.assert_awaited_once_with(str(tmp_path / "repository"))
