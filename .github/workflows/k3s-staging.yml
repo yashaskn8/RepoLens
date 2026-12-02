@@ -31,6 +31,10 @@ on:
         description: Compare default and gVisor runtime cost using synthetic worker operations
         type: boolean
         default: false
+      verify_acquisition_proxy:
+        description: Exercise restricted real Git acquisition on the disposable qualification node
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -189,6 +193,9 @@ jobs:
       - *verify_private_application
       - *scan_images
       - *verify_worker_boundaries
+      - name: Verify real Git acquisition and rehydration through Squid
+        if: ${{ !cancelled() && inputs.verify_acquisition_proxy }}
+        run: python3 deploy/k3s/private/verify-worker-egress.py k3s-evidence --acquisition-proxy
       - name: Profile paired disposable worker runtimes
         if: ${{ inputs.profile_worker_runtime }}
         run: python3 deploy/k3s/private/profile-worker-runtime.py k3s-evidence/worker-runtime-profile.json

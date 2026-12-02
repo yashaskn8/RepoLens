@@ -196,8 +196,10 @@ class KubernetesProbeBroker:
         """Submit a fixed actual-worker manifest from the trusted staging control plane."""
         from app.execution.kubernetes_worker_jobs import worker_job
         manifest = worker_job(**request)
-        return self._identity(self._request("POST", API_PATH, manifest),
-                              request["profile"], request["run_id"])
+        return self._submit_worker_manifest(manifest, request["profile"], request["run_id"])
+
+    def _submit_worker_manifest(self, manifest: dict, profile: str, run_id: str) -> ProbeIdentity:
+        return self._identity(self._request("POST", API_PATH, manifest), profile, run_id)
 
     def status(self, identity: ProbeIdentity) -> dict:
         result = self._request("GET", f"{API_PATH}/{job_name(identity.profile, identity.run_id)}")

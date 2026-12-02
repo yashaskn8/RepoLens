@@ -101,6 +101,51 @@ with mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as pages:
     print(json.dumps({'stage': 'readback-complete', 'bytes': size}), flush=True)
     sleep(8)
 """
+ACTUAL_GIT = """
+import json, os, socket, sys
+from contextlib import closing
+from http.client import HTTPConnection
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+mode, proxy, github_address = sys.argv[1:]
+
+def blocked(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=3):
+            return False
+    except (TimeoutError, ConnectionRefusedError):
+        return True
+
+if mode == 'scanner':
+    assert blocked(proxy, 3128) and blocked(github_address, 443)
+    print(json.dumps({'proxy_denied': True, 'github_direct_denied': True}))
+    sys.exit(0)
+
+denied = []
+for method, authority in [('CONNECT', 'forbidden.invalid:443'), ('CONNECT', 'github.com:80'),
+                          ('CONNECT', '192.0.2.1:443'), ('GET', 'http://github.com/')]:
+    with closing(HTTPConnection(proxy, 3128, timeout=8)) as connection:
+        connection.request(method, authority, headers={'Host': authority} if method == 'CONNECT' else {})
+        response = connection.getresponse()
+        assert response.status == 403, (method, authority, response.status)
+        denied.append({'method': method, 'authority': authority, 'status': response.status})
+assert blocked(github_address, 443)
+os.environ['REPOLENS_STAGING_PUBLIC_GIT'] = '1'
+os.environ['REPOLENS_STAGING_GIT_PROXY'] = proxy
+from app.execution.staging_workers import acquire
+
+binding = dict(tenant=str(uuid4()), job=str(uuid4()), branch='main',
+               repository='https://github.com/yashaskn8/RepoLens.git')
+clone = acquire(SimpleNamespace(**binding, commit=None, output='/scratch/clone.zip'))
+commit = clone['identity']['commit']
+restored = acquire(SimpleNamespace(**binding, commit=commit, output='/scratch/restore.zip'))
+assert clone == restored
+assert Path('/scratch/clone.zip').stat().st_size > 0
+print(json.dumps({'canonical_clone': clone, 'exact_rehydration_equal': True,
+                  'github_direct_denied': True, 'proxy_rejections': denied}))
+"""
 
 
 def kubectl(*args, body=None):
@@ -135,13 +180,17 @@ def pod_template(name, namespace, command, labels, *, readiness=False):
     return {"metadata": {"name": name, "namespace": namespace, "labels": labels}, "spec": spec}
 
 
-def create_job(name, namespace, command, profile, *, deadline=80, ttl=300, scratch=False):
+def create_job(name, namespace, command, profile, *, deadline=80, ttl=300, scratch=None, memory_limit=None):
     template = pod_template(name, namespace, command, {"repolens.io/workload": profile})
+    pod = template["spec"]
+    worker = pod["containers"][0]
+    if memory_limit:
+        worker["resources"]["limits"]["memory"] = memory_limit
     if scratch:
-        pod = template["spec"]
         pod["securityContext"]["fsGroup"] = 10001
-        pod["volumes"] = [{"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}}]
-        pod["containers"][0]["volumeMounts"] = [{"name": "scratch", "mountPath": "/scratch"}]
+        pod["volumes"] = [{"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": scratch}}]
+        worker["volumeMounts"] = [{"name": "scratch", "mountPath": "/scratch"}]
+        worker["env"] = [{"name": "TMPDIR", "value": "/scratch"}]
     kubectl("create", "-f", "-", body={
         "apiVersion": "batch/v1", "kind": "Job", "metadata": template["metadata"],
         "spec": {"activeDeadlineSeconds": deadline, "ttlSecondsAfterFinished": ttl,
@@ -160,7 +209,7 @@ def run_probe(mode, namespace, allowed, other, *, suffix=""):
 def deadline_evidence():
     name = "worker-job-deadline"
     deadline_seconds = 30
-    create_job(name, WORKERS, [FILL_SCRATCH], "scanner", deadline=deadline_seconds, ttl=20, scratch=True)
+    create_job(name, WORKERS, [FILL_SCRATCH], "scanner", deadline=deadline_seconds, ttl=20, scratch="1Mi")
     started = time.monotonic()
     while True:
         pods = json.loads(kubectl("-n", WORKERS, "get", "pods", "-l", f"batch.kubernetes.io/job-name={name}",
@@ -187,7 +236,7 @@ def deadline_evidence():
             time.sleep(1)
     cleanup_seconds = round(time.monotonic() - started, 3)
     next_job = "worker-job-fresh-scratch"
-    create_job(next_job, WORKERS, [FRESH_SCRATCH], "scanner", ttl=20, scratch=True)
+    create_job(next_job, WORKERS, [FRESH_SCRATCH], "scanner", ttl=20, scratch="1Mi")
     kubectl("-n", WORKERS, "wait", "--for=condition=complete", f"job/{next_job}", "--timeout=85s")
     return {"termination_reason": "DeadlineExceeded", "pod_restarts_at_start": 0,
             "job_and_pod_removed": True, "configured_deadline_seconds": deadline_seconds, "configured_ttl_seconds": 20,
@@ -346,9 +395,49 @@ def verify_memory(out):
     assert all(item["passed"] for item in result["probes"]), "Matched memory enforcement failed, see worker-memory.json"
 
 
-def main(out):
+def verify_actual_proxy(out):
+    """Apply the shipped overlay on the disposable node with a pinned ARM64 Squid image."""
+    image = "docker.io/ubuntu/squid@sha256:eecf35336788c1ab143566bca99ac58f213e9f17906a9a684346d7b323b6696c"
+    placeholder = "invalid.invalid/repolens/squid@sha256:" + "0" * 64
+    definition = Path("deploy/kubernetes/egress/proxy.yaml").read_text()
+    assert definition.count(placeholder) == 1
+    kubectl("delete", "namespace", EGRESS, "--ignore-not-found", "--timeout=75s")
+    try:
+        subprocess.run(["sudo", "k3s", "kubectl", "apply", "-f", "-"], check=True, text=True, timeout=30,
+                       input=definition.replace(placeholder, image))
+        kubectl("apply", "-f", "deploy/kubernetes/egress/policies.yaml")
+        kubectl("-n", EGRESS, "rollout", "status", "deployment/github-egress", "--timeout=85s")
+        proxy = str(ipaddress.IPv4Address(kubectl("-n", EGRESS, "get", "service", "github-egress",
+                                                 "-o", "jsonpath={.spec.clusterIP}")))
+        github_address = str(ipaddress.IPv4Address(host("getent", "ahostsv4", "github.com").split()[0]))
+        image_id = kubectl("-n", EGRESS, "get", "pod", "-l", f"{CANARY_LABEL}={CANARY_NAME}",
+                           "-o", "jsonpath={.items[0].status.containerStatuses[0].imageID}")
+        assert image.rsplit("@", 1)[1] in image_id, image_id
+        result = {"proxy_image": image, "runtime_image_id": image_id, "production_certification": False}
+        for profile in ("acquisition", "scanner"):
+            name = f"worker-actual-proxy-{profile}"
+            create_job(name, WORKERS, [ACTUAL_GIT, profile, proxy, github_address], profile, deadline=95,
+                       scratch="192Mi" if profile == "acquisition" else None, memory_limit="768Mi")
+            try:
+                kubectl("-n", WORKERS, "wait", "--for=condition=complete", f"job/{name}", "--timeout=100s")
+                result[profile] = json.loads(kubectl("-n", WORKERS, "logs", f"job/{name}"))
+                (out / "worker-actual-proxy.json").write_text(json.dumps(result, indent=2) + "\n")
+            finally:
+                (out / f"worker-actual-proxy-{profile}.log").write_text(kubectl("-n", WORKERS, "logs", f"job/{name}"))
+    finally:
+        logs = subprocess.run(["sudo", "k3s", "kubectl", "-n", EGRESS, "logs", "deployment/github-egress"],
+                              capture_output=True, text=True, timeout=15)
+        (out / "github-egress-proxy.log").write_text(logs.stdout + logs.stderr)
+        kubectl("-n", WORKERS, "delete", "networkpolicy", "acquisition-to-github-proxy-only", "--ignore-not-found")
+        kubectl("delete", "namespace", EGRESS, "--ignore-not-found", "--wait=false")
+
+
+def main(out, acquisition_proxy=False):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise SystemExit("Only run on the disposable GitHub-hosted K3s runner")
+    if acquisition_proxy:
+        verify_actual_proxy(out)
+        return
     kubectl("create", "-f", "-", body={"apiVersion": "v1", "kind": "Namespace", "metadata": {
         "name": EGRESS, "labels": {"pod-security.kubernetes.io/enforce": "restricted"},
     }})
@@ -383,4 +472,4 @@ def main(out):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), sys.argv[2:] == ["--acquisition-proxy"])

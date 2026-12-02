@@ -58,6 +58,18 @@ fixed actual-worker Job. The trusted in-cluster broker can also call
 `submit_worker`; its existing UID-bound status and cancellation functions
 apply. No arbitrary command or volume names are accepted.
 
+The signed admission path takes an immutable commit and exact tenant, job
+and run identities. The separate provisioner signs the digest of the entire
+rendered Job, the deployment's enforcement identity and the approved offline
+database identity. The broker verifies the Ed25519 signature against a pinned
+public key and consumes the run in a durable broker-owned ledger before the
+Kubernetes request. Keep the signing key, provisioning map and ledger out of
+the API and worker accounts. An ambiguous submission is never retried with
+the same receipt. `worker_admission_socket` implements a bounded local packet
+transport that verifies Linux peer UIDs in both directions. This path still
+requires a separately provisioned listener and issuer, verification of actual
+scanner database bytes, and migration of the canonical production callers.
+
 An administrator must create the per-run scratch, extracted input and result
 claims and the per-job snapshot claim using the exact derived names in the
 rendered Job. The input claim must start empty and is required for scanners.
@@ -80,5 +92,9 @@ The CONNECT ACL is not a TLS application-layer attestation: it does not
 certify all possible TLS destinations on shared public addresses. Kubernetes
 NetworkPolicy also has implementation-specific node/host and Service
 translation behavior. Do not enable production based on these manifests.
-No live positive/negative network tests, hard quota proof, signed worker
-attestation or real cluster deployment has been executed.
+The `verify_acquisition_proxy` qualification option substitutes a pinned
+ARM64 Squid artifact on a disposable GitHub runner, runs canonical clone
+and exact-commit rehydration for the public RepoLens repository, and checks
+controlled negative connections from acquisition and scanner Jobs. Persistent
+host firewall and storage, real scanner admission, signed host attestation
+and production deployment require separate qualification.
