@@ -1,0 +1,4 @@
+# Preserve byte-exact evaluation inputs used in SHA-256 identities.
+backend/evaluation_data/agent_security/v1/cases/attacks.json -text
+backend/evaluation_data/agent_security/v1/controls/benign.json -text
+backend/evaluation_data/agent/v1/regression_gate.json -text
