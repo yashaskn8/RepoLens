@@ -41,7 +41,6 @@ class SemanticParameter(SemanticFact):
 
 class SemanticCallSite(SemanticFact):
     callee: str
-    deferred_python_call: bool = Field(default=False, exclude=True)
     argument_expressions: list[str] = Field(default_factory=list, max_length=32)
     argument_names: list[list[str]] = Field(default_factory=list, max_length=32)
     result_target: str | None = None

@@ -84,6 +84,22 @@ scratch = Path('/scratch')
 assert not any(scratch.iterdir())
 (scratch / 'fresh').write_bytes(b'next isolated job')
 """
+MEMORY_LOAD = """
+from time import sleep
+
+page_bytes = 4096
+block_bytes = 1024 * 1024
+held = []
+print('allocation-started', flush=True)
+for _ in range(96):
+    block = bytearray(block_bytes)
+    for page in range(0, block_bytes, page_bytes):
+        block[page] = 1
+    held.append(block)
+assert len(held) == 96
+print('resident-target-reached', flush=True)
+sleep(2)
+"""
 
 
 def kubectl(*args, body=None):
@@ -178,6 +194,41 @@ def deadline_evidence():
             "scratch": {**scratch_result, "subsequent_job_mount_empty_and_writable": True}}
 
 
+def memory_evidence():
+    """Exercise two real gVisor Pods against the same bounded resident workload."""
+    results = {}
+    for name, limit, expected_phase in (
+        ("worker-memory-control", "192Mi", "Succeeded"),
+        ("worker-memory-limited", "64Mi", "Failed"),
+    ):
+        template = pod_template(name, WORKERS, [MEMORY_LOAD], {"repolens.io/workload": "scanner"})
+        spec = template["spec"]
+        spec["activeDeadlineSeconds"] = 60
+        spec["containers"][0]["resources"]["limits"]["memory"] = limit
+        kubectl("create", "-f", "-", body={"apiVersion": "v1", "kind": "Pod", **template})
+        try:
+            # A real failure state, start marker and kernel kill are all required.
+            kubectl("-n", WORKERS, "wait", f"--for=jsonpath={{.status.phase}}={expected_phase}",
+                    f"pod/{name}", "--timeout=70s")
+            status = json.loads(kubectl("-n", WORKERS, "get", "pod", name, "-o", "json"))["status"]
+            container = status["containerStatuses"][0]
+            ended = container["state"]["terminated"]
+            markers = kubectl("-n", WORKERS, "logs", name).splitlines()
+            assert container["restartCount"] == 0 and markers and markers[0] == "allocation-started"
+            if expected_phase == "Succeeded":
+                assert ended["exitCode"] == 0 and markers == ["allocation-started", "resident-target-reached"]
+            else:
+                assert ended["reason"] == "OOMKilled" and ended["exitCode"] == 137 and markers == ["allocation-started"]
+            results[name] = {"configured_limit": limit, "phase": status["phase"], "exit_code": ended["exitCode"],
+                             "termination_reason": ended["reason"], "restarts": container["restartCount"]}
+        except (AssertionError, subprocess.CalledProcessError):
+            print(kubectl("-n", WORKERS, "get", "pod", name, "-o", "jsonpath={.status}"), file=sys.stderr)
+            raise
+        finally:
+            kubectl("-n", WORKERS, "delete", "pod", name, "--ignore-not-found", "--wait=false")
+    return {"resident_target_bytes": 96 * 1024 * 1024, "pods": results, "production_certification": False}
+
+
 def main(out):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise SystemExit("Only run on the disposable GitHub-hosted K3s runner")
@@ -208,6 +259,7 @@ def main(out):
             "destination": "synthetic_in_cluster_canaries", "production_certification": False}, indent=2) + "\n")
         (out / "worker-job-cleanup.json").write_text(json.dumps({**deadline_evidence(),
             "production_certification": False}, indent=2) + "\n")
+        (out / "worker-memory.json").write_text(json.dumps(memory_evidence(), indent=2) + "\n")
     finally:
         kubectl("-n", WORKERS, "delete", "networkpolicy", "acquisition-to-github-proxy-only", "--ignore-not-found")
         kubectl("delete", "namespace", EGRESS, "--wait=false")

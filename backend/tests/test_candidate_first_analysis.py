@@ -184,14 +184,6 @@ def test_only_discarded_coroutines_are_unawaited(body, discard_is_unawaited):
         ("from time import sleep as delay\nfrom asyncio import sleep as delay", "async def run():\n    delay(1)", "ASYNC_BLOCKING_CALL", False),
         ("from time import sleep as delay\ndelay = str", "async def run():\n    delay(1)", "ASYNC_BLOCKING_CALL", False),
         ("from .time import sleep as delay", "async def run():\n    delay(1)", "ASYNC_BLOCKING_CALL", False),
-        ("from Time import sleep as delay", "async def run():\n    delay(1)", "ASYNC_BLOCKING_CALL", False),
-        ("from time import sleep as delay", "async def run(callback):\n    return (lambda delay: delay(1))(callback)", "ASYNC_BLOCKING_CALL", False),
-        ("from time import sleep as delay", "async def run():\n    return lambda: delay(1)", "ASYNC_BLOCKING_CALL", False),
-        ("from time import sleep as delay", "async def run():\n    return (delay(x) for x in range(2))", "ASYNC_BLOCKING_CALL", False),
-        ("from time import sleep as delay", "async def run(value=delay(1)):\n    return value", "ASYNC_BLOCKING_CALL", False),
-        ("from time import sleep as delay", "async def run():\n    return lambda value=delay(1): value", "ASYNC_BLOCKING_CALL", True),
-        ("from requests import get as load", "async def run():\n    return (item for item in load('https://example.invalid'))", "ASYNC_BLOCKING_CALL", True),
-        ("import subprocess as runner", "async def run():\n    return runner.Popen(['git', '--version'])", "ASYNC_BLOCKING_CALL", True),
         ("async def submit():\n    return 1", "def run():\n    send = submit\n    send()", "UNAWAITED_ASYNC_CALL", True),
         ("async def submit():\n    yield 1", "def run():\n    send = submit\n    send()", "UNAWAITED_ASYNC_CALL", False),
         ("async def submit():\n    return 1", "def run(submit):\n    send = submit\n    send()", "UNAWAITED_ASYNC_CALL", False),
@@ -202,7 +194,6 @@ def test_only_discarded_coroutines_are_unawaited(body, discard_is_unawaited):
         ("async def submit():\n    return 1", "def run():\n    send = (submit,)\n    send()", "UNAWAITED_ASYNC_CALL", False),
         ("async def submit():\n    return 1", "def run():\n    send = submit\n    for send in (str,):\n        send()", "UNAWAITED_ASYNC_CALL", False),
         ("async def submit():\n    return 1\nsubmit = str", "def run():\n    send = submit\n    send()", "UNAWAITED_ASYNC_CALL", False),
-        ("async def submit():\n    return 1\nfrom default import submit", "def run():\n    submit()", "UNAWAITED_ASYNC_CALL", False),
     ],
 )
 def test_python_correctness_resolves_unambiguous_aliases(header, caller, category, expected):

@@ -183,21 +183,6 @@ def _python_function_has_yield(function: Node) -> bool:
     return False
 
 
-def _deferred_python_call(call: Node, scope: Node) -> bool:
-    """Exclude definition-time calls and nested bodies from the caller's execution."""
-    child = call
-    while (parent := child.parent) is not None and parent != scope:
-        if parent.type == "lambda" and child == parent.child_by_field_name("body"):
-            return True
-        if parent.type == "generator_expression":
-            first_clause = next((node for node in parent.named_children if node.type == "for_in_clause"), None)
-            first_iterable = first_clause.child_by_field_name("right") if first_clause else None
-            if first_iterable is None or not (first_iterable.start_byte <= call.start_byte < first_iterable.end_byte):
-                return True
-        child = parent
-    return scope.type == "function_definition" and child != scope.child_by_field_name("body")
-
-
 def build_semantic_program(
     manifest: RepositoryManifest | None,
     chunks: Iterable[CodeChunk],
@@ -277,8 +262,7 @@ def build_semantic_program(
                 name=name,
             ))
 
-        scope = function_node or root
-        for node in _scope_walk(scope):
+        for node in _scope_walk(function_node or root):
             if node.type in _CALL_NODES:
                 callee = _callee_name(node, source)
                 if not callee:
@@ -291,7 +275,6 @@ def build_semantic_program(
                 call = SemanticCallSite(
                     **base,
                     callee=callee,
-                    deferred_python_call=language == "python" and _deferred_python_call(node, scope),
                     argument_expressions=argument_expressions,
                     argument_names=argument_names,
                     result_target=_result_target(node, source),

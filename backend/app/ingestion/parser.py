@@ -399,7 +399,7 @@ def _extract_python_symbols_and_calls(
     dynamic_globals = {name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names}
     unique_bindings = {name for name, count in module_bindings.items() if count == 1 and name not in dynamic_globals}
     import_aliases = {}
-    async_module_bindings = {}
+    unique_async_definitions = set()
     if "*" not in module_bindings:
         for statement in tree.body:
             if isinstance(statement, (ast.Import, ast.ImportFrom)):
@@ -412,11 +412,9 @@ def _extract_python_symbols_and_calls(
                            if alias.asname and alias.asname in unique_bindings}
                 if aliases:
                     import_aliases[(statement.lineno, statement.col_offset)] = aliases
-    for statement in tree.body:
-        if isinstance(statement, ast.AsyncFunctionDef) and not statement.decorator_list:
-            async_module_bindings[(statement.lineno, statement.name)] = (
-                "*" not in module_bindings and statement.name in unique_bindings
-            )
+            elif isinstance(statement, ast.AsyncFunctionDef) and not statement.decorator_list:
+                if statement.name in unique_bindings:
+                    unique_async_definitions.add((statement.lineno, statement.name))
 
     def visit(node: Node, caller_ctx: Optional[Dict[str, Any]] = None):
         # 1. Decorated definitions (FastAPI / Flask routes)
@@ -526,8 +524,8 @@ def _extract_python_symbols_and_calls(
                 )
             )
 
-            if node.start_point[1] == 0 and (start_l, name) in async_module_bindings:
-                symbols[-1].details["unique_module_coroutine_binding"] = async_module_bindings[(start_l, name)]
+            if node.start_point[1] == 0 and (start_l, name) in unique_async_definitions:
+                symbols[-1].details["unique_module_coroutine_binding"] = True
 
             new_ctx = {"name": name, "kind": kind.value, "start_line": start_l}
             for child in node.children:

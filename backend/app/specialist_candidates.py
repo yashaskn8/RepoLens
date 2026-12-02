@@ -83,7 +83,7 @@ def build_bug_candidates(
         "subprocess.call",
         "subprocess.check_call",
         "subprocess.check_output",
-        "subprocess.Popen",
+        "subprocess.popen",
         "requests.get",
         "requests.post",
         "requests.put",
@@ -146,10 +146,10 @@ def build_bug_candidates(
         (path, symbol.name, symbol.start_line)
         for path, symbols in python_symbols.items() for symbol in symbols if symbol.kind == SymbolKind.FUNCTION
     }
-    coroutine_bindings = {
-        (path, symbol.name, symbol.start_line): symbol.details["unique_module_coroutine_binding"]
+    stable_coroutines = {
+        (path, symbol.name, symbol.start_line)
         for path, symbols in python_symbols.items() for symbol in symbols
-        if "unique_module_coroutine_binding" in symbol.details
+        if symbol.details.get("unique_module_coroutine_binding") is True
     }
     import_aliases = {
         (path, name): (symbol.end_line, str(target))
@@ -184,10 +184,8 @@ def build_bug_candidates(
         return bindings, aliases
 
     for call in program.calls:
-        if call.deferred_python_call:
-            continue
         enclosing = functions_by_symbol.get(call.symbol)
-        callee = call.callee if call.language == "python" else call.callee.lower()
+        callee = call.callee.lower()
         root_name, dot, member = call.callee.partition(".")
         local_names = python_bindings.get(call.symbol, ())
         module_caller = enclosing is not None and (
@@ -198,11 +196,11 @@ def build_bug_candidates(
         if imported is not None and enclosing.is_async:
             import_line, imported_name = imported
             canonical = imported_name + dot + member
-            if canonical in blocking_calls and import_line < enclosing.start_line:
+            if canonical.lower() in blocking_calls and import_line < enclosing.start_line:
                 caller_scope = caller_bindings(call.evidence_id)
                 if caller_scope is not None and root_name not in caller_scope[0]:
                     resolved_import = {"binding_source_line": import_line, "source_callee": call.callee}
-                    callee = canonical
+                    callee = canonical.lower()
         if (
             enclosing and enclosing.is_async and callee in blocking_calls
             and root_name not in local_names
@@ -234,15 +232,13 @@ def build_bug_candidates(
                 continue
             binding_line, target_name = binding
         targets = list(functions_by_name.get((call.file_path, target_name), {}).values())
-        source_binding = coroutine_bindings.get((call.file_path, target_name, targets[0].start_line)) if len(targets) == 1 else None
         if (
             len(targets) == 1
             and targets[0].is_async
             and not targets[0].is_async_generator
-            and source_binding is not False
             and (binding_line is None or (
                 targets[0].start_line < enclosing.start_line
-                and source_binding is True
+                and (call.file_path, target_name, targets[0].start_line) in stable_coroutines
             ))
         ):
             reason = f"The result of a call to same-file async function {target_name!r} is discarded without awaiting."
@@ -305,7 +301,7 @@ def build_bug_candidates(
                     if not isinstance(descendant, ast.Call):
                         continue
                     raw_callee = _call_name(descendant)
-                    callee = raw_callee
+                    callee = raw_callee.lower()
                     if callee not in blocking_calls or raw_callee.partition(".")[0] in parameters:
                         continue
                     reason = (
