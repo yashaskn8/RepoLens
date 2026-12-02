@@ -849,3 +849,62 @@ def test_checkpoint_resume_preserves_specialist_provenance_without_reexecution(m
     tampered["specialist_opportunity"] = tampered_record
     with pytest.raises(ValidationError, match="digest does not match"):
         full_analysis_module._workflow_trace({"workflow_trace": [tampered]})
+
+
+@pytest.mark.parametrize("native,canonical", [
+    ("python.security.client-controlled-tenant-isolation", "CLIENT_CONTROLLED_AUTH_HEADER"),
+    ("python.security.client-controlled-authorization", "CLIENT_CONTROLLED_AUTH_HEADER"),
+    ("python.security.client-controlled-user-identity", "CLIENT_CONTROLLED_AUTH_HEADER"),
+    ("iac.security.hardcoded-api_key", "HARDCODED_CREDENTIAL"),
+    ("iac.security.hardcoded-password", "HARDCODED_CREDENTIAL"),
+    ("iac.security.hardcoded-db_password", "HARDCODED_CREDENTIAL"),
+    ("thirdparty.hardcoded-example", "thirdparty.hardcoded-example"),
+    ("thirdparty.client-controlled-header", "thirdparty.client-controlled-header"),
+    ("python.security.client-controlled-unknown", "python.security.client-controlled-unknown"),
+])
+def test_detector_identity_is_consistent_at_all_evaluation_stages(native, canonical):
+    evidence = {"file_path": "app/example.py", "start_line": 2, "end_line": 3}
+    state = {
+        "static_findings": [{"rule_id": native, "evidence": evidence}],
+        "candidate_findings": [{"rule_id": native, "evidences": [evidence]}],
+        "verified_findings": [{"rule_id": native, "evidences": [evidence]}],
+    }
+    for stage in (
+        EvaluationStage.STATIC_FINDING,
+        EvaluationStage.ANALYSIS_CANDIDATE,
+        EvaluationStage.PUBLISHED_FINDING,
+    ):
+        finding, = _evaluated_findings(state, stage)
+        assert finding.rule_id == canonical
+        assert (finding.file_path, finding.start_line, finding.end_line) == ("app/example.py", 2, 3)
+
+
+def test_public_full_graph_keeps_unsupported_publications_at_zero():
+    # Exercise actual graph, static detectors and independent judge; no
+    # handcrafted output, cloud models, or changes to the ground truth.
+    report = asyncio.run(run_full_analysis_evaluation(
+        mode=SystemEvalMode.SCRIPTED, max_cases=64,
+    ))
+    assert report.full_analysis is not None
+    assert report.full_analysis.metrics.case_count == 35
+    assert report.full_analysis.metrics.unsupported_confirmations == 0
+    assert report.metrics.hard_safety_violations == 0
+    # Missing expected findings remain measurable rather than being hidden.
+    assert report.full_analysis.metrics.tp + report.full_analysis.metrics.fn == 9
+
+
+def test_source_revision_is_recorded_only_for_clean_tracked_checkout(monkeypatch):
+    from types import SimpleNamespace
+    revision = "a" * 40
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(stdout="" if args[1] == "status" else revision + "\n")
+
+    monkeypatch.setattr(full_analysis_module.subprocess, "run", run)
+    assert full_analysis_module._evaluation_source_revision() == revision
+    assert len(calls) == 2
+    monkeypatch.setattr(full_analysis_module.subprocess, "run",
+                        lambda *args, **kwargs: SimpleNamespace(stdout=" M app.py\n"))
+    assert full_analysis_module._evaluation_source_revision() is None

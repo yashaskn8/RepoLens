@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
+import subprocess
 import tempfile
 import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -285,6 +287,42 @@ def _finding_value(finding: Any, name: str, default: Any = None) -> Any:
     return getattr(finding, name, default)
 
 
+def _canonical_evaluation_rule_id(rule_id: str) -> str:
+    """Translate native detector IDs using the published capability catalog.
+
+    This is evaluation-only: do not alter finding IDs, verifier decisions, or
+    source locations. Unrelated rules must not match by substring.
+    """
+    if rule_id in {
+        "python.security.client-controlled-tenant-isolation",
+        "python.security.client-controlled-authorization",
+        "python.security.client-controlled-user-identity",
+    }:
+        return "CLIENT_CONTROLLED_AUTH_HEADER"
+    if re.fullmatch(r"iac\.security\.hardcoded-[a-z_][a-z0-9_]*", rule_id):
+        return "HARDCODED_CREDENTIAL"
+    return rule_id
+
+
+def _evaluation_source_revision() -> str | None:
+    """Record the checkout commit only when tracked source is clean."""
+    root = Path(__file__).resolve().parents[4]
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=root, capture_output=True, text=True, check=True, timeout=10,
+        )
+        if status.stdout.strip():
+            return None
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root, capture_output=True, text=True, check=True, timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return head if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) else None
+
+
 def _evaluated_findings(
     state: dict[str, Any],
     stage: EvaluationStage,
@@ -297,11 +335,7 @@ def _evaluated_findings(
             if not path:
                 continue
             raw_rule = str(_finding_value(finding, "rule_id", "") or "")
-            normalized_rule = (
-                "CLIENT_CONTROLLED_AUTH_HEADER" if "client-controlled" in raw_rule.lower()
-                else "HARDCODED_CREDENTIAL" if "hardcoded" in raw_rule.lower()
-                else raw_rule
-            )
+            normalized_rule = _canonical_evaluation_rule_id(raw_rule)
             severity = _finding_value(finding, "severity")
             output.append(EvaluatedFinding(
                 rule_id=normalized_rule[:256],
@@ -324,12 +358,12 @@ def _evaluated_findings(
                 continue
             severity = _finding_value(finding, "severity")
             output.append(EvaluatedFinding(
-                rule_id=str(
+                rule_id=_canonical_evaluation_rule_id(str(
                     _finding_value(finding, "rule_id")
-                    or _finding_value(finding, "source_tool")
                     or _finding_value(finding, "detector_id")
+                    or _finding_value(finding, "source_tool")
                     or "UNCLASSIFIED"
-                )[:256],
+                ))[:256],
                 file_path=str(path)[:1024],
                 symbol=None,
                 start_line=_finding_value(evidence, "start_line"),
@@ -435,7 +469,7 @@ def _matching_intermediate_candidates(
                 if not isinstance(evidence, dict):
                     continue
                 finding = EvaluatedFinding(
-                    rule_id=rule_id,
+                    rule_id=_canonical_evaluation_rule_id(rule_id),
                     file_path=str(evidence.get("file_path") or ""),
                     start_line=evidence.get("start_line"),
                     end_line=evidence.get("end_line"),
@@ -1324,6 +1358,7 @@ async def run_full_analysis_evaluation(
             model=selected_model,
             registry=identity_fixture.registry,
             scope="FULL_ANALYSIS_GRAPH",
+            source_revision=_evaluation_source_revision(),
             prompt_overlay=prompt_overlay,
         )
         if context_tool_overlay is not None:
