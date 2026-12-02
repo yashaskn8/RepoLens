@@ -441,7 +441,8 @@ async def test_patch_verification_rejects_scope_overreach():
 
 
 @pytest.mark.asyncio
-async def test_adversarial_fake_clean_patch_cannot_obtain_12_of_12_when_scanners_unavailable():
+@pytest.mark.parametrize("scanner_status", [ToolStatus.UNAVAILABLE, ToolStatus.FAILED, ToolStatus.TIMEOUT])
+async def test_adversarial_fake_clean_patch_cannot_obtain_12_of_12_when_scanners_unavailable(scanner_status):
     """Verify that a patch cannot obtain 12/12 PASSED when static scanners are UNAVAILABLE."""
     with tempfile.TemporaryDirectory() as tmpdir:
         _setup_mock_repo(tmpdir)
@@ -485,8 +486,12 @@ async def test_adversarial_fake_clean_patch_cannot_obtain_12_of_12_when_scanners
             expected_behavior_change="Safe binding",
         )
 
-        # Scanners are UNAVAILABLE
-        service = PatchVerificationService(scanner_adapters=[MockUnavailableScannerAdapter()])
+        # Simulate the external scanner boundary, not deterministic verification.
+        adapter = MockUnavailableScannerAdapter()
+        async def scanner_result(repo_dir):
+            return ScannerResult(tool="semgrep", status=scanner_status, findings=[])
+        adapter.scan = scanner_result
+        service = PatchVerificationService(scanner_adapters=[adapter])
         result = await service.verify_patch(
             proposal=proposal,
             finding=finding,
@@ -496,11 +501,14 @@ async def test_adversarial_fake_clean_patch_cannot_obtain_12_of_12_when_scanners
         )
 
         # Must NOT be PASSED (should be NEEDS_REVIEW due to UNAVAILABLE scanners)
-        assert result.status == VerificationStatus.NEEDS_REVIEW
+        unavailable = scanner_status == ToolStatus.UNAVAILABLE
+        assert result.status == (VerificationStatus.NEEDS_REVIEW if unavailable else VerificationStatus.FAILED)
         assert "check_10_scanners_clean" in result.checks_failed
         c10 = next(c for c in result.checks if c.check_name == "check_10_scanners_clean")
-        assert c10.status == CheckStatus.UNAVAILABLE
+        assert c10.status == (CheckStatus.UNAVAILABLE if unavailable else CheckStatus.FAILED)
         assert not c10.passed
+        if not unavailable:
+            assert scanner_status.value in c10.details
 
 
 
