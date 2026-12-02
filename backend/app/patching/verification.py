@@ -436,7 +436,10 @@ class PatchVerificationService:
 
             if failed_tools:
                 c10_status = CheckStatus.FAILED
-                c10_details = f"Scanner failure or timeout: {', '.join(failed_tools)}"
+                failed_statuses = [f"{result.tool} ({result.status.value})"
+                                   for result in post_scanner_results
+                                   if result.status in (ToolStatus.FAILED, ToolStatus.TIMEOUT)]
+                c10_details = f"Scanner failure or timeout: {', '.join(failed_statuses)}"
             elif invalid_tools:
                 c10_status = CheckStatus.NEEDS_REVIEW
                 c10_details = f"Scanner output could not be parsed: {', '.join(invalid_tools)}"

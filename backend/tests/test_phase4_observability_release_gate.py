@@ -310,6 +310,7 @@ async def test_phase4_observability_lifecycle_and_restart_release_gate(
     client: TestClient,
     db_session: Session,
     phase4_git_fixture_repo,
+    monkeypatch,
 ):
     """Genuine Phase 4 Lifecycle and Persistence Restart Release Gate.
 
@@ -331,6 +332,12 @@ async def test_phase4_observability_lifecycle_and_restart_release_gate(
     - unavailable external scanner binaries
     (Grounded finding is test-seeded from real fixture code evidence because host scanner binaries may not be installed).
     """
+    # External scanners are outside this lifecycle fixture's contract. Exercise
+    # their real UNAVAILABLE handling consistently, even when a host has a
+    # scanner installed. Actual scanner failures remain covered separately.
+    from app.analysis.base import BaseScannerAdapter
+
+    monkeypatch.setattr(BaseScannerAdapter, "is_available", lambda self: False)
     fixture_dir, fixture_commit_sha = phase4_git_fixture_repo
     scan_id = str(uuid4())
 
@@ -545,7 +552,11 @@ async def test_phase4_observability_lifecycle_and_restart_release_gate(
         assert persisted_patch.finding_id == finding_id
         assert persisted_patch.scan_id == scan_id
         assert persisted_patch.files_modified == ["backend/app/server.py"]
-        assert persisted_patch.machine_verdict in ("PASSED", "NEEDS_REVIEW")
+        assert persisted_patch.machine_verdict == "NEEDS_REVIEW", persisted_patch.verification_report
+        scanner_check = next(check for check in persisted_patch.verification_report["checks"]
+                             if check["check_name"] == "check_10_scanners_clean")
+        assert scanner_check["status"] in ("UNAVAILABLE", "NEEDS_REVIEW")
+        assert not scanner_check["passed"]
         assert persisted_patch.status in (PatchStatus.VERIFIED.value, PatchStatus.NEEDS_REVIEW.value)
         # Machine workflow must never mark patch as APPROVED
         assert persisted_patch.status != PatchStatus.APPROVED.value
@@ -628,7 +639,7 @@ async def test_phase4_observability_lifecycle_and_restart_release_gate(
             restarted_patch = fresh_session.query(PatchModel).filter(PatchModel.id == patch_id).first()
             assert restarted_patch is not None
             assert restarted_patch.status == PatchStatus.APPROVED.value
-            assert restarted_patch.machine_verdict in ("PASSED", "NEEDS_REVIEW")
+            assert restarted_patch.machine_verdict == "NEEDS_REVIEW"
 
             # 5. Verify events survived with monotonically increasing IDs
             fresh_events = WorkflowEventService.list_for_scan(db=fresh_session, scan_id=scan_id, limit=100)

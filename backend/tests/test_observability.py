@@ -132,3 +132,53 @@ def test_disabled_tracing_is_idempotent_and_non_failing() -> None:
     with span("test", attributes={"prompt": "must not be recorded"}):
         pass
     shutdown_tracing()
+
+
+def test_http_duration_uses_standard_seconds_histogram(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+    from app.observability import metrics
+
+    reader = InMemoryMetricReader()
+    # Exercise the real SDK and application provider configuration, but keep
+    # this regression independent of any external Collector or network.
+    monkeypatch.setattr(
+        "opentelemetry.sdk.metrics.export.PeriodicExportingMetricReader",
+        lambda _exporter: reader,
+    )
+    monkeypatch.setattr(
+        "opentelemetry.exporter.otlp.proto.http.metric_exporter.OTLPMetricExporter",
+        lambda **_kwargs: object(),
+    )
+    settings = SimpleNamespace(
+        OTEL_ENABLED=True,
+        OTEL_METRICS_ENABLED=True,
+        OTEL_EXPORTER_OTLP_METRICS_ENDPOINT="http://127.0.0.1:4318/v1/metrics",
+        OTEL_SERVICE_NAME="repolens-test",
+    )
+    metrics.shutdown_metrics()
+    try:
+        assert metrics.configure_metrics(settings)
+        name = "http.server.request.duration"
+        dimensions = {"http.request.method": "GET", "http.response.status_class": "2xx"}
+        assert metrics.record_metric(name, 0.004, dimensions)
+        assert metrics.record_metric(name, 0.008, dimensions)
+        data = reader.get_metrics_data()
+        assert data is not None
+        histogram = next(
+            metric
+            for resource in data.resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+            if metric.name == name
+        )
+        point = histogram.data.data_points[0]
+        assert histogram.unit == "s"
+        assert tuple(point.explicit_bounds) == metrics.HTTP_DURATION_BUCKETS_SECONDS
+        assert point.explicit_bounds[:2] == (0.005, 0.01)
+        assert point.bucket_counts[:2] == (1, 1)
+        assert point.count == 2
+        assert point.sum == pytest.approx(0.012)
+    finally:
+        metrics.shutdown_metrics()

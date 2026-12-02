@@ -396,7 +396,7 @@ def test_private_snapshot_uses_ephemeral_askpass_without_token_in_command_or_con
 
     def fake_run(command, *, cwd, env, shell, capture_output, text, timeout, check):
         calls.append((command, cwd, dict(env)))
-        if "fetch" in command or "checkout" in command:
+        if "fetch" in command:
             match = re.search(r'"([^"]+askpass\.py)"', env["GIT_ASKPASS"])
             with open(match.group(1), encoding="utf-8") as handle:
                 scripts.append(handle.read())
@@ -440,14 +440,18 @@ def test_private_snapshot_uses_ephemeral_askpass_without_token_in_command_or_con
         assert all(
             env.get("REPOLENS_GITHUB_APP_TOKEN") != token
             for command, _, env in calls
-            if "fetch" not in command and "checkout" not in command
+            if "fetch" not in command
         )
         transport = [
             env
             for command, _, env in calls
-            if "fetch" in command or "checkout" in command
+            if "fetch" in command
         ]
-        assert len(transport) == 2
+        assert len(transport) == 1
+        checkout = next(env for command, _, env in calls if "checkout" in command)
+        assert checkout["GIT_NO_LAZY_FETCH"] == "1"
+        assert checkout["GIT_ALLOW_PROTOCOL"] == ""
+        assert "REPOLENS_GITHUB_APP_TOKEN" not in checkout
         assert all(env["REPOLENS_GITHUB_APP_TOKEN"] == token for env in transport)
         askpass_command = transport[0]["GIT_ASKPASS"]
         assert token not in askpass_command
@@ -455,7 +459,7 @@ def test_private_snapshot_uses_ephemeral_askpass_without_token_in_command_or_con
         assert match
         askpass_path = match.group(1)
         assert not os.path.exists(askpass_path)
-        assert len(scripts) == 2 and all(token not in script for script in scripts)
+        assert len(scripts) == 1 and all(token not in script for script in scripts)
         remote_command = next(command for command, _, _ in calls if "remote" in command)
         assert remote_command[-1] == "https://github.com/sample-org/private-repo.git"
     finally:

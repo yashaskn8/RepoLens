@@ -40,6 +40,13 @@ _WORK_STATES = frozenset({
 _OUTBOX_STATES = frozenset({"PENDING", "PROCESSING", "PUBLISHED", "FAILED"})
 _RECONCILIATION_STATES = frozenset({"PENDING", "RUNNING", "COMPLETED", "FAILED", "EXPIRED"})
 
+# OpenTelemetry HTTP semantic conventions recommend these boundaries in seconds.
+# https://opentelemetry.io/docs/specs/semconv/http/http-metrics/
+HTTP_DURATION_BUCKETS_SECONDS = (
+    0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25,
+    0.5, 0.75, 1, 2.5, 5, 7.5, 10,
+)
+
 METRIC_CATALOG_VERSION = "repolens-metric-catalog/1.0"
 METRIC_CATALOG: Mapping[str, MetricDefinition] = MappingProxyType({
     "gen_ai.client.operation.duration": MetricDefinition(
@@ -157,6 +164,7 @@ def configure_metrics(settings: Any | None = None, *, meter_provider: Any | None
     try:
         from opentelemetry.sdk.metrics import MeterProvider
         from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+        from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
         from opentelemetry.sdk.resources import Resource
         from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 
@@ -175,6 +183,12 @@ def configure_metrics(settings: Any | None = None, *, meter_provider: Any | None
         reader = PeriodicExportingMetricReader(exporter)
         provider = MeterProvider(
             metric_readers=[reader],
+            views=[View(
+                instrument_name="http.server.request.duration",
+                aggregation=ExplicitBucketHistogramAggregation(
+                    boundaries=HTTP_DURATION_BUCKETS_SECONDS,
+                ),
+            )],
             resource=Resource.create({
                 "service.name": str(getattr(settings, "OTEL_SERVICE_NAME", "repolens"))[:128],
             }),
