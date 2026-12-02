@@ -523,6 +523,40 @@ def test_duplicate_postings_do_not_shift_unique_rrf_ranks():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "path_filter", "expected_ids", "rerank_calls"),
+    [
+        ("src/runtime/settings.py", None, ["exact", "related"], 0),
+        ("src/runtime/settings", None, ["related"], 1),
+        ("src/runtime/settings.py", ".example", ["related"], 1),
+    ],
+)
+async def test_exact_path_prioritizes_its_source_when_filters_allow_it(text, path_filter, expected_ids, rerank_calls):
+    chunks = [
+        CodeChunk(
+            chunk_id=identifier, commit_sha="a" * 40, file_path=path,
+            symbol="settings", symbol_kind=ChunkSymbolKind.FILE, start_line=1,
+            end_line=1, content="settings = True", content_hash=content_hash("settings = True"),
+            language="python", index_version=INDEX_VERSION,
+        )
+        for identifier, path in (
+            ("exact", "src/runtime/settings.py"),
+            ("related", "src/runtime/settings.py.example"),
+        )
+    ]
+    reranker = MagicMock()
+    reranker.rerank = AsyncMock(return_value=[("related", 0.99)])
+    service = RetrievalService(chunks=chunks, reranker=reranker)
+    service._search_lexical = MagicMock(return_value=[("related", 1.0)])
+    service._search_dense = AsyncMock(return_value=[("related", 1.0)])
+    top_k = 2 if len(expected_ids) == 2 else 1
+    result = await service.retrieve(RetrievalQuery(query=text, top_k=top_k, file_path_filter=path_filter))
+
+    assert [item.chunk_id for item in result] == expected_ids
+    assert reranker.rerank.await_count == rerank_calls
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reply,top_k,expected,method", [
     ([("b", -0.9)], 1, ["b"], "neural"),
     ([("b", -0.9)], 2, ["a", "b"], "rrf"),

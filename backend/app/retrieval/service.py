@@ -469,6 +469,15 @@ class RetrievalService:
             filtered_fused.append((chunk, rrf_score, channels))
         self.last_query_coverage["source_bytes_loaded"] = source_bytes
 
+        requested_path = query.query.strip()
+        direct_file = any(
+            chunk.file_path == requested_path and RetrievalChannel.EXACT in channels
+            for chunk, _, channels in filtered_fused
+        )
+        if direct_file:
+            # Keep fused ordering within the requested file and related results.
+            filtered_fused.sort(key=lambda entry: entry[0].file_path != requested_path)
+
         rerank_pool_size = min(
             len(filtered_fused),
             max(
@@ -482,7 +491,7 @@ class RetrievalService:
 
         # Optional Neural Reranking with Qwen3-Reranker
         rerank_map: Dict[str, Optional[float]] = {}
-        if query.use_reranker and self.reranker:
+        if query.use_reranker and self.reranker and not direct_file:
             rerank_candidates = [
                 RerankCandidate(
                     chunk_id=chunk.chunk_id,
@@ -529,7 +538,7 @@ class RetrievalService:
                 "language": chunk.language,
                 "content_hash": chunk.content_hash,
                 "reranked_from_position": initial_position,
-                "ranking_method": "neural" if rerank_map else "rrf",
+                "ranking_method": "explicit_path" if direct_file else ("neural" if rerank_map else "rrf"),
             }
             provenance.update(graph_provenance.get(chunk.chunk_id, {}))
             provenance["retrieval_coverage"] = dict(self.last_query_coverage)
@@ -544,8 +553,8 @@ class RetrievalService:
                 )
             )
 
-        # Sort final results by effective score descending
-        final_results.sort(key=lambda r: (-r.score, r.chunk_id))
+        if rerank_map:
+            final_results.sort(key=lambda r: (-r.score, r.chunk_id))
         final_results = final_results[: query.top_k]
         for final_position, result in enumerate(final_results, start=1):
             result.provenance["final_position"] = final_position
