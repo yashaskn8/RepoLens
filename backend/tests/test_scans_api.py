@@ -200,12 +200,20 @@ def test_list_scans_returns_only_current_users_scans(client, db_session):
 def test_scan_history_counts_grounded_findings_in_bounded_queries(
     client, db_session, grounded_findings, evidence_reads
 ):
+    other_owner = client.get("/api/v1/auth/me").json()["id"]
+    account = {"email": f"scan-history-{uuid4().hex}@example.com", "password": "Synthetic history account 42!"}
+    registered = client.post("/api/v1/auth/register", json=account)
+    assert registered.status_code == 201
+    owner = registered.json()["id"]
+    client.cookies.clear()
+    assert client.post("/api/v1/auth/login", json=account).status_code == 200
+
     created_at = datetime(2025, 2, 1, tzinfo=timezone.utc)
     scan_ids = [str(uuid4()) for _ in range(4)]
     for index, scan_id in enumerate(scan_ids):
         db_session.add(ScanModel(
             id=scan_id,
-            owner_user_id=str(uuid4()) if index == 3 else None,
+            owner_user_id=other_owner if index == 3 else owner,
             repository_url="https://github.com/example/fixture.git",
             status=ScanStatus.COMPLETED.value,
             commit_hash="a" * 40,
