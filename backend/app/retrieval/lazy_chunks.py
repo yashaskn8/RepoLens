@@ -6,22 +6,31 @@ from contextlib import contextmanager
 
 from sqlalchemy import event
 
-from app.models.intelligence import IndexEntryModel, IndexSnapshotModel
+from app.models.intelligence import IndexEntryModel, IndexProjectionModel, IndexSnapshotModel
 
 
 @contextmanager
 def retain_snapshot_metadata(index):
-    """Keep bounded references to immutable tree entries during retrieval."""
+    """Keep bounded references to immutable tree entries and small projections."""
     if index is None or index.building:
         yield
         return
     retained = deque(maxlen=384)
+    small_projections = deque(maxlen=32)
 
     def remember(_session, row):
         if isinstance(row, IndexEntryModel) or (
             isinstance(row, IndexSnapshotModel) and row.id == index.snapshot_id
         ):
             retained.append(row)
+        elif (
+            isinstance(row, IndexProjectionModel)
+            and row.payload_bytes <= 16_384
+            and row.tenant_id == index.tenant_id
+            and row.repository_id == index.repository_id
+            and row.producer_digest == index.producer
+        ):
+            small_projections.append(row)
 
     # Keep SQLAlchemy's normal identity-map and transaction semantics. Holding
     # references during this query avoids repeated loads between graph hops.
@@ -31,6 +40,7 @@ def retain_snapshot_metadata(index):
     finally:
         event.remove(index.db, "loaded_as_persistent", remember)
         retained.clear()
+        small_projections.clear()
 
 
 class LazyChunks(Mapping):

@@ -723,11 +723,12 @@ async def test_persistent_retrieval_reuses_snapshot_metadata_without_changing_ev
     index = factory()
     index.build_manifest()
     query = RetrievalQuery(query="b.py", use_reranker=False, analysis_intent="bug")
-    statements = []
+    statements = {"index_entries": [], "index_projections": []}
 
     def record(_conn, _cursor, statement, _params, _context, _many):
-        if "FROM index_entries" in statement:
-            statements.append(statement)
+        for table, reads in statements.items():
+            if f"FROM {table}" in statement:
+                reads.append(statement)
 
     engine = index.db.get_bind()
     retained = RetrievalService(chunks=[], persistent_index=index, repository_graph=PersistentRepositoryGraph(index))
@@ -736,13 +737,14 @@ async def test_persistent_retrieval_reuses_snapshot_metadata_without_changing_ev
     try:
         with patch("app.retrieval.lazy_chunks.retain_snapshot_metadata", return_value=nullcontext()):
             before = await control.retrieve(query)
-        before_count = len(statements)
-        statements.clear()
+        before_count = {table: len(reads) for table, reads in statements.items()}
+        for reads in statements.values():
+            reads.clear()
         after = await retained.retrieve(query)
     finally:
         event.remove(engine, "before_cursor_execute", record)
     assert [row.model_dump() for row in after] == [row.model_dump() for row in before]
-    assert 0 < len(statements) < before_count
+    assert all(0 < len(reads) < before_count[table] for table, reads in statements.items())
 
     # Failures must also detach the temporary SQLAlchemy event listener.
     with (patch("app.retrieval.lazy_chunks.event.remove", wraps=event.remove) as removed,
