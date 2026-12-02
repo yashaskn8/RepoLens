@@ -272,3 +272,49 @@ async def test_ollama_json_mode_rejects_invalid_or_scalar_response(bad_content) 
 def test_ollama_rejects_invalid_loopback_ports_and_controls(bad_url) -> None:
     with pytest.raises(ValueError, match="OLLAMA_BASE_URL"):
         OllamaAdapter(enabled=True, base_url=bad_url)
+
+
+@pytest.mark.asyncio
+async def test_ollama_total_deadline_and_budget_are_enforced():
+    import asyncio
+
+    adapter = OllamaAdapter(enabled=True, timeout=0.01)
+    request = LLMRequest(messages=[LLMMessage(role="user", content="Classify facts")])
+
+    async def slow(*args, **kwargs):
+        assert kwargs["json"]["options"]["num_predict"] == request.budget.max_output_tokens
+        await asyncio.sleep(1)
+
+    with patch("httpx.AsyncClient.post", new=AsyncMock(side_effect=slow)):
+        with pytest.raises(LLMError, match="timed out"):
+            await adapter.generate(request)
+    assert adapter.cooldown_remaining_seconds > 0
+
+
+@pytest.mark.asyncio
+async def test_ollama_records_provider_phase_timings():
+    adapter = OllamaAdapter(enabled=True, model="local-test")
+    response = MagicMock(status_code=200)
+    response.json.return_value = {
+        "model": "local-test", "message": {"content": "classified"}, "done": True,
+        "total_duration": 4_000_000_000, "load_duration": 1_000_000_000,
+        "prompt_eval_duration": 500_000_000, "eval_duration": 2_000_000_000,
+    }
+    request = LLMRequest(messages=[LLMMessage(role="user", content="Classify facts")])
+    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=response)):
+        result = await adapter.generate(request)
+    assert result.metadata.extra_metadata["ollama_timings"] == {
+        "total_duration_ms": 4000, "load_duration_ms": 1000,
+        "prompt_eval_duration_ms": 500, "eval_duration_ms": 2000,
+    }
+
+
+@pytest.mark.asyncio
+async def test_ollama_rejects_explicitly_incomplete_reply():
+    adapter = OllamaAdapter(enabled=True)
+    response = MagicMock(status_code=200)
+    response.json.return_value = {"message": {"content": "partial"}, "done": False}
+    request = LLMRequest(messages=[LLMMessage(role="user", content="Classify facts")])
+    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=response)):
+        with pytest.raises(LLMError, match="invalid chat response"):
+            await adapter.generate(request)

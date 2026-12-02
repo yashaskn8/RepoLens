@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import time
@@ -103,8 +104,9 @@ class OllamaAdapter(BaseLLMAdapter):
             "stream": False,
             "options": {"temperature": request.temperature},
         }
-        if request.max_tokens is not None:
-            payload["options"]["num_predict"] = request.max_tokens
+        payload["options"]["num_predict"] = (
+            request.max_tokens if request.max_tokens is not None else request.budget.max_output_tokens
+        )
         if request.json_mode:
             payload["format"] = "json"
 
@@ -112,12 +114,16 @@ class OllamaAdapter(BaseLLMAdapter):
         try:
             # Local inference must not inherit ambient HTTP(S)_PROXY settings:
             # a proxy could redirect nominally loopback traffic to a remote host.
-            async with httpx.AsyncClient(
-                timeout=request.timeout_seconds or self.timeout,
-                trust_env=False,
-                follow_redirects=False,
-            ) as client:
-                response = await client.post(f"{self.base_url}/api/chat", json=payload)
+            deadline = request.timeout_seconds or self.timeout
+            # HTTP transport timeouts are per operation. Also enforce a total
+            # deadline for the whole non-streaming request.
+            async with asyncio.timeout(deadline):
+                async with httpx.AsyncClient(
+                    timeout=deadline,
+                    trust_env=False,
+                    follow_redirects=False,
+                ) as client:
+                    response = await client.post(f"{self.base_url}/api/chat", json=payload)
         except (httpx.HTTPError, TimeoutError) as exc:
             self._begin_cooldown()
             normalized = self._normalize_transport_error(exc, model)
@@ -133,6 +139,8 @@ class OllamaAdapter(BaseLLMAdapter):
 
         try:
             data = response.json()
+            if not isinstance(data, dict) or ("done" in data and data["done"] is not True):
+                raise ValueError("incomplete chat response")
             content = data.get("message", {}).get("content")
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("missing message content")
@@ -154,6 +162,16 @@ class OllamaAdapter(BaseLLMAdapter):
                 model=model,
             ) from exc
 
+        timings = {}
+        for field in ("total_duration", "load_duration", "prompt_eval_duration", "eval_duration"):
+            duration = self._nonnegative_int(data.get(field))
+            # Ollama durations are nanoseconds; omit missing or invalid values.
+            if duration is not None and duration <= 2**63 - 1:
+                timings[field + "_ms"] = duration / 1_000_000
+        extra = {"local_execution": True, "cloud_execution": False}
+        if timings:
+            extra["ollama_timings"] = timings
+
         return LLMResponse(
             content=content,
             model=str(data.get("model") or model),
@@ -164,7 +182,7 @@ class OllamaAdapter(BaseLLMAdapter):
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 temperature=request.temperature,
-                extra={"local_execution": True, "cloud_execution": False},
+                extra=extra,
             ),
             finish_reason=str(data.get("done_reason") or "stop"),
         )
