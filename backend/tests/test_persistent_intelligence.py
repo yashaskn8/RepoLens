@@ -672,6 +672,34 @@ async def test_persistent_runtime_retrieves_cross_file_calls_without_embeddings(
 
 
 @pytest.mark.asyncio
+async def test_graph_retrieval_reuses_neighbor_chunks_only_within_each_query(indexed_repository):
+    from app.analysis.store import EvidenceStore
+    from app.context.runtime import ScanIntelligenceRuntime
+    from app.retrieval.schemas import RetrievalChannel, RetrievalQuery
+
+    repo, git, _, factory = indexed_repository
+    (repo / "b.py").write_text(
+        "from a import load\n\ndef first(value):\n    return load(value)\n"
+        "\ndef second(value):\n    return load(value + 1)\n",
+        encoding="utf-8",
+    )
+    git("add", "b.py")
+    git("commit", "-qm", "shared neighbor")
+    index = factory()
+    store = EvidenceStore(index.build_manifest())
+    store.persistent_index = index
+    runtime = await ScanIntelligenceRuntime.build(store, disable_external_embeddings=True)
+    query = RetrievalQuery(query="b.py", use_reranker=False, analysis_intent="bug")
+
+    for _ in range(2):
+        with patch.object(index, "file_facts", wraps=index.file_facts) as facts:
+            hits = await runtime.retrieval_service.retrieve(query)
+        assert any(hit.chunk.file_path == "a.py" and RetrievalChannel.GRAPH in hit.source_channels for hit in hits)
+        target_reads = [call for call in facts.call_args_list if call.args == ("a.py", "CHUNK")]
+        assert len(target_reads) == 1
+
+
+@pytest.mark.asyncio
 async def test_complete_graph_supports_persistent_chunk_retrieval(indexed_repository):
     from app.analysis.store import EvidenceStore
     from app.context.runtime import ScanIntelligenceRuntime

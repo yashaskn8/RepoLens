@@ -1,5 +1,6 @@
 """Hybrid repository retrieval service fusing exact, lexical, dense, and graph channels."""
 
+from functools import lru_cache
 import math
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -301,6 +302,17 @@ class RetrievalService:
         if not self.repository_graph or not seeds:
             return [], {}
 
+        index = self.persistent_index
+        if index is not None:
+            from app.indexing.facts import chunk_id as persistent_chunk_id
+
+            @lru_cache(maxsize=32)
+            def indexed_chunks(file_path: str) -> list[tuple[str, str]]:
+                return [
+                    (fact.payload["symbol"], persistent_chunk_id(index, fact.projection_id, fact.fact_id))
+                    for fact in index.file_facts(file_path, "CHUNK", limit=128)
+                ]
+
         seed_ids = {chunk_id for chunk_id, _ in seeds}
         seed_channel = {chunk_id: channel for chunk_id, channel in seeds}
         neighbor_chunks: Dict[str, float] = {}
@@ -334,12 +346,10 @@ class RetrievalService:
                     direction_factor = 1.0 if direction == "outgoing" else 0.95
                     score = self._graph_weight(analysis_intent, edge.kind) * direction_factor
                     candidate_ids = self.chunk_ids_by_file.get(neighbor.file_path, [])
-                    if self.persistent_index is not None:
-                        from app.indexing.facts import chunk_id as persistent_chunk_id
-                        facts = self.persistent_index.file_facts(neighbor.file_path, "CHUNK", limit=128)
-                        matching = [fact for fact in facts if fact.payload["symbol"] == neighbor.label]
-                        candidate_ids = [persistent_chunk_id(self.persistent_index, fact.projection_id, fact.fact_id)
-                            for fact in (matching or facts)[:4]]
+                    if index is not None:
+                        chunks = indexed_chunks(neighbor.file_path)
+                        matching = [item for item in chunks if item[0] == neighbor.label]
+                        candidate_ids = [identifier for _, identifier in (matching or chunks)[:4]]
                     for candidate_id in candidate_ids:
                         if candidate_id in seed_ids:
                             continue
