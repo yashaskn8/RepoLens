@@ -27,6 +27,10 @@ on:
         description: Full application SHA to qualify on a qualification tag
         type: string
         default: ''
+      profile_worker_runtime:
+        description: Compare default and gVisor runtime cost using synthetic worker operations
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -181,5 +185,8 @@ jobs:
       - *verify_private_application
       - *scan_images
       - *verify_worker_boundaries
+      - name: Profile paired disposable worker runtimes
+        if: ${{ inputs.profile_worker_runtime }}
+        run: python3 deploy/k3s/private/profile-worker-runtime.py k3s-evidence/worker-runtime-profile.json
       - *collect_diagnostics
       - *upload_evidence

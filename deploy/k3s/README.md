@@ -36,6 +36,12 @@ probe's actual containerd runtime against a checksum-pinned gVisor release.
 Persistent runsc nodes, quota-enforcing CSI, approved acquisition egress and
 independently bound production receipts each require qualification.
 
+An operator can enable `profile_worker_runtime` on a qualification-only
+dispatch to run paired default-runtime and gVisor synthetic workloads with
+the same application image and resource bounds. The artifact records each
+startup time, operation duration, process CPU time and reported peak RSS.
+The paired run uses the isolated worker namespace and removes each probe Pod.
+
 A manual workflow input can publish tested ARM64 staging images to GHCR
 after successful checks. Confirm package visibility and applicable quotas
 before using that option. The frontend image is built for
@@ -135,7 +141,10 @@ ClusterIP dry-run. The frontend PodDisruptionBudget protects against
 voluntary disruptions only; this single-node topology is not HA.
 
 The ARM64 CI lane also downloads a digest-pinned Trivy release, scans both
-exact built application images and creates CycloneDX SBOMs. Optional image
+exact built application images with one recorded vulnerability database and
+creates CycloneDX SBOMs. The artifact includes the database update time,
+observation time and SHA-256. Each report and SBOM must match the built
+image ID. Optional image
 publication requires a completed scan with zero HIGH/CRITICAL findings.
 Private staging results are not production certification; scanner coverage,
 database freshness, remediation and signed provenance still need review.
