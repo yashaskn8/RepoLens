@@ -476,7 +476,23 @@ class RetrievalService:
             ]
             try:
                 rerank_results = await self.reranker.rerank(query.query, rerank_candidates)
-                rerank_map = dict(rerank_results)
+                allowed_ids = {candidate.chunk_id for candidate in rerank_candidates}
+                seen_ids = set()
+                scores = {}
+                for chunk_id, score in rerank_results:
+                    if chunk_id not in allowed_ids or chunk_id in seen_ids:
+                        raise ValueError("Unknown or duplicate reranked candidate")
+                    seen_ids.add(chunk_id)
+                    if score is None:
+                        continue
+                    if type(score) not in (int, float) or not math.isfinite(score):
+                        raise ValueError("Invalid reranked score")
+                    scores[chunk_id] = float(score)
+                # Neural scores and RRF scores are not on comparable scales.
+                # Use the neural ordering only when it can fill the requested
+                # result set; otherwise preserve the entire fused ordering.
+                if len(scores) >= min(query.top_k, len(candidate_slice)):
+                    rerank_map = scores
             except Exception:
                 rerank_map = {}
 
@@ -484,6 +500,8 @@ class RetrievalService:
         final_results: List[RetrievalResult] = []
         for initial_position, (chunk, rrf_score, channels) in enumerate(candidate_slice, start=1):
             rerank_score = rerank_map.get(chunk.chunk_id)
+            if rerank_map and rerank_score is None:
+                continue
             provenance = {
                 "commit_sha": chunk.commit_sha,
                 "file_path": chunk.file_path,
@@ -494,6 +512,7 @@ class RetrievalService:
                 "language": chunk.language,
                 "content_hash": chunk.content_hash,
                 "reranked_from_position": initial_position,
+                "ranking_method": "neural" if rerank_map else "rrf",
             }
             provenance.update(graph_provenance.get(chunk.chunk_id, {}))
             provenance["retrieval_coverage"] = dict(self.last_query_coverage)

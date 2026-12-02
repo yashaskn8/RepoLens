@@ -75,7 +75,8 @@ class QwenReranker:
 
             data = response.json()
             # Standard rerank response format: list of objects with "index" and "score" / "relevance_score"
-            results = data.get("results") or data.get("data") or data
+            results = (data.get("results", data.get("data"))
+                       if isinstance(data, dict) else data)
             if not isinstance(results, list):
                 logger.warning("Reranker returned unexpected shape. Falling back to RRF.")
                 return [(c.chunk_id, None) for c in candidates]
@@ -88,8 +89,8 @@ class QwenReranker:
                 idx = item.get("index")
                 if type(idx) is not int or not 0 <= idx < len(candidates) or idx in seen_indexes:
                     raise ValueError("Invalid or duplicated reranker index")
-                score = float(item.get("relevance_score", item.get("score", 0.0)))
-                if not math.isfinite(score):
+                score = item.get("relevance_score", item.get("score"))
+                if type(score) not in (int, float) or not math.isfinite(score):
                     raise ValueError("Nonfinite reranker score")
                 seen_indexes.add(idx)
                 scored_candidates.append((candidates[idx].chunk_id, score))
@@ -193,8 +194,8 @@ class CohereReranker:
                 idx = item.get("index")
                 if type(idx) is not int or not 0 <= idx < len(candidates) or idx in seen_indexes:
                     raise ValueError("Invalid or duplicated reranker index")
-                score = float(item.get("relevance_score", 0.0))
-                if not math.isfinite(score):
+                score = item.get("relevance_score")
+                if type(score) not in (int, float) or not math.isfinite(score):
                     raise ValueError("Nonfinite reranker score")
                 seen_indexes.add(idx)
                 scored_candidates.append((candidates[idx].chunk_id, score))
