@@ -87,8 +87,22 @@ PY
   fi
   if [[ "${SCANNER_FIXTURE_ONLY:-false}" == true ]]; then
     "$work/trivy" --cache-dir "$work/cache" image --image-src docker --skip-db-update \
-      --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --timeout 5m --format json \
+      --scanners vuln --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL --timeout 5m --format json \
       --output "$out/trivy-worker-vulnerabilities.json" repolens-trivy-worker:local
+    python3 - "$out" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+out = Path(sys.argv[1])
+report = json.loads((out / "trivy-worker-vulnerabilities.json").read_bytes())
+image_id, architecture = (out / "trivy-worker-image.txt").read_text().split()
+if architecture != "arm64" or report["Metadata"]["ImageID"] != image_id or not report.get("Results"):
+    raise SystemExit("Missing or mismatched ARM64 image vulnerability scan")
+findings = [finding for result in report["Results"] for finding in (result.get("Vulnerabilities") or [])]
+if any(finding["Severity"] in {"HIGH", "CRITICAL"} for finding in findings):
+    raise SystemExit("The scanner image has HIGH or CRITICAL vulnerabilities")
+PY
     exit 0
   fi
   docker save repolens-trivy-worker:local | sudo k3s ctr images import -

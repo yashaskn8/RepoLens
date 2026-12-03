@@ -8,6 +8,7 @@ on:
       - 'backend/pyproject.toml'
       - 'backend/uv.lock'
       - 'backend/semgrep-arm64-requirements.txt'
+      - 'backend/patch_semgrep_wheel.py'
       - 'backend/alembic/**'
       - 'backend/alembic.ini'
       - 'frontend/Dockerfile'

@@ -38,8 +38,14 @@ FROM runtime AS offline-trivy
 COPY --from=verified_scanner_assets /rootfs/ /
 
 FROM build AS semgrep-runtime
-COPY semgrep-arm64-requirements.txt /tmp/semgrep-arm64-requirements.txt
+ADD --checksum=sha256:6ed5b3ab6542d5b6ca29d44e227362160427ab13019c52a03ebfcc8f63c4087d \
+    https://files.pythonhosted.org/packages/23/4e/53440a11d62a050753c9090cf0be6a0f961a3488c728e57ebd0e86bea479/semgrep-1.188.0-cp310.cp311.cp312.cp313.cp314.py310.py311.py312.py313.py314-none-manylinux_2_34_aarch64.whl /tmp/semgrep-upstream.whl
+ADD --checksum=sha256:20c17d8b8c48a600800dfd14f95d5cb9ff47066a9641ddeab48dc54aec96e331 \
+    https://raw.githubusercontent.com/semgrep/semgrep/009c04115dde67c5ebc25d35e19a00507067b7f2/LICENSE /tmp/semgrep-LICENSE
+COPY semgrep-arm64-requirements.txt patch_semgrep_wheel.py /tmp/
 RUN uv venv --python /usr/bin/python3.12 /opt/repolens/semgrep \
+    && /usr/bin/python3.12 /tmp/patch_semgrep_wheel.py /tmp/semgrep-upstream.whl /tmp/semgrep-LICENSE \
+       /tmp/semgrep-1.188.0-1repolens-cp310.cp311.cp312.cp313.cp314.py310.py311.py312.py313.py314-none-manylinux_2_34_aarch64.whl \
     && uv pip sync --python /opt/repolens/semgrep/bin/python --require-hashes --only-binary :all: --no-cache /tmp/semgrep-arm64-requirements.txt \
     && uv pip check --python /opt/repolens/semgrep/bin/python
 
