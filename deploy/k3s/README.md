@@ -56,10 +56,14 @@ executable and configuration and verify their read-only files before
 execution. The hosted fixture exercises the admission checks with a mock
 scanner. Image evidence includes the exact frontend package and file
 inventory for independent review of the MiniZip finding.
-The frontend build uses Node 22 on Bookworm for dependency installation and a
-separate digest-pinned Distroless Node 22 Debian 13 runtime. The hosted build
-checks the runtime publisher's signature with Cosign before pulling the base
-and records the verification alongside the exact-image scans and SBOMs.
+The frontend build uses Node 22 on Bookworm for dependency installation. The
+runtime combines the signed Distroless Node executable and required GCC runtime
+libraries with the signed Distroless Debian 13 base without system OpenSSL.
+It retains the Debian metadata for copied packages. The hosted build verifies
+both input signatures with Cosign, then checks Node TLS and a real Sharp PNG
+conversion in the exact read-only ARM64 image. The scanner signs the exact
+image IDs and scan/SBOM digests with a disposable runner key. This signature
+provides a reproducible qualification record and carries no release authority.
 Persistent runsc nodes, quota-enforcing CSI, approved acquisition egress and
 independently bound production receipts each require qualification.
 

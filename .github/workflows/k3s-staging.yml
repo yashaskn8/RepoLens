@@ -69,6 +69,7 @@ jobs:
           py=$(docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}')
           node=$(docker image inspect node:22-bookworm-slim --format '{{index .RepoDigests 0}}')
           runtime=gcr.io/distroless/nodejs22-debian13@sha256:c73ddeb03e1dc2d579aa111c83d6699c6b8b487e35c0c631d4a3a20229fc25ee
+          node_os=gcr.io/distroless/base-nossl-debian13@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5
           verifier=$(mktemp -d)
           trap 'rm -rf "$verifier"' EXIT
           curl --fail --silent --show-error --location --retry 3 \
@@ -78,9 +79,12 @@ jobs:
           "$verifier/cosign" verify --new-bundle-format=false --certificate-oidc-issuer https://accounts.google.com \
             --certificate-identity keyless@distroless.iam.gserviceaccount.com "$runtime" \
             > k3s-evidence/frontend-base-signature.json
-          printf '%s\n%s\n%s\n' "$py" "$node" "$runtime" > k3s-evidence/base-images.txt
+          "$verifier/cosign" verify --new-bundle-format=false --certificate-oidc-issuer https://accounts.google.com \
+            --certificate-identity keyless@distroless.iam.gserviceaccount.com "$node_os" \
+            > k3s-evidence/frontend-os-signature.json
+          printf '%s\n%s\n%s\n%s\n' "$py" "$node" "$runtime" "$node_os" > k3s-evidence/base-images.txt
           docker build --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$source_sha" -t repolens-backend:local backend
-          docker build --build-arg NODE_BASE="$node" --build-arg NODE_RUNTIME="$runtime" --build-arg SOURCE_COMMIT="$source_sha" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend
+          docker build --build-arg NODE_BASE="$node" --build-arg NODE_RUNTIME="$runtime" --build-arg NODE_OS_BASE="$node_os" --build-arg SOURCE_COMMIT="$source_sha" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend
           docker image inspect --format '{{.Id}} {{.Architecture}}' repolens-backend:local repolens-frontend:local > k3s-evidence/application-images.txt
           if [[ "$VERIFY_ACQUISITION_PROXY" == true ]]; then
             docker build --target acquisition --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$source_sha" -t repolens-acquisition:local backend

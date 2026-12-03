@@ -48,6 +48,17 @@ frontend_image=$(docker image inspect --format '{{.Id}}' repolens-frontend:local
       console.log("minizip_named_files", names.sort());
       console.log("node_version", process.version);
       console.log("node_zlib_version", process.versions.zlib);
+      console.log("node_openssl_version", process.versions.openssl);
+      require("node:tls").createSecureContext();
+      require("sharp")({create:{width:1,height:1,channels:3,background:"white"}}).png().toBuffer()
+        .then(buffer => {
+          if (!buffer.length) throw Error("Sharp produced no data");
+          const libraries = process.report.getReport().sharedObjects;
+          if (libraries.some(file => /\/lib(ssl|crypto)\.so/.test(file))) throw Error("Unexpected system OpenSSL dependency");
+          console.log("sharp_png_bytes", buffer.length);
+          console.log("node_quic_build", process.config.variables.node_quic ?? null);
+        })
+        .catch(error => { console.error(error); process.exitCode = 1; });
     '
   docker image inspect --format 'size_bytes={{.Size}}' "$frontend_image"
 } > "$out/frontend-minizip-inventory.txt"
@@ -55,6 +66,7 @@ frontend_image=$(docker image inspect --format '{{.Id}}' repolens-frontend:local
 # unfixed issues. CI's private deployment may still run for diagnosis.
 python3 - "$out" <<'PY'
 from datetime import datetime, timezone
+from hashlib import sha256
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 metadata = json.loads((p / "trivy-db-metadata.json").read_text())
@@ -72,6 +84,7 @@ if (p / "acquisition-image.txt").is_file():
     components.append("acquisition")
     images.extend((p / "acquisition-image.txt").read_text().splitlines())
 summary = {}
+signed_images = {}
 for name, built in zip(components, images, strict=True):
     image_id, architecture = built.split()
     report = json.loads((p / f"{name}-vulnerabilities.json").read_text())
@@ -87,7 +100,20 @@ for name, built in zip(components, images, strict=True):
     findings = [v for r in results for v in (r.get("Vulnerabilities") or [])]
     summary[name] = {"high": sum(v.get("Severity") == "HIGH" for v in findings),
                      "critical": sum(v.get("Severity") == "CRITICAL" for v in findings)}
+    signed_images[name] = {"id": image_id, "architecture": architecture,
+                           "scan_sha256": sha256((p / f"{name}-vulnerabilities.json").read_bytes()).hexdigest(),
+                           "sbom_sha256": sha256((p / f"{name}-sbom.json").read_bytes()).hexdigest()}
 eligible = not any(v["high"] or v["critical"] for v in summary.values())
 (p / "image-security.json").write_text(json.dumps({"images": summary, "vulnerability_db": database, "publication_eligible": eligible,
   "production_certification": False}, indent=2))
+(p / "signed-image-qualification.json").write_text(json.dumps({
+    "source_revision": (p / "source-revision.txt").read_text().strip(), "images": signed_images,
+    "vulnerability_db_sha256": database["sha256"], "scope": "disposable runner signature", "production_certification": False,
+}, sort_keys=True, indent=2) + "\n")
 PY
+openssl genpkey -algorithm ED25519 -out "$work/qualification-signing-key.pem"
+openssl pkey -in "$work/qualification-signing-key.pem" -pubout -out "$out/image-qualification-key.pem"
+openssl pkeyutl -sign -rawin -inkey "$work/qualification-signing-key.pem" \
+  -in "$out/signed-image-qualification.json" -out "$out/image-qualification.sig"
+openssl pkeyutl -verify -rawin -pubin -inkey "$out/image-qualification-key.pem" \
+  -in "$out/signed-image-qualification.json" -sigfile "$out/image-qualification.sig"

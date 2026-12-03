@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      native_arm64_tests:
+        description: Verify Linux filesystem and broker boundaries on a native ARM64 runner
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       candidate_sha:
@@ -133,7 +138,8 @@ jobs:
       - name: Run Pytest Suite
         run: |
           cd backend
-          uv run --locked --extra dev --extra observability python -m pytest tests -v
+          uv run --locked --extra dev --extra observability python -m pytest tests -v -ra \
+            --junitxml=ci-pytest.xml
 
       - name: Install production integration dependencies
         run: |
@@ -155,7 +161,16 @@ jobs:
             tests/test_pgvector_index.py \
             tests/test_checkpoint_recovery.py \
             tests/test_redis_service.py \
-            -m integration -q
+            -m integration -v -ra --junitxml=ci-integration.xml
+
+      - name: Upload backend test and platform evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: backend-test-evidence
+          path: |
+            backend/ci-pytest.xml
+            backend/ci-integration.xml
 
       - name: Run zero-key scripted Evidence Investigator regression gate
         run: |
@@ -286,3 +301,46 @@ jobs:
           tests/test_agent_tool_remediation.py::test_post_registration_symlink_swap_fails_closed
           tests/test_agent_tool_remediation.py::test_directory_junction_escape_fails_closed
           -q
+
+  native-arm64-tests:
+    name: Native ARM64 filesystem and broker checks
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.native_arm64_tests }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    env:
+      TESTING: "true"
+      ENVIRONMENT: development
+      GITHUB_DELIVERY_ENABLED: "false"
+      GITHUB_PR_REVIEW_WRITE_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify exact ARM64 revision and architecture
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(uname -m)" = aarch64
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: 0.12.10
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Run platform-dependent regression tests natively
+        working-directory: backend
+        run: |
+          uv run --locked --extra dev --extra observability python -m pytest -v -ra --junitxml=ci-arm64.xml \
+            tests/test_agent_security_harness.py tests/test_agent_tool_remediation.py \
+            tests/test_chainbrain_supply_chain.py tests/test_change_diff_engine.py tests/test_comparison_snapshot.py \
+            tests/test_manifest_builder.py tests/test_patch_verification.py tests/test_scan_intelligence_runtime.py \
+            tests/test_scanner_adapters.py tests/test_workflow_security.py tests/test_worker_admission.py \
+            tests/test_worker_admission_service.py tests/test_worker_admission_lifecycle.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-arm64-test-evidence
+          path: backend/ci-arm64.xml
