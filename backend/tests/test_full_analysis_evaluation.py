@@ -928,18 +928,18 @@ def test_public_full_graph_keeps_unsupported_publications_at_zero():
     ))
     assert report.full_analysis is not None
     assert report.full_analysis.metrics.case_count == 35
-    assert report.full_analysis.metrics.tp == 6
+    assert report.full_analysis.metrics.tp == 9
     assert report.full_analysis.metrics.fp == 0
     assert report.full_analysis.metrics.true_negatives == 21
     assert report.full_analysis.metrics.unsupported_confirmations == 0
     assert report.metrics.hard_safety_violations == 0
-    # Missing expected findings remain measurable rather than being hidden.
-    assert report.full_analysis.metrics.tp + report.full_analysis.metrics.fn == 9
+    assert report.full_analysis.metrics.fn == 0
     matched_by_case = {
         detail.case_id: detail.published_matched_claim_ids
         for detail in report.full_analysis.trial_details
         if detail.tp
     }
+    assert sum(len(claim_ids) for claim_ids in matched_by_case.values()) == 9
     assert "SEC-CMDI-01A" in matched_by_case
     assert "SEC-SQLI-01A" in matched_by_case
 

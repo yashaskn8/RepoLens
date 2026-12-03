@@ -395,6 +395,24 @@ async def test_persistent_retrieval_prioritizes_a_query_identifier_over_prose(in
     assert direct[0].chunk.file_path == "archive.py"
 
 
+def test_persistent_mixed_query_does_not_expand_a_common_identifier(indexed_repository):
+    from app.retrieval.service import RetrievalService
+
+    repo, git, _, factory = indexed_repository
+    for i in range(10):
+        (repo / f"module_{i}.py").write_text("def decode_item(value):\n    return value\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "common symbol fixture")
+    index = factory()
+    try:
+        index.build_manifest()
+        service = RetrievalService(chunks=[], persistent_index=index)
+        assert service._search_exact("decode_item value") == []
+        assert len(service._search_exact("decode_item")) == 10
+    finally:
+        index.close()
+
+
 def test_warm_projection_reuse_does_not_parse_or_read_source(indexed_repository):
     _, _, db, factory = indexed_repository
     index = factory()
