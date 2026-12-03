@@ -34,10 +34,9 @@ from app.schemas.static_finding import ToolStatus
 _SCAN_INPUT = Path("/scan-input")
 _SCAN_MARKER_BYTES = 4096
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-# The reviewed upstream ARM64 ELF cannot be stripped without changing loadable
-# sections. Allow its exact immutable bytes while retaining the generic limit.
-SEMGREP_ARM64_RELEASE_SHA256 = "b6cac35799766d858565826a0bf55b99dbed68ad10258781a0dcbb8aeb263c24"
-_SEMGREP_ARM64_RELEASE_BYTES = 278651056
+_SEMGREP_LAUNCHER = Path("/opt/repolens/semgrep/bin/semgrep")
+_SEMGREP_ARM64_ENGINE_SHA256 = "5bd23efe47241bbd153e54dd2d4feed7bc2cdf757c208c854557f092ab4e3b27"
+_SEMGREP_ARM64_ENGINE_BYTES = 275385648
 _DATABASE_BYTES = 2 * 1024**3
 _OSV_ECOSYSTEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,63}\Z")
 
@@ -60,7 +59,7 @@ class _OfflineMixin:
 class OfflineSemgrep(_OfflineMixin, SemgrepAdapter):
     @property
     def tool_path(self):
-        return "/usr/local/bin/osemgrep"
+        return str(_SEMGREP_LAUNCHER)
 
     @property
     def config_path(self):
@@ -168,12 +167,23 @@ def _verify_scanner_asset(path: Path, digest: str, label: str, max_bytes: int) -
 
 
 def verify_scanner_binary(tool: str, path: Path, digest: str) -> str:
-    if tool == "semgrep" and digest == SEMGREP_ARM64_RELEASE_SHA256:
-        actual, size = _hash_scanner_asset(path, "binary", _SEMGREP_ARM64_RELEASE_BYTES)
-        if size != _SEMGREP_ARM64_RELEASE_BYTES:
-            raise RuntimeError("Approved Semgrep binary size does not match")
-        return _verify_scanner_digest(actual, digest, "binary")
+    if tool == "semgrep" and path == _SEMGREP_LAUNCHER:
+        return _verify_scanner_digest(semgrep_executable_digest(path), digest, "binary")
     return _verify_scanner_asset(path, digest, "binary", 256 * 1024**2)
+
+
+def semgrep_executable_digest(launcher: Path) -> str:
+    root = launcher.parent.parent
+    engine = root / "lib/python3.12/site-packages/semgrep/bin/semgrep-core"
+    engine_digest, engine_size = _hash_scanner_asset(engine, "Semgrep engine", _SEMGREP_ARM64_ENGINE_BYTES)
+    if engine_size != _SEMGREP_ARM64_ENGINE_BYTES:
+        raise RuntimeError("Approved Semgrep engine size does not match")
+    _verify_scanner_digest(engine_digest, _SEMGREP_ARM64_ENGINE_SHA256, "Semgrep engine")
+    executable_digests = [
+        _hash_scanner_asset(path, "Semgrep launcher", 64 * 1024)[0]
+        for path in (launcher, launcher.with_name("pysemgrep"))
+    ]
+    return hashlib.sha256(bytes.fromhex("".join([*executable_digests, engine_digest]))).hexdigest()
 
 
 def _immutable_directory(path: Path) -> None:

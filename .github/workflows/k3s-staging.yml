@@ -7,6 +7,7 @@ on:
       - 'backend/Dockerfile'
       - 'backend/pyproject.toml'
       - 'backend/uv.lock'
+      - 'backend/semgrep-arm64-requirements.txt'
       - 'backend/alembic/**'
       - 'backend/alembic.ini'
       - 'frontend/Dockerfile'
@@ -45,6 +46,10 @@ on:
         default: false
       verify_api_worker_scan:
         description: Exercise the authenticated scan with Git, Semgrep, Trivy, OSV and cleanup
+        type: boolean
+        default: false
+      scanner_fixture_only:
+        description: Verify the exact offline ARM64 scanner image before cluster qualification
         type: boolean
         default: false
       verify_guest_pid_limit:
@@ -210,7 +215,7 @@ jobs:
           path: k3s-evidence
           retention-days: 7
   qualify-k3s:
-    if: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/qualification-') && !github.event.repository.private && inputs.qualify_revision != '' && inputs.publish_images != true }}
+    if: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/qualification-') && !github.event.repository.private && inputs.qualify_revision != '' && inputs.publish_images != true && !inputs.scanner_fixture_only }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     permissions:
@@ -274,4 +279,31 @@ jobs:
           uv sync --locked --project backend --python /usr/bin/python3 --no-editable --no-dev --extra production --extra observability
           "$runtime/venv/bin/python" deploy/k3s/private/verify-api-worker-scan.py k3s-evidence
       - *collect_diagnostics
+      - *upload_evidence
+  qualify-offline-scanner:
+    if: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/qualification-') && !github.event.repository.private && inputs.scanner_fixture_only && inputs.publish_images != true }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build and exercise the exact scanner image
+        env:
+          QUALIFY_REVISION: ${{ inputs.qualify_revision }}
+          VERIFY_OFFLINE_TRIVY: 'true'
+          VERIFY_API_WORKER_SCAN: 'true'
+          SCANNER_FIXTURE_ONLY: 'true'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$QUALIFY_REVISION" = "$GITHUB_SHA"
+          test "$GITHUB_REF" = "refs/tags/qualification-${GITHUB_SHA:0:12}"
+          mkdir k3s-evidence
+          printf '%s\n' "$GITHUB_SHA" > k3s-evidence/source-revision.txt
+          docker pull cgr.dev/chainguard/wolfi-base:latest
+          docker image inspect cgr.dev/chainguard/wolfi-base:latest --format '{{index .RepoDigests 0}}' > k3s-evidence/base-images.txt
+          bash deploy/k3s/scan-images.sh k3s-evidence
       - *upload_evidence

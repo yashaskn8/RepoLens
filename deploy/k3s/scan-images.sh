@@ -47,16 +47,15 @@ PY
     --build-arg "PYTHON_BASE=$(head -n 1 "$out/base-images.txt")" \
     --build-arg "SOURCE_COMMIT=$(cat "$out/source-revision.txt")" -t repolens-trivy-worker:local backend
   docker image inspect --format '{{.Id}} {{.Architecture}}' repolens-trivy-worker:local > "$out/trivy-worker-image.txt"
-  docker save repolens-trivy-worker:local | sudo k3s ctr images import -
   if [[ "${VERIFY_API_WORKER_SCAN:-false}" == true ]]; then
     docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
       --entrypoint python3 repolens-trivy-worker:local -I -B -c '
 import json
 from pathlib import Path
-from app.execution.staging_workers import OfflineSemgrep, SEMGREP_ARM64_RELEASE_SHA256, _hash_scanner_asset, verify_scanner_binary
+from app.execution.staging_workers import OfflineSemgrep, _hash_scanner_asset, semgrep_executable_digest
 
 scanner = OfflineSemgrep()
-binary = verify_scanner_binary("semgrep", Path(scanner.tool_path), SEMGREP_ARM64_RELEASE_SHA256)
+binary = semgrep_executable_digest(Path(scanner.tool_path))
 config, _ = _hash_scanner_asset(Path(scanner.config_path), "configuration", 8 * 1024**2)
 print(json.dumps({"binary_sha256": binary, "config_sha256": config}))
 ' > "$out/semgrep-worker-assets.json"
@@ -86,6 +85,13 @@ async def main():
 asyncio.run(main())
 PY
   fi
+  if [[ "${SCANNER_FIXTURE_ONLY:-false}" == true ]]; then
+    "$work/trivy" --cache-dir "$work/cache" image --image-src docker --skip-db-update \
+      --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --timeout 5m --format json \
+      --output "$out/trivy-worker-vulnerabilities.json" repolens-trivy-worker:local
+    exit 0
+  fi
+  docker save repolens-trivy-worker:local | sudo k3s ctr images import -
 fi
 components=(backend frontend)
 for component in acquisition trivy-worker; do

@@ -37,9 +37,16 @@ CMD ["--help"]
 FROM runtime AS offline-trivy
 COPY --from=verified_scanner_assets /rootfs/ /
 
+FROM build AS semgrep-runtime
+COPY semgrep-arm64-requirements.txt /tmp/semgrep-arm64-requirements.txt
+RUN uv venv --python /usr/bin/python3.12 /opt/repolens/semgrep \
+    && uv pip sync --python /opt/repolens/semgrep/bin/python --require-hashes --only-binary :all: --no-cache /tmp/semgrep-arm64-requirements.txt \
+    && uv pip check --python /opt/repolens/semgrep/bin/python
+
 FROM offline-trivy AS offline-scanners
 USER 0
-RUN apk add --no-cache libzstd1 libev gmp libcurl-openssl4 libpcre2-8-0 libelf libbz2-1 zlib xz libunwind libstdc++ libgcc
+RUN apk add --no-cache libstdc++ libgcc
+COPY --from=semgrep-runtime /opt/repolens/semgrep /opt/repolens/semgrep
 USER 10001:10001
 
 FROM runtime AS application
