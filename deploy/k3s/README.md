@@ -76,6 +76,11 @@ An independent `verify_worker_compute` dispatch checks a 200 mCPU ceiling
 under bounded CPU saturation and a 256-PID limit during a bounded guest
 process allocation. The report requires both a kernel throttling event for
 CPU and a kernel PID rejection with a matching guest failure and cleanup.
+The optional `verify_offline_trivy` dispatch reuses the pinned Trivy release
+and downloaded vulnerability database to build a separate qualification-only
+scanner image. An unprivileged init container exports and verifies a local
+synthetic Git snapshot. An offline gVisor container then scans the read-only
+source and reports its executable, rules, database and snapshot digests.
 
 A manual workflow input can publish tested ARM64 staging images to GHCR
 after successful checks. Confirm package visibility and applicable quotas

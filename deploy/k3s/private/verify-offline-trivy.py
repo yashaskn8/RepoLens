@@ -1,0 +1,127 @@
+"""Qualify the pinned real scanner on a disposable offline gVisor Pod."""
+
+import json
+import os
+from pathlib import Path
+from runpy import run_path
+import sys
+import time
+from uuid import uuid4
+
+
+PREPARE = """
+import os, subprocess, sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from app.execution import staging_workers
+from app.execution.snapshot_handoff import identity, publish_snapshot
+
+tenant, job = sys.argv[1:]
+repository = 'https://github.com/example/offline-fixture.git'
+env = {'PATH': os.environ['PATH'], 'HOME': '/scratch', 'GIT_CONFIG_GLOBAL': os.devnull,
+       'GIT_CONFIG_NOSYSTEM': '1'}
+with TemporaryDirectory(dir='/scratch') as workspace:
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=workspace, text=True, env=env).strip()
+    git('init', '-q', '-b', 'main')
+    (Path(workspace) / 'requirements.txt').write_text('urllib3==1.25.2\\n')
+    git('add', 'requirements.txt')
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Initial fixture')
+    commit = git('rev-parse', 'HEAD')
+    bundle = Path('/scratch/source.zip')
+    receipt = publish_snapshot(workspace, identity(tenant, job, repository, commit), bundle)
+staging_workers.prepare_scan(SimpleNamespace(tenant=tenant, job=job, repository=repository, commit=commit,
+                                            bundle=str(bundle), digest=receipt['sha256']))
+"""
+
+
+EXECUTE = """
+import errno, json, os, sys, time
+from pathlib import Path
+from app.execution import staging_workers
+
+expected = json.loads(sys.argv[1])
+input_root = Path('/scan-input')
+source = input_root / 'repository/requirements.txt'
+assert staging_workers._mounted_read_only(source)
+try:
+    source.write_bytes(b'unexpected mutation')
+except OSError as exc:
+    assert exc.errno == errno.EROFS
+else:
+    raise RuntimeError('Source is writable')
+assert not Path('/var/run/secrets/kubernetes.io/serviceaccount/token').exists()
+assert not ({'DATABASE_URL', 'GEMINI_API_KEY', 'GITHUB_TOKEN'} & os.environ.keys())
+marker = json.loads((input_root / 'ready.json').read_text())
+output = '/scratch/trivy-result.json'
+args = {'scanner': 'trivy', 'digest': marker['snapshot_sha256'], 'output': output,
+        **marker['identity'], **expected}
+sys.argv = ['staging_workers', 'scan', *(part for key, value in args.items()
+            for part in ('--' + key.replace('_', '-'), value))]
+assert staging_workers.main() == 0
+result = json.loads(Path(output).read_text())
+assert result['identity'] == marker['identity'] and result['snapshot_sha256'] == marker['snapshot_sha256']
+assert result['scanner_artifacts'] == expected
+assert result['result']['status'] == 'COMPLETED'
+findings = result['result']['findings']
+assert any(f.get('raw_details', {}).get('pkg_name') == 'urllib3' for f in findings)
+print(json.dumps({'positive_dependency_fixture': True, 'findings': len(findings), 'scanner_artifacts': expected,
+                  'source_read_only': True, 'source_sha256': marker['snapshot_sha256'],
+                  'production_certification': False}), flush=True)
+time.sleep(6)
+"""
+
+
+def main(out):
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise SystemExit("Only run on a disposable GitHub-hosted K3s runner")
+    helpers = run_path(str(Path(__file__).with_name("verify-worker-egress.py")))
+    kubectl, template = helpers["kubectl"], helpers["pod_template"]
+    namespace, name = helpers["WORKERS"], "offline-trivy-fixture"
+    expected = (out / "trivy-worker-assets.json").read_text().strip()
+    pod = template(name, namespace, [EXECUTE, expected], {"repolens.io/workload": "scanner"})
+    spec = pod["spec"]
+    spec["activeDeadlineSeconds"] = 105
+    spec["securityContext"]["fsGroup"] = 10001
+    spec["volumes"] = [{"name": name, "emptyDir": {"medium": "Memory", "sizeLimit": "16Mi"}}
+                       for name in ("scratch", "source")]
+    scanner = spec["containers"][0]
+    scratch = {"name": "scratch", "mountPath": "/scratch"}
+    source = {"name": "source", "mountPath": "/scan-input"}
+    scanner.update(name="trivy", image="repolens-trivy-worker:local",
+                   volumeMounts=[scratch, {**source, "readOnly": True}],
+                   env=[{"name": "ENVIRONMENT", "value": "development"}, {"name": "TMPDIR", "value": "/scratch"}])
+    scanner["resources"]["limits"].update(cpu="1", memory="1Gi")
+    spec["initContainers"] = [{**scanner, "name": "prepare", "image": "repolens-acquisition:local",
+                               "volumeMounts": [scratch, source],
+                               "command": ["python", "-I", "-B", "-c", PREPARE, str(uuid4()), str(uuid4())]}]
+    kubectl("create", "-f", "-", body={"apiVersion": "v1", "kind": "Pod", **pod})
+    try:
+        stop = time.monotonic() + 110
+        while time.monotonic() < stop:
+            result = json.loads(kubectl("-n", namespace, "get", "pod", name, "-o", "json"))
+            if result["status"]["phase"] in {"Succeeded", "Failed"}:
+                break
+            time.sleep(1)
+        assert result["status"]["phase"] == "Succeeded"
+        sandbox = helpers["host"]("k3s", "crictl", "pods", "--name", name, "-q").strip()
+        runtime = json.loads(helpers["host"]("k3s", "ctr", "-n", "k8s.io", "containers", "info", sandbox))["Runtime"]["Name"]
+        image_id = result["status"]["containerStatuses"][0]["imageID"]
+        assert runtime == "io.containerd.runsc.v1" and image_id == (out / "trivy-worker-image.txt").read_text().split()[0]
+        report = json.loads(kubectl("-n", namespace, "logs", name, "-c", "trivy").splitlines()[-1])
+        (out / "worker-offline-trivy.json").write_text(json.dumps({**report, "runtime": runtime,
+                                                                 "image_id": image_id}, indent=2) + "\n")
+    finally:
+        kubectl("-n", namespace, "get", "pod", name, "-o", "wide")
+        for container in ("prepare", "trivy"):
+            try:
+                logs = kubectl("-n", namespace, "logs", name, "-c", container, "--tail=40")
+                (out / f"offline-trivy-{container}.log").write_text(logs)
+            except Exception as exc:
+                print(f"No {container} log available: {type(exc).__name__}", file=sys.stderr)
+        kubectl("-n", namespace, "delete", "pod", name, "--wait=true", "--timeout=30s")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

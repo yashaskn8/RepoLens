@@ -16,8 +16,34 @@ curl --fail --silent --show-error --location --retry 3 "https://github.com/aquas
 "$work/trivy" --cache-dir "$work/cache" --version > "$out/trivy-version.txt"
 cp "$work/cache/db/metadata.json" "$out/trivy-db-metadata.json"
 sha256sum "$work/cache/db/trivy.db" | cut -d ' ' -f 1 > "$out/trivy-db-sha256.txt"
+if [[ "${VERIFY_OFFLINE_TRIVY:-false}" == true ]]; then
+  assets="$work/verified-scanner-assets"
+  mkdir -p "$assets/db"
+  install -m 0555 "$work/trivy" "$assets/trivy"
+  install -m 0444 "$work/cache/db/trivy.db" "$work/cache/db/metadata.json" "$assets/db/"
+  printf '{}\n' > "$assets/trivy.yaml"
+  python3 - "$assets" "$out/trivy-worker-assets.json" <<'PY'
+from hashlib import sha256, file_digest
+import json, pathlib, sys
+assets = pathlib.Path(sys.argv[1])
+def digest(name):
+    with (assets / name).open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+database = {name: digest(name) for name in ("db/trivy.db", "db/metadata.json")}
+record = {"binary_sha256": digest("trivy"), "config_sha256": digest("trivy.yaml"),
+          "database_sha256": sha256(json.dumps(database, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
+pathlib.Path(sys.argv[2]).write_text(json.dumps(record, sort_keys=True))
+PY
+  docker build --target offline-trivy --build-context "verified_scanner_assets=$assets" \
+    --build-arg "PYTHON_BASE=$(head -n 1 "$out/base-images.txt")" \
+    --build-arg "SOURCE_COMMIT=$(cat "$out/source-revision.txt")" -t repolens-trivy-worker:local backend
+  docker image inspect --format '{{.Id}} {{.Architecture}}' repolens-trivy-worker:local > "$out/trivy-worker-image.txt"
+  docker save repolens-trivy-worker:local | sudo k3s ctr images import -
+fi
 components=(backend frontend)
-if [[ -s "$out/acquisition-image.txt" ]]; then components+=(acquisition); fi
+for component in acquisition trivy-worker; do
+  if [[ -s "$out/$component-image.txt" ]]; then components+=("$component"); fi
+done
 for component in "${components[@]}"; do
   image="repolens-$component:local"
   "$work/trivy" --cache-dir "$work/cache" image --image-src docker --skip-db-update \
@@ -80,9 +106,11 @@ database = {"sha256": (p / "trivy-db-sha256.txt").read_text().strip(),
             "age_seconds": round(age_seconds)}
 images = (p / "application-images.txt").read_text().splitlines()
 components = ["backend", "frontend"]
-if (p / "acquisition-image.txt").is_file():
-    components.append("acquisition")
-    images.extend((p / "acquisition-image.txt").read_text().splitlines())
+for name in ("acquisition", "trivy-worker"):
+    record = p / f"{name}-image.txt"
+    if record.is_file():
+        components.append(name)
+        images.extend(record.read_text().splitlines())
 summary = {}
 signed_images = {}
 for name, built in zip(components, images, strict=True):
