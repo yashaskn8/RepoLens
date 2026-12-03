@@ -10,21 +10,25 @@ import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from time import monotonic, sleep, time
+from urllib.parse import urlsplit, urlunsplit
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import httpx
+import psycopg
 
-from app.execution.isolated_scan import _bounded_file, delivery_payload
-from app.execution.kubernetes_isolation import NAMESPACE, job_name
+from app.execution.isolated_scan import _bounded_file, _READINESS_DOMAIN, delivery_payload
+from app.execution.kubernetes_isolation import NAMESPACE, job_name, probe_job
 from app.execution.snapshot_handoff import MAX_BUNDLE_BYTES, MAX_MANIFEST_BYTES
 from app.execution.worker_admission import WorkerRequest, receipt_payload
+from app.execution.worker_contracts import _canonical
 from app.execution.worker_results import MAX_SCANNER_RESULT_BYTES
 
 API_UID = 59182
 BROKER_UID = 59181
 URL = "https://github.com/yashaskn8/RepoLens.git"
-SCOPE = "disposable hosted private execution"
+SCOPE = "disposable hosted private production-mode execution with PostgreSQL"
 SCANNERS = ("semgrep", "trivy", "osv")
 SQUID = "docker.io/ubuntu/squid@sha256:eecf35336788c1ab143566bca99ac58f213e9f17906a9a684346d7b323b6696c"
 
@@ -162,6 +166,64 @@ class Provisioner:
         root_command("mv", "-T", str(pending), str(scratch / ".repolens-host-grant"))
         return controls
 
+    def controls_canary(self):
+        from uuid import uuid4
+
+        run_id = str(uuid4())
+        volume_name = "rl-work-" + uuid4().hex
+        scratch = self.volume(volume_name, 2, 64)
+        profile = self.options[("acquisition", None)]
+        manifest = probe_job("acquisition", run_id, profile["options"]["image"])
+        pod = manifest["spec"]["template"]["spec"]
+        worker = pod["containers"][0]
+        worker["resources"]["limits"].update(cpu="1", memory="1Gi")
+        worker["command"] = [
+            "python3", "-I", "-B", "-c",
+            "from app.execution.staging_workers import _await_host_grant; _await_host_grant()",
+        ]
+        pod["volumes"] = [{"name": "scratch", "persistentVolumeClaim": {"claimName": volume_name}}]
+        job = manifest["metadata"]["name"]
+        try:
+            self.kubectl("-n", NAMESPACE, "create", "-f", "-", body=manifest)
+            controls = self.grant_execution(job, "acquisition", profile["controls"], scratch)
+            self.kubectl("-n", NAMESPACE, "wait", "--for=condition=complete", "job/" + job, "--timeout=40s")
+            return controls
+        finally:
+            self.kubectl("-n", NAMESPACE, "delete", "job", job,
+                         "--ignore-not-found", "--wait=true", "--timeout=30s")
+            self.release(volume_name)
+
+    def keep_readiness_current(self, socket, stop):
+        proof = self.directory / "exchange/readiness.json"
+        policy_digest = self.options[("acquisition", None)]["controls"]
+        profiles = [list(profile) for profile in self.options]
+        while not stop.is_set():
+            try:
+                assert network_policy_digest(self.kubectl) == policy_digest
+                runtime = json.loads(self.kubectl("get", "runtimeclass", "repolens-sandbox", "-o", "json"))
+                assert runtime["handler"] == "runsc"
+                assert len(Path("/proc/swaps").read_text().splitlines()) == 1
+                endpoint = socket.lstat()
+                assert stat.S_ISSOCK(endpoint.st_mode) and endpoint.st_uid == BROKER_UID
+                now = int(time())
+                payload = _READINESS_DOMAIN + _canonical({
+                    "broker": [endpoint.st_dev, endpoint.st_ino, endpoint.st_uid],
+                    "issued_at": now, "expires_at": now + 15, "profiles": profiles,
+                })
+                pending = proof.with_suffix(".pending")
+                root_command(
+                    sys.executable, "-I", "-B", "-c",
+                    "import os,sys; from pathlib import Path; "
+                    "pending=Path(sys.argv[1]); pending.write_bytes(sys.stdin.buffer.read(8193)); "
+                    "pending.chmod(0o444); os.replace(pending,sys.argv[2])",
+                    str(pending), str(proof),
+                    data=json.dumps({"payload": payload.hex(), "signature": self.key.sign(payload).hex()}).encode(),
+                )
+            except (OSError, KeyError, ValueError, AssertionError, subprocess.SubprocessError):
+                root_command("rm", "-f", str(proof))
+            stop.wait(3)
+        root_command("rm", "-f", str(proof))
+
     def phase(self, request, *, last, expect_failure=False):
         from uuid import UUID
 
@@ -212,7 +274,8 @@ class Provisioner:
         if expect_failure:
             assert exit_code != 0
             root_command("test", "!", "-e", str(worker_path / filename))
-            signed(inbound / "result.json", self.key, delivery_payload(request, uid, "result", failed=True))
+            signed(inbound / "result.json", self.key,
+                   delivery_payload(request, uid, "result", failed=True, host_controls=live_controls))
             self.verify_cleanup(request, uid, job, [*names, source_name], inbound)
             return {"job_uid": uid, "exit_code": exit_code, "cleanup_verified": True,
                     "host_controls": live_controls}
@@ -236,7 +299,8 @@ class Provisioner:
         else:
             manifest["scanner_artifacts"] = {key: value for key, value in item["options"].items()
                                              if key.endswith("_sha256")}
-        signed(inbound / "result.json", self.key, delivery_payload(request, uid, "result", **manifest))
+        signed(inbound / "result.json", self.key,
+               delivery_payload(request, uid, "result", host_controls=live_controls, **manifest))
         if last or not request.retain_snapshot:
             names.append(source_name)
         self.verify_cleanup(request, uid, job, names, inbound)
@@ -255,9 +319,11 @@ def pinned_local_image(name):
     return pinned
 
 
-def main(out, runtime):
+def main(out):
     assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     assert os.uname().machine == "aarch64"
+    image_security = json.loads((out / "image-security.json").read_bytes())
+    assert image_security["publication_eligible"], "Production worker image vulnerability gate failed"
     kubectl = run_path(str(Path(__file__).with_name("verify-worker-egress.py")))["kubectl"]
     definition = Path("deploy/kubernetes/egress/proxy.yaml").read_text()
     placeholder = "invalid.invalid/repolens/squid@sha256:" + "0" * 64
@@ -290,6 +356,7 @@ def main(out, runtime):
         work.chmod(0o755)
         for path in ("socket", "ledger", "exchange", "exchange/requests", "exchange/delivery", "credentials", "app"):
             (work / path).mkdir()
+        adopt(work / "exchange", 0, 0, "0755")
         adopt(work / "socket", BROKER_UID, API_UID, "2750")
         adopt(work / "ledger", BROKER_UID, BROKER_UID, "0700")
         adopt(work / "exchange/requests", API_UID, API_UID, "0755")
@@ -312,51 +379,90 @@ def main(out, runtime):
         policy_path = work / "broker.json"
         policy_path.write_text(json.dumps(policy))
         adopt(policy_path, 0, 0, "0444")
+        database = subprocess.Popen(
+            ["sudo", "k3s", "kubectl", "-n", "repolens-private", "port-forward",
+             "--address", "127.0.0.1", "pod/postgres-0", "18481:5432"],
+            stdout=subprocess.DEVNULL,
+        )
         try:
-            boot(work, kubectl, options, key, public_key, socket, policy_path, out, runtime)
+            uri = b64decode(kubectl("-n", "repolens-private", "get", "secret", "repolens-runtime-db",
+                                   "-o", "jsonpath={.data.url}").strip()).decode()
+            parsed = urlsplit(uri)
+            authority, _, original = parsed.netloc.rpartition("@")
+            assert authority and original and parsed.username == "repolens_runtime"
+            uri = urlunsplit(parsed._replace(netloc=authority + "@127.0.0.1:18481"))
+            boot(work, kubectl, options, key, public_key, socket, policy_path, out, uri)
         finally:
+            if database.poll() is None:
+                root_command("kill", "-TERM", str(database.pid))
+            database.wait(timeout=10)
             root_command("chown", "-hR", f"{os.getuid()}:{os.getgid()}", str(work))
 
 
-def boot(work, kubectl, options, key, public_key, socket, policy_path, out, runtime):
-    env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1",
-           "ENVIRONMENT": "development", "DATABASE_URL": f"sqlite:///{work}/app/db.sqlite",
-           "ARTIFACT_ROOT_DIR": str(work / "app/artifacts"), "CHECKPOINT_DATABASE_URL": "",
-           "CHECKPOINT_DB_FILE": str(work / "app/checkpoint.db"), "AUTH_COOKIE_SECURE": "false",
+def boot(work, kubectl, options, key, public_key, socket, policy_path, out, uri):
+    cert, tls_key = work / "tls.crt", work / "tls.key"
+    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-noenc", "-days", "1",
+        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+        "-keyout", str(tls_key), "-out", str(cert))
+    adopt(tls_key, API_UID, API_UID, "0400")
+    env = {"ENVIRONMENT": "production", "DATABASE_URL": uri, "CHECKPOINT_BACKEND": "POSTGRES",
+           "AUTH_COOKIE_SECURE": "true", "CORS_ORIGINS": "https://repolens.invalid",
+           "TRUSTED_HOSTS": "repolens.invalid,127.0.0.1",
+           "ARTIFACT_DEPLOYMENT_MODE": "single_persistent_local",
+           "ARTIFACT_ROOT_DIR": str(work / "app/artifacts"), "REPORT_ARTIFACT_DIR": str(work / "app/reports"),
            "GITHUB_DELIVERY_ENABLED": "false", "GITHUB_APP_ENABLED": "false", "GITHUB_PR_REVIEW_WRITE_ENABLED": "false",
            "LOCAL_LLM_ENABLED": "false", "LOCAL_EMBEDDING_ENABLED": "false", "GITHUB_TOKEN": "",
            "SEMGREP_ENABLED": "true", "OSV_SCANNER_ENABLED": "true", "TRIVY_ENABLED": "true",
            "WORKER_ADMISSION_SOCKET_PATH": str(socket), "WORKER_ADMISSION_BROKER_UID": str(BROKER_UID),
            "WORKER_EXECUTION_EXCHANGE": str(work / "exchange"), "WORKER_EXECUTION_AUTHORITY_KEY": public_key}
+    api_settings = work / "api-settings.json"
+    api_settings.touch(mode=0o600)
+    api_settings.write_text(json.dumps(env))
+    adopt(api_settings, API_UID, API_UID, "0400")
 
     def launch(uid, *args):
         directory = work / ("app" if uid == API_UID else "ledger")
+        settings_file = str(api_settings) if uid == API_UID else ""
         return subprocess.Popen(["sudo", "setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups",
-                                 "--no-new-privs", "env", "-i", *(k + "=" + v for k, v in env.items()),
+                                 "--no-new-privs", "env", "-i", "PATH=/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE=1",
                                  sys.executable, "-c",
-                                 "import os,sys; os.chdir(sys.argv[1]); os.execv(sys.executable,[sys.executable,*sys.argv[2:]])",
-                                 str(directory), *args], cwd=work)
+                                 "import json,os,sys; os.chdir(sys.argv[1]); "
+                                 "os.environ.update(json.load(open(sys.argv[2])) if sys.argv[2] else {}); "
+                                 "os.execv(sys.executable,[sys.executable,*sys.argv[3:]])",
+                                 str(directory), settings_file, *args], cwd=work)
 
-    migration = launch(
-        API_UID, "-c",
-        "import sys; from alembic import command; from alembic.config import Config; "
-        "config = Config(sys.argv[1]); config.set_main_option('script_location', sys.argv[2]); command.upgrade(config, 'head')",
-        str(runtime / "alembic.ini"), str(runtime / "alembic"),
-    )
-    assert migration.wait(timeout=60) == 0
+    def postgres_ready():
+        try:
+            with psycopg.connect(uri, connect_timeout=3) as db:
+                role, version = db.execute("select current_user, current_setting('server_version_num')::int").fetchone()
+                return role == "repolens_runtime" and 160000 <= version < 170000
+        except psycopg.OperationalError:
+            return False
+
+    wait_for(postgres_ready, 20, "The private PostgreSQL runtime role could not connect")
     broker = launch(BROKER_UID, "-m", "app.execution.worker_admission_service", "--policy", str(policy_path))
-    api = launch(API_UID, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "18480")
+    api = launch(API_UID, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "18480",
+                 "--ssl-certfile", str(cert), "--ssl-keyfile", str(tls_key))
     controller = Provisioner(work, kubectl, options, key)
     owned_jobs = []
+    stop = Event()
+    readiness_authority = Thread(target=controller.keep_readiness_current, args=(socket, stop), daemon=True)
     try:
-        with httpx.Client(base_url="http://127.0.0.1:18480", timeout=5, trust_env=False) as client:
-            def ready():
+        import ssl
+
+        with httpx.Client(base_url="https://127.0.0.1:18480", timeout=5, trust_env=False,
+                          verify=ssl.create_default_context(cafile=str(cert)),
+                          headers={"Origin": "https://repolens.invalid"}) as client:
+            def reaches(path, status):
                 try:
-                    return client.get("/health/ready").status_code == 200
+                    return client.get(path).status_code == status
                 except httpx.TransportError:
                     return False
-            wait_for(ready, 40, "Disposable API never became ready")
-            assert client.get("/health/live").json() == {"status": "alive"}
+            wait_for(lambda: reaches("/health/live", 200), 40, "Production API did not start")
+            assert reaches("/health/ready", 503)
+            canary = controller.controls_canary()
+            readiness_authority.start()
+            wait_for(lambda: reaches("/health/ready", 200), 40, "Production API never became ready")
             auth = {"email": "worker-qualification@example.com", "password": "Disposable worker trial 43!"}
             assert client.post("/api/v1/auth/register", json=auth).status_code == 201
             assert client.post("/api/v1/auth/login", json=auth).status_code == 200
@@ -398,18 +504,21 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out, runt
                 assert provenance["result_sha256"] == job["sha256"] and provenance["cleanup_verified"] is True
             # Verify the actual canonical SQL rows and persisted snapshot, in
             # addition to the API response and the provisioner's file evidence.
-            verification = root_command(
-                sys.executable, "-c",
-                "import sqlite3,sys; db=sqlite3.connect(f'file:{sys.argv[1]}?mode=ro',uri=True); "
-                "a=db.execute('select content_digest,revision_id,media_type from artifacts where artifact_id=?',"
-                "(sys.argv[2],)).fetchone(); s=[db.execute('select revision_id,artifact_type from artifacts "
-                "where artifact_id=?',(aid,)).fetchone() for aid in sys.argv[5:]]; "
-                "i=db.execute('select count(*) from index_snapshots where commit_sha=? and status=?',"
-                "(sys.argv[3],'SEALED')).fetchone()[0]; "
-                "assert a==(sys.argv[4],sys.argv[3],'application/zip') and s==[(sys.argv[3],'SCANNER')]*3 and i>0; print(i)",
-                str(work / "app/db.sqlite"), snapshot_id, result["commit_hash"], evidence[0]["sha256"],
-                *scanner_artifacts.values(),
-            )
+            with psycopg.connect(uri, connect_timeout=3) as db:
+                artifact = db.execute(
+                    "SELECT content_digest,revision_id,media_type FROM artifacts WHERE artifact_id=%s", (snapshot_id,),
+                ).fetchone()
+                assert artifact == (evidence[0]["sha256"], result["commit_hash"], "application/zip")
+                results = db.execute(
+                    "SELECT revision_id,artifact_type FROM artifacts WHERE artifact_id=ANY(%s)",
+                    (list(scanner_artifacts.values()),),
+                ).fetchall()
+                assert results == [(result["commit_hash"], "SCANNER")] * 3
+                sealed, = db.execute(
+                    "SELECT count(*) FROM index_snapshots WHERE commit_sha=%s AND status='SEALED'",
+                    (result["commit_hash"],),
+                ).fetchone()
+                assert sealed > 0
             from uuid import uuid4
 
             missing_branch = "repolens-qualification-missing-" + uuid4().hex
@@ -427,13 +536,27 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out, runt
             wait_for(lambda: client.get("/api/v1/scans/" + failed_scan).json()["status"] == "FAILED",
                      45, "A failed worker did not fail the canonical scan")
             assert not controller.active
+            stop.set()
+            readiness_authority.join(35)
+            assert not readiness_authority.is_alive()
+            assert reaches("/health/live", 200) and reaches("/health/ready", 503)
+            unavailable = client.post(
+                "/api/v1/scans", json={"repository_url": URL},
+                headers={**headers, "Idempotency-Key": "private-worker-authority-unavailable"},
+            )
+            assert unavailable.status_code == 503
             state = {"scope": SCOPE, "production_certification": False, "scan_state": result["status"],
                      "scan_id": scan_id, "commit": result["commit_hash"], "jobs": evidence,
                      "source_artifact": snapshot_id, "scanner_artifacts": scanner_artifacts,
                      "scanner_finding_counts": {tool: coverage[tool]["findings_count"] for tool in tools},
-                     "sealed_snapshot_count": int(verification), "controlled_failure": failure}
+                     "sealed_snapshot_count": sealed, "controlled_failure": failure,
+                     "readiness_http_sequence": [503, 200, 503], "unavailable_admission_http": 503,
+                     "canary": canary}
             (out / "api-worker-scan.json").write_text(json.dumps(state, indent=2))
     finally:
+        stop.set()
+        if readiness_authority.ident is not None:
+            readiness_authority.join(35)
         for process in (api, broker):
             if process.poll() is None:
                 root_command("kill", "-TERM", str(process.pid))
@@ -445,4 +568,4 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out, runt
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+    main(Path(sys.argv[1]).resolve())

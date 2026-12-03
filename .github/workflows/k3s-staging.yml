@@ -271,8 +271,7 @@ jobs:
           trap 'rm -rf "$runtime"' EXIT
           chmod 0755 "$runtime"
           export UV_PROJECT_ENVIRONMENT="$runtime/venv"
-          uv sync --locked --project backend --python /usr/bin/python3 --no-editable --no-dev --extra production --extra observability --extra local-sqlite
-          cp -r backend/alembic.ini backend/alembic "$runtime"
-          "$runtime/venv/bin/python" deploy/k3s/private/verify-api-worker-scan.py k3s-evidence "$runtime"
+          uv sync --locked --project backend --python /usr/bin/python3 --no-editable --no-dev --extra production --extra observability
+          "$runtime/venv/bin/python" deploy/k3s/private/verify-api-worker-scan.py k3s-evidence
       - *collect_diagnostics
       - *upload_evidence

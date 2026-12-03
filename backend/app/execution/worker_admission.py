@@ -57,6 +57,10 @@ class WorkerAdmission:
         self._controls = controls_sha256
         self._options = options
 
+    @property
+    def requires_live_controls(self) -> bool:
+        return self._options.get("require_live_controls") is True
+
     def _consume(self, run_id: str, issued: int, expires: int) -> None:
         with closing(sqlite3.connect(self._replay_db, timeout=1)) as db, db:
             db.execute("PRAGMA foreign_keys = ON")

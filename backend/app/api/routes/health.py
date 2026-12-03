@@ -46,13 +46,11 @@ async def readiness(response: Response, db: Session = Depends(get_db)) -> dict[s
     """Readiness requires schema and checkpointer, but never calls an LLM."""
     from app.observability.operations import check_checkpointer_readiness, schema_readiness
 
-    # Database/checkpointer health is insufficient for an acquisition service:
-    # the production worker currently lacks enforced disk quotas/egress control.
-    # Never advertise a deployable scanner while those boundaries are absent.
+    # The live worker authority is required separately from the database.
     from app.core.production_readiness import production_isolation_blockers
 
     active_settings = get_settings()
-    if production_isolation_blockers(active_settings):
+    if await run_in_threadpool(production_isolation_blockers, active_settings):
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return {"status": "not_ready"}
 

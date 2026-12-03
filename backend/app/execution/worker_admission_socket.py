@@ -48,12 +48,15 @@ def serve_connection(connection: socket.socket, caller_uid: int,
         frame = json.loads(packet)
         if not isinstance(frame, dict):
             raise ValueError("Invalid worker admission request")
-        if frame.keys() == {"action"} and frame["action"] == "capabilities":
+        if frame.keys() == {"action"} and frame["action"] in ("capabilities", "enforced-capabilities"):
+            profiles = admissions.keys()
+            if frame["action"] == "enforced-capabilities":
+                profiles = [key for key, admission in admissions.items() if admission.requires_live_controls]
             result = {
                 "profiles": [
                     [profile, scanner]
                     for profile, scanner in sorted(
-                        admissions.keys(),
+                        profiles,
                         key=lambda pair: (pair[0], pair[1] or ""),
                     )
                 ]
@@ -101,7 +104,8 @@ def _exchange(path: Path, broker_uid: int, request: dict, *, timeout: float = 20
         raise IsolationBrokerError("Worker admission unavailable") from None
 
 
-def probe_admission_capabilities(path: Path, broker_uid: int) -> frozenset[tuple[str, str | None]]:
+def probe_admission_capabilities(path: Path, broker_uid: int, *,
+                                 require_live_controls: bool = False) -> frozenset[tuple[str, str | None]]:
     """Read configured profiles from a live peer, without certifying execution."""
     if not hasattr(socket, "SO_PEERCRED"):
         return frozenset()
@@ -111,7 +115,8 @@ def probe_admission_capabilities(path: Path, broker_uid: int) -> frozenset[tuple
     if not posix_path.is_absolute() or ".." in posix_path.parts or len(posix_path.parts) < 3:
         return frozenset()
     try:
-        response = _exchange(path, broker_uid, {"action": "capabilities"}, timeout=2.0)
+        action = "enforced-capabilities" if require_live_controls else "capabilities"
+        response = _exchange(path, broker_uid, {"action": action}, timeout=2.0)
     except IsolationBrokerError:
         return frozenset()
     raw_profiles = response.get("profiles")

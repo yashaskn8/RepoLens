@@ -71,7 +71,7 @@ class OfflineSemgrep(_OfflineMixin, SemgrepAdapter):
         if not rules.is_file():
             raise RuntimeError("Offline rules unavailable")
         return [self.tool_path, "scan", "--json", "--config", str(rules),
-                "--quiet", "--no-git-ignore", "--metrics=off", "--disable-version-check", repo_dir]
+                "--quiet", "--novcs", "--no-git-ignore", "--metrics=off", "--disable-version-check", repo_dir]
 
 
 class OfflineTrivy(_OfflineMixin, TrivyAdapter):

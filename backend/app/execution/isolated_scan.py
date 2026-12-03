@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import stat
 from tempfile import NamedTemporaryFile
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from typing import Literal
 from uuid import uuid4
 
@@ -24,7 +24,11 @@ from app.execution.worker_results import MAX_SCANNER_RESULT_BYTES, verify_scanne
 from app.schemas.static_finding import ScannerResult
 
 _DELIVERY_DOMAIN = b"repolens.worker-delivery.v1\n"
+_READINESS_DOMAIN = b"repolens.worker-readiness.v1\n"
 _ENVELOPE_BYTES = 8192
+_REQUIRED_PRODUCTION_PROFILES = frozenset({
+    ("acquisition", None), ("scanner", "semgrep"), ("scanner", "trivy"), ("scanner", "osv"),
+})
 
 
 def delivery_payload(request: WorkerRequest, uid: str, stage: str, **claims) -> bytes:
@@ -34,16 +38,63 @@ def delivery_payload(request: WorkerRequest, uid: str, stage: str, **claims) -> 
     })
 
 
-def _bounded_file(path: Path, limit: int) -> bytes:
+def _bounded_file(path: Path, limit: int, *, root_owned: bool = False) -> bytes:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
             raise IsolationBrokerError("Invalid worker delivery size or file")
+        if root_owned and (info.st_uid != 0 or info.st_mode & 0o022):
+            raise IsolationBrokerError("Invalid worker authority file ownership")
         value = stream.read(limit + 1)
     if len(value) != info.st_size:
         raise IsolationBrokerError("Worker delivery changed during read")
     return value
+
+
+def production_worker_profiles(settings: Settings) -> frozenset[tuple[str, str | None]]:
+    """Require a live peer and fresh readiness evidence from the operator authority."""
+    from app.execution.worker_admission_socket import WorkerBrokerClient, probe_admission_capabilities
+
+    try:
+        if os.name != "posix":
+            return frozenset()
+        location = Path(settings.WORKER_EXECUTION_EXCHANGE)
+        if not location.is_absolute() or ".." in location.parts:
+            return frozenset()
+        root = location.lstat()
+        if not stat.S_ISDIR(root.st_mode) or root.st_uid != 0 or root.st_mode & 0o022:
+            return frozenset()
+        require_digest(settings.WORKER_EXECUTION_AUTHORITY_KEY)
+        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(settings.WORKER_EXECUTION_AUTHORITY_KEY))
+        frame = json.loads(_bounded_file(location / "readiness.json", _ENVELOPE_BYTES, root_owned=True),
+                           object_pairs_hook=_unique_object)
+        if frame.keys() != {"payload", "signature"}:
+            return frozenset()
+        payload = bytes.fromhex(frame["payload"])
+        key.verify(bytes.fromhex(frame["signature"]), payload)
+        if not payload.startswith(_READINESS_DOMAIN):
+            return frozenset()
+        proof = json.loads(payload[len(_READINESS_DOMAIN):], object_pairs_hook=_unique_object)
+        if proof.keys() != {"broker", "issued_at", "expires_at", "profiles"}:
+            return frozenset()
+        issued, expires = proof["issued_at"], proof["expires_at"]
+        now = time()
+        if (type(issued) is not int or type(expires) is not int
+                or not 0 < expires - issued <= 20 or not issued <= now < expires):
+            return frozenset()
+        broker = WorkerBrokerClient(settings)
+        endpoint = broker.socket_path.lstat()
+        if (not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != broker.broker_uid
+                or proof["broker"] != [endpoint.st_dev, endpoint.st_ino, endpoint.st_uid]):
+            return frozenset()
+        certified = frozenset(tuple(profile) for profile in proof["profiles"])
+        if certified != _REQUIRED_PRODUCTION_PROFILES:
+            return frozenset()
+        available = probe_admission_capabilities(broker.socket_path, broker.broker_uid, require_live_controls=True)
+        return certified & available if time() < expires else frozenset()
+    except (AttributeError, InvalidSignature, IsolationBrokerError, OSError, TypeError, ValueError, RecursionError):
+        return frozenset()
 
 
 @dataclass(frozen=True)
@@ -68,6 +119,7 @@ class IsolatedScanExecution:
         self._root = Path(location)
         self._key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(key))
         self._broker = provider
+        self._production = settings.is_production
         self.scanner_provenance: dict[str, dict] = {}
         self._lease_scope = {"work_kind": work_kind, "resource_type": work_kind, "resource_id": scan_id,
                              "tenant_id": tenant_id, "required": True}
@@ -136,6 +188,18 @@ class IsolatedScanExecution:
             job = self._broker.recover(request)
         try:
             result = self._deliver(request, job.uid, "result")
+            controls = result.pop("host_controls", None)
+            if self._production:
+                if not isinstance(controls, dict):
+                    raise IsolationBrokerError("Worker host control evidence is missing")
+                for field, limit in (("memory_limit", 1024**3), ("host_pid_limit", 256)):
+                    value = controls.get(field)
+                    if type(value) is not int or not 0 < value <= limit:
+                        raise IsolationBrokerError("Worker resource evidence is invalid")
+                quota, period = controls.get("cpu_quota"), controls.get("cpu_period")
+                if type(quota) is not int or type(period) is not int or not 0 < quota <= period:
+                    raise IsolationBrokerError("Worker CPU evidence is invalid")
+                require_digest(controls.get("network_policy_sha256"))
             state = self._broker.status(request, job.uid)["state"]
             if result == {"failed": True} and state == "FAILED":
                 raise IsolationBrokerError("Isolated worker failed")
