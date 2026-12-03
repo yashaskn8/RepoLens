@@ -4,6 +4,7 @@ import os
 import tempfile
 from typing import Any, Dict, List
 from fastapi import APIRouter, Depends, Response, status
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
@@ -82,6 +83,17 @@ async def readiness(response: Response, db: Session = Depends(get_db)) -> dict[s
     description="Validates that the API service is active and the database connection is healthy.",
     response_model=Dict[str, Any],
 )
+async def check_health_endpoint(db: Session = Depends(get_db)) -> Dict[str, Any]:
+    """Refresh a degraded Redis connection and keep synchronous database work off the event loop."""
+    from app.core.redis import get_redis_manager
+    from app.services.redis_service import get_redis_service
+
+    redis = get_redis_manager()
+    if redis.is_configured and not redis.is_available:
+        await get_redis_service().get_health_status()
+    return await run_in_threadpool(check_health, db)
+
+
 def check_health(db: Session = Depends(get_db)) -> Dict[str, Any]:
     """Execute database ping and return basic health status."""
     db_status = "connected"

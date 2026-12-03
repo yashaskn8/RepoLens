@@ -78,10 +78,14 @@ dispatch to run paired default-runtime and gVisor synthetic workloads with
 the same application image and resource bounds. The artifact records each
 startup time, operation duration, process CPU time and reported peak RSS.
 The paired run uses the isolated worker namespace and removes each probe Pod.
-An independent `verify_worker_compute` dispatch checks a 200 mCPU ceiling
-under bounded CPU saturation and a 256-PID limit during a bounded guest
-process allocation. The report requires both a kernel throttling event for
-CPU and a kernel PID rejection with a matching guest failure and cleanup.
+An independent `verify_worker_compute` dispatch checks 200 mCPU throttling
+and a 256-task host cgroup ceiling in matched runc and gVisor Pods. For
+runc the worker itself reaches the host ceiling. For gVisor the runner
+places a bounded native fixture in the actual idle workload's cgroup
+and requires exact kernel saturation, EAGAIN, complete reaping and
+recovery with zero memory kills. The fixture changes no cgroup limits.
+Large guest process counts previously exhausted memory before reaching
+the shared host PID controller, so guest saturation is exercised separately.
 The optional `verify_guest_pid_limit` exercise verifies below-limit operation,
 guest rejection, cleanup and subsequent worker health under a smaller hard
 process limit. It preserves the separate 256-PID host check.

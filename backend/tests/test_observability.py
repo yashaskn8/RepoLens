@@ -232,3 +232,55 @@ def test_http_duration_uses_standard_seconds_histogram(monkeypatch) -> None:
         assert point.sum == pytest.approx(0.012)
     finally:
         metrics.shutdown_metrics()
+
+
+@pytest.mark.parametrize(
+    ("explicit", "fallback", "expected"),
+    [
+        ("", "http://127.0.0.1:4318/v1/traces", "http://127.0.0.1:4318/v1/metrics"),
+        ("", "https://collector.invalid/prefix/?test=1", "https://collector.invalid/prefix/v1/metrics?test=1"),
+        ("", "https://collector.invalid/prefix/v1/metrics", "https://collector.invalid/prefix/v1/metrics"),
+        ("https://collector.invalid/custom", "http://127.0.0.1:4318/v1/traces", "https://collector.invalid/custom"),
+    ],
+)
+def test_metrics_resolve_signal_endpoint_with_bounded_exporter_timeout(monkeypatch, explicit, fallback, expected):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from app.observability import metrics
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    exporter = Mock()
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
+    monkeypatch.setattr("opentelemetry.exporter.otlp.proto.http.metric_exporter.OTLPMetricExporter", exporter)
+    monkeypatch.setattr("opentelemetry.sdk.metrics.export.PeriodicExportingMetricReader", lambda _: InMemoryMetricReader())
+    settings = SimpleNamespace(
+        OTEL_ENABLED=True, OTEL_METRICS_ENABLED=True,
+        OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=explicit, OTEL_EXPORTER_OTLP_ENDPOINT=fallback,
+    )
+    metrics.shutdown_metrics()
+    try:
+        assert metrics.configure_metrics(settings)
+        assert exporter.call_args.kwargs["endpoint"] == expected
+        assert exporter.call_args.kwargs["timeout"] == 10.0
+    finally:
+        metrics.shutdown_metrics()
+
+
+def test_operational_metric_catalog_uses_only_bounded_attributes():
+    from app.observability.metrics import METRIC_CATALOG
+
+    attributes = {
+        "dependency.health": {"name": "redis", "state": "healthy"},
+        "dependency.duration": {"name": "postgres"},
+        "acquisition.events": {"outcome": "policy_blocked"},
+        "scanner.events": {"outcome": "timed_out"},
+    }
+    for metric, values in attributes.items():
+        component, _ = metric.split(".")
+        schema = METRIC_CATALOG[f"repolens.{metric}"].allowed_attributes
+        assert set(schema) == {f"repolens.{component}.{name}" for name in values}
+        for name, value in values.items():
+            domain = schema[f"repolens.{component}.{name}"]
+            assert value in domain
+            assert "private-tenant-or-repository" not in domain

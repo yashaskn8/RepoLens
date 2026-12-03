@@ -73,12 +73,77 @@ finally:
     print(json.dumps({'stage': 'cleanup', 'cleaned': cleaned,
                       'subsequent_process': subsequent_process}), flush=True)
 """
+HOST_PID_LOAD = """
+import json, os, sys
+from pathlib import Path
+
+pod, workload = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
+limit, max_children = map(int, sys.argv[3:5])
+root = Path('/sys/fs/cgroup')
+assert pod.is_relative_to(root) and pod.name.startswith('kubepods-burstable-pod')
+assert workload.parent == pod and workload.name.startswith('cri-containerd-')
+assert int((pod / 'pids.max').read_text()) == limit
+assert (workload / 'pids.max').read_text().strip() == 'max'
+assert int((pod / 'pids.current').read_text()) < limit - 1
+
+def event(filename, field):
+    return int(dict(line.split() for line in (pod / filename).read_text().splitlines())[field])
+
+# Only the disposable native test process enters the verified workload leaf.
+(workload / 'cgroup.procs').write_text(str(os.getpid()))
+bound = Path('/proc/self/cgroup').read_text().strip() == '0::/' + str(workload.relative_to(root))
+assert bound
+result = {'limit': limit, 'migration_bound': bound,
+          'before_count': int((pod / 'pids.current').read_text()),
+          'before_events': event('pids.events', 'max')}
+oom_before = event('memory.events', 'oom_kill')
+read_end, write_end = os.pipe()
+children = []
+failure = None
+try:
+    for _ in range(max_children):
+        try:
+            pid = os.fork()
+        except OSError as exc:
+            failure = exc.errno
+            break
+        if pid == 0:
+            os.close(write_end)
+            os.read(read_end, 1)
+            os._exit(0)
+        children.append(pid)
+    result.update(started=len(children), held_count=int((pod / 'pids.current').read_text()),
+                  held_events=event('pids.events', 'max'), fork_errno=failure)
+finally:
+    os.close(write_end)
+    os.close(read_end)
+    result['cleaned'] = sum(os.waitpid(pid, 0) == (pid, 0) for pid in children)
+result['cleanup_count'] = int((pod / 'pids.current').read_text())
+child = os.fork()
+if child == 0:
+    os._exit(0)
+result['subsequent_process'] = os.waitpid(child, 0) == (child, 0)
+result['oom_kills'] = event('memory.events', 'oom_kill') - oom_before
+print(json.dumps(result), flush=True)
+"""
 
 
 def pid_limit_enforced(guest, cgroup):
     return (cgroup["limit"] == PID_LIMIT and cgroup["held_count"] <= PID_LIMIT
             and cgroup["held_events"] > cgroup["before_events"] and guest["fork_errno"] == errno.EAGAIN
             and 0 < guest["started"] < MAX_CHILDREN and guest["cleaned"] == guest["started"])
+
+
+def host_pid_limit_enforced(observation):
+    return (
+        observation["migration_bound"]
+        and pid_limit_enforced(observation, observation)
+        and observation["held_count"] == PID_LIMIT
+        and observation["before_count"] + observation["started"] == PID_LIMIT
+        and observation["cleanup_count"] == observation["before_count"]
+        and observation["subsequent_process"]
+        and observation["oom_kills"] == 0
+    )
 
 
 def cpu_limit_enforced(limit, before, after, seconds):
@@ -105,8 +170,14 @@ def probe(helpers, runtime, resource, requested=None):
     kubectl, template, locate = (helpers[key] for key in ("kubectl", "pod_template", "memory_cgroups"))
     workers = helpers["WORKERS"]
     name = f"worker-compute-{runtime}-{resource}" + (f"-{requested}" if requested else "")
-    command, budget = (CPU_LOAD, CPU_SECONDS) if resource == "cpu" else (PID_LOAD, MAX_CHILDREN)
-    args = [command, str(budget)] if requested is None else [command, str(requested), str(GUEST_PID_LIMIT)]
+    if resource == "host-pids":
+        args = ["import time; time.sleep(25)"]
+    elif resource == "cpu":
+        args = [CPU_LOAD, str(CPU_SECONDS)]
+    elif requested is None:
+        args = [PID_LOAD, str(MAX_CHILDREN)]
+    else:
+        args = [PID_LOAD, str(requested), str(GUEST_PID_LIMIT)]
     pod = template(name, workers, args, {"repolens.io/workload": "scanner"})
     pod["spec"]["activeDeadlineSeconds"] = 65
     pod["spec"]["containers"][0]["resources"]["limits"]["memory"] = "768Mi"
@@ -129,6 +200,11 @@ def probe(helpers, runtime, resource, requested=None):
         else:
             limit = (group / "pids.max").read_text().strip()
             result["limit"] = int(limit) if limit.isdigit() else limit
+        if resource == "host-pids":
+            result["held"] = json.loads(helpers["host"](
+                "python3", "-I", "-B", "-c", HOST_PID_LOAD, str(group),
+                str(groups["workload"]), str(PID_LIMIT), str(MAX_CHILDREN),
+            ))
         stop = time.monotonic() + 45
         while time.monotonic() < stop:
             pod = json.loads(kubectl("-n", workers, "get", "pod", name, "-o", "json"))
@@ -156,6 +232,8 @@ def probe(helpers, runtime, resource, requested=None):
         if resource == "cpu":
             result["passed"] = (markers["sample"]["iterations"] > 0 and markers["sample"]["seconds"] == CPU_SECONDS
                                 and cpu_limit_enforced(result["limit"], before, result["held"], CPU_SECONDS))
+        elif resource == "host-pids":
+            result["passed"] = host_pid_limit_enforced(result["held"])
         elif resource == "guest-pids" and {"configured", "cleanup"}.issubset(markers):
             result["passed"] = (result["limit"] == PID_LIMIT and guest_pid_limit_enforced(
                 markers["configured"], {**markers["sample"], **markers["cleanup"]}, requested))
@@ -175,7 +253,7 @@ def main(out, guest_pids=False):
     helpers = run_path(str(Path(__file__).with_name("verify-worker-egress.py")))
     results = []
     cases = [("gvisor", "guest-pids", n) for n in (8, 44)] if guest_pids else [
-        (runtime, resource, None) for runtime in ("runc", "gvisor") for resource in ("cpu", "pids")
+        ("runc", "cpu", None), ("runc", "pids", None), ("gvisor", "cpu", None), ("gvisor", "host-pids", None),
     ]
     filename = "worker-guest-pids.json" if guest_pids else "worker-compute.json"
     for runtime, resource, requested in cases:

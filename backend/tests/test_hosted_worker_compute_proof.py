@@ -39,3 +39,21 @@ def test_guest_process_limit_accepts_below_limit_and_requires_recovery_after_rej
     assert not accepts(info, {**above, "fork_errno": None}, 44)
     assert not accepts(info, {**above, "subsequent_process": False}, 44)
     assert not accepts({**info, "hard_raise_denied": False}, above, 44)
+
+
+def test_host_process_proof_requires_exact_saturation_cleanup_and_no_memory_kill():
+    checks = run_path(str(Path(__file__).resolve().parents[2] / "deploy/k3s/private/verify-worker-compute.py"))
+    accepts = checks["host_pid_limit_enforced"]
+    observation = {
+        "limit": 256, "migration_bound": True,
+        "before_count": 9, "before_events": 0, "held_count": 256, "held_events": 1,
+        "started": 247, "fork_errno": 11, "cleaned": 247, "cleanup_count": 9,
+        "subsequent_process": True, "oom_kills": 0,
+    }
+    assert accepts(observation)
+    for field, value in (
+        ("limit", 255), ("held_count", 255), ("held_events", 0), ("fork_errno", None),
+        ("cleaned", 246), ("cleanup_count", 10), ("subsequent_process", False),
+        ("migration_bound", False), ("oom_kills", 1),
+    ):
+        assert not accepts({**observation, field: value})
