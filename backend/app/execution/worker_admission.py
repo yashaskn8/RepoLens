@@ -30,7 +30,7 @@ _MAX_RECEIPT_BYTES = 2048
 _HANDLE_LIFETIME = 3600
 
 
-def _manifest(request: WorkerRequest, options: Mapping[str, str]) -> dict:
+def _manifest(request: WorkerRequest, options: Mapping[str, str | bool]) -> dict:
     return worker_job(**request.model_dump(exclude={"default_head"}), **options)
 
 
@@ -40,7 +40,7 @@ def _receipt_bytes(manifest: dict, database: str | None, controls: str, issued: 
                                         "issued_at": issued, "expires_at": expires})
 
 
-def receipt_payload(request: WorkerRequest, options: Mapping[str, str], controls: str,
+def receipt_payload(request: WorkerRequest, options: Mapping[str, str | bool], controls: str,
                     issued: int, expires: int) -> bytes:
     """Canonical bytes for an independently verified worker provisioner to sign."""
     require_digest(controls)
@@ -49,7 +49,7 @@ def receipt_payload(request: WorkerRequest, options: Mapping[str, str], controls
 
 class WorkerAdmission:
     def __init__(self, scheduler: KubernetesProbeBroker, key: Ed25519PublicKey,
-                 replay_db: Path, controls_sha256: str, **options: str) -> None:
+                 replay_db: Path, controls_sha256: str, **options: str | bool) -> None:
         require_digest(controls_sha256)
         self._scheduler = scheduler
         self._key = key

@@ -20,10 +20,16 @@ from zipfile import ZipFile
 
 root = Path(sys.argv[2])
 with ZipFile(sys.argv[1]) as wheel:
+    engine = "semgrep-1.187.0.data/purelib/semgrep/bin/"
     binary = root / "usr/local/bin/osemgrep"
-    with wheel.open("semgrep-1.187.0.data/purelib/semgrep/bin/semgrep-core") as src, binary.open("wb") as dst:
+    with wheel.open(engine + "semgrep-core") as src, binary.open("wb") as dst:
         copyfileobj(src, dst)
     binary.chmod(0o555)
+    # Keep the engine's bundled tree-sitter ABI. Wolfi currently installs 0.27.
+    libraries = binary.parent / "libs"
+    libraries.mkdir()
+    library = "libtree-sitter.so.0.26"
+    (libraries / library).write_bytes(wheel.read(engine + "libs/" + library))
     metadata = root / "opt/repolens/semgrep/semgrep-1.187.0.dist-info"
     metadata.mkdir(parents=True)
     for name in ("METADATA", "WHEEL"):

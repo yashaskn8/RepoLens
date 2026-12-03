@@ -16,7 +16,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
+import sys
 import tempfile
+from time import monotonic, sleep
 
 from app.analysis.adapters.semgrep import SemgrepAdapter
 from app.analysis.adapters.trivy import TrivyAdapter
@@ -31,6 +34,10 @@ from app.schemas.static_finding import ToolStatus
 _SCAN_INPUT = Path("/scan-input")
 _SCAN_MARKER_BYTES = 4096
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+# The reviewed upstream ARM64 ELF cannot be stripped without changing loadable
+# sections. Allow its exact immutable bytes while retaining the generic limit.
+SEMGREP_ARM64_RELEASE_SHA256 = "b6cac35799766d858565826a0bf55b99dbed68ad10258781a0dcbb8aeb263c24"
+_SEMGREP_ARM64_RELEASE_BYTES = 278651056
 _DATABASE_BYTES = 2 * 1024**3
 _OSV_ECOSYSTEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,63}\Z")
 
@@ -160,6 +167,15 @@ def _verify_scanner_asset(path: Path, digest: str, label: str, max_bytes: int) -
     return _verify_scanner_digest(actual, digest, label)
 
 
+def verify_scanner_binary(tool: str, path: Path, digest: str) -> str:
+    if tool == "semgrep" and digest == SEMGREP_ARM64_RELEASE_SHA256:
+        actual, size = _hash_scanner_asset(path, "binary", _SEMGREP_ARM64_RELEASE_BYTES)
+        if size != _SEMGREP_ARM64_RELEASE_BYTES:
+            raise RuntimeError("Approved Semgrep binary size does not match")
+        return _verify_scanner_digest(actual, digest, "binary")
+    return _verify_scanner_asset(path, digest, "binary", 256 * 1024**2)
+
+
 def _immutable_directory(path: Path) -> None:
     if path.is_symlink() or not path.is_dir() or not _mounted_read_only(path):
         raise RuntimeError("Scanner database requires a read-only directory")
@@ -217,7 +233,7 @@ async def scan(args):
         raise RuntimeError("Prepared scanner binding does not match")
     adapter = {"semgrep": OfflineSemgrep, "trivy": OfflineTrivy, "osv": OfflineOSV}[args.scanner]()
     scanner_artifacts = {
-        "binary_sha256": _verify_scanner_asset(Path(adapter.tool_path), args.binary_sha256, "binary", 256 * 1024**2),
+        "binary_sha256": verify_scanner_binary(args.scanner, Path(adapter.tool_path), args.binary_sha256),
         "config_sha256": _verify_scanner_asset(Path(adapter.config_path), args.config_sha256, "configuration", 8 * 1024**2),
     }
     if args.scanner in {"trivy", "osv"}:
@@ -294,5 +310,26 @@ def main():
     return 0
 
 
+def _await_host_grant() -> None:
+    deadline = monotonic() + 75
+    while monotonic() < deadline:
+        try:
+            attributes = Path("/scratch/.repolens-host-grant").lstat()
+        except FileNotFoundError:
+            sleep(0.2)
+            continue
+        if (stat.S_ISREG(attributes.st_mode) and attributes.st_uid == 0
+                and not attributes.st_mode & 0o222 and attributes.st_size == 0):
+            return
+        raise RuntimeError("Worker host grant is invalid")
+    raise RuntimeError("Worker host grant was not delivered")
+
+
 if __name__ == "__main__":
+    if sys.platform == "linux":
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_NPROC, (32, 32))
+    if os.environ.get("REPOLENS_WORKER_REQUIRE_HOST_GRANT") == "1":
+        _await_host_grant()
     raise SystemExit(main())

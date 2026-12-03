@@ -8,6 +8,7 @@ from pathlib import Path
 import stat
 from tempfile import NamedTemporaryFile
 from time import monotonic, sleep
+from typing import Literal
 from uuid import uuid4
 
 from cryptography.exceptions import InvalidSignature
@@ -57,7 +58,8 @@ class IsolatedScanExecution:
     """Coordinate the exact broker binding and verify independent result, cleanup and provenance."""
 
     def __init__(self, settings: Settings, provider: WorkerExecutionProvider, *,
-                 scan_id: str, tenant_id: str, repository: str):
+                 scan_id: str, tenant_id: str, repository: str,
+                 work_kind: Literal["SCAN", "CHANGE_ANALYSIS"] = "SCAN"):
         location = settings.WORKER_EXECUTION_EXCHANGE
         key = settings.WORKER_EXECUTION_AUTHORITY_KEY
         require_digest(key)
@@ -67,7 +69,7 @@ class IsolatedScanExecution:
         self._key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(key))
         self._broker = provider
         self.scanner_provenance: dict[str, dict] = {}
-        self._lease_scope = {"work_kind": "SCAN", "resource_type": "SCAN", "resource_id": scan_id,
+        self._lease_scope = {"work_kind": work_kind, "resource_type": work_kind, "resource_id": scan_id,
                              "tenant_id": tenant_id, "required": True}
         claim = assert_current_claim(**self._lease_scope)
         self._binding = {"tenant": tenant_id, "job": claim.attempt_id, "repository": repository}
@@ -76,7 +78,7 @@ class IsolatedScanExecution:
             (settings.SEMGREP_ENABLED, "semgrep"), (settings.TRIVY_ENABLED, "trivy"),
             (settings.OSV_SCANNER_ENABLED, "osv"),
         ) if enabled)
-        if not self._enabled:
+        if work_kind == "SCAN" and not self._enabled:
             raise IsolationBrokerError("An isolated scan requires an enabled scanner profile")
 
     def _wait(self, path, limit):
@@ -134,7 +136,10 @@ class IsolatedScanExecution:
             job = self._broker.recover(request)
         try:
             result = self._deliver(request, job.uid, "result")
-            if self._broker.status(request, job.uid)["state"] != "COMPLETED":
+            state = self._broker.status(request, job.uid)["state"]
+            if result == {"failed": True} and state == "FAILED":
+                raise IsolationBrokerError("Isolated worker failed")
+            if state != "COMPLETED" or "failed" in result:
                 raise IsolationBrokerError("Worker did not complete")
             require_digest(result.get("sha256"))
             raw = self._wait(inbound / "artifact", result_limit)
@@ -142,14 +147,15 @@ class IsolatedScanExecution:
                 raise IsolationBrokerError("Worker artifact digest mismatch")
         finally:
             self._broker.cancel(request, job.uid)
-        if self._deliver(request, job.uid, "cleanup") != {"verified": True}:
-            raise IsolationBrokerError("Worker cleanup was not independently verified")
+            if self._deliver(request, job.uid, "cleanup") != {"verified": True}:
+                raise IsolationBrokerError("Worker cleanup was not independently verified")
         assert_current_claim(**self._lease_scope)
         return raw, result, job
 
     def acquire(self, destination: Path, archive: Path, *, commit: str | None, branch: str | None) -> AcquiredWorkspace:
         request = WorkerRequest(profile="acquisition", run_id=str(uuid4()), commit=commit,
-                                branch=branch, default_head=commit is None and branch is None, **self._binding)
+                                branch=branch, default_head=commit is None and branch is None,
+                                retain_snapshot=self._lease_scope["work_kind"] == "SCAN", **self._binding)
         raw, result, _ = self._run(request, MAX_BUNDLE_BYTES)
         if result.keys() != {"commit", "sha256"} or (commit is not None and result["commit"] != commit):
             raise IsolationBrokerError("Worker returned a different commit")

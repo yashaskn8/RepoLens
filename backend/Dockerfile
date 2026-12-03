@@ -39,12 +39,7 @@ COPY --from=verified_scanner_assets /rootfs/ /
 
 FROM offline-trivy AS offline-scanners
 USER 0
-# Keep the distributable binary within the existing worker asset limit.
-RUN apk add --no-cache tree-sitter libzstd1 libev gmp libcurl-openssl4 libpcre2-8-0 libelf libbz2-1 zlib xz libunwind libstdc++ libgcc \
-    && apk add --no-cache --virtual .scanner-build binutils \
-    && strip --strip-all /usr/local/bin/osemgrep \
-    && test "$(wc -c < /usr/local/bin/osemgrep)" -le 268435456 \
-    && apk del .scanner-build
+RUN apk add --no-cache libzstd1 libev gmp libcurl-openssl4 libpcre2-8-0 libelf libbz2-1 zlib xz libunwind libstdc++ libgcc
 USER 10001:10001
 
 FROM runtime AS application

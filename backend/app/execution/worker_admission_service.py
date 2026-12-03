@@ -33,8 +33,9 @@ class ProfilePolicy(BaseModel):
     binary_sha256: str | None = None
     config_sha256: str | None = None
     database_sha256: str | None = None
+    require_live_controls: bool = False
 
-    def options(self) -> dict[str, str]:
+    def options(self) -> dict[str, str | bool]:
         return self.model_dump(exclude={"profile", "scanner", "controls_sha256"}, exclude_none=True)
 
     @model_validator(mode="after")

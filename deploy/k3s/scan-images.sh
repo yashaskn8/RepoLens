@@ -53,10 +53,10 @@ PY
       --entrypoint python3 repolens-trivy-worker:local -I -B -c '
 import json
 from pathlib import Path
-from app.execution.staging_workers import OfflineSemgrep, _hash_scanner_asset
+from app.execution.staging_workers import OfflineSemgrep, SEMGREP_ARM64_RELEASE_SHA256, _hash_scanner_asset, verify_scanner_binary
 
 scanner = OfflineSemgrep()
-binary, _ = _hash_scanner_asset(Path(scanner.tool_path), "binary", 256 * 1024**2)
+binary = verify_scanner_binary("semgrep", Path(scanner.tool_path), SEMGREP_ARM64_RELEASE_SHA256)
 config, _ = _hash_scanner_asset(Path(scanner.config_path), "configuration", 8 * 1024**2)
 print(json.dumps({"binary_sha256": binary, "config_sha256": config}))
 ' > "$out/semgrep-worker-assets.json"

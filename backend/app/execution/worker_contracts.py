@@ -46,6 +46,7 @@ class WorkerRequest(BaseModel):
     commit: str | None = Field(default=None, max_length=40)
     branch: str | None = Field(default=None, max_length=255)
     default_head: bool = False
+    retain_snapshot: bool = True
     scanner: Literal["semgrep", "trivy", "osv"] | None = None
     digest: str | None = Field(default=None, max_length=64)
 
@@ -57,7 +58,7 @@ class WorkerRequest(BaseModel):
             raise ValueError("Expected an immutable commit, a branch, or an explicit default-head acquisition")
         if self.profile == "scanner":
             require_digest(self.digest)
-            if self.scanner is None or self.commit is None or self.branch is not None:
+            if self.scanner is None or self.commit is None or self.branch is not None or not self.retain_snapshot:
                 raise ValueError("A scanner requires an immutable commit and scanner selection")
         elif self.scanner is not None or self.digest is not None:
             raise ValueError("Scanner fields require the scanner profile")

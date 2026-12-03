@@ -30,7 +30,8 @@ def private_proxy_ip(value: str) -> str:
 
 def worker_job(*, profile, run_id, image, tenant, job, repository,
                commit=None, branch=None, scanner=None, digest=None, proxy_ip=None,
-               binary_sha256=None, config_sha256=None, database_sha256=None):
+               binary_sha256=None, config_sha256=None, database_sha256=None, retain_snapshot=True,
+               require_live_controls=False):
     manifest = probe_job(profile, run_id, image)
     _uuid(tenant)
     _uuid(job)
@@ -45,7 +46,7 @@ def worker_job(*, profile, run_id, image, tenant, job, repository,
         if branch is not None:
             branch = validate_git_branch_name(branch)
     else:
-        if (branch is not None or proxy_ip is not None or commit is None
+        if (branch is not None or proxy_ip is not None or commit is None or not retain_snapshot
                 or scanner not in {"semgrep", "trivy", "osv"}
                 or not all(isinstance(value, str) and DIGEST.fullmatch(value)
                            for value in (digest, binary_sha256, config_sha256))):
@@ -89,7 +90,8 @@ def worker_job(*, profile, run_id, image, tenant, job, repository,
         {"name": "scratch", "persistentVolumeClaim": {
             "claimName": _claim("rl-work-", run_id)}},
         {"name": "snapshot", "persistentVolumeClaim": {
-            "claimName": _claim("rl-snapshot-", job), "readOnly": profile == "scanner"}},
+            "claimName": _claim("rl-snapshot-", job if retain_snapshot else run_id),
+            "readOnly": profile == "scanner"}},
     ]
     worker["volumeMounts"] = [
         {"name": "scratch", "mountPath": "/scratch"},
@@ -131,6 +133,13 @@ def worker_job(*, profile, run_id, image, tenant, job, repository,
             {"name": "result", "mountPath": "/result"},
         ]
     worker["command"] = cmd
+    if require_live_controls:
+        gate = {"name": "REPOLENS_WORKER_REQUIRE_HOST_GRANT", "value": "1"}
+        worker["env"].append(gate)
+        if profile == "scanner":
+            prepare = pod["initContainers"][0]
+            prepare["env"].append(gate)
+            prepare["volumeMounts"].append({"name": "scratch", "mountPath": "/scratch", "readOnly": True})
     return manifest
 
 
