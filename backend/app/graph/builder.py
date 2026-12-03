@@ -4,7 +4,7 @@ import os
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.analysis.store import EvidenceStore
-from app.graph.imports import python_module_paths
+from app.graph.imports import python_module_paths, resolve_exact_python_module
 from app.graph.repository_graph import RepositoryGraph
 from app.graph.schemas import EdgeKind, NodeKind
 from app.ingestion.schemas import RepositoryManifest, SymbolKind
@@ -57,9 +57,8 @@ def _resolve_python_module_to_file(
     if not module_str:
         return None
 
-    matching = [path for path in python_module_paths(module_str, source_file) if path in all_file_paths]
-    if matching:
-        return matching[0] if len(matching) == 1 else None
+    if any(path in all_file_paths for path in python_module_paths(module_str, source_file)):
+        return resolve_exact_python_module(module_str, source_file, all_file_paths)
     if module_str.startswith("."):
         return None
 

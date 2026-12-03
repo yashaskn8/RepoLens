@@ -22,6 +22,18 @@ def python_module_paths(module: str, source_path: str) -> tuple[str, ...]:
     return (base + ".py", base + "/__init__.py") if base else ()
 
 
+def resolve_exact_python_module(module: str, source_path: str, paths: set[str]) -> str | None:
+    matches = [path for path in python_module_paths(module, source_path) if path in paths]
+    if len(matches) != 1:
+        return None
+    target = matches[0]
+    parts = target.split("/")[:-1]
+    # A parent that can resolve to an ordinary file cannot prove a package import.
+    if any("/".join(parts[:i]) + ".py" in paths for i in range(1, len(parts) + 1)):
+        return None
+    return target
+
+
 def import_paths(file, *, limit: int = 64) -> list[str]:
     paths = set()
     for symbol in file.symbols:

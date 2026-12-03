@@ -7,7 +7,7 @@ from functools import cached_property
 from app.analysis.python_correctness import (
     CROSS_FILE_COROUTINE_DETECTOR, _FUNCTIONS, _body_nodes, _call_binds, _finding, _function_scope, _signature,
 )
-from app.graph.imports import python_module_paths
+from app.graph.imports import resolve_exact_python_module
 from app.ingestion.parser import python_scope_bindings
 from app.schemas.static_finding import StaticFinding
 
@@ -106,10 +106,10 @@ class _CoroutineFlow:
         if imported_module:
             if (member is None) != bool(imported_symbol):
                 return None
-            targets = [target for target in python_module_paths(imported_module, path) if target in self.manifest_paths]
-            if len(targets) != 1 or targets[0] not in self.modules:
+            target = resolve_exact_python_module(imported_module, path, self.manifest_paths)
+            if target not in self.modules:
                 return None
-            tail = self._follow(targets[0], member or imported_symbol, None, call, None, visited)
+            tail = self._follow(target, member or imported_symbol, None, call, None, visited)
             return [anchor, *tail] if tail else None
 
         if member is not None or node.decorator_list:

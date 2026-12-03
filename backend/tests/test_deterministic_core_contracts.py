@@ -103,6 +103,8 @@ def test_python_correctness_rejects_source_outside_manifest_digest(tmp_path):
     ("from queues.io import receive as pull\ndef run():\n    pull('inbox')\n",
      {"queues/io/__init__.py": "async def receive(name, /):\n    pass\n"}, set()),
     ("from queues.io import receive as pull\ndef run():\n    pull('inbox')\n",
+     {"queues.py": "value = 1\n"}, set()),
+    ("from queues.io import receive as pull\ndef run():\n    pull('inbox')\n",
      {"queues/io.py": "async def receive(name, /):\n    yield name\n"}, set()),
     ("from queues.io import receive as pull\ndef run():\n    pull('inbox')\n",
      {"queues/io.py": "@decorate\nasync def receive(name, /):\n    pass\n"}, set()),

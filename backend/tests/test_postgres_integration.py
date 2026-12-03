@@ -12,7 +12,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 from app.graph.persistent import PersistentRepositoryGraph
-from app.indexing.facts import select_candidates
+from app.indexing.facts import search_postings, select_candidates
 from app.indexing.persistent import IndexLimits, PersistentIndex
 from app.ingestion.git_inventory import InventoryBound
 from tests.test_alembic_migrations import _get_alembic_config
@@ -62,6 +62,9 @@ def test_postgres_persistent_index_pin_candidates_reader_writer_and_timeout(tmp_
                              repo_dir=repo, commit_sha=sha, limits=limits)
     reader.open_snapshot(first.snapshot_id)
     assert PersistentRepositoryGraph(reader).get_node("file:service.py") is not None
+    hits = search_postings(reader, "refresh value")
+    assert hits
+    assert all(reader.load_chunk(chunk_id).file_path == "service.py" for chunk_id, _ in hits)
     first._acquire_writer()
     try:
         contender_db = sessions()
