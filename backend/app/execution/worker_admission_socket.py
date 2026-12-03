@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import socket
 from struct import Struct
+from typing import Literal
 
 from app.execution.kubernetes_isolation import IsolationBrokerError, ProbeIdentity
 from app.execution.worker_admission import WorkerAdmission, WorkerRequest
@@ -41,11 +42,18 @@ def serve_connection(connection: socket.socket, caller_uid: int,
         if len(packet) > _MAX_REQUEST:
             raise ValueError("Worker admission request too large")
         frame = json.loads(packet)
-        if not isinstance(frame, dict) or frame.keys() != {"request", "payload", "signature"}:
+        if not isinstance(frame, dict):
             raise ValueError("Invalid worker admission request")
         binding = WorkerRequest.model_validate(frame["request"])
         admission = admissions[binding.profile, binding.scanner]
-        result = asdict(admission.submit(binding, bytes.fromhex(frame["payload"]), bytes.fromhex(frame["signature"])))
+        if frame.keys() == {"request", "payload", "signature"}:
+            result = asdict(admission.submit(binding, bytes.fromhex(frame["payload"]), bytes.fromhex(frame["signature"])))
+        elif frame.keys() == {"request", "action", "uid"} and frame["action"] == "status":
+            result = admission.status(binding, frame["uid"])
+        elif frame.keys() == {"request", "action", "uid"} and frame["action"] == "cancel":
+            result = admission.cancel(binding, frame["uid"])
+        else:
+            raise ValueError("Invalid worker admission action")
     except (AttributeError, IsolationBrokerError, KeyError, OSError, TypeError, ValueError):
         result = _REJECTED
     try:
@@ -55,10 +63,8 @@ def serve_connection(connection: socket.socket, caller_uid: int,
         pass
 
 
-def request_admission(path: Path, broker_uid: int, binding: WorkerRequest, payload: bytes,
-                      signature: bytes) -> ProbeIdentity:
-    frame = json.dumps({"request": binding.model_dump(), "payload": payload.hex(),
-                        "signature": signature.hex()}, separators=(",", ":")).encode()
+def _exchange(path: Path, broker_uid: int, request: dict) -> dict:
+    frame = json.dumps(request, separators=(",", ":")).encode()
     try:
         if len(frame) > _MAX_REQUEST:
             raise ValueError("Worker admission request too large")
@@ -70,9 +76,34 @@ def request_admission(path: Path, broker_uid: int, binding: WorkerRequest, paylo
             result = connection.recv(_MAX_RESPONSE + 1)
         if len(result) > _MAX_RESPONSE:
             raise ValueError("Worker admission response too large")
-        admitted = ProbeIdentity(**json.loads(result))
+        response = json.loads(result)
+        if not isinstance(response, dict) or "error" in response:
+            raise ValueError("Worker admission was rejected")
+        return response
+    except (AttributeError, IsolationBrokerError, OSError, TypeError, ValueError):
+        raise IsolationBrokerError("Worker admission unavailable") from None
+
+
+def request_admission(path: Path, broker_uid: int, binding: WorkerRequest, payload: bytes,
+                      signature: bytes) -> ProbeIdentity:
+    response = _exchange(path, broker_uid, {"request": binding.model_dump(), "payload": payload.hex(),
+                                           "signature": signature.hex()})
+    try:
+        admitted = ProbeIdentity(**response)
         if admitted.profile != binding.profile or admitted.run_id != binding.run_id:
             raise ValueError("Worker admission response mismatch")
         return admitted
-    except (AttributeError, IsolationBrokerError, OSError, TypeError, ValueError):
+    except (TypeError, ValueError):
         raise IsolationBrokerError("Worker admission unavailable") from None
+
+
+def request_worker_lifecycle(path: Path, broker_uid: int, binding: WorkerRequest, uid: str,
+                             action: Literal["status", "cancel"]) -> dict:
+    response = _exchange(path, broker_uid, {"request": binding.model_dump(), "action": action, "uid": uid})
+    if action == "cancel" and response == {"deletion_requested": True, "cleanup_verified": False}:
+        return response
+    if (action == "status" and response.keys() == {"state", "production_certification"}
+            and response["production_certification"] is False
+            and response["state"] in ("FAILED", "COMPLETED", "PENDING_OR_RUNNING")):
+        return response
+    raise IsolationBrokerError("Worker lifecycle response unavailable or invalid")

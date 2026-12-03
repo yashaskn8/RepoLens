@@ -27,6 +27,8 @@ from app.execution.snapshot_handoff import identity
 _RECEIPT_DOMAIN = b"repolens.worker-admission.v1\n"
 _MAX_RECEIPT_AGE = 60
 _MAX_RECEIPT_BYTES = 2048
+# Outlive the 420-second Job deadline and 1,800-second finished-Job TTL.
+_HANDLE_LIFETIME = 3600
 
 
 class WorkerRequest(BaseModel):
@@ -92,14 +94,19 @@ class WorkerAdmission:
 
     def _consume(self, run_id: str, issued: int, expires: int) -> None:
         with closing(sqlite3.connect(self._replay_db, timeout=1)) as db, db:
+            db.execute("PRAGMA foreign_keys = ON")
             db.execute("BEGIN IMMEDIATE")
             now = time()
             if not issued <= now < expires:
                 raise ValueError("Admission evidence is not current")
             db.execute("CREATE TABLE IF NOT EXISTS worker_admissions "
                        "(run_id TEXT PRIMARY KEY, expires INTEGER NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS worker_job_handles ("
+                       "run_id TEXT PRIMARY KEY REFERENCES worker_admissions(run_id) ON DELETE CASCADE, "
+                       "binding_sha256 TEXT NOT NULL, uid TEXT NOT NULL)")
             db.execute("DELETE FROM worker_admissions WHERE expires <= ?", (now,))
-            db.execute("INSERT INTO worker_admissions (run_id, expires) VALUES (?, ?)", (run_id, expires))
+            db.execute("INSERT INTO worker_admissions (run_id, expires) VALUES (?, ?)",
+                       (run_id, int(now) + _HANDLE_LIFETIME))
 
     def submit(self, request: WorkerRequest, payload: bytes, signature: bytes) -> ProbeIdentity:
         try:
@@ -118,4 +125,38 @@ class WorkerAdmission:
         except (InvalidSignature, ValueError, KeyError, TypeError, OSError, sqlite3.Error):
             raise IsolationBrokerError("Worker admission evidence unavailable or invalid") from None
         # Consume before posting. An ambiguous transport failure cannot authorize a second Job.
-        return self._scheduler._submit_worker_manifest(manifest, request.profile, request.run_id)
+        created = self._scheduler._submit_worker_manifest(manifest, request.profile, request.run_id)
+        try:
+            with closing(sqlite3.connect(self._replay_db, timeout=1)) as db, db:
+                db.execute("PRAGMA foreign_keys = ON")
+                db.execute("INSERT INTO worker_job_handles (run_id, binding_sha256, uid) VALUES (?, ?, ?)",
+                           (request.run_id, _binding_digest(request), created.uid))
+        except sqlite3.Error:
+            raise IsolationBrokerError("Admitted worker handle could not be recorded") from None
+        return created
+
+    def _handle(self, request: WorkerRequest, uid: str) -> ProbeIdentity:
+        try:
+            admitted = ProbeIdentity(request.profile, request.run_id, uid)
+            with closing(sqlite3.connect(self._replay_db, timeout=1)) as db:
+                row = db.execute(
+                    "SELECT h.binding_sha256, h.uid FROM worker_job_handles h "
+                    "JOIN worker_admissions a ON h.run_id = a.run_id WHERE a.run_id = ? AND a.expires > ?",
+                    (request.run_id, time()),
+                ).fetchone()
+            if row != (_binding_digest(request), uid):
+                raise ValueError("Worker handle did not match the admission record")
+        except (ValueError, sqlite3.Error):
+            raise IsolationBrokerError("Worker handle unavailable or invalid") from None
+        return admitted
+
+    def status(self, request: WorkerRequest, uid: str) -> dict:
+        return self._scheduler.status(self._handle(request, uid))
+
+    def cancel(self, request: WorkerRequest, uid: str) -> dict:
+        self._scheduler.cancel(self._handle(request, uid))
+        return {"deletion_requested": True, "cleanup_verified": False}
+
+
+def _binding_digest(request: WorkerRequest) -> str:
+    return sha256(_canonical(request.model_dump())).hexdigest()

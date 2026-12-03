@@ -45,7 +45,7 @@ def test_daemon_rejects_ambiguous_or_unprivileged_configuration(changes):
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux kernel peer credentials required")
 def test_rootless_listener_enforces_exclusive_restart_and_authenticates_client(tmp_path):
     from app.execution.worker_admission_service import broker_listener
-    from app.execution.worker_admission_socket import request_admission, serve_connection
+    from app.execution.worker_admission_socket import request_admission, request_worker_lifecycle, serve_connection
 
     directory = tmp_path / "socket"
     directory.mkdir(mode=0o700)
@@ -59,19 +59,32 @@ def test_rootless_listener_enforces_exclusive_restart_and_authenticates_client(t
             assert binding == request and payload == b"proof" and signature == b"sig"
             return expected
 
+        def status(self, binding, uid):
+            assert binding == request and uid == expected.uid
+            return {"state": "COMPLETED", "production_certification": False}
+
+        def cancel(self, binding, uid):
+            assert binding == request and uid == expected.uid
+            return {"deletion_requested": True, "cleanup_verified": False}
+
     with broker_listener(path) as listener:
         with pytest.raises(OSError):
             with broker_listener(path):
                 pytest.fail("A second broker took over the live socket")
 
-        def handle_one():
-            connection, _ = listener.accept()
-            with connection:
-                serve_connection(connection, os.getuid(), {("acquisition", None): Admission()})
+        def serve_calls():
+            for _ in range(3):
+                connection, _ = listener.accept()
+                with connection:
+                    serve_connection(connection, os.getuid(), {("acquisition", None): Admission()})
 
-        worker = Thread(target=handle_one, daemon=True)
+        worker = Thread(target=serve_calls, daemon=True)
         worker.start()
         assert request_admission(path, os.getuid(), request, b"proof", b"sig") == expected
+        state = request_worker_lifecycle(path, os.getuid(), request, expected.uid, "status")
+        assert state == {"state": "COMPLETED", "production_certification": False}
+        cancel = request_worker_lifecycle(path, os.getuid(), request, expected.uid, "cancel")
+        assert cancel == {"deletion_requested": True, "cleanup_verified": False}
         worker.join(3)
         assert not worker.is_alive()
     assert not path.exists()
