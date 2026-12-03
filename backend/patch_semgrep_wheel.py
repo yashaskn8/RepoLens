@@ -69,11 +69,15 @@ def patch_wheel(upstream_path, license_path, wheel_path):
                 copyfileobj(reader, output, 1024 * 1024)
             writer.writerow((name, digest, size))
         for name, data in modified.items():
-            downstream.writestr(ZipInfo(name), data)
+            target = ZipInfo(name)
+            target.create_system = 3
+            downstream.writestr(target, data)
             digest = urlsafe_b64encode(sha256(data).digest()).decode().rstrip("=")
             writer.writerow((name, "sha256=" + digest, len(data)))
         writer.writerow((record_name, "", ""))
-        downstream.writestr(ZipInfo(record_name), records.getvalue())
+        target = ZipInfo(record_name)
+        target.create_system = 3
+        downstream.writestr(target, records.getvalue())
 
 
 if __name__ == "__main__":
