@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 from uuid import UUID
 
-from app.analysis.python_correctness import PYTHON_CORRECTNESS_SOURCE
+from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR, PYTHON_CORRECTNESS_SOURCE
 from app.graph.schemas import ContractMatchStatus, RouteContractMatch
 from app.schemas.enums import FindingStatus, Severity
 from app.schemas.evidence import Evidence
@@ -27,7 +27,12 @@ def scanner_candidates(
             finding = raw if isinstance(raw, StaticFinding) else StaticFinding.model_validate(raw)
             if (finding.source_tool == PYTHON_CORRECTNESS_SOURCE) != python_correctness:
                 continue
-            evidence = finding.evidence.model_copy(deep=True)
+            evidences = [finding.evidence.model_copy(deep=True)]
+            if python_correctness and finding.detector_id == CROSS_FILE_COROUTINE_DETECTOR:
+                anchors = finding.raw_details.get("supporting_evidence")
+                if not isinstance(anchors, list) or not 2 <= len(anchors) <= 6:
+                    continue
+                evidences.extend(Evidence.model_validate(anchor) for anchor in anchors)
             candidates.append(
                 Finding(
                     scan_id=scan_id,
@@ -37,7 +42,7 @@ def scanner_candidates(
                     status=FindingStatus.OPEN,
                     rule_id=finding.rule_id,
                     category=finding.category,
-                    evidences=[evidence],
+                    evidences=evidences,
                     mitigation_guidance=finding.mitigation,
                     source_tool=finding.source_tool or finding.tool,
                     detector_id=finding.detector_id or finding.rule_id or str(finding.id),

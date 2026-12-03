@@ -413,6 +413,36 @@ def test_persistent_mixed_query_does_not_expand_a_common_identifier(indexed_repo
         index.close()
 
 
+def test_lexical_postings_hydrate_active_keys_in_one_batch(indexed_repository):
+    from sqlalchemy import event
+    from app.indexing.facts import search_postings
+
+    repo, git, db, factory = indexed_repository
+    for i in range(10):
+        (repo / f"job_{i}.py").write_text("def schedule(job):\n    return attempt(job)\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "postings scope fixture")
+    index = factory()
+    engine = db.get_bind()
+    statements = []
+
+    def count_postings(_conn, _cursor, statement, *_args):
+        if "FROM index_postings" in statement:
+            statements.append(statement)
+
+    try:
+        index.build_manifest()
+        event.listen(engine, "before_cursor_execute", count_postings)
+        hits = search_postings(index, "schedule attempt")
+    finally:
+        if event.contains(engine, "before_cursor_execute", count_postings):
+            event.remove(engine, "before_cursor_execute", count_postings)
+        index.close()
+
+    assert len(hits) == 10
+    assert len(statements) == 3
+
+
 def test_warm_projection_reuse_does_not_parse_or_read_source(indexed_repository):
     _, _, db, factory = indexed_repository
     index = factory()

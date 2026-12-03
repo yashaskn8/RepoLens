@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 
 from app.analysis.store import EvidenceStore
 from app.graph.builder import build_repository_graph
@@ -299,6 +299,7 @@ def search_postings(index, query: str, *, limit: int = 64, examined_limit: int =
         if row is not None and row.kind == "CHUNK" and row.lookup == symbol.lookup:
             scores[chunk_id(index, row.projection_id, row.fact_id)] = 2.0
     examined = len(symbols)
+    active_postings = []
     for token in tokens:
         allowance = min(64, examined_limit - examined)
         if allowance <= 0:
@@ -311,9 +312,25 @@ def search_postings(index, query: str, *, limit: int = 64, examined_limit: int =
         examined += len(rows)
         for logical in rows:
             projection_id = current_projection_id(logical.path)
-            row = index.db.get(IndexPostingModel, (projection_id, token, logical.chunk_key)) if projection_id else None
-            if row is not None:
-                scores[chunk_id(index, row.projection_id, row.chunk_key)] += row.frequency / (row.frequency + 1.2)
+            if projection_id:
+                active_postings.append((projection_id, token, logical.chunk_key))
+    if active_postings:
+        posting_key = (IndexPostingModel.projection_id, IndexPostingModel.token, IndexPostingModel.chunk_key)
+        frequencies = {
+            (row.projection_id, row.token, row.chunk_key): row.frequency
+            for row in index.query_rows(
+                select(*posting_key, IndexPostingModel.frequency).where(
+                    IndexPostingModel.tenant_id == index.tenant_id,
+                    IndexPostingModel.repository_id == index.repository_id,
+                    tuple_(*posting_key).in_(active_postings),
+                )
+            )
+        }
+        # Preserve the original accumulation order so tie-breaking does not depend on database row order.
+        for projection_id, token, key in active_postings:
+            frequency = frequencies.get((projection_id, token, key))
+            if frequency is not None:
+                scores[chunk_id(index, projection_id, key)] += frequency / (frequency + 1.2)
     index.query_coverage = {"postings_examined": examined, "exhaustive": False,
                             "query_budget_exhausted": bool(index.query_coverage.get("query_budget_exhausted")),
                             "postings_budget": examined_limit}

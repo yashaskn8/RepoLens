@@ -4,6 +4,7 @@ import os
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.analysis.store import EvidenceStore
+from app.graph.imports import python_module_paths
 from app.graph.repository_graph import RepositoryGraph
 from app.graph.schemas import EdgeKind, NodeKind
 from app.ingestion.schemas import RepositoryManifest, SymbolKind
@@ -56,37 +57,14 @@ def _resolve_python_module_to_file(
     if not module_str:
         return None
 
-    # 1. Handle relative imports (e.g. .utils, ..services.auth)
+    matching = [path for path in python_module_paths(module_str, source_file) if path in all_file_paths]
+    if matching:
+        return matching[0] if len(matching) == 1 else None
     if module_str.startswith("."):
-        leading_dots = len(module_str) - len(module_str.lstrip("."))
-        remainder = module_str[leading_dots:].replace(".", "/")
-
-        source_dir = os.path.dirname(source_file)
-        curr_dir = source_dir
-        for _ in range(leading_dots - 1):
-            curr_dir = os.path.dirname(curr_dir)
-
-        candidate_rel = os.path.normpath(os.path.join(curr_dir, remainder)).replace("\\", "/")
-        candidates = [
-            f"{candidate_rel}.py",
-            f"{candidate_rel}/__init__.py",
-        ]
-        for cand in candidates:
-            if cand in all_file_paths:
-                return cand
         return None
 
-    # 2. Handle absolute module strings (e.g. app.services.auth)
+    # Graph discovery can surface a unique suffix match. Proofs use only exact paths.
     module_path = module_str.replace(".", "/")
-    candidates = [
-        f"{module_path}.py",
-        f"{module_path}/__init__.py",
-    ]
-    for cand in candidates:
-        if cand in all_file_paths:
-            return cand
-
-    # 3. Check suffix match (e.g. backend/app/services/auth.py)
     matching = [
         f for f in all_file_paths
         if f.endswith(f"/{module_path}.py") or f.endswith(f"/{module_path}/__init__.py") or f == f"{module_path}.py"

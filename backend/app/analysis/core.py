@@ -8,12 +8,15 @@ import re
 from pathlib import Path
 
 from app.analysis.python_correctness import python_correctness_findings
+from app.analysis.python_coroutine_flow import cross_file_coroutine_findings
 from app.analysis.schemas import ScannerResult, StaticFinding, ToolStatus
 from app.ingestion.schemas import RepositoryManifest
 from app.schemas.enums import Severity
 from app.schemas.evidence import Evidence
 
 _MAX_CORE_FILE_BYTES = 1_048_576
+_MAX_CROSS_FILE_MODULES = 128
+_MAX_CROSS_FILE_SOURCE_BYTES = 8_388_608
 _SENSITIVE_HEADER_PARTS = ("tenant", "role", "user-id", "user_id", "identity")
 _VERIFIED_IDENTITY_MARKERS = (
     "decode_token(", "jwt.decode(", "verify_jwt(", "verify_token(",
@@ -485,6 +488,9 @@ def analyze_core_repository(repo_dir: str, manifest: RepositoryManifest) -> Scan
         config_text,
     ))
     findings: list[StaticFinding] = []
+    cross_file_trees: dict[str, ast.Module] = {}
+    cross_file_bytes = 0
+    cross_file_available = len(contents) > 1 and not (manifest.analysis_scope and manifest.analysis_scope.truncated)
     for path, text, source_is_attested in contents:
         if Path(path).suffix.lower() == ".py":
             try:
@@ -496,7 +502,16 @@ def analyze_core_repository(repo_dir: str, manifest: RepositoryManifest) -> Scan
                 findings.extend(_python_taint_flow_findings(path, tree))
                 if source_is_attested:
                     findings.extend(python_correctness_findings(path, tree))
+                    if cross_file_available and len(cross_file_trees) < _MAX_CROSS_FILE_MODULES:
+                        size = len(text.encode("utf-8"))
+                        if cross_file_bytes + size <= _MAX_CROSS_FILE_SOURCE_BYTES:
+                            cross_file_trees[path] = tree
+                            cross_file_bytes += size
         findings.extend(_hardcoded_credential_findings(path, text))
+    if len(cross_file_trees) > 1:
+        findings.extend(cross_file_coroutine_findings(
+            cross_file_trees, {entry.path.replace("\\", "/") for entry in manifest.files},
+        ))
     deduplicated = {
         (finding.detector_id, finding.evidence.file_path, finding.evidence.start_line): finding
         for finding in findings

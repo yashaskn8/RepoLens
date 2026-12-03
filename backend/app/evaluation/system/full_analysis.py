@@ -17,6 +17,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from app.agent_tools import AgentToolContext, RepositorySnapshot, create_agent_tool_registry
 from app.agents.graph import run_analysis_workflow
 from app.analysis.core import analyze_core_repository
+from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR
 from app.analysis.store import EvidenceStore
 from app.agent_runtime.prompt_overlay import PromptCandidateOverlay, evaluation_prompt_overlay
 from app.evaluation.context_tool.contracts import ContextPresentationManifest, ContextToolOverlay
@@ -352,6 +353,9 @@ def _evaluated_findings(
     finding_key = "candidate_findings" if stage == EvaluationStage.ANALYSIS_CANDIDATE else "verified_findings"
     for finding in state.get(finding_key, [])[:128]:
         evidences = _finding_value(finding, "evidences", []) or []
+        if _finding_value(finding, "detector_id") == CROSS_FILE_COROUTINE_DETECTOR:
+            # Import, wrapper and definition anchors support the defect at the discard site.
+            evidences = evidences[:1]
         raw_rule = str(
             _finding_value(finding, "rule_id")
             or _finding_value(finding, "detector_id")

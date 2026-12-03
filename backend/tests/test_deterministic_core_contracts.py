@@ -78,6 +78,56 @@ def test_python_correctness_rejects_source_outside_manifest_digest(tmp_path):
     assert not any(finding.category == "correctness" for finding in result.findings)
 
 
+@pytest.mark.parametrize(("source", "additional_files", "expected_files"), [
+    ("from queues.io import receive as pull\ndef run():\n    pull('inbox')\n",
+     {}, {"client.py", "queues/io.py"}),
+    ("import queues.io as channel\ndef run():\n    channel.receive('inbox')\n",
+     {}, {"client.py", "queues/io.py"}),
+    ("from queues import fetch\ndef run():\n    fetch('inbox')\n",
+     {"queues/__init__.py": "from .io import receive as fetch\n"}, {"client.py", "queues/__init__.py", "queues/io.py"}),
+    ("from dispatch import wrap\ndef run():\n    wrap('inbox')\n",
+     {"dispatch.py": "from queues.io import receive\ndef wrap(name):\n    return receive(name)\n"},
+     {"client.py", "dispatch.py", "queues/io.py"}),
+    ("from dispatch import wrap\ndef run():\n    wrap('inbox')\n",
+     {"dispatch.py": "from queues.io import receive\ndef wrap(name):\n    return receive()\n"}, set()),
+    ("from dispatch import wrap\ndef run():\n    wrap('inbox')\n",
+     {"dispatch.py": "from queues.io import receive\ndef wrap(receive):\n    return receive('inbox')\n"}, set()),
+    ("from dispatch import wrap\ndef run():\n    wrap('inbox')\n",
+     {"dispatch.py": "from client import run\ndef wrap(name):\n    return run()\n"}, set()),
+    ("from queues.io import receive as pull\ndef run(pull):\n    pull('inbox')\n", {}, set()),
+    ("from queues.io import receive as pull\ndef run():\n    pull = fake\n    pull('inbox')\n", {}, set()),
+    ("from queues.io import receive as pull\ndef run():\n    pull(name='inbox')\n", {}, set()),
+    ("from queues.io import receive as pull\nasync def run():\n    await pull('inbox')\n", {}, set()),
+    ("from queues.io import receive as pull\ndef run():\n    return pull('inbox')\n", {}, set()),
+    ("from queues.io import receive as pull\ndef run():\n    return None\n    pull('inbox')\n", {}, set()),
+    ("from queues.io import receive as pull\ndef run():\n    pull('inbox')\n",
+     {"queues/io/__init__.py": "async def receive(name, /):\n    pass\n"}, set()),
+    ("from queues.io import receive as pull\ndef run():\n    pull('inbox')\n",
+     {"queues/io.py": "async def receive(name, /):\n    yield name\n"}, set()),
+    ("from queues.io import receive as pull\ndef run():\n    pull('inbox')\n",
+     {"queues/io.py": "@decorate\nasync def receive(name, /):\n    pass\n"}, set()),
+    ("import queues.io as channel\nchannel.receive = alternate\ndef run():\n    channel.receive('inbox')\n", {}, set()),
+])
+def test_cross_file_coroutine_contract(tmp_path, source, additional_files, expected_files):
+    files = {"client.py": source, "queues/io.py": "async def receive(name, /):\n    pass\n", **additional_files}
+    for path, text in files.items():
+        destination = tmp_path / path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(text.encode("utf-8"))
+    manifest = _manifest([_entry(path, "python", text) for path, text in files.items()])
+
+    result = analyze_core_repository(str(tmp_path), manifest)
+
+    findings = [finding for finding in result.findings if finding.rule_id == "UNAWAITED_ASYNC_CALL"]
+    if not expected_files:
+        assert not findings
+        return
+    finding, = findings
+    assert finding.evidence.file_path == "client.py"
+    assert finding.evidence.start_line == len(source.splitlines())
+    assert {finding.evidence.file_path, *(e["file_path"] for e in finding.raw_details["supporting_evidence"])} == expected_files
+
+
 def test_client_controlled_identity_is_detected_but_verified_identity_is_not(tmp_path: Path):
     unsafe = """from fastapi import Header, Request
 async def set_tenant(request: Request):

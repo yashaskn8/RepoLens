@@ -1,7 +1,7 @@
 """Source proofs for a bounded subset of Python correctness defects."""
 
 import ast
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from inspect import Parameter, Signature
 
 from app.ingestion.parser import python_scope_bindings
@@ -11,19 +11,27 @@ from app.schemas.static_finding import StaticFinding
 
 
 PYTHON_CORRECTNESS_SOURCE = "repolens-python-correctness"
+CROSS_FILE_COROUTINE_DETECTOR = "python.correctness.cross-file-discarded-coroutine"
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SCOPE_BOUNDARIES = (*_FUNCTIONS, ast.ClassDef, ast.Lambda, ast.GeneratorExp,
                      ast.ListComp, ast.SetComp, ast.DictComp)
 
 
+def _reachable(nodes: Iterable[ast.AST]) -> Iterator[ast.AST]:
+    for node in nodes:
+        yield node
+        if isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            break
+
+
 def _body_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
-    pending: list[ast.AST] = list(reversed(body))
+    pending: list[ast.AST] = list(reversed(list(_reachable(body))))
     while pending:
         node = pending.pop()
         if not isinstance(node, _SCOPE_BOUNDARIES):
             yield node
             if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
-                pending.extend(reversed(node.body if node.test.value else node.orelse))
+                pending.extend(reversed(list(_reachable(node.body if node.test.value else node.orelse))))
             else:
                 pending.extend(reversed(list(ast.iter_child_nodes(node))))
 
@@ -63,6 +71,14 @@ def _positive_sleep_argument(call: ast.Call) -> bool:
         return False
     seconds = call.args[0].value
     return type(seconds) in (float, int) and 0 < seconds <= 86_400
+
+
+def _function_scope(function: ast.FunctionDef | ast.AsyncFunctionDef):
+    bindings = python_scope_bindings(function.body)
+    args = function.args
+    bindings.update(arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg)
+                    if arg is not None)
+    return bindings
 
 
 def _finding(path: str, node: ast.AST, rule: str, title: str, description: str, mitigation: str) -> StaticFinding:
@@ -116,10 +132,7 @@ def python_correctness_findings(path: str, tree: ast.Module) -> Iterator[StaticF
     for function in tree.body:
         if not isinstance(function, _FUNCTIONS):
             continue
-        local = python_scope_bindings(function.body)
-        args = function.args
-        local.update(arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg)
-                     if arg is not None)
+        local = _function_scope(function)
         for node in _body_nodes(function.body):
             if isinstance(node, ast.Try) and any(isinstance(child, (ast.Call, ast.Raise))
                                                 for child in _body_nodes(node.body)):

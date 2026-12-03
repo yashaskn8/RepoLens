@@ -1,5 +1,6 @@
 """Tests for Phase 3.5B: Wiring Phase 2 repository intelligence into real scans via ScanIntelligenceRuntime."""
 
+import asyncio
 from typing import Dict, List, Optional, Tuple
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -63,6 +64,57 @@ class DeterministicMockEmbeddingProvider(EmbeddingProvider):
             provider=self.provider_name,
             dimensions=16,
         )
+
+
+@pytest.mark.asyncio
+async def test_exact_file_lookup_leaves_local_model_cold_and_semantic_queries_share_index_build():
+    from app.embeddings.adapter import LocalEmbeddingAdapter
+    from app.retrieval.schemas import RetrievalChannel, RetrievalQuery
+    from app.retrieval.vector_index import InMemoryVectorIndex
+
+    class LocalModel:
+        model_name = "local-test-model"
+        max_seq_length = 128
+        initialized = 0
+        document_batches = 0
+        query_calls = 0
+
+        @property
+        def dimensions(self):
+            self.initialized += 1
+            return 3
+
+        def embed_documents(self, texts):
+            self.document_batches += 1
+            return [[1.0, 0.0, 0.0] for _ in texts]
+
+        def embed_queries(self, texts):
+            self.query_calls += 1
+            return [[1.0, 0.0, 0.0] for _ in texts]
+
+    store, files = _build_test_evidence_store()
+    local = LocalModel()
+    index = InMemoryVectorIndex(dimensions=3, namespace="cold-lookup", model_name=local.model_name)
+    runtime = await ScanIntelligenceRuntime.build(
+        store, file_contents=files, embedding_provider=LocalEmbeddingAdapter(local), vector_index=index,
+    )
+    assert local.initialized == local.document_batches == local.query_calls == 0
+    exact = await runtime.retrieval_service.retrieve(
+        RetrievalQuery(query="app/db/connection.py", top_k=1, use_reranker=False),
+    )
+    assert exact[0].chunk.file_path == "app/db/connection.py"
+    symbol = await runtime.retrieval_service.retrieve(
+        RetrievalQuery(query="get_db_connection", top_k=1, use_reranker=False),
+    )
+    assert symbol[0].chunk.symbol == "get_db_connection"
+    assert symbol[0].provenance["ranking_method"] == "exact_symbol"
+    assert local.initialized == local.document_batches == local.query_calls == 0
+
+    query = RetrievalQuery(query="where does the service open storage", top_k=3, use_reranker=False)
+    first, second = await asyncio.gather(*(runtime.retrieval_service.retrieve(query) for _ in range(2)))
+    assert all(any(RetrievalChannel.DENSE in result.source_channels for result in batch) for batch in (first, second))
+    assert local.document_batches == 1 and local.query_calls == 2
+    assert runtime.vector_index is index and index.count() == len(runtime.chunks)
 
 
 def _build_test_evidence_store() -> Tuple[EvidenceStore, Dict[str, str]]:

@@ -1,5 +1,6 @@
 """Canonical ScanIntelligenceRuntime assembling full Phase 2 repository intelligence from EvidenceStore."""
 
+import asyncio
 from dataclasses import dataclass
 import hashlib
 import logging
@@ -10,6 +11,7 @@ from typing import Any, Dict, List, Optional
 from app.analysis.store import EvidenceStore
 from app.context.engine import ContextEngine
 from app.core.config import get_settings
+from app.embeddings.adapter import LocalEmbeddingAdapter
 from app.graph.builder import build_repository_graph
 from app.graph.repository_graph import RepositoryGraph
 from app.indexing.chunker import chunk_manifest
@@ -185,11 +187,17 @@ class ScanIntelligenceRuntime:
         self.manifest = evidence_store.manifest
         self.repository_graph = repository_graph
         self.chunks = chunks
-        self.vector_index = vector_index
+        self._vector_index = vector_index
         self.embedding_provider = embedding_provider
         self.retrieval_service = retrieval_service
         self.context_engine = context_engine
         self.repo_dir = repo_dir
+
+    @property
+    def vector_index(self) -> VectorIndex | None:
+        if self.retrieval_service is not None:
+            return self.retrieval_service.vector_index
+        return self._vector_index
 
     @classmethod
     async def build(
@@ -249,108 +257,120 @@ class ScanIntelligenceRuntime:
         provider = embedding_provider
         if provider is None and not disable_external_embeddings:
             if getattr(settings, "LOCAL_EMBEDDING_ENABLED", False):
-                from app.embeddings.adapter import LocalEmbeddingAdapter
                 provider = LocalEmbeddingAdapter()
             elif getattr(settings, "NVIDIA_API_KEY", None):
                 provider = NvidiaEmbeddingAdapter()
             elif getattr(settings, "HUGGINGFACE_API_KEY", None):
                 provider = HuggingFaceEmbeddingAdapter()
 
-        # 5. Initialize VectorIndex via canonical factory and populate embeddings if provider available
-        try:
-            dim = provider.dimensions if provider else 1536
-            model_name = (
-                getattr(provider, "default_model", "text-embedding-3-large")
-                if provider
-                else "text-embedding-3-large"
-            )
-            preprocessing_version = (
-                str(getattr(provider, "preprocessing_version", "provider-default-v1"))
-                if provider
-                else "none"
-            )
-        except Exception as exc:
-            logger.warning(
-                "Embedding provider initialization failed: %s. Gracefully degraded to exact + lexical + graph retrieval.",
-                str(exc),
-            )
-            provider = None
-            dim = 1536
-            model_name = "none"
-            preprocessing_version = "none"
         namespace = f"scan:{manifest.commit_sha or 'default'}"
         from app.retrieval.vector_index import create_vector_index
-        v_index = vector_index or create_vector_index(
-            db_url=getattr(settings, "DATABASE_URL", None),
-            dimensions=dim,
-            namespace=namespace,
-            model_name=model_name,
-            enable_pgvector=getattr(settings, "ENABLE_PGVECTOR", False),
-        )
 
-        if provider and chunks:
+        async def prepare_vectors() -> tuple[VectorIndex, EmbeddingProvider | None]:
+            active_provider = provider
             try:
-                provider_name = str(provider.provider_name)
-                vector_index_version = str(getattr(v_index, "index_version", "v1"))
-                chunks_to_embed = [
-                    chunk
-                    for chunk in chunks
-                    if not _vector_is_current(
-                        v_index.get(chunk.chunk_id),
-                        chunk,
-                        model_name=model_name,
-                        dimensions=dim,
-                        vector_index_version=vector_index_version,
-                        preprocessing_version=preprocessing_version,
-                    )
-                ]
-
-                # Only missing or stale chunks consume embedding-provider quota.
-                batch_size = 32
-                for i in range(0, len(chunks_to_embed), batch_size):
-                    batch = chunks_to_embed[i:i + batch_size]
-                    req = EmbeddingRequest(
-                        texts=[c.content for c in batch],
-                        input_type="passage",
-                        model=model_name,
-                    )
-                    resp = await provider.embed(req)
-                    embeddings_by_index = {result.index: result for result in resp.embeddings}
-                    upserts = []
-                    for position, chunk in enumerate(batch):
-                        emb_res = embeddings_by_index.get(position)
-                        if emb_res is None:
-                            logger.warning(
-                                "Embedding provider omitted result %d for chunk '%s'; lexical retrieval remains available.",
-                                position,
-                                chunk.chunk_id,
-                            )
-                            continue
-                        upserts.append(
-                            (
-                                chunk.chunk_id,
-                                emb_res.vector,
-                                _embedding_provenance(
-                                    chunk,
-                                    provider_name=provider_name,
-                                    model_name=model_name,
-                                    response_provider=resp.provider,
-                                    response_model=resp.model,
-                                    dimensions=emb_res.dimensions,
-                                    vector_index=v_index,
-                                    preprocessing_version=(
-                                        resp.preprocessing_version or preprocessing_version
-                                    ),
-                                ),
-                            )
-                        )
-                    v_index.upsert_batch(upserts)
+                if isinstance(active_provider, LocalEmbeddingAdapter):
+                    dim = await asyncio.to_thread(lambda: active_provider.dimensions)
+                else:
+                    dim = active_provider.dimensions if active_provider else 1536
+                model_name = (
+                    getattr(active_provider, "default_model", "text-embedding-3-large")
+                    if active_provider
+                    else "text-embedding-3-large"
+                )
+                preprocessing_version = (
+                    str(getattr(active_provider, "preprocessing_version", "provider-default-v1"))
+                    if active_provider
+                    else "none"
+                )
             except Exception as exc:
                 logger.warning(
-                    "Embedding generation encountered an issue: %s. "
-                    "Gracefully degraded to exact + lexical + graph multi-channel retrieval.",
+                    "Embedding provider initialization failed: %s. Gracefully degraded to exact + lexical + graph retrieval.",
                     str(exc),
                 )
+                active_provider = None
+                dim = 1536
+                model_name = "none"
+                preprocessing_version = "none"
+            v_index = vector_index or create_vector_index(
+                db_url=getattr(settings, "DATABASE_URL", None),
+                dimensions=dim,
+                namespace=namespace,
+                model_name=model_name,
+                enable_pgvector=getattr(settings, "ENABLE_PGVECTOR", False),
+            )
+
+            if active_provider and chunks:
+                try:
+                    provider_name = str(active_provider.provider_name)
+                    vector_index_version = str(getattr(v_index, "index_version", "v1"))
+                    chunks_to_embed = [
+                        chunk
+                        for chunk in chunks
+                        if not _vector_is_current(
+                            v_index.get(chunk.chunk_id),
+                            chunk,
+                            model_name=model_name,
+                            dimensions=dim,
+                            vector_index_version=vector_index_version,
+                            preprocessing_version=preprocessing_version,
+                        )
+                    ]
+
+                    # Only missing or stale chunks consume embedding-provider quota.
+                    batch_size = 32
+                    for i in range(0, len(chunks_to_embed), batch_size):
+                        batch = chunks_to_embed[i:i + batch_size]
+                        req = EmbeddingRequest(
+                            texts=[c.content for c in batch],
+                            input_type="passage",
+                            model=model_name,
+                        )
+                        resp = await active_provider.embed(req)
+                        embeddings_by_index = {result.index: result for result in resp.embeddings}
+                        upserts = []
+                        for position, chunk in enumerate(batch):
+                            emb_res = embeddings_by_index.get(position)
+                            if emb_res is None:
+                                logger.warning(
+                                    "Embedding provider omitted result %d for chunk '%s'; lexical retrieval remains available.",
+                                    position,
+                                    chunk.chunk_id,
+                                )
+                                continue
+                            upserts.append(
+                                (
+                                    chunk.chunk_id,
+                                    emb_res.vector,
+                                    _embedding_provenance(
+                                        chunk,
+                                        provider_name=provider_name,
+                                        model_name=model_name,
+                                        response_provider=resp.provider,
+                                        response_model=resp.model,
+                                        dimensions=emb_res.dimensions,
+                                        vector_index=v_index,
+                                        preprocessing_version=(
+                                            resp.preprocessing_version or preprocessing_version
+                                        ),
+                                    ),
+                                )
+                            )
+                        v_index.upsert_batch(upserts)
+                except Exception as exc:
+                    logger.warning(
+                        "Embedding generation encountered an issue: %s. "
+                        "Gracefully degraded to exact + lexical + graph multi-channel retrieval.",
+                        str(exc),
+                    )
+
+            return v_index, active_provider
+
+        defer_local = isinstance(provider, LocalEmbeddingAdapter) and bool(chunks)
+        if defer_local:
+            v_index = vector_index or InMemoryVectorIndex(namespace=namespace, model_name=provider.default_model)
+        else:
+            v_index, provider = await prepare_vectors()
 
         # 6. Initialize RetrievalService
         retrieval_service = RetrievalService(
@@ -359,6 +379,7 @@ class ScanIntelligenceRuntime:
             embedding_provider=provider,
             repository_graph=repository_graph,
             reranker=reranker or QwenReranker(),
+            prepare_dense=prepare_vectors if defer_local else None,
         )
 
         # 7. Initialize ContextEngine

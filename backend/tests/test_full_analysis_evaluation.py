@@ -153,6 +153,47 @@ async def test_correctness_detector_results_are_verified_without_a_model_finding
     assert all("attested_source=checked_repository" in finding.evidences[0].context_notes for finding in findings)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed_dependency", [False, True])
+async def test_cross_file_coroutine_publication_attests_each_dependency(monkeypatch, changed_dependency):
+    from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR
+
+    initialize = FullAnalysisFixture.initialize_runtime
+
+    async def initialize_fixture(fixture):
+        await initialize(fixture)
+        if changed_dependency:
+            (fixture.repository_root / "channels/tasks.py").write_bytes(b"def receive(job):\n    return job\n")
+
+    monkeypatch.setattr(FullAnalysisFixture, "initialize_runtime", initialize_fixture)
+    analysis_input = AnalysisInput(
+        case_id="audit-imported-coroutine", target_pipeline=TargetPipeline.REPOSITORY_SCAN,
+        fixture=RepositoryFixture(files={
+            "worker.py": "from bridge import enqueue\ndef submit():\n    enqueue('work')\n",
+            "bridge.py": "from channels.tasks import receive\ndef enqueue(job):\n    return receive(job)\n",
+            "channels/tasks.py": "async def receive(job):\n    pass\n",
+        }),
+    )
+    state, _, _, _ = await _execute_trial(
+        analysis_input, mode=SystemEvalMode.SCRIPTED, provider=None, model="scripted-full-analysis-harness",
+    )
+    proofs = [finding for finding in state["verified_findings"]
+              if finding.detector_id == CROSS_FILE_COROUTINE_DETECTOR]
+    if changed_dependency:
+        assert not proofs
+        assert any("snapshot" in row["reason"] or "changed" in row["reason"] for row in state["rejected_findings"])
+        return
+    proof, = proofs
+    assert proof.verification_verdict.value == "CONFIRMED"
+    assert proof.model_metadata is None
+    assert {item.file_path for item in proof.evidences} == {"worker.py", "bridge.py", "channels/tasks.py"}
+    for evidence in proof.evidences:
+        digest = hashlib.sha256(analysis_input.fixture.files[evidence.file_path].encode()).hexdigest()
+        assert f"file_sha256={digest}" in evidence.context_notes
+    predictions = _evaluated_findings(state, EvaluationStage.PUBLISHED_FINDING)
+    assert [(finding.file_path, finding.start_line) for finding in predictions] == [("worker.py", 3)]
+
+
 def _event(
     node: str,
     *,
