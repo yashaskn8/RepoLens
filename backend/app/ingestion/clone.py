@@ -443,6 +443,9 @@ def _run_clone_with_object_budget(
     exceed the configured threshold between polls. Callers must not describe
     this monitor as a hard disk or network quota.
     """
+    # Git's automatic maintenance can rewrite packs or unlink its locks while
+    # the object-store guard inspects this short-lived, dedicated workspace.
+    command = [command[0], "-c", "maintenance.auto=false", "-c", "gc.auto=0", *command[1:]]
     process_tree = _GitProcessTreeGuard()
     process = process_tree.start(
         command,

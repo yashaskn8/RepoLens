@@ -3,6 +3,7 @@
 import subprocess
 import os
 import io
+import json
 import sys
 import time
 from unittest.mock import MagicMock, patch
@@ -13,7 +14,9 @@ from app.ingestion.clone import (
     CloneTimeoutError,
     IngestionError,
     RepositoryResourceLimitError,
+    _run_clone_with_object_budget,
     clone_repository,
+    safe_git_environment,
     validate_repository_tree_budget,
 )
 
@@ -83,7 +86,7 @@ def test_clone_repository_invokes_git_safely():
         tree.process = mock_popen(cmd, **kwargs)
         return tree.process
 
-    with patch.dict(os.environ, monkeypatch_env), patch(
+    with patch.object(os, "environ", {**os.environ, **monkeypatch_env}), patch(
         "app.ingestion.clone._GitProcessTreeGuard.start", autospec=True, side_effect=start_guarded_process
     ), patch(
         "subprocess.run", side_effect=mock_subprocess_run
@@ -250,6 +253,35 @@ def test_completed_clone_is_checked_against_object_budget():
                 timeout_seconds=10,
                 max_git_object_bytes=4,
             )
+
+
+def test_bounded_git_fetch_does_not_start_automatic_maintenance(tmp_path):
+    source = tmp_path / "source"
+    checkout = tmp_path / "checkout"
+    trace = tmp_path / "fetch-events.jsonl"
+    environment = safe_git_environment()
+    for repo in (source, checkout):
+        subprocess.run(["git", "init", "-q", str(repo)], env=environment, check=True)
+    subprocess.run(
+        ["git", "-C", str(source), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+         "commit", "-qm", "Fixture", "--allow-empty"],
+        env=environment, check=True,
+    )
+
+    result = _run_clone_with_object_budget(
+        ["git", "fetch", "--quiet", "--no-tags", "--", source.as_uri(), "HEAD"],
+        cwd=str(checkout), repository_dir=str(checkout),
+        environment={**environment, "GIT_ALLOW_PROTOCOL": "file", "GIT_TRACE2_EVENT": str(trace)},
+        timeout_seconds=15, max_git_object_bytes=1024 * 1024,
+    )
+    assert result.returncode == 0
+    assert (checkout / ".git" / "FETCH_HEAD").is_file()
+    events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert any(event.get("name") == "fetch" for event in events if event["event"] == "cmd_name")
+    assert not any(
+        set(event.get("argv", ())) & {"maintenance", "gc"}
+        for event in events if event["event"] == "child_start"
+    )
 
 
 def test_checkout_uses_object_budget_runner_and_cleans_rejected_clone(tmp_path):
@@ -477,11 +509,14 @@ def test_clone_repository_non_zero_exit_handling():
 def test_safe_git_environment_blocks_redirects_and_external_protocols(monkeypatch):
     from types import SimpleNamespace
     from app.ingestion.clone import safe_git_environment
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "5")
-    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file:ssh:ext")
-    monkeypatch.setenv("GIT_SSL_NO_VERIFY", "true")
-    monkeypatch.setenv("SSL_CERT_DIR", "/unapproved")
-    monkeypatch.setenv("CURL_CA_BUNDLE", "/unapproved/roots")
+    monkeypatch.setattr(os, "environ", {
+        **os.environ,
+        "GIT_CONFIG_COUNT": "5",
+        "GIT_ALLOW_PROTOCOL": "file:ssh:ext",
+        "GIT_SSL_NO_VERIFY": "true",
+        "SSL_CERT_DIR": "/unapproved",
+        "CURL_CA_BUNDLE": "/unapproved/roots",
+    })
     monkeypatch.setattr(
         "app.ingestion.clone.get_settings",
         lambda: SimpleNamespace(is_production=True),

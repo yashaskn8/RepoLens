@@ -161,6 +161,7 @@ jobs:
           bash deploy/k3s/private/verify-admission.sh k3s-evidence
       - &scan_images
         name: Scan exact application images and create SBOMs
+        id: scan_images
         env:
           VERIFY_OFFLINE_TRIVY: ${{ inputs.verify_offline_trivy }}
           COMPARE_PYTHON_BOOKWORM: ${{ startsWith(github.ref, 'refs/tags/qualification-') && inputs.compare_python_bookworm }}
@@ -244,13 +245,13 @@ jobs:
         if: ${{ inputs.profile_worker_runtime }}
         run: python3 deploy/k3s/private/profile-worker-runtime.py k3s-evidence/worker-runtime-profile.json
       - name: Verify real offline Trivy against a digest-bound source snapshot
-        if: ${{ inputs.verify_offline_trivy }}
+        if: ${{ !cancelled() && steps.scan_images.outcome == 'success' && inputs.verify_offline_trivy }}
         run: python3 deploy/k3s/private/verify-offline-trivy.py k3s-evidence
       - name: Verify a hard guest process limit inside gVisor
-        if: ${{ inputs.verify_guest_pid_limit }}
+        if: ${{ !cancelled() && steps.scan_images.outcome == 'success' && inputs.verify_guest_pid_limit }}
         run: python3 deploy/k3s/private/verify-worker-compute.py k3s-evidence --guest-pids
       - name: Verify host CPU and process limits for matched worker Pods
-        if: ${{ inputs.verify_worker_compute }}
+        if: ${{ !cancelled() && steps.scan_images.outcome == 'success' && inputs.verify_worker_compute }}
         run: python3 deploy/k3s/private/verify-worker-compute.py k3s-evidence
       - *collect_diagnostics
       - *upload_evidence
