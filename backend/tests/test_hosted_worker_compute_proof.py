@@ -57,3 +57,20 @@ def test_host_process_proof_requires_exact_saturation_cleanup_and_no_memory_kill
         ("migration_bound", False), ("oom_kills", 1),
     ):
         assert not accepts({**observation, field: value})
+
+
+def test_host_probe_failure_preserves_bounded_stderr_without_command_or_stdout():
+    import subprocess
+
+    checks = run_path(str(Path(__file__).resolve().parents[2] / "deploy/k3s/private/verify-worker-compute.py"))
+    failure = checks["probe_failure"]
+    diagnostic = "x" * 3000 + "\nAssertionError: fixture diagnostic"
+    exc = subprocess.CalledProcessError(1, ["private-command"], output="private-output", stderr=diagnostic)
+    result = failure("gvisor", "host-pids", exc)
+    assert result == {
+        "runtime": "gvisor", "resource": "host-pids", "error": "CalledProcessError",
+        "passed": False, "returncode": 1, "stderr_tail": diagnostic[-2048:],
+    }
+    assert failure("runc", "cpu", exc) == {
+        "runtime": "runc", "resource": "cpu", "error": "CalledProcessError", "passed": False,
+    }

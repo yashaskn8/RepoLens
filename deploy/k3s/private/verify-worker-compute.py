@@ -247,6 +247,18 @@ def probe(helpers, runtime, resource, requested=None):
         kubectl("-n", workers, "delete", "pod", name, "--wait=true", "--timeout=30s")
 
 
+def probe_failure(runtime, resource, exc):
+    """Retain bounded diagnostics for the trusted disposable host fixture."""
+    result = {"runtime": runtime, "resource": resource, "error": type(exc).__name__, "passed": False}
+    if resource == "host-pids" and isinstance(exc, subprocess.CalledProcessError):
+        result["returncode"] = exc.returncode
+        # The host helper captures text stderr; retain the final traceback,
+        # not the command, environment, or arbitrary subprocess output.
+        if isinstance(exc.stderr, str):
+            result["stderr_tail"] = exc.stderr[-2048:]
+    return result
+
+
 def main(out, guest_pids=False):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise SystemExit("Only run on the disposable GitHub-hosted K3s runner")
@@ -261,7 +273,7 @@ def main(out, guest_pids=False):
             result = probe(helpers, runtime, resource, requested)
         except (AssertionError, KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
             print(f"{runtime} {resource} observation failed: {exc}", file=sys.stderr)
-            result = {"runtime": runtime, "resource": resource, "error": type(exc).__name__, "passed": False}
+            result = probe_failure(runtime, resource, exc)
         results.append({**result, "requested_children": requested})
         (out / filename).write_text(json.dumps({"production_certification": False, "probes": results}, indent=2) + "\n")
     if not all(item["passed"] for item in results):
