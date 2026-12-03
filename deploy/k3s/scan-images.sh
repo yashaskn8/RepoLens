@@ -145,3 +145,43 @@ openssl pkeyutl -sign -rawin -inkey "$work/qualification-signing-key.pem" \
   -in "$out/signed-image-qualification.json" -out "$out/image-qualification.sig"
 openssl pkeyutl -verify -rawin -pubin -inkey "$out/image-qualification-key.pem" \
   -in "$out/signed-image-qualification.json" -sigfile "$out/image-qualification.sig"
+
+if [[ "${COMPARE_PYTHON_BOOKWORM:-false}" == true ]]; then
+  [[ "${GITHUB_REF:-}" == refs/tags/qualification-* && "${VERIFY_OFFLINE_TRIVY:-false}" == true ]]
+  [[ -s "$out/acquisition-image.txt" && -s "$out/trivy-worker-image.txt" ]]
+  mkdir -p "$out/python-bookworm"
+  comparison="$out/python-bookworm"
+  docker pull python:3.12-slim-bookworm
+  base=$(docker image inspect python:3.12-slim-bookworm --format '{{index .RepoDigests 0}}')
+  [[ "$base" =~ ^python@sha256:[0-9a-f]{64}$ ]]
+  printf '%s\n' "$base" > "$comparison/base-image.txt"
+  source=$(cat "$out/source-revision.txt")
+  targets=(application acquisition offline-trivy)
+  components=(backend acquisition trivy-worker)
+  for i in "${!targets[@]}"; do
+    component="${components[i]}"
+    image="repolens-$component:bookworm-qualification"
+    docker build --target "${targets[i]}" --build-context "verified_scanner_assets=$assets" \
+      --build-arg "PYTHON_BASE=$base" --build-arg "SOURCE_COMMIT=$source" -t "$image" backend
+    docker image inspect --format '{{.Id}} {{.Architecture}}' "$image" > "$comparison/$component-image.txt"
+    docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+      --entrypoint python "$image" -I -B -c \
+      'import os, ssl, sqlite3, psycopg, redis; from app.execution import staging_workers; assert os.geteuid() == 10001; assert ssl.create_default_context().get_ca_certs(); print(ssl.OPENSSL_VERSION, sqlite3.sqlite_version)' \
+      > "$comparison/$component-runtime.txt"
+    "$work/trivy" --cache-dir "$work/cache" image --image-src docker --skip-db-update \
+      --scanners vuln --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
+      --timeout 5m --exit-code 0 --format json --output "$comparison/$component-vulnerabilities.json" "$image"
+    "$work/trivy" --cache-dir "$work/cache" image --image-src docker --skip-db-update --format cyclonedx --timeout 5m \
+      --output "$comparison/$component-sbom.json" "$image"
+  done
+  docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint git \
+    repolens-acquisition:bookworm-qualification --version >> "$comparison/acquisition-runtime.txt"
+  docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint trivy \
+    repolens-trivy-worker:bookworm-qualification --version >> "$comparison/trivy-worker-runtime.txt"
+  [[ "$(sha256sum "$work/cache/db/trivy.db" | cut -d ' ' -f 1)" == "$(cat "$out/trivy-db-sha256.txt")" ]]
+  python3 deploy/k3s/private/compare-python-image-scans.py "$out" > "$comparison/comparison.json"
+  openssl pkeyutl -sign -rawin -inkey "$work/qualification-signing-key.pem" \
+    -in "$comparison/comparison.json" -out "$comparison/comparison.sig"
+  openssl pkeyutl -verify -rawin -pubin -inkey "$out/image-qualification-key.pem" \
+    -in "$comparison/comparison.json" -sigfile "$comparison/comparison.sig"
+fi

@@ -47,6 +47,10 @@ on:
         description: Verify whether gVisor enforces a bounded per-worker guest process limit
         type: boolean
         default: false
+      compare_python_bookworm:
+        description: Compare an ARM64 Python Bookworm candidate using the same image scan database
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -159,6 +163,7 @@ jobs:
         name: Scan exact application images and create SBOMs
         env:
           VERIFY_OFFLINE_TRIVY: ${{ inputs.verify_offline_trivy }}
+          COMPARE_PYTHON_BOOKWORM: ${{ startsWith(github.ref, 'refs/tags/qualification-') && inputs.compare_python_bookworm }}
         run: bash deploy/k3s/scan-images.sh k3s-evidence
       - &verify_worker_boundaries
         name: Verify worker quotas, read-only input, egress and cleanup
