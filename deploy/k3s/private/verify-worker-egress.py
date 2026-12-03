@@ -16,6 +16,10 @@ EGRESS = "repolens-egress"
 CONTROL = "repolens-control"
 CANARY_LABEL = "app.kubernetes.io/name"
 CANARY_NAME = "repolens-github-egress"
+MIB = 1024 * 1024
+MEMORY_RESERVE_MIB = 8
+MIN_CALIBRATED_PAYLOAD_MIB = 16
+NEAR_LIMIT_WINDOW_MIB = 12
 SERVER = """
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -89,9 +93,15 @@ MEMORY_LOAD = """
 import json, mmap, os, sys
 from time import sleep
 
-size = int(sys.argv[1]) * 1024 * 1024
 page_size = os.sysconf('SC_PAGE_SIZE')
-sleep(5)
+if sys.argv[1] == 'calibrated':
+    print(json.dumps({'stage': 'baseline-ready'}), flush=True)
+    target = int(sys.stdin.readline(8))
+    assert 16 <= target < 64
+else:
+    target = int(sys.argv[1])
+    sleep(5)
+size = target * 1024 * 1024
 print(json.dumps({'stage': 'allocation-started', 'page_size': page_size}), flush=True)
 with mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as pages:
     for offset in range(0, size, page_size):
@@ -311,22 +321,51 @@ def pod_kernel_oom_events(log, pod_cgroup):
     return events
 
 
-def run_memory_probe(runtime, target, limit):
-    name = f"worker-memory-{runtime}-{target}-{limit}"
-    template = pod_template(name, WORKERS, [MEMORY_LOAD, str(target)], {"repolens.io/workload": "scanner"})
+def near_limit_target(sample, limit):
+    baseline = sample.get("memory.current")
+    if sample.get("memory.max") != limit * MIB or not isinstance(baseline, int) or baseline <= 0:
+        raise ValueError("Near-limit calibration requires the bounded Pod's host memory accounting")
+    target = (limit * MIB - baseline) // MIB - MEMORY_RESERVE_MIB
+    if target < MIN_CALIBRATED_PAYLOAD_MIB:
+        raise ValueError("Insufficient worker memory headroom for the calibrated control")
+    return target
+
+
+def run_memory_probe(runtime, target, limit, *, trial=1):
+    calibrated = target is None
+    workload = "calibrated" if calibrated else str(target)
+    name = f"worker-memory-{runtime}-{workload}-{limit}-{trial}"
+    template = pod_template(name, WORKERS, [MEMORY_LOAD, workload], {"repolens.io/workload": "scanner"})
     spec = template["spec"]
     spec["activeDeadlineSeconds"] = 55
     spec["containers"][0]["resources"]["limits"]["memory"] = f"{limit}Mi"
+    if calibrated:
+        spec["containers"][0]["stdin"] = True
     if runtime == "runc":
         spec.pop("runtimeClassName")
     since = f"@{int(time.time())}"
+    attach = None
     kubectl("create", "-f", "-", body={"apiVersion": "v1", "kind": "Pod", **template})
     try:
         kubectl("-n", WORKERS, "wait", "--for=condition=Ready", f"pod/{name}", "--timeout=40s")
         pod = json.loads(kubectl("-n", WORKERS, "get", "pod", name, "-o", "json"))
         actual, groups = memory_cgroups(name, pod)
         assert actual == {"gvisor": "io.containerd.runsc.v1", "runc": "io.containerd.runc.v2"}[runtime], actual
+        if calibrated:
+            ready_by = time.monotonic() + 5
+            while '"stage": "baseline-ready"' not in kubectl("-n", WORKERS, "logs", name):
+                assert time.monotonic() < ready_by, "The memory probe did not reach its calibration barrier"
+                time.sleep(0.25)
         samples = {"before": memory_stats(groups)}
+        if calibrated:
+            target = near_limit_target(samples["before"]["pod"], limit)
+            # Attach supplies only the payload size to the waiting probe on stdin.
+            attach = subprocess.Popen(
+                ["sudo", "k3s", "kubectl", "-n", WORKERS, "attach", "-i", f"pod/{name}", "-c", "probe"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True,
+            )
+            attach.stdin.write(f"{target}\n")
+            attach.stdin.close()
         deadline = time.monotonic() + 38
         while time.monotonic() < deadline:
             pod = json.loads(kubectl("-n", WORKERS, "get", "pod", name, "-o", "json"))
@@ -344,19 +383,34 @@ def run_memory_probe(runtime, target, limit):
         cgroups = {label: str(path.relative_to("/sys/fs/cgroup")) for label, path in groups.items()}
         kernel_events = pod_kernel_oom_events(host("journalctl", "-k", "-b", "--since", since,
                                                  "--no-pager", "-o", "cat"), cgroups["pod"])
-        return {"runtime": actual, "touched_target_mib": target, "limit_mib": limit, "phase": status["phase"],
-                "reason": ended.get("reason", "ObservationTimeout"), "exit_code": ended.get("exitCode"),
-                "restarts": container["restartCount"],
-                "markers": [json.loads(line) for line in logs.splitlines() if line.startswith("{")],
-                "host_cgroups": cgroups, "host_samples": samples, "kernel_memcg_oom": kernel_events}
+        result = {"runtime": actual, "touched_target_mib": target, "limit_mib": limit, "phase": status["phase"],
+                  "calibrated": calibrated, "trial": trial,
+                  "reason": ended.get("reason", "ObservationTimeout"), "exit_code": ended.get("exitCode"),
+                  "restarts": container["restartCount"],
+                  "markers": [json.loads(line) for line in logs.splitlines() if line.startswith("{")],
+                  "host_cgroups": cgroups, "host_samples": samples, "kernel_memcg_oom": kernel_events}
     finally:
-        kubectl("-n", WORKERS, "delete", "pod", name, "--wait=true", "--timeout=30s")
+        try:
+            kubectl("-n", WORKERS, "delete", "pod", name, "--wait=true", "--timeout=30s")
+        finally:
+            if attach is not None:
+                try:
+                    attach.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    attach.kill()
+                    attach.wait()
+    result["pod_removed"] = not kubectl("-n", WORKERS, "get", "pod", name, "--ignore-not-found", "-o", "name").strip()
+    return result
 
 
 def memory_acceptance(result):
     target = result["touched_target_mib"]
     limit = result["limit_mib"]
     markers = [marker["stage"] for marker in result["markers"]]
+    calibrated = result.get("calibrated", False)
+    if calibrated:
+        if not markers or markers.pop(0) != "baseline-ready":
+            return False
     if result["restarts"] != 0 or not markers or markers[0] != "allocation-started":
         return False
     samples = result["host_samples"]
@@ -365,6 +419,17 @@ def memory_acceptance(result):
     if any(swap != 0 for sample in samples.values() for node in sample.values()
            if (swap := node.get("memory.swap.current")) is not None):
         return False
+    readback = samples.get("at_readback", {}).get("pod", {})
+    if calibrated:
+        try:
+            expected = near_limit_target(samples["before"]["pod"], limit)
+        except ValueError:
+            return False
+        charged = readback.get("memory.current")
+        if target != expected or not isinstance(charged, int):
+            return False
+        if not (limit - NEAR_LIMIT_WINDOW_MIB) * MIB <= charged <= limit * MIB:
+            return False
     if target > limit:
         pods = samples["terminal"].get("pod", {})
         oom = pods.get("memory.events", {}).get("oom_kill", 0) > 0 or bool(result["kernel_memcg_oom"])
@@ -373,7 +438,7 @@ def memory_acceptance(result):
     return (result["phase"] == "Succeeded" and result["exit_code"] == 0
             and markers == ["allocation-started", "readback-complete"]
             and result["markers"][-1]["bytes"] == target * 1024 * 1024
-            and samples.get("at_readback", {}).get("pod", {}).get("memory.swap.current") == 0)
+            and readback.get("memory.swap.current") == 0)
 
 
 def verify_memory(out):
@@ -383,16 +448,16 @@ def verify_memory(out):
     path.write_text(json.dumps(result, indent=2) + "\n")
     assert not result["host_swap_configured"], "The disposable worker node must have no active swap"
     for runtime in ("runc", "gvisor"):
-        # Under the 64 MiB limit, runsc itself was charged about 31 MiB and runc about 9 MiB.
-        near = 28 if runtime == "gvisor" else 48
-        for target, limit in ((16, 64), (near, 64), (96, 192), (96, 64)):
+        cases = ((16, 64, 1), (96, 192, 1), (96, 64, 1))
+        cases += tuple((None, 64, trial) for trial in range(1, 4))
+        for target, limit, trial in cases:
             try:
-                observation = run_memory_probe(runtime, target, limit)
-                observation["passed"] = memory_acceptance(observation)
+                observation = run_memory_probe(runtime, target, limit, trial=trial)
+                observation["passed"] = observation["pod_removed"] and memory_acceptance(observation)
             except (AssertionError, KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 print(f"{runtime} {target}/{limit} MiB observation failed: {exc}", file=sys.stderr)
                 observation = {"runtime": runtime, "touched_target_mib": target, "limit_mib": limit,
-                               "error": type(exc).__name__, "passed": False}
+                               "calibrated": target is None, "trial": trial, "error": type(exc).__name__, "passed": False}
             result["probes"].append(observation)
             path.write_text(json.dumps(result, indent=2) + "\n")
     assert len(Path("/proc/swaps").read_text().splitlines()) == 1, "Swap activated during qualification"

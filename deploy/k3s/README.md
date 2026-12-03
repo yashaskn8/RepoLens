@@ -50,7 +50,13 @@ records host current and peak memory, shared memory and swap usage for the
 sandbox and workload. The disposable runner disables host swap before K3s
 starts and checks that swap stays off. An earlier ARM64 run measured 10.1 MiB
 of swap charged to a runsc Pod during a 48 MiB readback with a 64 MiB Pod
-limit. The near-ceiling inputs account for measured runtime overhead.
+limit. The three near-ceiling trials per runtime hold the same 64 MiB
+ceiling and sample the exact Pod's initial host charge before writing.
+Each trial reserves 8 MiB for subsequent runtime allocations, writes at
+least 16 MiB, and requires measured readback usage within 12 MiB of the
+ceiling. The fixed 16/64, 96/192 and 96/64 MiB controls also run for each
+runtime. Only the above-limit control can pass with a kernel-attributed
+OOM kill.
 Staging scanner jobs require operator-pinned SHA-256 digests for the selected
 executable and configuration and verify their read-only files before
 execution. The hosted fixture exercises the admission checks with a mock
