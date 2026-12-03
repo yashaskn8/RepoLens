@@ -1,6 +1,7 @@
 """Opt-in PostgreSQL persistence, recovery, and pgvector integration proofs."""
 
 from dataclasses import replace
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import subprocess
@@ -15,6 +16,9 @@ from app.graph.persistent import PersistentRepositoryGraph
 from app.indexing.facts import search_postings, select_candidates
 from app.indexing.persistent import IndexLimits, PersistentIndex
 from app.ingestion.git_inventory import InventoryBound
+from app.llm import workflow_contracts
+from app.models.execution import WorkAttemptModel, WorkItemModel
+from app.models.user import UserModel
 from tests.test_alembic_migrations import _get_alembic_config
 
 
@@ -42,6 +46,43 @@ def _repository(path: Path) -> tuple[str, str]:
     sha = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], check=True,
                          capture_output=True, text=True).stdout.strip()
     return str(path), sha
+
+
+def test_postgres_execution_lineage_preserves_durable_attempt_identity(monkeypatch):
+    config = _get_alembic_config(_driver_url())
+    command.upgrade(config, "head")
+    engine = create_engine(_driver_url())
+    try:
+        with engine.connect() as connection, connection.begin() as transaction:
+            tenant_id, work_id, resource_id = (str(uuid4()) for _ in range(3))
+            connection.execute(UserModel.__table__.insert().values(
+                id=tenant_id, email=f"{tenant_id}@invalid", password_hash="not-used",
+            ))
+            connection.execute(WorkItemModel.__table__.insert().values(
+                id=work_id, tenant_id=tenant_id, request_id="lineage-request", requested_by=tenant_id,
+                policy_snapshot_id="lineage-policy", work_kind="SCAN", resource_type="SCAN", resource_id=resource_id,
+                idempotency_key=resource_id, request_digest="a" * 64, resource_profile="SMALL_REPO_SCAN",
+                deadline_at=datetime(2030, 1, 1, tzinfo=timezone.utc),
+            ))
+            first, latest = str(uuid4()), str(uuid4())
+            connection.execute(WorkAttemptModel.__table__.insert(), [
+                {"id": first, "work_item_id": work_id, "attempt_number": 1,
+                 "worker_id": "worker", "policy_snapshot_id": "lineage-policy"},
+                {"id": latest, "work_item_id": work_id, "attempt_number": 2,
+                 "worker_id": "worker", "policy_snapshot_id": "lineage-policy"},
+            ])
+            monkeypatch.setattr(
+                workflow_contracts, "SessionLocal",
+                sessionmaker(bind=connection, join_transaction_mode="create_savepoint"),
+            )
+            lineage = workflow_contracts.lineage_for_scan(
+                resource_id, prompt_template_version="bug/1", output_schema_version=None, evidence={}
+            )
+            assert (lineage.tenant_id, lineage.work_item_id, lineage.attempt_id) == (tenant_id, work_id, latest)
+            assert (lineage.request_id, lineage.policy_snapshot_id) == ("lineage-request", "lineage-policy")
+            transaction.rollback()
+    finally:
+        engine.dispose()
 
 
 def test_postgres_persistent_index_pin_candidates_reader_writer_and_timeout(tmp_path):

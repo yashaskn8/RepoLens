@@ -6,7 +6,7 @@ import hashlib
 import json
 from typing import Any
 
-from sqlalchemy import inspect
+from sqlalchemy import inspect, select
 
 from app.core.database import SessionLocal
 from app.llm.types import AIExecutionLineage
@@ -195,47 +195,42 @@ def lineage_for_resource(
     output_schema_version: str | None,
     evidence: Any,
 ) -> AIExecutionLineage:
-    db = SessionLocal()
-    try:
-        if not inspect(db.get_bind()).has_table("execution_work_items"):
-            return AIExecutionLineage(
-                prompt_template_version=prompt_template_version,
-                output_schema_version=output_schema_version,
-                evidence_digest=evidence_digest(evidence),
-            )
-        # Select only lineage columns so older local databases remain readable
-        # until the additive trace-context migration is applied.
-        work = db.query(
-            WorkItemModel.id,
-            WorkItemModel.tenant_id,
-            WorkItemModel.request_id,
-            WorkItemModel.policy_snapshot_id,
-            WorkItemModel.created_at,
-        ).filter(
-            WorkItemModel.resource_type == resource_type,
-            WorkItemModel.resource_id == str(resource_id),
-        ).order_by(WorkItemModel.created_at.desc()).first()
-        if work is None:
-            return AIExecutionLineage(
-                prompt_template_version=prompt_template_version,
-                output_schema_version=output_schema_version,
-                evidence_digest=evidence_digest(evidence),
-            )
-        attempt = db.query(WorkAttemptModel).filter(
-            WorkAttemptModel.work_item_id == work.id,
-        ).order_by(WorkAttemptModel.attempt_number.desc()).first()
-        return AIExecutionLineage(
-            tenant_id=work.tenant_id,
-            request_id=work.request_id,
-            work_item_id=work.id,
-            attempt_id=attempt.id if attempt else None,
-            prompt_template_version=prompt_template_version,
-            output_schema_version=output_schema_version,
-            evidence_digest=evidence_digest(evidence),
-            policy_snapshot_id=work.policy_snapshot_id,
+    lineage_fields = {
+        "prompt_template_version": prompt_template_version,
+        "output_schema_version": output_schema_version,
+        "evidence_digest": evidence_digest(evidence),
+    }
+    work_items = WorkItemModel.__table__
+    attempts = WorkAttemptModel.__table__
+    with SessionLocal() as db:
+        connection = db.connection()
+        if not inspect(connection).has_table(work_items.name):
+            return AIExecutionLineage(**lineage_fields)
+
+        # Read the selected work and its attempt from one database snapshot.
+        # Core columns avoid configuring unrelated ORM mappings on the first lookup.
+        latest_attempt = (
+            select(attempts.c.id)
+            .where(attempts.c.work_item_id == work_items.c.id)
+            .order_by(attempts.c.attempt_number.desc())
+            .limit(1)
+            .scalar_subquery()
         )
-    finally:
-        db.close()
+        work = connection.execute(
+            select(
+                work_items.c.id.label("work_item_id"),
+                work_items.c.tenant_id,
+                work_items.c.request_id,
+                work_items.c.policy_snapshot_id,
+                latest_attempt.label("attempt_id"),
+            )
+            .where(work_items.c.resource_type == resource_type, work_items.c.resource_id == str(resource_id))
+            .order_by(work_items.c.created_at.desc())
+            .limit(1)
+        ).mappings().first()
+        if work is None:
+            return AIExecutionLineage(**lineage_fields)
+        return AIExecutionLineage(**lineage_fields, **work)
 
 
 def lineage_for_scan(
