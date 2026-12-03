@@ -9,6 +9,7 @@ import pytest
 
 from app.ingestion import clone
 from app.execution import staging_workers
+from app.execution.worker_admission import WorkerRequest
 from app.schemas.static_finding import ScannerResult, ToolStatus
 
 
@@ -46,9 +47,48 @@ def test_staging_missing_proxy_fails_closed(monkeypatch):
         clone.safe_git_environment()
 
 
+@pytest.mark.parametrize("case", [
+    "valid", "digest", "run", "tenant", "snapshot", "assets", "coverage", "tool", "failed", "duplicate",
+])
+def test_scanner_result_handoff_requires_exact_binding_and_completed_result(case):
+    from app.execution.worker_results import verify_scanner_result
+
+    binding = {"tenant": str(uuid4()), "job": str(uuid4()),
+               "repository": "https://github.com/example/repo.git", "commit": "a" * 40}
+    request = WorkerRequest(profile="scanner", run_id=str(uuid4()), scanner="osv", digest="b" * 64, **binding)
+    assets = {"binary_sha256": "c" * 64, "config_sha256": "d" * 64, "database_sha256": "e" * 64}
+    document = {"identity": dict(binding), "run_id": request.run_id, "snapshot_sha256": request.digest,
+                "coverage": "PARTIAL", "scanner_artifacts": dict(assets), "production_certification": False,
+                "result": ScannerResult(tool="osv-scanner", status=ToolStatus.COMPLETED).model_dump(mode="json")}
+    if case == "run":
+        document["run_id"] = str(uuid4())
+    elif case == "tenant":
+        document["identity"]["tenant"] = str(uuid4())
+    elif case == "snapshot":
+        document["snapshot_sha256"] = "f" * 64
+    elif case == "assets":
+        document["scanner_artifacts"]["database_sha256"] = "f" * 64
+    elif case == "coverage":
+        document["coverage"] = "REGULAR_BLOBS_ONLY"
+    elif case == "tool":
+        document["result"]["tool"] = "trivy"
+    elif case == "failed":
+        document["result"]["status"] = "FAILED"
+    raw = json.dumps(document).encode()
+    if case == "duplicate":
+        raw = b'{"run_id":"other",' + raw[1:]
+    digest = "0" * 64 if case == "digest" else hashlib.sha256(raw).hexdigest()
+    kwargs = {"request": request, "result_sha256": digest, "scanner_artifacts": assets, "source_coverage": "PARTIAL"}
+    if case == "valid":
+        assert verify_scanner_result(raw, **kwargs).tool == "osv-scanner"
+    else:
+        with pytest.raises(ValueError, match="Scanner result"):
+            verify_scanner_result(raw, **kwargs)
+
+
 @pytest.mark.asyncio
 async def test_scanner_refuses_to_start_with_writable_or_mismatched_prepared_input(tmp_path, monkeypatch):
-    args = SimpleNamespace(tenant=str(uuid4()), job=str(uuid4()),
+    args = SimpleNamespace(tenant=str(uuid4()), job=str(uuid4()), run_id=str(uuid4()),
                            repository="https://github.com/example/repo.git",
                            commit="a" * 40, digest="b" * 64,
                            scanner="semgrep", bundle=tmp_path / "source.zip")
@@ -75,6 +115,8 @@ async def test_scanner_refuses_to_start_with_writable_or_mismatched_prepared_inp
     readonly.return_value = True
     with pytest.raises(RuntimeError, match="binding"):
         await staging_workers.scan(SimpleNamespace(**{**vars(args), "digest": "c" * 64}))
+    with pytest.raises(RuntimeError, match="binding"):
+        await staging_workers.scan(SimpleNamespace(**{**vars(args), "run_id": str(uuid4())}))
     rules.write_bytes(b"unexpected rules")
     with pytest.raises(RuntimeError, match="configuration digest"):
         await staging_workers.scan(args)
@@ -90,6 +132,7 @@ async def test_scanner_refuses_to_start_with_writable_or_mismatched_prepared_inp
     result = await staging_workers.scan(args)
     assert result["coverage"] == "PARTIAL"
     assert result["snapshot_sha256"] == args.digest
+    assert result["run_id"] == args.run_id
     assert result["production_certification"] is False
     assert result["scanner_artifacts"] == {"binary_sha256": args.binary_sha256, "config_sha256": args.config_sha256}
     run.assert_awaited_once_with(str(tmp_path / "repository"))
@@ -123,7 +166,8 @@ async def test_offline_scanner_starts_only_with_approved_database_bytes(tmp_path
     result.model_dump.return_value = {"findings": []}
     run = AsyncMock(return_value=result)
     monkeypatch.setattr(adapter, "scan", run)
-    args = SimpleNamespace(tenant=str(uuid4()), job=str(uuid4()), repository="https://github.com/example/repo.git",
+    args = SimpleNamespace(tenant=str(uuid4()), job=str(uuid4()), run_id=str(uuid4()),
+                           repository="https://github.com/example/repo.git",
                            commit="a" * 40, digest="b" * 64, scanner=tool, bundle=tmp_path / "source.zip",
                            binary_sha256=hashlib.sha256(executable.read_bytes()).hexdigest(),
                            config_sha256=hashlib.sha256(rules.read_bytes()).hexdigest(), database_sha256=None)
@@ -155,7 +199,7 @@ def test_scan_job_fails_when_adapter_did_not_complete(tmp_path, monkeypatch, cap
         "production_certification": False,
     }))
     monkeypatch.setattr(sys, "argv", [
-        "staging_workers", "scan", "--tenant", str(uuid4()), "--job", str(uuid4()),
+        "staging_workers", "scan", "--tenant", str(uuid4()), "--job", str(uuid4()), "--run-id", str(uuid4()),
         "--repository", "https://github.com/example/repo.git", "--commit", "a" * 40,
         "--digest", "b" * 64, "--binary-sha256", "c" * 64, "--config-sha256", "d" * 64,
         "--scanner", "semgrep", "--output", str(output),

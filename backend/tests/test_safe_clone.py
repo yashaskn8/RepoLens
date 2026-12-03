@@ -108,11 +108,16 @@ def test_clone_repository_invokes_git_safely():
     assert command_order == ["clone", "preflight", "checkout", "rev-parse"]
 
 
-def test_production_clone_fails_closed_before_workspace_or_git(monkeypatch):
+@pytest.mark.parametrize("admission_available", [False, True])
+def test_production_clone_fails_closed_before_workspace_or_git(monkeypatch, admission_available):
     from types import SimpleNamespace
 
     from app.ingestion.acquisition_boundary import AcquisitionEnforcementUnavailable
 
+    monkeypatch.setattr(
+        "app.ingestion.acquisition_boundary.acquisition_boundary_available",
+        lambda _settings: admission_available,
+    )
     monkeypatch.setattr(
         "app.ingestion.clone.get_settings",
         lambda: SimpleNamespace(is_production=True, CLONE_TIMEOUT_SECONDS=120),

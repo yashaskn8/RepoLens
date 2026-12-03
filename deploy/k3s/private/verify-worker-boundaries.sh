@@ -103,6 +103,7 @@ spec:
                      'job': '22222222-2222-4222-8222-222222222222',
                      'repository': 'https://github.com/example/synthetic.git', 'commit': 'a' * 40}
           Path('/scan-input/ready.json').write_text(json.dumps({'identity': binding,
+              'run_id': '33333333-3333-4333-8333-333333333333',
               'snapshot_sha256': 'b' * 64, 'coverage': 'REGULAR_BLOBS_ONLY'}))
       securityContext: &restricted
         allowPrivilegeEscalation: false
@@ -145,7 +146,7 @@ spec:
           else:
               raise RuntimeError('Worker reached the private canary')
           marker = json.loads(Path('/scan-input/ready.json').read_text())
-          args = SimpleNamespace(**marker['identity'], digest='c' * 64, scanner='semgrep',
+          args = SimpleNamespace(**marker['identity'], run_id=marker['run_id'], digest='c' * 64, scanner='semgrep',
               binary_sha256=hashlib.sha256(b'synthetic executable marker').hexdigest(),
               config_sha256=hashlib.sha256(b'synthetic rules marker').hexdigest())
           result = Mock()

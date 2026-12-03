@@ -61,6 +61,8 @@ def serve_connection(connection: socket.socket, caller_uid: int,
             admission = admissions[binding.profile, binding.scanner]
             if frame.keys() == {"request", "payload", "signature"}:
                 result = asdict(admission.submit(binding, bytes.fromhex(frame["payload"]), bytes.fromhex(frame["signature"])))
+            elif frame.keys() == {"request", "action"} and frame["action"] == "recover":
+                result = asdict(admission.recover(binding))
             elif frame.keys() == {"request", "action", "uid"} and frame["action"] == "status":
                 result = admission.status(binding, frame["uid"])
             elif frame.keys() == {"request", "action", "uid"} and frame["action"] == "cancel":
@@ -98,7 +100,7 @@ def _exchange(path: Path, broker_uid: int, request: dict, *, timeout: float = 20
 
 
 def probe_admission_capabilities(path: Path, broker_uid: int) -> frozenset[tuple[str, str | None]]:
-    """Query the live peer-authenticated broker for currently admitted profiles."""
+    """Read configured profiles from a live peer, without certifying execution."""
     if not hasattr(socket, "SO_PEERCRED"):
         return frozenset()
     if type(broker_uid) is not int or not 0 < broker_uid < 2**32 - 1:
@@ -118,19 +120,19 @@ def probe_admission_capabilities(path: Path, broker_uid: int) -> frozenset[tuple
         if not isinstance(entry, list) or len(entry) != 2:
             return frozenset()
         profile, scanner = entry
-        if profile not in _ALLOWED_PROFILES:
+        if not isinstance(profile, str) or profile not in _ALLOWED_PROFILES:
             return frozenset()
         if profile == "acquisition":
             if scanner is not None:
                 return frozenset()
-        elif scanner not in _ALLOWED_SCANNERS:
+        elif not isinstance(scanner, str) or scanner not in _ALLOWED_SCANNERS:
             return frozenset()
         verified.add((profile, scanner))
     return frozenset(verified)
 
 
 def configured_admission_profiles(settings: Any) -> frozenset[tuple[str, str | None]]:
-    """Verify configured broker coordinates against the live peer-authenticated socket."""
+    """Inspect the peer-authenticated profile inventory for diagnostics."""
     raw_path = getattr(settings, "WORKER_ADMISSION_SOCKET_PATH", "")
     broker_uid = getattr(settings, "WORKER_ADMISSION_BROKER_UID", None)
     if not isinstance(raw_path, str) or not raw_path.strip():
@@ -157,6 +159,10 @@ class ProductionWorkerBrokerClient:
     def submit(self, binding: WorkerRequest, payload: bytes, signature: bytes) -> ProbeIdentity:
         return request_admission(self.socket_path, self.broker_uid, binding, payload, signature)
 
+    def recover(self, binding: WorkerRequest) -> ProbeIdentity:
+        response = _exchange(self.socket_path, self.broker_uid, {"request": binding.model_dump(), "action": "recover"})
+        return _response_identity(response, binding)
+
     def status(self, binding: WorkerRequest, uid: str) -> dict:
         return request_worker_lifecycle(self.socket_path, self.broker_uid, binding, uid, "status")
 
@@ -168,6 +174,10 @@ def request_admission(path: Path, broker_uid: int, binding: WorkerRequest, paylo
                       signature: bytes) -> ProbeIdentity:
     response = _exchange(path, broker_uid, {"request": binding.model_dump(), "payload": payload.hex(),
                                            "signature": signature.hex()})
+    return _response_identity(response, binding)
+
+
+def _response_identity(response: dict, binding: WorkerRequest) -> ProbeIdentity:
     try:
         admitted = ProbeIdentity(**response)
         if admitted.profile != binding.profile or admitted.run_id != binding.run_id:

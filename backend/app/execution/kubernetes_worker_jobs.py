@@ -107,6 +107,7 @@ def worker_job(*, profile, run_id, image, tenant, job, repository,
             {"name": "REPOLENS_STAGING_GIT_PROXY", "value": proxy_ip},
         ]
     else:
+        binding += ["--run-id", run_id]
         pod["initContainers"] = [{
             **worker,
             "name": "prepare-source",
@@ -119,7 +120,7 @@ def worker_job(*, profile, run_id, image, tenant, job, repository,
                 {"name": "input", "mountPath": "/scan-input"},
             ],
         }]
-        cmd += ["--digest", digest, "--scanner", scanner, "--binary-sha256", binary_sha256,
+        cmd += ["--run-id", run_id, "--digest", digest, "--scanner", scanner, "--binary-sha256", binary_sha256,
                 "--config-sha256", config_sha256]
         if database_sha256 is not None:
             cmd += ["--database-sha256", database_sha256]

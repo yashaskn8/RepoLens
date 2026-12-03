@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 from app.core.config import get_settings
 from app.ingestion.acquisition_boundary import (
     AcquisitionEnforcementUnavailable,
-    require_acquisition_boundary,
+    require_local_acquisition,
 )
 
 
@@ -766,7 +766,7 @@ def clone_repository(
     normalized_url = validate_github_url(repo_url)
     # The local object-store monitor is reactive, not a hard disk/network
     # quota. Never silently use it for production repository acquisition.
-    require_acquisition_boundary(settings)
+    require_local_acquisition(settings)
 
     # A bad branch must fail before workspace allocation, otherwise the
     # exception escapes the clone cleanup block and leaks a temp directory.

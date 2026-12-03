@@ -22,6 +22,7 @@ from app.analysis.adapters.semgrep import SemgrepAdapter
 from app.analysis.adapters.trivy import TrivyAdapter
 from app.analysis.adapters.osv import OSVScannerAdapter
 from app.core.config import get_settings
+from app.execution.kubernetes_isolation import _uuid
 from app.execution.snapshot_handoff import identity, materialize_snapshot, publish_snapshot
 from app.ingestion.clone import clone_repository, validate_github_url
 from app.ingestion.snapshot import RepositorySnapshotService
@@ -122,10 +123,12 @@ def acquire(args):
 def prepare_scan(args) -> None:
     """Validate and extract in the init container before the scanner starts."""
     binding = identity(args.tenant, args.job, validate_github_url(args.repository), args.commit)
+    run_id = _uuid(args.run_id)
     root = _SCAN_INPUT / "repository"
     root.mkdir(mode=0o700)
     manifest = materialize_snapshot(Path(args.bundle), args.digest, binding, root)
-    marker = {"identity": binding, "snapshot_sha256": args.digest, "coverage": manifest["coverage"]}
+    marker = {"identity": binding, "run_id": run_id, "snapshot_sha256": args.digest,
+              "coverage": manifest["coverage"]}
     with (_SCAN_INPUT / "ready.json").open("x", encoding="utf-8") as stream:
         json.dump(marker, stream, sort_keys=True)
 
@@ -194,6 +197,7 @@ def scanner_database_digest(tool: str, root: Path) -> str:
 
 async def scan(args):
     binding = identity(args.tenant, args.job, validate_github_url(args.repository), args.commit)
+    run_id = _uuid(args.run_id)
     root = _SCAN_INPUT / "repository"
     if root.is_symlink() or not root.is_dir() or not _mounted_read_only(root):
         raise RuntimeError("Prepared scanner source requires a read-only mount")
@@ -205,8 +209,9 @@ async def scan(args):
     if len(encoded) > _SCAN_MARKER_BYTES:
         raise RuntimeError("Prepared scanner binding exceeds its size limit")
     marker = json.loads(encoded)
-    if (not isinstance(marker, dict) or set(marker) != {"identity", "snapshot_sha256", "coverage"}
+    if (not isinstance(marker, dict) or set(marker) != {"identity", "run_id", "snapshot_sha256", "coverage"}
             or marker.get("identity") != binding
+            or marker.get("run_id") != run_id
             or marker.get("snapshot_sha256") != args.digest
             or marker.get("coverage") not in ("PARTIAL", "REGULAR_BLOBS_ONLY")):
         raise RuntimeError("Prepared scanner binding does not match")
@@ -240,6 +245,7 @@ def main():
         if action == "acquire":
             p.add_argument("--branch")
         else:
+            p.add_argument("--run-id", required=True)
             p.add_argument("--digest", required=True)
         if action == "prepare-scan":
             p.add_argument("--bundle", required=True)

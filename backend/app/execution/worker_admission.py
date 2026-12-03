@@ -135,19 +135,25 @@ class WorkerAdmission:
             raise IsolationBrokerError("Admitted worker handle could not be recorded") from None
         return created
 
-    def _handle(self, request: WorkerRequest, uid: str) -> ProbeIdentity:
+    def recover(self, request: WorkerRequest) -> ProbeIdentity:
+        """Recover a recorded submission after the caller loses its reply."""
         try:
-            admitted = ProbeIdentity(request.profile, request.run_id, uid)
             with closing(sqlite3.connect(self._replay_db, timeout=1)) as db:
                 row = db.execute(
                     "SELECT h.binding_sha256, h.uid FROM worker_job_handles h "
                     "JOIN worker_admissions a ON h.run_id = a.run_id WHERE a.run_id = ? AND a.expires > ?",
                     (request.run_id, time()),
                 ).fetchone()
-            if row != (_binding_digest(request), uid):
+            if row is None or row[0] != _binding_digest(request):
                 raise ValueError("Worker handle did not match the admission record")
+            return ProbeIdentity(request.profile, request.run_id, row[1])
         except (ValueError, sqlite3.Error):
             raise IsolationBrokerError("Worker handle unavailable or invalid") from None
+
+    def _handle(self, request: WorkerRequest, uid: str) -> ProbeIdentity:
+        admitted = self.recover(request)
+        if uid != admitted.uid:
+            raise IsolationBrokerError("Worker handle unavailable or invalid")
         return admitted
 
     def status(self, request: WorkerRequest, uid: str) -> dict:

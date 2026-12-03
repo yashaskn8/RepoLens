@@ -72,6 +72,27 @@ the API and worker accounts. An ambiguous submission is never retried with
 the same receipt. `worker_admission_socket` implements a bounded local packet
 transport that verifies Linux peer UIDs in both directions.
 
+The capabilities response reports configured profiles. Production readiness
+requires an application execution path and independently trusted enforcement
+and result delivery. The profile list alone cannot satisfy the readiness
+and release-preflight gates. The production application also rejects local
+Git acquisition and rehydration before it allocates a workspace.
+
+If a caller loses the response after the broker records a Job, it can recover
+the UID using the exact original request. The lookup uses the existing replay
+ledger, checks the complete request digest and does not submit another Job.
+An interruption before a UID was recorded remains ambiguous and requires
+operator reconciliation and confirmation of claim cleanup.
+
+Scanner preparation and result files carry the admission run UUID in addition
+to the tenant, job, repository, commit and source digest. Result consumption
+requires a separately verified result digest, the admitted asset digests,
+and the original source coverage. The disposable Trivy exercise reads the
+real worker's private output through this validator. The exercise verifies
+the format and binding with its controlled fixture. Production still needs
+a trusted delivery path that binds the bytes to the admitted Job UID and
+registers them with the canonical artifact authority.
+
 The host can launch an admission listener with
 `python -m app.execution.worker_admission_service`. The process requires a
 dedicated non-root Linux identity and a root-owned policy at

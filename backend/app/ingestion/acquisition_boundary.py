@@ -32,8 +32,12 @@ def require_acquisition_boundary(settings: Any) -> None:
 
 def acquisition_boundary_available(settings: Any) -> bool:
     """Report whether this runtime may admit new repository acquisition work."""
-    if not bool(getattr(settings, "is_production", False)):
-        return True
-    from app.execution.worker_admission_socket import configured_admission_profiles
+    # The broker can schedule signed, provisioned jobs. The application still
+    # needs trusted result transport into its canonical Git snapshot authority.
+    return not bool(getattr(settings, "is_production", False))
 
-    return ("acquisition", None) in configured_admission_profiles(settings)
+
+def require_local_acquisition(settings: Any) -> None:
+    """Keep remote Git out of the production application process."""
+    if bool(getattr(settings, "is_production", False)):
+        raise AcquisitionEnforcementUnavailable()

@@ -38,6 +38,8 @@ def test_scanner_job_separates_writable_preparation_from_read_only_source():
     prepare, = pod["initContainers"]
     assert prepare["command"][4:6] == ["app.execution.staging_workers", "prepare-scan"]
     assert worker["command"][4:6] == ["app.execution.staging_workers", "scan"]
+    for command in (prepare["command"], worker["command"]):
+        assert command[command.index("--run-id") + 1] == args["run_id"]
     assert "--bundle" not in worker["command"]
     assert worker["command"][-6:-2] == ["--binary-sha256", "c" * 64, "--config-sha256", "d" * 64]
     assert prepare["volumeMounts"] == [

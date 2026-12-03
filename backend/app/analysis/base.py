@@ -70,16 +70,11 @@ def safe_scanner_environment() -> dict[str, str]:
 
 
 def external_scanner_execution_allowed(settings=None) -> bool:
-    """External scanners run in production only when a trusted worker broker is live."""
+    """Return whether this application can execute its external scanner path."""
     active_settings = settings or get_settings()
-    if not bool(getattr(active_settings, "is_production", False)):
-        return True
-    from app.execution.worker_admission_socket import configured_admission_profiles
-
-    return any(
-        profile == "scanner" and scanner in {"semgrep", "trivy", "osv"}
-        for profile, scanner in configured_admission_profiles(active_settings)
-    )
+    # Configured profiles alone do not supply bound scanner results to the
+    # application. Its adapters still support only local execution.
+    return not bool(getattr(active_settings, "is_production", False))
 
 
 def _bound_stderr(stderr: Optional[str]) -> Optional[str]:

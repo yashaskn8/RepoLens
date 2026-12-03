@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from app.execution import staging_workers
 from app.execution.snapshot_handoff import identity, publish_snapshot
 
-tenant, job = sys.argv[1:]
+tenant, job, run_id = sys.argv[1:]
 repository = 'https://github.com/example/offline-fixture.git'
 env = {'PATH': os.environ['PATH'], 'HOME': '/scratch', 'GIT_CONFIG_GLOBAL': os.devnull,
        'GIT_CONFIG_NOSYSTEM': '1'}
@@ -31,17 +31,20 @@ with TemporaryDirectory(dir='/scratch') as workspace:
     commit = git('rev-parse', 'HEAD')
     bundle = Path('/scratch/source.zip')
     receipt = publish_snapshot(workspace, identity(tenant, job, repository, commit), bundle)
-staging_workers.prepare_scan(SimpleNamespace(tenant=tenant, job=job, repository=repository, commit=commit,
+staging_workers.prepare_scan(SimpleNamespace(tenant=tenant, job=job, run_id=run_id, repository=repository, commit=commit,
                                             bundle=str(bundle), digest=receipt['sha256']))
 """
 
 
 EXECUTE = """
-import errno, json, os, sys, time
+import errno, hashlib, json, os, sys, time
 from pathlib import Path
 from app.execution import staging_workers
+from app.execution.worker_admission import WorkerRequest
+from app.execution.worker_results import MAX_SCANNER_RESULT_BYTES, verify_scanner_result
 
 expected = json.loads(sys.argv[1])
+tenant, job, run_id = sys.argv[2:]
 input_root = Path('/scan-input')
 source = input_root / 'repository/requirements.txt'
 assert staging_workers._mounted_read_only(source)
@@ -55,20 +58,24 @@ else:
 assert not Path('/var/run/secrets/kubernetes.io/serviceaccount/token').exists()
 assert not ({'DATABASE_URL', 'GEMINI_API_KEY', 'GITHUB_TOKEN'} & os.environ.keys())
 marker = json.loads((input_root / 'ready.json').read_text())
+assert (marker['identity']['tenant'], marker['identity']['job'], marker['run_id']) == (tenant, job, run_id)
 output = '/scratch/trivy-result.json'
-args = {'scanner': 'trivy', 'digest': marker['snapshot_sha256'], 'output': output,
+args = {'scanner': 'trivy', 'digest': marker['snapshot_sha256'], 'run_id': run_id, 'output': output,
         **marker['identity'], **expected}
 sys.argv = ['staging_workers', 'scan', *(part for key, value in args.items()
             for part in ('--' + key.replace('_', '-'), value))]
 assert staging_workers.main() == 0
-result = json.loads(Path(output).read_text())
-assert result['identity'] == marker['identity'] and result['snapshot_sha256'] == marker['snapshot_sha256']
-assert result['scanner_artifacts'] == expected
-assert result['result']['status'] == 'COMPLETED'
-findings = result['result']['findings']
-assert any(f.get('raw_details', {}).get('pkg_name') == 'urllib3' for f in findings)
+with Path(output).open('rb') as stream:
+    payload = stream.read(MAX_SCANNER_RESULT_BYTES + 1)
+request = WorkerRequest(profile='scanner', scanner='trivy', run_id=run_id,
+                        digest=marker['snapshot_sha256'], **marker['identity'])
+result = verify_scanner_result(payload, request=request, result_sha256=hashlib.sha256(payload).hexdigest(),
+                               source_coverage=marker['coverage'], scanner_artifacts=expected)
+findings = result.findings
+assert any(f.raw_details.get('pkg_name') == 'urllib3' for f in findings)
 print(json.dumps({'positive_dependency_fixture': True, 'findings': len(findings), 'scanner_artifacts': expected,
                   'source_read_only': True, 'source_sha256': marker['snapshot_sha256'],
+                  'result_binding_verified': True,
                   'production_certification': False}), flush=True)
 time.sleep(6)
 """
@@ -81,7 +88,8 @@ def main(out):
     kubectl, template = helpers["kubectl"], helpers["pod_template"]
     namespace, name = helpers["WORKERS"], "offline-trivy-fixture"
     expected = (out / "trivy-worker-assets.json").read_text().strip()
-    pod = template(name, namespace, [EXECUTE, expected], {"repolens.io/workload": "scanner"})
+    binding = [str(uuid4()) for _ in range(3)]
+    pod = template(name, namespace, [EXECUTE, expected, *binding], {"repolens.io/workload": "scanner"})
     spec = pod["spec"]
     spec["activeDeadlineSeconds"] = 105
     spec["securityContext"]["fsGroup"] = 10001
@@ -96,7 +104,7 @@ def main(out):
     scanner["resources"]["limits"].update(cpu="1", memory="1Gi")
     spec["initContainers"] = [{**scanner, "name": "prepare", "image": "repolens-acquisition:local",
                                "volumeMounts": [scratch, source],
-                               "command": ["python", "-I", "-B", "-c", PREPARE, str(uuid4()), str(uuid4())]}]
+                               "command": ["python", "-I", "-B", "-c", PREPARE, *binding]}]
     kubectl("create", "-f", "-", body={"apiVersion": "v1", "kind": "Pod", **pod})
     try:
         stop = time.monotonic() + 110
