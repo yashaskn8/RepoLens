@@ -45,12 +45,13 @@ expected = json.loads(sys.argv[1])
 input_root = Path('/scan-input')
 source = input_root / 'repository/requirements.txt'
 assert staging_workers._mounted_read_only(source)
+# The snapshot file itself is mode 0400. Creation tests the mount's write protection.
 try:
-    source.write_bytes(b'unexpected mutation')
+    (input_root / 'readonly-probe').touch(exist_ok=False)
 except OSError as exc:
     assert exc.errno == errno.EROFS
 else:
-    raise RuntimeError('Source is writable')
+    raise RuntimeError('Scanner input mount is writable')
 assert not Path('/var/run/secrets/kubernetes.io/serviceaccount/token').exists()
 assert not ({'DATABASE_URL', 'GEMINI_API_KEY', 'GITHUB_TOKEN'} & os.environ.keys())
 marker = json.loads((input_root / 'ready.json').read_text())
