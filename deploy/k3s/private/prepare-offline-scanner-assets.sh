@@ -5,6 +5,30 @@ set -euo pipefail
 [[ "$(uname -m)" == aarch64 ]]
 root="$1"
 out="$2"
+semgrep_wheel=$(mktemp)
+trap 'rm -f "$semgrep_wheel"' EXIT
+curl --fail --silent --show-error --location --retry 3 --max-time 120 --max-filesize 76903712 \
+  https://files.pythonhosted.org/packages/3b/47/30ee6b0a2c57f11b050d4fd5ee875c54fad221891b5a7352cb10b05c1315/semgrep-1.187.0-cp310.cp311.cp312.cp313.cp314.py310.py311.py312.py313.py314-none-manylinux_2_34_aarch64.whl -o "$semgrep_wheel"
+printf '%s  %s\n' 79f0a3dc63607fada4ae2225599ab5eef8005124a8484814184df72805afcfc0 "$semgrep_wheel" | sha256sum -c -
+# Use the upstream native CLI with audited distribution libraries. It requires
+# neither Semgrep's Python wrappers nor the Python dependency pins they impose.
+python3 - "$semgrep_wheel" "$root" <<'PY'
+from pathlib import Path
+from shutil import copyfileobj
+import sys
+from zipfile import ZipFile
+
+root = Path(sys.argv[2])
+with ZipFile(sys.argv[1]) as wheel:
+    binary = root / "usr/local/bin/osemgrep"
+    with wheel.open("semgrep-1.187.0.data/purelib/semgrep/bin/semgrep-core") as src, binary.open("wb") as dst:
+        copyfileobj(src, dst)
+    binary.chmod(0o555)
+    metadata = root / "opt/repolens/semgrep/semgrep-1.187.0.dist-info"
+    metadata.mkdir(parents=True)
+    for name in ("METADATA", "WHEEL"):
+        (metadata / name).write_bytes(wheel.read("semgrep-1.187.0.dist-info/" + name))
+PY
 cat > "$root/opt/repolens/rules/semgrep.yml" <<'YAML'
 rules:
   - id: disposable-python-print
@@ -46,6 +70,7 @@ osv = {"binary_sha256": digest("usr/local/bin/osv-scanner"),
        "database_sha256": sha256(json.dumps(db, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
 (out / "osv-worker-assets.json").write_text(json.dumps(osv, sort_keys=True))
 (out / "offline-scanner-upstreams.json").write_text(json.dumps({
+    "semgrep_version": "1.187.0", "semgrep_wheel_sha256": "79f0a3dc63607fada4ae2225599ab5eef8005124a8484814184df72805afcfc0",
     "osv_version": "2.7.1", "osv_offline_databases": db,
 }, sort_keys=True))
 PY

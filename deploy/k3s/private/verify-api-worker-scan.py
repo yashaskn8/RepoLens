@@ -195,7 +195,7 @@ def pinned_local_image(name):
     return pinned
 
 
-def main(out):
+def main(out, runtime):
     assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     assert os.uname().machine == "aarch64"
     kubectl = run_path(str(Path(__file__).with_name("verify-worker-egress.py")))["kubectl"]
@@ -253,14 +253,13 @@ def main(out):
         policy_path.write_text(json.dumps(policy))
         adopt(policy_path, 0, 0, "0444")
         try:
-            boot(work, kubectl, options, key, public_key, socket, policy_path, out)
+            boot(work, kubectl, options, key, public_key, socket, policy_path, out, runtime)
         finally:
             root_command("chown", "-hR", f"{os.getuid()}:{os.getgid()}", str(work))
 
 
-def boot(work, kubectl, options, key, public_key, socket, policy_path, out):
-    source = Path.cwd() / "backend"
-    env = {"PATH": os.environ["PATH"], "PYTHONPATH": str(source), "PYTHONDONTWRITEBYTECODE": "1",
+def boot(work, kubectl, options, key, public_key, socket, policy_path, out, runtime):
+    env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1",
            "ENVIRONMENT": "development", "DATABASE_URL": f"sqlite:///{work}/app/db.sqlite",
            "ARTIFACT_ROOT_DIR": str(work / "app/artifacts"), "CHECKPOINT_DATABASE_URL": "",
            "CHECKPOINT_DB_FILE": str(work / "app/checkpoint.db"), "AUTH_COOKIE_SECURE": "false",
@@ -282,7 +281,7 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out):
         API_UID, "-c",
         "import sys; from alembic import command; from alembic.config import Config; "
         "config = Config(sys.argv[1]); config.set_main_option('script_location', sys.argv[2]); command.upgrade(config, 'head')",
-        str(source / "alembic.ini"), str(source / "alembic"),
+        str(runtime / "alembic.ini"), str(runtime / "alembic"),
     )
     assert migration.wait(timeout=60) == 0
     broker = launch(BROKER_UID, "-m", "app.execution.worker_admission_service", "--policy", str(policy_path))
@@ -368,4 +367,4 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())

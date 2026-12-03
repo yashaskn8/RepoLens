@@ -53,7 +53,7 @@ class _OfflineMixin:
 class OfflineSemgrep(_OfflineMixin, SemgrepAdapter):
     @property
     def tool_path(self):
-        return "/usr/bin/osemgrep"
+        return "/usr/local/bin/osemgrep"
 
     @property
     def config_path(self):

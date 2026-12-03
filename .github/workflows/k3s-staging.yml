@@ -264,11 +264,15 @@ jobs:
           version: 0.12.10
       - name: Verify the authenticated API-to-worker execution path
         if: ${{ inputs.verify_api_worker_scan }}
-        env:
-          PYTHONPATH: ${{ github.workspace }}/backend
         run: |
+          set -euo pipefail
           test "${{ inputs.verify_acquisition_proxy && inputs.verify_offline_trivy && inputs.verify_worker_compute && inputs.verify_guest_pid_limit }}" = true
-          uv sync --locked --project backend --python /usr/bin/python3 --no-dev --extra production --extra observability --extra local-sqlite
-          backend/.venv/bin/python deploy/k3s/private/verify-api-worker-scan.py k3s-evidence
+          runtime=$(mktemp -d /tmp/repolens-api-runtime.XXXXXXXX)
+          trap 'rm -rf "$runtime"' EXIT
+          chmod 0755 "$runtime"
+          export UV_PROJECT_ENVIRONMENT="$runtime/venv"
+          uv sync --locked --project backend --python /usr/bin/python3 --no-editable --no-dev --extra production --extra observability --extra local-sqlite
+          cp -r backend/alembic.ini backend/alembic "$runtime"
+          "$runtime/venv/bin/python" deploy/k3s/private/verify-api-worker-scan.py k3s-evidence "$runtime"
       - *collect_diagnostics
       - *upload_evidence
