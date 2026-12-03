@@ -80,9 +80,9 @@ jobs:
           source_sha=$(git rev-parse HEAD)
           printf '%s\n' "$source_sha" > k3s-evidence/source-revision.txt
           printf '%s\n' "$GITHUB_SHA" > k3s-evidence/workflow-revision.txt
-          docker pull python:3.12-slim
+          docker pull python:3.12-alpine
           docker pull node:22-bookworm-slim
-          py=$(docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}')
+          py=$(docker image inspect python:3.12-alpine --format '{{index .RepoDigests 0}}')
           node=$(docker image inspect node:22-bookworm-slim --format '{{index .RepoDigests 0}}')
           runtime=gcr.io/distroless/nodejs22-debian13@sha256:c73ddeb03e1dc2d579aa111c83d6699c6b8b487e35c0c631d4a3a20229fc25ee
           node_os=gcr.io/distroless/base-nossl-debian13@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5
@@ -123,7 +123,7 @@ jobs:
             -e ARTIFACT_DEPLOYMENT_MODE=single_persistent_local \
             -e ARTIFACT_STORAGE_BACKEND=local \
             -e CHECKPOINT_BACKEND=POSTGRES \
-            repolens-backend:local python -c 'from app.agents.checkpointer import _strict_serializer, CheckpointBackend, resolve_checkpoint_backend; from app.core.config import get_settings; assert resolve_checkpoint_backend(get_settings()) == CheckpointBackend.POSTGRES; _strict_serializer("plain")'
+            repolens-backend:local python -c 'import os, ssl, sys, sqlite3, psycopg, redis, cryptography, argon2, tree_sitter, tree_sitter_python, tree_sitter_javascript, tree_sitter_typescript, reportlab, pypdf, opentelemetry.sdk; assert sys.version_info[:2] == (3, 12); assert os.geteuid() == 10001; assert ssl.create_default_context().get_ca_certs(); import app.main; from app.agents.checkpointer import _strict_serializer, CheckpointBackend, resolve_checkpoint_backend; from app.core.config import get_settings; assert resolve_checkpoint_backend(get_settings()) == CheckpointBackend.POSTGRES; _strict_serializer("plain")'
       - &start_k3s
         name: Start actual ephemeral K3s
         run: bash deploy/k3s/ci-install.sh

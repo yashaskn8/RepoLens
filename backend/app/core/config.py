@@ -363,6 +363,10 @@ class Settings(BaseSettings):
     MAX_ACTIVE_JOBS_PER_USER: int = 3
     MAX_OUTBOX_ATTEMPTS: int = 10
 
+    # Trusted Linux peer-authenticated worker admission broker (fails closed unless live)
+    WORKER_ADMISSION_SOCKET_PATH: str = Field(default="", max_length=100)
+    WORKER_ADMISSION_BROKER_UID: Optional[int] = Field(default=None, gt=0, lt=2**32 - 1)
+
     # Canonical artifact authority and lifecycle defaults
     ARTIFACT_STORAGE_BACKEND: Literal["local", "blob"] = "local"
     ARTIFACT_DEPLOYMENT_MODE: Literal["single_persistent_local", "shared"] | None = None

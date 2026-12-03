@@ -93,3 +93,125 @@ def test_rootless_listener_enforces_exclusive_restart_and_authenticates_client(t
         with broker_listener(path):
             pytest.fail("Broker replaced a non-socket file")
     assert path.read_text() == "unrelated file"
+
+
+def test_production_broker_client_and_boundaries_fail_closed_when_unconfigured():
+    from types import SimpleNamespace
+    from app.analysis.base import external_scanner_execution_allowed
+    from app.core.production_readiness import production_isolation_blockers
+    from app.execution.worker_admission_socket import (
+        ProductionWorkerBrokerClient,
+        configured_admission_profiles,
+    )
+    from app.ingestion.acquisition_boundary import acquisition_boundary_available
+
+    unconfigured = SimpleNamespace(
+        is_production=True,
+        WORKER_ADMISSION_SOCKET_PATH="",
+        WORKER_ADMISSION_BROKER_UID=None,
+    )
+    assert configured_admission_profiles(unconfigured) == frozenset()
+    assert acquisition_boundary_available(unconfigured) is False
+    assert external_scanner_execution_allowed(unconfigured) is False
+    assert production_isolation_blockers(unconfigured) == (
+        "ACQUISITION_HARD_QUOTA_EGRESS_UNAVAILABLE",
+        "EXTERNAL_SCANNER_ISOLATION_UNAVAILABLE",
+    )
+    with pytest.raises(IsolationBrokerError):
+        ProductionWorkerBrokerClient(unconfigured)
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux kernel peer credentials required")
+@pytest.mark.asyncio
+async def test_live_peer_authenticated_broker_controls_production_readiness_and_blocks_local_scanners(
+    monkeypatch, tmp_path
+):
+    from threading import Event
+    from types import SimpleNamespace
+    from fastapi import Response
+    from app.analysis.adapters.semgrep import SemgrepAdapter
+    from app.analysis.base import external_scanner_execution_allowed
+    from app.api.routes import health as health_routes
+    from app.core.production_readiness import production_isolation_blockers
+    from app.execution.worker_admission_service import broker_listener
+    from app.execution.worker_admission_socket import (
+        ProductionWorkerBrokerClient,
+        probe_admission_capabilities,
+        serve_connection,
+    )
+    from app.ingestion.acquisition_boundary import acquisition_boundary_available
+    from app.observability import operations as ops_module
+
+    directory = tmp_path / "sock"
+    directory.mkdir(mode=0o700)
+    path = directory / "broker.sock"
+    admissions = {("acquisition", None): object(), ("scanner", "trivy"): object()}
+    stop = Event()
+
+    with broker_listener(path) as listener:
+        listener.settimeout(0.2)
+
+        def serve_loop():
+            while not stop.is_set():
+                try:
+                    connection, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with connection:
+                    serve_connection(connection, os.getuid(), admissions)
+
+        worker = Thread(target=serve_loop, daemon=True)
+        worker.start()
+        try:
+            assert probe_admission_capabilities(path, os.getuid()) == frozenset(admissions.keys())
+            assert probe_admission_capabilities(path, os.getuid() + 1) == frozenset()
+
+            prod_settings = SimpleNamespace(
+                is_production=True,
+                WORKER_ADMISSION_SOCKET_PATH=str(path),
+                WORKER_ADMISSION_BROKER_UID=os.getuid(),
+                SCANNER_TIMEOUT_SECONDS=5,
+            )
+            assert ProductionWorkerBrokerClient(prod_settings).available_profiles() == frozenset(admissions.keys())
+            assert acquisition_boundary_available(prod_settings) is True
+            assert external_scanner_execution_allowed(prod_settings) is True
+            assert production_isolation_blockers(prod_settings) == ()
+
+            class FakeDB:
+                def execute(self, *_args, **_kwargs):
+                    return 1
+
+            async def ready_checkpointer(_settings):
+                return {"ready": True}
+
+            monkeypatch.setattr(health_routes, "get_settings", lambda: prod_settings)
+            monkeypatch.setattr("app.analysis.base.get_settings", lambda: prod_settings)
+            monkeypatch.setattr(ops_module, "schema_readiness", lambda _db: {"ready": True})
+            monkeypatch.setattr(ops_module, "check_checkpointer_readiness", ready_checkpointer)
+
+            ok_response = Response()
+            assert await health_routes.readiness(ok_response, FakeDB()) == {"status": "ready"}
+            assert ok_response.status_code != 503
+
+            # Even with a verified remote worker broker, direct local scanner subprocesses remain forbidden.
+            scanner = SemgrepAdapter()
+            local_scan = await scanner.scan(str(tmp_path))
+            assert local_scan.status.value == "UNAVAILABLE"
+            with pytest.raises(RuntimeError, match="Direct local scanner subprocesses are forbidden"):
+                await scanner._execute_command(["semgrep"], str(tmp_path))
+
+            # Removing the scanner profile immediately restores fail-closed HTTP 503.
+            admissions.pop(("scanner", "trivy"))
+            degraded_response = Response()
+            assert await health_routes.readiness(degraded_response, FakeDB()) == {"status": "not_ready"}
+            assert degraded_response.status_code == 503
+        finally:
+            stop.set()
+            worker.join(3)
+            assert not worker.is_alive()
+
+    stopped_response = Response()
+    assert await health_routes.readiness(stopped_response, FakeDB()) == {"status": "not_ready"}
+    assert stopped_response.status_code == 503

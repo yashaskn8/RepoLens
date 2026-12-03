@@ -80,23 +80,34 @@ from pathlib import Path
 pod, workload = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
 limit, max_children = map(int, sys.argv[3:5])
 root = Path('/sys/fs/cgroup')
-assert pod.is_relative_to(root) and pod.name.startswith('kubepods-burstable-pod')
-assert workload.parent == pod and workload.name.startswith('cri-containerd-')
-assert int((pod / 'pids.max').read_text()) == limit
-assert (workload / 'pids.max').read_text().strip() == 'max'
-assert int((pod / 'pids.current').read_text()) < limit - 1
+assert pod.is_relative_to(root) and pod.name.startswith('kubepods-burstable-pod'), f"unexpected pod cgroup {pod}"
+assert workload.parent == pod and workload.name.startswith('cri-containerd-'), f"unexpected workload cgroup {workload}"
+assert int((pod / 'pids.max').read_text()) == limit, f"pod pids.max != {limit}"
+workload_limit_raw = (workload / 'pids.max').read_text().strip()
+workload_limit = workload_limit_raw if workload_limit_raw == 'max' else int(workload_limit_raw)
+assert workload_limit == 'max' or workload_limit >= limit, (
+    f"workload pids.max={workload_limit_raw!r} is lower than pod limit={limit}"
+)
+assert int((pod / 'pids.current').read_text()) < limit - 1, f"pod pids.current unexpectedly near {limit}"
 
-def event(filename, field):
-    return int(dict(line.split() for line in (pod / filename).read_text().splitlines())[field])
+def event(cgroup_path, filename, field):
+    return int(dict(line.split() for line in (cgroup_path / filename).read_text().splitlines())[field])
 
 # Only the disposable native test process enters the verified workload leaf.
 (workload / 'cgroup.procs').write_text(str(os.getpid()))
 bound = Path('/proc/self/cgroup').read_text().strip() == '0::/' + str(workload.relative_to(root))
-assert bound
-result = {'limit': limit, 'migration_bound': bound,
+assert bound, "test process failed to bind into workload cgroup"
+pod_before_events = event(pod, 'pids.events', 'max')
+workload_before_events = event(workload, 'pids.events', 'max')
+before_events = (
+    pod_before_events + workload_before_events if workload_limit == limit else pod_before_events
+)
+result = {'limit': limit, 'workload_limit': workload_limit, 'migration_bound': bound,
           'before_count': int((pod / 'pids.current').read_text()),
-          'before_events': event('pids.events', 'max')}
-oom_before = event('memory.events', 'oom_kill')
+          'before_events': before_events,
+          'pod_before_events': pod_before_events,
+          'workload_before_events': workload_before_events}
+oom_before = event(pod, 'memory.events', 'oom_kill')
 read_end, write_end = os.pipe()
 children = []
 failure = None
@@ -112,8 +123,14 @@ try:
             os.read(read_end, 1)
             os._exit(0)
         children.append(pid)
+    pod_held_events = event(pod, 'pids.events', 'max')
+    workload_held_events = event(workload, 'pids.events', 'max')
+    held_events = (
+        pod_held_events + workload_held_events if workload_limit == limit else pod_held_events
+    )
     result.update(started=len(children), held_count=int((pod / 'pids.current').read_text()),
-                  held_events=event('pids.events', 'max'), fork_errno=failure)
+                  held_events=held_events, pod_held_events=pod_held_events,
+                  workload_held_events=workload_held_events, fork_errno=failure)
 finally:
     os.close(write_end)
     os.close(read_end)
@@ -123,7 +140,7 @@ child = os.fork()
 if child == 0:
     os._exit(0)
 result['subsequent_process'] = os.waitpid(child, 0) == (child, 0)
-result['oom_kills'] = event('memory.events', 'oom_kill') - oom_before
+result['oom_kills'] = event(pod, 'memory.events', 'oom_kill') - oom_before
 print(json.dumps(result), flush=True)
 """
 
@@ -135,8 +152,13 @@ def pid_limit_enforced(guest, cgroup):
 
 
 def host_pid_limit_enforced(observation):
+    workload_limit = observation.get("workload_limit", "max")
+    workload_valid = workload_limit == "max" or (
+        isinstance(workload_limit, int) and not isinstance(workload_limit, bool) and workload_limit >= PID_LIMIT
+    )
     return (
         observation["migration_bound"]
+        and workload_valid
         and pid_limit_enforced(observation, observation)
         and observation["held_count"] == PID_LIMIT
         and observation["before_count"] + observation["started"] == PID_LIMIT

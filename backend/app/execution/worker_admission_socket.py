@@ -10,10 +10,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import asdict
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import socket
 from struct import Struct
-from typing import Literal
+from typing import Any, Literal
 
 from app.execution.kubernetes_isolation import IsolationBrokerError, ProbeIdentity
 from app.execution.worker_admission import WorkerAdmission, WorkerRequest
@@ -22,6 +22,8 @@ _PEER_CREDENTIALS = Struct("iII")
 _MAX_REQUEST = 8192
 _MAX_RESPONSE = 1024
 _REJECTED = {"error": "Worker admission unavailable"}
+_ALLOWED_PROFILES = frozenset({"acquisition", "scanner"})
+_ALLOWED_SCANNERS = frozenset({"semgrep", "trivy", "osv"})
 
 
 def _authenticate(connection: socket.socket, expected_uid: int) -> None:
@@ -44,16 +46,27 @@ def serve_connection(connection: socket.socket, caller_uid: int,
         frame = json.loads(packet)
         if not isinstance(frame, dict):
             raise ValueError("Invalid worker admission request")
-        binding = WorkerRequest.model_validate(frame["request"])
-        admission = admissions[binding.profile, binding.scanner]
-        if frame.keys() == {"request", "payload", "signature"}:
-            result = asdict(admission.submit(binding, bytes.fromhex(frame["payload"]), bytes.fromhex(frame["signature"])))
-        elif frame.keys() == {"request", "action", "uid"} and frame["action"] == "status":
-            result = admission.status(binding, frame["uid"])
-        elif frame.keys() == {"request", "action", "uid"} and frame["action"] == "cancel":
-            result = admission.cancel(binding, frame["uid"])
+        if frame.keys() == {"action"} and frame["action"] == "capabilities":
+            result = {
+                "profiles": [
+                    [profile, scanner]
+                    for profile, scanner in sorted(
+                        admissions.keys(),
+                        key=lambda pair: (pair[0], pair[1] or ""),
+                    )
+                ]
+            }
         else:
-            raise ValueError("Invalid worker admission action")
+            binding = WorkerRequest.model_validate(frame["request"])
+            admission = admissions[binding.profile, binding.scanner]
+            if frame.keys() == {"request", "payload", "signature"}:
+                result = asdict(admission.submit(binding, bytes.fromhex(frame["payload"]), bytes.fromhex(frame["signature"])))
+            elif frame.keys() == {"request", "action", "uid"} and frame["action"] == "status":
+                result = admission.status(binding, frame["uid"])
+            elif frame.keys() == {"request", "action", "uid"} and frame["action"] == "cancel":
+                result = admission.cancel(binding, frame["uid"])
+            else:
+                raise ValueError("Invalid worker admission action")
     except (AttributeError, IsolationBrokerError, KeyError, OSError, TypeError, ValueError):
         result = _REJECTED
     try:
@@ -63,13 +76,13 @@ def serve_connection(connection: socket.socket, caller_uid: int,
         pass
 
 
-def _exchange(path: Path, broker_uid: int, request: dict) -> dict:
+def _exchange(path: Path, broker_uid: int, request: dict, *, timeout: float = 20.0) -> dict:
     frame = json.dumps(request, separators=(",", ":")).encode()
     try:
         if len(frame) > _MAX_REQUEST:
             raise ValueError("Worker admission request too large")
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
-            connection.settimeout(20)
+            connection.settimeout(timeout)
             connection.connect(str(path))
             _authenticate(connection, broker_uid)
             connection.sendall(frame)
@@ -82,6 +95,73 @@ def _exchange(path: Path, broker_uid: int, request: dict) -> dict:
         return response
     except (AttributeError, IsolationBrokerError, OSError, TypeError, ValueError):
         raise IsolationBrokerError("Worker admission unavailable") from None
+
+
+def probe_admission_capabilities(path: Path, broker_uid: int) -> frozenset[tuple[str, str | None]]:
+    """Query the live peer-authenticated broker for currently admitted profiles."""
+    if not hasattr(socket, "SO_PEERCRED"):
+        return frozenset()
+    if type(broker_uid) is not int or not 0 < broker_uid < 2**32 - 1:
+        return frozenset()
+    posix_path = PurePosixPath(path.as_posix())
+    if not posix_path.is_absolute() or ".." in posix_path.parts or len(posix_path.parts) < 3:
+        return frozenset()
+    try:
+        response = _exchange(path, broker_uid, {"action": "capabilities"}, timeout=2.0)
+    except IsolationBrokerError:
+        return frozenset()
+    raw_profiles = response.get("profiles")
+    if response.keys() != {"profiles"} or not isinstance(raw_profiles, list):
+        return frozenset()
+    verified: set[tuple[str, str | None]] = set()
+    for entry in raw_profiles:
+        if not isinstance(entry, list) or len(entry) != 2:
+            return frozenset()
+        profile, scanner = entry
+        if profile not in _ALLOWED_PROFILES:
+            return frozenset()
+        if profile == "acquisition":
+            if scanner is not None:
+                return frozenset()
+        elif scanner not in _ALLOWED_SCANNERS:
+            return frozenset()
+        verified.add((profile, scanner))
+    return frozenset(verified)
+
+
+def configured_admission_profiles(settings: Any) -> frozenset[tuple[str, str | None]]:
+    """Verify configured broker coordinates against the live peer-authenticated socket."""
+    raw_path = getattr(settings, "WORKER_ADMISSION_SOCKET_PATH", "")
+    broker_uid = getattr(settings, "WORKER_ADMISSION_BROKER_UID", None)
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return frozenset()
+    if type(broker_uid) is not int or not 0 < broker_uid < 2**32 - 1:
+        return frozenset()
+    return probe_admission_capabilities(Path(raw_path.strip()), broker_uid)
+
+
+class ProductionWorkerBrokerClient:
+    """Thin broker client bound to operator-configured socket coordinates."""
+
+    def __init__(self, settings: Any) -> None:
+        raw_path = getattr(settings, "WORKER_ADMISSION_SOCKET_PATH", "")
+        broker_uid = getattr(settings, "WORKER_ADMISSION_BROKER_UID", None)
+        if not isinstance(raw_path, str) or not raw_path.strip() or type(broker_uid) is not int or not 0 < broker_uid < 2**32 - 1:
+            raise IsolationBrokerError("Worker admission broker is not configured")
+        self.socket_path = Path(raw_path.strip())
+        self.broker_uid = broker_uid
+
+    def available_profiles(self) -> frozenset[tuple[str, str | None]]:
+        return probe_admission_capabilities(self.socket_path, self.broker_uid)
+
+    def submit(self, binding: WorkerRequest, payload: bytes, signature: bytes) -> ProbeIdentity:
+        return request_admission(self.socket_path, self.broker_uid, binding, payload, signature)
+
+    def status(self, binding: WorkerRequest, uid: str) -> dict:
+        return request_worker_lifecycle(self.socket_path, self.broker_uid, binding, uid, "status")
+
+    def cancel(self, binding: WorkerRequest, uid: str) -> dict:
+        return request_worker_lifecycle(self.socket_path, self.broker_uid, binding, uid, "cancel")
 
 
 def request_admission(path: Path, broker_uid: int, binding: WorkerRequest, payload: bytes,

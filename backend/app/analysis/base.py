@@ -70,9 +70,16 @@ def safe_scanner_environment() -> dict[str, str]:
 
 
 def external_scanner_execution_allowed(settings=None) -> bool:
-    """External scanners lack hard resource isolation, so production must not run them."""
+    """External scanners run in production only when a trusted worker broker is live."""
     active_settings = settings or get_settings()
-    return not bool(getattr(active_settings, "is_production", False))
+    if not bool(getattr(active_settings, "is_production", False)):
+        return True
+    from app.execution.worker_admission_socket import configured_admission_profiles
+
+    return any(
+        profile == "scanner" and scanner in {"semgrep", "trivy", "osv"}
+        for profile, scanner in configured_admission_profiles(active_settings)
+    )
 
 
 def _bound_stderr(stderr: Optional[str]) -> Optional[str]:
@@ -201,6 +208,11 @@ class BaseScannerAdapter(ABC):
         Raises subprocess.TimeoutExpired on timeout (NOT asyncio.TimeoutError).
         """
         settings = get_settings()
+        if bool(getattr(settings, "is_production", False)):
+            raise RuntimeError(
+                "Direct local scanner subprocesses are forbidden in production; "
+                "dispatch via the isolated worker admission broker."
+            )
         if not external_scanner_execution_allowed(settings):
             raise RuntimeError(
                 "External scanner execution is unavailable without a quota-enforced worker boundary."
@@ -372,7 +384,7 @@ class BaseScannerAdapter(ABC):
             )
 
         settings = get_settings()
-        if not external_scanner_execution_allowed(settings):
+        if bool(getattr(settings, "is_production", False)) or not external_scanner_execution_allowed(settings):
             return ScannerResult(
                 tool=self.tool_name,
                 status=ToolStatus.UNAVAILABLE,

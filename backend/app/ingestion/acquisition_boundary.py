@@ -32,6 +32,8 @@ def require_acquisition_boundary(settings: Any) -> None:
 
 def acquisition_boundary_available(settings: Any) -> bool:
     """Report whether this runtime may admit new repository acquisition work."""
-    # No trusted quota/egress provider is integrated yet. Development uses the
-    # documented weaker process/object monitoring, but production must fail closed.
-    return not bool(getattr(settings, "is_production", False))
+    if not bool(getattr(settings, "is_production", False)):
+        return True
+    from app.execution.worker_admission_socket import configured_admission_profiles
+
+    return ("acquisition", None) in configured_admission_profiles(settings)

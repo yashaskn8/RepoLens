@@ -59,6 +59,21 @@ def test_host_process_proof_requires_exact_saturation_cleanup_and_no_memory_kill
         assert not accepts({**observation, field: value})
 
 
+def test_host_process_proof_allows_non_lowering_workload_limit_and_rejects_lower_ceiling():
+    checks = run_path(str(Path(__file__).resolve().parents[2] / "deploy/k3s/private/verify-worker-compute.py"))
+    accepts = checks["host_pid_limit_enforced"]
+    observation = {
+        "limit": 256, "migration_bound": True,
+        "before_count": 9, "before_events": 0, "held_count": 256, "held_events": 1,
+        "started": 247, "fork_errno": 11, "cleaned": 247, "cleanup_count": 9,
+        "subsequent_process": True, "oom_kills": 0,
+    }
+    for valid_workload_limit in ("max", 256, 4915):
+        assert accepts({**observation, "workload_limit": valid_workload_limit})
+    for invalid_workload_limit in (0, 128, 255, True, "unexpected"):
+        assert not accepts({**observation, "workload_limit": invalid_workload_limit})
+
+
 def test_host_probe_failure_preserves_bounded_stderr_without_command_or_stdout():
     import subprocess
 
