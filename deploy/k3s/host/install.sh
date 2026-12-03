@@ -7,6 +7,10 @@ if [[ -e /etc/rancher/k3s/config.yaml || -e /etc/systemd/system/k3s.service ]]; 
   echo "Existing cluster detected; refusing to replace it." >&2
   exit 2
 fi
+if [[ ! -r /proc/swaps || "$(wc -l < /proc/swaps)" -ne 1 ]]; then
+  echo "Worker isolation requires a dedicated node with host swap disabled." >&2
+  exit 2
+fi
 version=v1.36.6+k3s1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

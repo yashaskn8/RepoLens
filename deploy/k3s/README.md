@@ -99,7 +99,8 @@ No automatic Terraform apply or credentials workflow is installed.
 After the operator creates and verifies the VM, the reviewed
 host/install.sh provisions the pinned K3s binary on a fresh dedicated
 ARM64 node, with encrypted Kubernetes Secrets, private administration, and
-a configured PID ceiling. It refuses an existing cluster. The OCI firewall
+a configured PID ceiling. It refuses an existing cluster or active host
+swap, and the kubelet also rejects swap. The OCI firewall
 does not permit external Kubernetes access. Independently verify the
 host firewall and cloud security policy. Verify actual cgroup PID limits;
 configuration alone is not proof.
