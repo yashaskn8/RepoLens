@@ -244,7 +244,7 @@ jobs:
       - *scan_images
       - *verify_worker_boundaries
       - name: Verify real Git acquisition and rehydration through Squid
-        if: ${{ !cancelled() && inputs.verify_acquisition_proxy }}
+        if: ${{ !cancelled() && steps.scan_images.outcome == 'success' && inputs.verify_acquisition_proxy }}
         run: python3 deploy/k3s/private/verify-worker-egress.py k3s-evidence --acquisition-proxy
       - name: Profile paired disposable worker runtimes
         if: ${{ inputs.profile_worker_runtime }}

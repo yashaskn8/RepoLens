@@ -37,4 +37,14 @@ CMD ["--help"]
 FROM runtime AS offline-trivy
 COPY --from=verified_scanner_assets /rootfs/ /
 
+FROM offline-trivy AS offline-scanners
+USER 0
+# Keep the distributable binary within the existing worker asset limit.
+RUN apk add --no-cache 'semgrep=1.165.0-r0' \
+    && apk add --no-cache --virtual .scanner-build binutils \
+    && strip --strip-all /usr/bin/osemgrep \
+    && test "$(wc -c < /usr/bin/osemgrep)" -le 268435456 \
+    && apk del .scanner-build
+USER 10001:10001
+
 FROM runtime AS application

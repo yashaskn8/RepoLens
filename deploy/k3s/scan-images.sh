@@ -26,8 +26,10 @@ if [[ "${VERIFY_OFFLINE_TRIVY:-false}" == true ]]; then
   install -m 0555 "$work/trivy" "$binaries/trivy"
   install -m 0444 "$work/cache/db/trivy.db" "$work/cache/db/metadata.json" "$dbdir/"
   printf '{}\n' > "$rules/trivy.yaml"
+  target=offline-trivy
   if [[ "${VERIFY_API_WORKER_SCAN:-false}" == true ]]; then
     bash deploy/k3s/private/prepare-offline-scanner-assets.sh "$assetroot" "$out"
+    target=offline-scanners
   fi
   python3 - "$assetroot" "$out/trivy-worker-assets.json" <<'PY'
 from hashlib import sha256, file_digest
@@ -41,12 +43,23 @@ record = {"binary_sha256": digest("usr/local/bin/trivy"), "config_sha256": diges
           "database_sha256": sha256(json.dumps(database, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
 pathlib.Path(sys.argv[2]).write_text(json.dumps(record, sort_keys=True))
 PY
-  docker build --target offline-trivy --build-context "verified_scanner_assets=$assets" \
+  docker build --target "$target" --build-context "verified_scanner_assets=$assets" \
     --build-arg "PYTHON_BASE=$(head -n 1 "$out/base-images.txt")" \
     --build-arg "SOURCE_COMMIT=$(cat "$out/source-revision.txt")" -t repolens-trivy-worker:local backend
   docker image inspect --format '{{.Id}} {{.Architecture}}' repolens-trivy-worker:local > "$out/trivy-worker-image.txt"
   docker save repolens-trivy-worker:local | sudo k3s ctr images import -
   if [[ "${VERIFY_API_WORKER_SCAN:-false}" == true ]]; then
+    docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+      --entrypoint python3 repolens-trivy-worker:local -I -B -c '
+import json
+from pathlib import Path
+from app.execution.staging_workers import OfflineSemgrep, _hash_scanner_asset
+
+scanner = OfflineSemgrep()
+binary, _ = _hash_scanner_asset(Path(scanner.tool_path), "binary", 256 * 1024**2)
+config, _ = _hash_scanner_asset(Path(scanner.config_path), "configuration", 8 * 1024**2)
+print(json.dumps({"binary_sha256": binary, "config_sha256": config}))
+' > "$out/semgrep-worker-assets.json"
     docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
       --tmpfs /scratch:rw,nodev,nosuid,noexec,mode=1777,size=8m --env HOME=/scratch --env TMPDIR=/scratch \
       --entrypoint python3 repolens-trivy-worker:local -I -B - <<'PY' > "$out/real-offline-scanner-fixtures.json"
