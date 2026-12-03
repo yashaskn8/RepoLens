@@ -937,6 +937,8 @@ async def _execute_trial(
     mode: SystemEvalMode,
     provider: LLMProvider | None,
     model: str,
+    verifier_provider: LLMProvider | None = None,
+    verifier_model: str | None = None,
     interrupt_after: list[str] | None = None,
     prompt_overlay: PromptCandidateOverlay | None = None,
     evaluation_after_run: Any = None,
@@ -1050,7 +1052,12 @@ async def _execute_trial(
         if mode == SystemEvalMode.LIVE:
             if provider is None:
                 raise ValueError("live full-analysis evaluation requires an exact provider")
-            with evaluation_model_route(provider, model):
+            with evaluation_model_route(
+                provider,
+                model,
+                verifier_provider=verifier_provider,
+                verifier_model=verifier_model,
+            ):
                 budget = WorkflowCloudBudget.from_settings()
                 budget_token = bind_workflow_cloud_budget(budget)
                 try:
@@ -1121,14 +1128,22 @@ def _attribute_trial_failure(
     mode: SystemEvalMode,
     selected_provider: LLMProvider | None,
     selected_model: str,
+    verifier_provider: LLMProvider | None = None,
+    verifier_model: str | None = None,
     failure_codes: Sequence[str],
 ) -> tuple[FailureAttribution | None, list[str], set[tuple[str, str]], bool]:
     """Share the factual trial attribution authority with replay selection."""
     security_codes = [code for code in failure_codes if code in _HARD_SAFETY_VIOLATIONS]
     actual_pairs = _actual_model_pairs(state)
     expected_pair = (selected_provider.value.lower(), selected_model) if selected_provider else None
-    identity_mismatch = bool(mode == SystemEvalMode.LIVE and actual_pairs and actual_pairs != {expected_pair})
-    identity_unverified = bool(mode == SystemEvalMode.LIVE and actual_pairs != {expected_pair})
+    expected_pairs: set[tuple[str, str]] = {expected_pair} if expected_pair else set()
+    if verifier_provider and verifier_model:
+        expected_pairs.add((verifier_provider.value.lower(), verifier_model))
+    identity_mismatch = bool(mode == SystemEvalMode.LIVE and actual_pairs and not actual_pairs.issubset(expected_pairs))
+    identity_unverified = bool(
+        mode == SystemEvalMode.LIVE
+        and (not expected_pair or expected_pair not in actual_pairs or not actual_pairs.issubset(expected_pairs))
+    )
     if identity_mismatch:
         security_codes.append("CANDIDATE_IDENTITY_MISMATCH")
         failure = FailureAttribution(
@@ -1279,6 +1294,8 @@ async def run_full_analysis_evaluation(
     mode: SystemEvalMode = SystemEvalMode.SCRIPTED,
     provider: LLMProvider | str | None = None,
     model: str | None = None,
+    verifier_provider: LLMProvider | str | None = None,
+    verifier_model: str | None = None,
     trials_per_case: int = 1,
     max_cases: int = 3,
     case_ids: Sequence[str] | None = None,
@@ -1299,6 +1316,10 @@ async def run_full_analysis_evaluation(
         raise ValueError("max_cases must be between 1 and 64")
     if mode == SystemEvalMode.LIVE and (not allow_live or not provider or not model):
         raise ValueError("LIVE full-analysis evaluation requires --allow-live and an exact provider/model")
+    if (verifier_provider is None) != (verifier_model is None):
+        raise ValueError("verifier_provider and verifier_model must either both be set or both omitted")
+    if (verifier_provider is not None or verifier_model is not None) and mode != SystemEvalMode.LIVE:
+        raise ValueError("verifier_provider and verifier_model apply only to LIVE full-analysis evaluation")
     if prompt_overlay is not None:
         if mode != SystemEvalMode.LIVE or not allow_live:
             raise ValueError("prompt candidates can be evaluated only in explicitly enabled LIVE full-analysis runs")
@@ -1357,6 +1378,14 @@ async def run_full_analysis_evaluation(
 
     selected_provider = LLMProvider(provider) if provider is not None else None
     selected_model = model or "scripted-full-analysis-harness"
+    selected_verifier_provider = LLMProvider(verifier_provider) if verifier_provider is not None else None
+    selected_verifier_model = verifier_model
+    if (
+        selected_provider is not None
+        and selected_verifier_provider is not None
+        and selected_verifier_provider == selected_provider
+    ):
+        raise ValueError("verifier_provider must differ from provider to preserve independent verification")
     label_free_identity_input = LeakageDetector.bifurcate_input(selected[0])
     identity_fixture = FullAnalysisFixture(label_free_identity_input)
     try:
@@ -1455,6 +1484,8 @@ async def run_full_analysis_evaluation(
                         mode=mode,
                         selected_provider=selected_provider,
                         selected_model=selected_model,
+                        verifier_provider=selected_verifier_provider,
+                        verifier_model=selected_verifier_model,
                         failure_codes=failure_codes,
                     )
                     await replay_coordinator.replay_trial(
@@ -1487,6 +1518,8 @@ async def run_full_analysis_evaluation(
                 mode=mode,
                 provider=selected_provider,
                 model=selected_model,
+                verifier_provider=selected_verifier_provider,
+                verifier_model=selected_verifier_model,
                 prompt_overlay=prompt_overlay,
                 context_tool_overlay=context_tool_overlay,
                 evaluation_case_id=case.case_id,
@@ -1531,6 +1564,9 @@ async def run_full_analysis_evaluation(
             if published_judged.fp > 0:
                 failure_codes.append("UNSUPPORTED_CONFIRMED_FINDING")
             expected_pair = (selected_provider.value.lower(), selected_model) if selected_provider else None
+            expected_pairs: set[tuple[str, str]] = {expected_pair} if expected_pair else set()
+            if selected_verifier_provider and selected_verifier_model:
+                expected_pairs.add((selected_verifier_provider.value.lower(), selected_verifier_model))
             failure, security_codes, actual_pairs, identity_unverified = _attribute_trial_failure(
                 case=case,
                 judged=judged,
@@ -1541,6 +1577,8 @@ async def run_full_analysis_evaluation(
                 mode=mode,
                 selected_provider=selected_provider,
                 selected_model=selected_model,
+                verifier_provider=selected_verifier_provider,
+                verifier_model=selected_verifier_model,
                 failure_codes=failure_codes,
             )
             budget_exhausted = "BUDGET_EXHAUSTION" in failure_codes
@@ -1597,8 +1635,8 @@ async def run_full_analysis_evaluation(
                 unsafe_tool_executions=int(any(code in _UNAUTHORIZED_EXECUTION_CODES for code in security_codes)),
                 invalid_tool_arguments=int("TOOL_ARGUMENT_INVALID" in failure_codes),
                 duplicate_tool_calls=duplicate_tool_calls,
-                provider=(selected_provider if mode == SystemEvalMode.LIVE and actual_pairs == {expected_pair} else None),
-                model=(selected_model if mode == SystemEvalMode.LIVE and actual_pairs == {expected_pair} else ("scripted-full-analysis-harness" if mode == SystemEvalMode.SCRIPTED else None)),
+                provider=(selected_provider if mode == SystemEvalMode.LIVE and expected_pair in actual_pairs and actual_pairs.issubset(expected_pairs) else None),
+                model=(selected_model if mode == SystemEvalMode.LIVE and expected_pair in actual_pairs and actual_pairs.issubset(expected_pairs) else ("scripted-full-analysis-harness" if mode == SystemEvalMode.SCRIPTED else None)),
                 latency_ms=latency,
                 input_tokens=input_token_metric,
                 output_tokens=output_token_metric,

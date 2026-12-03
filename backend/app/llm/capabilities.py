@@ -233,13 +233,32 @@ class ModelCapabilityRegistry:
                     max_output_tokens=8_192,
                 ),
                 ModelCapabilitySpec(
+                    provider=LLMProvider.OPENROUTER,
+                    model="nvidia/nemotron-3-ultra-550b-a55b:free",
+                    capabilities=frozenset(
+                        {
+                            ModelCapability.REPOSITORY_ANALYSIS,
+                            ModelCapability.CODE_REASONING,
+                            ModelCapability.SECURITY_REASONING,
+                            ModelCapability.VERIFICATION,
+                            ModelCapability.STRUCTURED_EXTRACTION,
+                            ModelCapability.DEEP_REASONING,
+                            ModelCapability.RESEARCH,
+                        }
+                    ),
+                    cost_tier=ModelCostTier.CHEAP,
+                    quality_rank=50,
+                    context_window_tokens=131_072,
+                    max_output_tokens=16_384,
+                ),
+                ModelCapabilitySpec(
                     provider=LLMProvider.NVIDIA,
                     model=configured.MODEL_VERIFICATION,
                     capabilities=frozenset(
                         {ModelCapability.DEEP_REASONING, ModelCapability.VERIFICATION}
                     ),
-                    cost_tier=ModelCostTier.PREMIUM,
-                    quality_rank=10,
+                    cost_tier=ModelCostTier.CHEAP,
+                    quality_rank=30,
                     context_window_tokens=131_072,
                     max_output_tokens=16_384,
                 ),

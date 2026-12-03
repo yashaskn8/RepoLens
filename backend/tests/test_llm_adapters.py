@@ -5,8 +5,8 @@ import pytest
 import httpx
 from unittest.mock import patch, MagicMock
 
-from app.llm.adapters import GeminiAdapter, GroqAdapter, HuggingFaceAdapter, NvidiaAdapter
-from app.llm.exceptions import LLMError, ProviderFailureCode, ProviderFailureOrigin
+from app.llm.adapters import GeminiAdapter, GroqAdapter, HuggingFaceAdapter, NvidiaAdapter, OpenRouterAdapter
+from app.llm.exceptions import LLMError, LLMResponseValidationError, ProviderFailureCode, ProviderFailureOrigin
 from app.llm.types import LLMMessage, LLMProvider, LLMRequest
 
 
@@ -388,3 +388,48 @@ async def test_provider_adapters_retain_sanitized_transport_failure_origin(
     assert "detail must not escape" not in str(error)
     assert "credential detail must not escape" not in str(error)
     assert "synthetic-test-key" not in str(error)
+
+
+@pytest.mark.parametrize(
+    ("adapter_type", "provider", "model"),
+    [
+        (OpenRouterAdapter, LLMProvider.OPENROUTER, "nvidia/nemotron-3-ultra-550b-a55b:free"),
+        (NvidiaAdapter, LLMProvider.NVIDIA, "nvidia/nemotron-3-ultra-550b-a55b"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_reasoning_adapters_reject_null_message_content(adapter_type, provider, model, monkeypatch) -> None:
+    response = httpx.Response(
+        200,
+        json={
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": None},
+                    "finish_reason": "length",
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 1536},
+        },
+        request=httpx.Request("POST", "https://provider.invalid/endpoint"),
+    )
+
+    class FakeAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, *_args, **_kwargs):
+            return response
+
+    monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: FakeAsyncClient())
+    adapter = adapter_type(api_key="synthetic-test-key")
+
+    with pytest.raises(LLMResponseValidationError) as captured:
+        await adapter.generate(_error_request(model))
+
+    assert captured.value.provider == provider
+    assert captured.value.model == model
+    assert "non-text content" in str(captured.value)

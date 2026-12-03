@@ -11,16 +11,29 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Iterator
 
-from app.llm.types import LLMProvider, LLMRequest
+from app.llm.types import LLMProvider, LLMRequest, ModelCapability
 
 
 @dataclass(frozen=True, slots=True)
 class EvaluationModelRoute:
     provider: LLMProvider
     model: str
+    verifier_provider: LLMProvider | None = None
+    verifier_model: str | None = None
 
     def apply(self, request: LLMRequest) -> LLMRequest:
-        """Pin a request to the candidate and disable all reusable responses."""
+        """Pin a request to the candidate (or independent verifier) and disable reuse."""
+        if (
+            self.verifier_provider is not None
+            and self.verifier_model is not None
+            and request.capability == ModelCapability.VERIFICATION
+        ):
+            return request.model_copy(update={
+                "provider": self.verifier_provider,
+                "model": self.verifier_model,
+                "allow_escalation": False,
+                "cache_mode": "disabled",
+            })
         return request.model_copy(update={
             "provider": self.provider,
             "model": self.model,
@@ -35,16 +48,40 @@ _active_evaluation_route: ContextVar[EvaluationModelRoute | None] = ContextVar(
 
 
 @contextmanager
-def evaluation_model_route(provider: LLMProvider | str, model: str) -> Iterator[EvaluationModelRoute]:
+def evaluation_model_route(
+    provider: LLMProvider | str,
+    model: str,
+    *,
+    verifier_provider: LLMProvider | str | None = None,
+    verifier_model: str | None = None,
+) -> Iterator[EvaluationModelRoute]:
     """Temporarily pin current async execution to one registered candidate.
 
-    The context is restored even when graph execution raises or is cancelled.
-    Capability routing, provider health, structured-output validation, request
-    and workflow budgets, and canonical provider adapters remain authoritative.
+    An optional independent verifier provider/model pair may be specified for
+    ``ModelCapability.VERIFICATION`` requests while keeping cross-provider
+    exclusion intact.
     """
     if not model or len(model) > 256:
         raise ValueError("Evaluation model must be a non-empty bounded identifier.")
-    route = EvaluationModelRoute(provider=LLMProvider(provider), model=model)
+    if (verifier_provider is None) != (verifier_model is None):
+        raise ValueError("Evaluation verifier requires both verifier_provider and verifier_model.")
+    normalized_provider = LLMProvider(provider)
+    normalized_verifier_provider: LLMProvider | None = None
+    if verifier_provider is not None:
+        if not verifier_model or len(verifier_model) > 256:
+            raise ValueError("Evaluation verifier model must be a non-empty bounded identifier.")
+        normalized_verifier_provider = LLMProvider(verifier_provider)
+        if normalized_verifier_provider == normalized_provider:
+            raise ValueError(
+                "Evaluation verifier provider must differ from the primary candidate provider "
+                "to preserve cross-provider verification."
+            )
+    route = EvaluationModelRoute(
+        provider=normalized_provider,
+        model=model,
+        verifier_provider=normalized_verifier_provider,
+        verifier_model=verifier_model,
+    )
     token = _active_evaluation_route.set(route)
     try:
         yield route

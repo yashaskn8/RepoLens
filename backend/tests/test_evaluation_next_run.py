@@ -76,3 +76,42 @@ async def test_local_smoke_pins_one_permitted_request(monkeypatch, response_mode
     assert report["status"] == expected_status
     assert report["full_analysis_accuracy_measured"] is False
     assert router.generate.await_count == 1
+
+
+def test_openrouter_nemotron_and_nvidia_verifier_readiness_and_budget_eligibility(monkeypatch):
+    from app.llm.budgets import REPOSITORY_VERIFICATION_BUDGET
+    from app.llm.capabilities import ModelCapabilityRegistry, RoutingPolicy
+    from app.llm.types import ModelCostTier
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-openrouter-key")
+    monkeypatch.setenv("NVIDIA_API_KEY", "synthetic-nvidia-key")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    try:
+        report = preflight.run_campaign_preflight([
+            ("openrouter_nemotron", LLMProvider.OPENROUTER, "nvidia/nemotron-3-ultra-550b-a55b:free"),
+            ("nvidia_verifier", LLMProvider.NVIDIA, "nvidia/nemotron-3-ultra-550b-a55b"),
+        ])
+        assert report.candidate_readiness[0].status == "READY"
+        assert report.candidate_readiness[0].capability_gaps == []
+
+        verifier = report.candidate_readiness[1]
+        assert verifier.registry_enabled is True
+        assert verifier.structured_output is True
+        assert verifier.credential_configured is True
+        assert "VERIFICATION" not in verifier.capability_gaps
+
+        policy = RoutingPolicy(ModelCapabilityRegistry.from_settings(get_settings()))
+        eligible_verifiers = policy.candidates(
+            ModelCapability.VERIFICATION,
+            max_cost_tier=REPOSITORY_VERIFICATION_BUDGET.max_escalation_tier or ModelCostTier.CHEAP,
+            required_context_tokens=1,
+            structured_output=True,
+        )
+        assert any(
+            spec.provider == LLMProvider.NVIDIA and spec.model == "nvidia/nemotron-3-ultra-550b-a55b"
+            for spec in eligible_verifiers
+        )
+    finally:
+        get_settings.cache_clear()
