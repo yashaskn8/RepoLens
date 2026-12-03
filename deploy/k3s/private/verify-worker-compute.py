@@ -13,6 +13,7 @@ import time
 CPU_SECONDS = 8
 PID_LIMIT = 256
 MAX_CHILDREN = 264
+GUEST_PID_LIMIT = 32
 CPU_LOAD = """
 import json, sys, time
 
@@ -32,6 +33,18 @@ children = []
 failure = None
 try:
     time.sleep(5)
+    if len(sys.argv) == 3:
+        import resource
+        limit = int(sys.argv[2])
+        resource.setrlimit(resource.RLIMIT_NPROC, (limit, limit))
+        try:
+            resource.setrlimit(resource.RLIMIT_NPROC, (limit + 1, limit + 1))
+        except (OSError, ValueError):
+            hard_raise_denied = True
+        else:
+            hard_raise_denied = False
+        print(json.dumps({'stage': 'configured', 'rlimit': resource.getrlimit(resource.RLIMIT_NPROC),
+                          'hard_raise_denied': hard_raise_denied}), flush=True)
     for _ in range(int(sys.argv[1])):
         try:
             child = os.fork()
@@ -51,7 +64,14 @@ finally:
         except ProcessLookupError:
             pass
     cleaned = sum(os.waitpid(child, 0)[0] == child for child in children)
-    print(json.dumps({'stage': 'cleanup', 'cleaned': cleaned}), flush=True)
+    subsequent_process = False
+    if len(sys.argv) == 3:
+        child = os.fork()
+        if child == 0:
+            os._exit(0)
+        subsequent_process = os.waitpid(child, 0) == (child, 0)
+    print(json.dumps({'stage': 'cleanup', 'cleaned': cleaned,
+                      'subsequent_process': subsequent_process}), flush=True)
 """
 
 
@@ -68,20 +88,31 @@ def cpu_limit_enforced(limit, before, after, seconds):
             and 100_000 * seconds <= after["usage_usec"] - before["usage_usec"] <= 270_000 * seconds)
 
 
+def guest_pid_limit_enforced(config, guest, requested):
+    if (config["rlimit"] != [GUEST_PID_LIMIT, GUEST_PID_LIMIT] or not config["hard_raise_denied"]
+            or guest["cleaned"] != guest["started"] or not guest["subsequent_process"]):
+        return False
+    if requested < GUEST_PID_LIMIT:
+        return guest["started"] == requested and guest["fork_errno"] is None
+    return 0 < guest["started"] < GUEST_PID_LIMIT and guest["fork_errno"] == errno.EAGAIN
+
+
 def counters(path):
     return {key: int(value) for key, value in (row.split() for row in path.read_text().splitlines())}
 
 
-def probe(helpers, runtime, resource):
+def probe(helpers, runtime, resource, requested=None):
     kubectl, template, locate = (helpers[key] for key in ("kubectl", "pod_template", "memory_cgroups"))
     workers = helpers["WORKERS"]
-    name = f"worker-compute-{runtime}-{resource}"
+    name = f"worker-compute-{runtime}-{resource}" + (f"-{requested}" if requested else "")
     command, budget = (CPU_LOAD, CPU_SECONDS) if resource == "cpu" else (PID_LOAD, MAX_CHILDREN)
-    pod = template(name, workers, [command, str(budget)], {"repolens.io/workload": "scanner"})
+    args = [command, str(budget)] if requested is None else [command, str(requested), str(GUEST_PID_LIMIT)]
+    pod = template(name, workers, args, {"repolens.io/workload": "scanner"})
     pod["spec"]["activeDeadlineSeconds"] = 65
     pod["spec"]["containers"][0]["resources"]["limits"]["memory"] = "768Mi"
     if runtime == "runc":
         del pod["spec"]["runtimeClassName"]
+    since = f"@{int(time.time())}"
     kubectl("create", "-f", "-", body={"apiVersion": "v1", "kind": "Pod", **pod})
     try:
         kubectl("-n", workers, "wait", "--for=condition=Ready", f"pod/{name}", "--timeout=40s")
@@ -114,12 +145,21 @@ def probe(helpers, runtime, resource):
         result["markers"] = markers
         result["phase"] = pod["status"]["phase"]
         container = pod["status"]["containerStatuses"][0]
+        result["termination"] = container["state"].get("terminated", {})
+        result["terminal_sample"] = helpers["memory_stats"](groups)
         if result["phase"] != "Succeeded" or container["restartCount"] != 0 or "held" not in result:
+            result["kernel_cgroup_oom"] = helpers["pod_kernel_oom_events"](
+                helpers["host"]("journalctl", "-k", "-b", "--since", since, "--no-pager", "-o", "cat"),
+                result["host_pod_cgroup"],
+            )
             return result
         if resource == "cpu":
             result["passed"] = (markers["sample"]["iterations"] > 0 and markers["sample"]["seconds"] == CPU_SECONDS
                                 and cpu_limit_enforced(result["limit"], before, result["held"], CPU_SECONDS))
-        elif "cleanup" in markers:
+        elif resource == "guest-pids" and {"configured", "cleanup"}.issubset(markers):
+            result["passed"] = (result["limit"] == PID_LIMIT and guest_pid_limit_enforced(
+                markers["configured"], {**markers["sample"], **markers["cleanup"]}, requested))
+        elif resource == "pids" and "cleanup" in markers:
             result["passed"] = pid_limit_enforced({**markers["sample"], **markers["cleanup"]}, {
                 "limit": result["limit"], "held_count": result["held_count"],
                 "before_events": before["max"], "held_events": result["held"]["max"],
@@ -129,24 +169,26 @@ def probe(helpers, runtime, resource):
         kubectl("-n", workers, "delete", "pod", name, "--wait=true", "--timeout=30s")
 
 
-def main(out):
+def main(out, guest_pids=False):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise SystemExit("Only run on the disposable GitHub-hosted K3s runner")
     helpers = run_path(str(Path(__file__).with_name("verify-worker-egress.py")))
     results = []
-    for runtime in ("runc", "gvisor"):
-        for resource in ("cpu", "pids"):
-            try:
-                result = probe(helpers, runtime, resource)
-            except (AssertionError, KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
-                print(f"{runtime} {resource} observation failed: {exc}", file=sys.stderr)
-                result = {"runtime": runtime, "resource": resource, "error": type(exc).__name__, "passed": False}
-            results.append(result)
-            (out / "worker-compute.json").write_text(json.dumps({"production_certification": False,
-                                                               "probes": results}, indent=2) + "\n")
+    cases = [("gvisor", "guest-pids", n) for n in (8, 44)] if guest_pids else [
+        (runtime, resource, None) for runtime in ("runc", "gvisor") for resource in ("cpu", "pids")
+    ]
+    filename = "worker-guest-pids.json" if guest_pids else "worker-compute.json"
+    for runtime, resource, requested in cases:
+        try:
+            result = probe(helpers, runtime, resource, requested)
+        except (AssertionError, KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"{runtime} {resource} observation failed: {exc}", file=sys.stderr)
+            result = {"runtime": runtime, "resource": resource, "error": type(exc).__name__, "passed": False}
+        results.append({**result, "requested_children": requested})
+        (out / filename).write_text(json.dumps({"production_certification": False, "probes": results}, indent=2) + "\n")
     if not all(item["passed"] for item in results):
-        raise SystemExit("Actual CPU/PID limits did not qualify; see worker-compute.json")
+        raise SystemExit(f"Actual CPU/PID limits did not qualify; see {filename}")
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), sys.argv[2:] == ["--guest-pids"])

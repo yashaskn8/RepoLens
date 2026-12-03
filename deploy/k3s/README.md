@@ -76,6 +76,9 @@ An independent `verify_worker_compute` dispatch checks a 200 mCPU ceiling
 under bounded CPU saturation and a 256-PID limit during a bounded guest
 process allocation. The report requires both a kernel throttling event for
 CPU and a kernel PID rejection with a matching guest failure and cleanup.
+The optional `verify_guest_pid_limit` exercise verifies below-limit operation,
+guest rejection, cleanup and subsequent worker health under a smaller hard
+process limit. It preserves the separate 256-PID host check.
 The optional `verify_offline_trivy` dispatch reuses the pinned Trivy release
 and downloaded vulnerability database to build a separate qualification-only
 scanner image. An unprivileged init container exports and verifies a local

@@ -43,6 +43,10 @@ on:
         description: Exercise an approved fixture with the pinned offline Trivy binary and database
         type: boolean
         default: false
+      verify_guest_pid_limit:
+        description: Verify whether gVisor enforces a bounded per-worker guest process limit
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -240,5 +244,8 @@ jobs:
       - name: Verify real offline Trivy against a digest-bound source snapshot
         if: ${{ inputs.verify_offline_trivy }}
         run: python3 deploy/k3s/private/verify-offline-trivy.py k3s-evidence
+      - name: Verify a hard guest process limit inside gVisor
+        if: ${{ inputs.verify_guest_pid_limit }}
+        run: python3 deploy/k3s/private/verify-worker-compute.py k3s-evidence --guest-pids
       - *collect_diagnostics
       - *upload_evidence

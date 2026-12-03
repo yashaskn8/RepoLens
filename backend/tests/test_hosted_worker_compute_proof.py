@@ -26,3 +26,16 @@ def test_cpu_limit_requires_throttling_and_correct_effective_budget():
     assert not accepts("40000 100000", before, after, 8)
     assert not accepts("20000 100000", before, {**after, "nr_throttled": 1}, 8)
     assert not accepts("20000 100000", before, {**after, "usage_usec": 4_000_000}, 8)
+
+
+def test_guest_process_limit_accepts_below_limit_and_requires_recovery_after_rejection():
+    checks = run_path(str(Path(__file__).resolve().parents[2] / "deploy/k3s/private/verify-worker-compute.py"))
+    accepts = checks["guest_pid_limit_enforced"]
+    info = {"rlimit": [32, 32], "hard_raise_denied": True}
+    below = {"started": 8, "fork_errno": None, "cleaned": 8, "subsequent_process": True}
+    above = {"started": 31, "fork_errno": 11, "cleaned": 31, "subsequent_process": True}
+    assert accepts(info, below, 8)
+    assert accepts(info, above, 44)
+    assert not accepts(info, {**above, "fork_errno": None}, 44)
+    assert not accepts(info, {**above, "subsequent_process": False}, 44)
+    assert not accepts({**info, "hard_raise_denied": False}, above, 44)
