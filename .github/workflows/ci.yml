@@ -346,7 +346,7 @@ jobs:
       - name: Evaluate standalone Linux worker controls
         if: ${{ inputs.native_isolation_feasibility }}
         run: |
-          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT /usr/bin/python3 +            deploy/linux/verify-native-worker-controls.py > backend/native-worker-feasibility.json
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT /usr/bin/python3 deploy/linux/verify-native-worker-controls.py > backend/native-worker-feasibility.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
