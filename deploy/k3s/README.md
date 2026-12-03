@@ -72,6 +72,10 @@ dispatch to run paired default-runtime and gVisor synthetic workloads with
 the same application image and resource bounds. The artifact records each
 startup time, operation duration, process CPU time and reported peak RSS.
 The paired run uses the isolated worker namespace and removes each probe Pod.
+An independent `verify_worker_compute` dispatch checks a 200 mCPU ceiling
+under bounded CPU saturation and a 256-PID limit during a bounded guest
+process allocation. The report requires both a kernel throttling event for
+CPU and a kernel PID rejection with a matching guest failure and cleanup.
 
 A manual workflow input can publish tested ARM64 staging images to GHCR
 after successful checks. Confirm package visibility and applicable quotas
