@@ -1,5 +1,6 @@
 import hashlib
 import json
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -8,6 +9,7 @@ import pytest
 
 from app.ingestion import clone
 from app.execution import staging_workers
+from app.schemas.static_finding import ScannerResult, ToolStatus
 
 
 def test_staging_git_proxy_does_not_inherit_ambient_proxies(monkeypatch):
@@ -142,3 +144,23 @@ async def test_offline_scanner_starts_only_with_approved_database_bytes(tmp_path
     admitted = await staging_workers.scan(args)
     assert admitted["scanner_artifacts"]["database_sha256"] == expected
     run.assert_awaited_once()
+
+
+@pytest.mark.parametrize("status", list(ToolStatus))
+def test_scan_job_fails_when_adapter_did_not_complete(tmp_path, monkeypatch, capsys, status):
+    output = tmp_path / "result.json"
+    monkeypatch.setattr(staging_workers, "get_settings", lambda: SimpleNamespace(is_production=False))
+    monkeypatch.setattr(staging_workers, "scan", AsyncMock(return_value={
+        "result": ScannerResult(tool="semgrep", status=status).model_dump(mode="json"),
+        "production_certification": False,
+    }))
+    monkeypatch.setattr(sys, "argv", [
+        "staging_workers", "scan", "--tenant", str(uuid4()), "--job", str(uuid4()),
+        "--repository", "https://github.com/example/repo.git", "--commit", "a" * 40,
+        "--digest", "b" * 64, "--binary-sha256", "c" * 64, "--config-sha256", "d" * 64,
+        "--scanner", "semgrep", "--output", str(output),
+    ])
+    exit_code = staging_workers.main()
+    assert exit_code == (0 if status == ToolStatus.COMPLETED else 1)
+    assert json.loads(output.read_text())["result"]["status"] == status.value
+    assert json.loads(capsys.readouterr().out)["scanner_status"] == status.value

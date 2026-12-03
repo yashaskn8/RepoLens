@@ -25,6 +25,7 @@ from app.core.config import get_settings
 from app.execution.snapshot_handoff import identity, materialize_snapshot, publish_snapshot
 from app.ingestion.clone import clone_repository, validate_github_url
 from app.ingestion.snapshot import RepositorySnapshotService
+from app.schemas.static_finding import ToolStatus
 
 _SCAN_INPUT = Path("/scan-input")
 _SCAN_MARKER_BYTES = 4096
@@ -259,6 +260,7 @@ def main():
             prepare_scan(args)
         else:
             result = asyncio.run(scan(args))
+            scanner_status = ToolStatus(result["result"]["status"])
             # Findings stay on a private operator-provisioned result volume.
             output = Path(args.output)
             temp = None
@@ -276,7 +278,10 @@ def main():
                 if temp is not None:
                     temp.unlink(missing_ok=True)
             print(json.dumps({"worker_result_written": True,
+                              "scanner_status": scanner_status.value,
                               "production_certification": False}))
+            # A persisted diagnostic does not make the Kubernetes Job successful.
+            return 0 if scanner_status == ToolStatus.COMPLETED else 1
     except Exception:
         print("Staging worker failed; result is not authoritative.")
         return 1
