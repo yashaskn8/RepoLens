@@ -79,16 +79,18 @@ async def test_local_smoke_pins_one_permitted_request(monkeypatch, response_mode
 
 
 def test_openrouter_nemotron_and_nvidia_verifier_readiness_and_budget_eligibility(monkeypatch):
+    from app.core.config import get_settings
     from app.llm.budgets import REPOSITORY_VERIFICATION_BUDGET
     from app.llm.capabilities import ModelCapabilityRegistry, RoutingPolicy
+    from app.llm.router import LLMRouter
     from app.llm.types import ModelCostTier
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-openrouter-key")
     monkeypatch.setenv("NVIDIA_API_KEY", "synthetic-nvidia-key")
-    from app.core.config import get_settings
-
     get_settings.cache_clear()
     try:
+        fresh_router = LLMRouter()
+        monkeypatch.setattr(preflight, "get_llm_router", lambda: fresh_router)
         report = preflight.run_campaign_preflight([
             ("openrouter_nemotron", LLMProvider.OPENROUTER, "nvidia/nemotron-3-ultra-550b-a55b:free"),
             ("nvidia_verifier", LLMProvider.NVIDIA, "nvidia/nemotron-3-ultra-550b-a55b"),
