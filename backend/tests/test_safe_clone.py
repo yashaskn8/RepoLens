@@ -6,6 +6,8 @@ import io
 import json
 import sys
 import time
+from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 import pytest
 
@@ -14,6 +16,7 @@ from app.ingestion.clone import (
     CloneTimeoutError,
     IngestionError,
     RepositoryResourceLimitError,
+    _git_object_store_bytes,
     _run_clone_with_object_budget,
     clone_repository,
     safe_git_environment,
@@ -178,6 +181,61 @@ def test_git_tree_budget_rejects_object_store_over_limit_before_listing(tmp_path
             max_total_bytes=4096,
             max_git_object_bytes=1,
         )
+
+
+@pytest.mark.parametrize(
+    ("filename", "git_running", "error", "rename", "pack_reads"),
+    [
+        ("tmp_pack_fixture", True, FileNotFoundError, True, 2),
+        ("tmp_pack_fixture", False, FileNotFoundError, True, 1),
+        ("tmp_pack_fixture", True, FileNotFoundError, False, 2),
+        ("tmp_pack_fixture", True, PermissionError, False, 1),
+        ("pack-other.pack", True, FileNotFoundError, False, 1),
+    ],
+)
+def test_object_store_resamples_only_live_temporary_pack_rename(
+    tmp_path, monkeypatch, filename, git_running, error, rename, pack_reads,
+):
+    pack_dir = tmp_path / ".git" / "objects" / "pack"
+    pack_dir.mkdir(parents=True)
+    (pack_dir / filename).write_bytes(b"x" * 56)
+    (pack_dir / "pack-existing.pack").write_bytes(b"x" * 7)
+    real_scandir = os.scandir
+    sampled = 0
+
+    class RacingEntry:
+        def __init__(self, entry):
+            self.entry = entry
+
+        def __getattr__(self, key):
+            return getattr(self.entry, key)
+
+        def stat(self, *, follow_symlinks):
+            if rename:
+                (pack_dir / filename).replace(pack_dir / "pack-installed.pack")
+                # A fresh lstat reproduces Linux behavior on Windows, where
+                # DirEntry.stat can return cached enumeration metadata.
+                return os.stat(self.entry.path, follow_symlinks=follow_symlinks)
+            raise error(filename)
+
+    @contextmanager
+    def scandir(path):
+        nonlocal sampled
+        with real_scandir(path) as entries:
+            if Path(path) == pack_dir:
+                sampled += 1
+                yield (RacingEntry(entry) if entry.name == filename else entry for entry in entries)
+            else:
+                yield entries
+
+    monkeypatch.setattr("app.ingestion.clone.os.scandir", scandir)
+    if rename and git_running:
+        assert _git_object_store_bytes(str(tmp_path), git_running=True) == 63
+    else:
+        with pytest.raises(RepositoryResourceLimitError, match="object-store metadata") as raised:
+            _git_object_store_bytes(str(tmp_path), git_running=git_running)
+        assert isinstance(raised.value.__cause__, error)
+    assert sampled == pack_reads
 
 
 def test_clone_process_is_killed_when_object_store_budget_is_exceeded(tmp_path):

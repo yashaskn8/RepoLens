@@ -4,6 +4,7 @@ import os
 import re
 import signal
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -400,32 +401,50 @@ class _GitProcessTreeGuard:
             self.process = None
 
 
-def _git_object_store_bytes(repository_dir: str) -> int:
+class _GitTemporaryPackDisappeared(Exception):
+    """A live Git temporary pack disappeared during a metadata read."""
+
+
+def _git_object_store_bytes(repository_dir: str, *, git_running: bool = False) -> int:
     """Return bounded local Git object-store size without following links."""
     object_dir = os.path.join(repository_dir, ".git", "objects")
+    pack_dir = os.path.join(object_dir, "pack")
     if os.path.islink(object_dir):
         raise RepositoryResourceLimitError("Git object store must not be a symbolic link")
     if not os.path.isdir(object_dir):
         return 0
 
-    total = 0
-    pending = [object_dir]
-    while pending:
-        current = pending.pop()
+    for retry_pack_rename in (True, False) if git_running else (False,):
+        total = 0
+        pending = [object_dir]
         try:
-            entries = os.scandir(current)
+            while pending:
+                current = pending.pop()
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if current == pack_dir and entry.name.startswith("tmp_pack_"):
+                            try:
+                                info = entry.stat(follow_symlinks=False)
+                            except FileNotFoundError as exc:
+                                if retry_pack_rename:
+                                    raise _GitTemporaryPackDisappeared from exc
+                                raise
+                            if stat.S_ISREG(info.st_mode):
+                                total += info.st_size
+                            elif stat.S_ISDIR(info.st_mode):
+                                pending.append(entry.path)
+                        elif entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+        except _GitTemporaryPackDisappeared:
+            # Git may have installed the pack under its final name. Recount the
+            # entire store once so the installed pack still counts toward the limit.
+            continue
         except OSError as exc:
             raise RepositoryResourceLimitError("Git object-store metadata could not be inspected safely") from exc
-        with entries:
-            for entry in entries:
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        pending.append(entry.path)
-                    elif entry.is_file(follow_symlinks=False):
-                        total += entry.stat(follow_symlinks=False).st_size
-                except OSError as exc:
-                    raise RepositoryResourceLimitError("Git object-store metadata could not be inspected safely") from exc
-    return total
+        return total
+    raise AssertionError("The final Git object-store sample must return or fail closed.")
 
 
 def _run_clone_with_object_budget(
@@ -480,7 +499,7 @@ def _run_clone_with_object_budget(
         reader.start()
         reader_started = True
         while process.poll() is None:
-            if _git_object_store_bytes(repository_dir) > max_git_object_bytes:
+            if _git_object_store_bytes(repository_dir, git_running=True) > max_git_object_bytes:
                 process_tree.terminate()
                 raise RepositoryResourceLimitError(
                     "Git acquisition exceeded the configured object-store byte limit"
