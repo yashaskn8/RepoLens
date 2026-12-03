@@ -161,7 +161,7 @@ jobs:
             tests/test_pgvector_index.py \
             tests/test_checkpoint_recovery.py \
             tests/test_redis_service.py \
-            -m integration -v -ra --junitxml=ci-integration.xml
+            -m integration -q -ra --junitxml=ci-integration.xml
 
       - name: Upload backend test and platform evidence
         if: always()
