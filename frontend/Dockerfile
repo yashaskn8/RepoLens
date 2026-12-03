@@ -14,7 +14,8 @@ ARG SOURCE_COMMIT
 ARG NEXT_PUBLIC_API_BASE_URL
 LABEL org.opencontainers.image.source="https://github.com/yashaskn8/RepoLens" \
       org.opencontainers.image.revision="${SOURCE_COMMIT}"
-ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_API_BASE_URL=${NEXT_PUBLIC_API_BASE_URL}
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_API_BASE_URL=${NEXT_PUBLIC_API_BASE_URL} \
+    PATH="/nodejs/bin:${PATH}"
 WORKDIR /app
 COPY --from=build --chown=10001:10001 /app/package.json ./
 COPY --from=build --chown=10001:10001 /app/node_modules ./node_modules

@@ -56,6 +56,8 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - &build_images
         name: Build actual ARM64 application images
+        env:
+          VERIFY_ACQUISITION_PROXY: ${{ inputs.verify_acquisition_proxy }}
         run: |
           set -euo pipefail
           mkdir -p k3s-evidence
@@ -80,6 +82,12 @@ jobs:
           docker build --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$source_sha" -t repolens-backend:local backend
           docker build --build-arg NODE_BASE="$node" --build-arg NODE_RUNTIME="$runtime" --build-arg SOURCE_COMMIT="$source_sha" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend
           docker image inspect --format '{{.Id}} {{.Architecture}}' repolens-backend:local repolens-frontend:local > k3s-evidence/application-images.txt
+          if [[ "$VERIFY_ACQUISITION_PROXY" == true ]]; then
+            docker build --target acquisition --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$source_sha" -t repolens-acquisition:local backend
+            docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --entrypoint git repolens-acquisition:local --version > k3s-evidence/acquisition-git-version.txt
+            docker image inspect --format '{{.Id}} {{.Architecture}}' repolens-acquisition:local > k3s-evidence/acquisition-image.txt
+          fi
       - &verify_checkpoint
         name: Verify checkpoint entrypoint in exact read-only runtime image
         run: |
@@ -104,6 +112,9 @@ jobs:
         run: |
           set -euo pipefail
           docker save repolens-backend:local repolens-frontend:local | sudo k3s ctr images import -
+          if [[ -s k3s-evidence/acquisition-image.txt ]]; then
+            docker save repolens-acquisition:local | sudo k3s ctr images import -
+          fi
       - &bootstrap_private_database
         name: Deploy private database and bootstrap schema
         run: |

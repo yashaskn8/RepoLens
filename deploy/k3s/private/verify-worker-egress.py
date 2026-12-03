@@ -132,6 +132,7 @@ for method, authority in [('CONNECT', 'forbidden.invalid:443'), ('CONNECT', 'git
         assert response.status == 403, (method, authority, response.status)
         denied.append({'method': method, 'authority': authority, 'status': response.status})
 assert blocked(github_address, 443)
+print(json.dumps({'github_direct_denied': True, 'proxy_rejections': denied}), flush=True)
 os.environ['REPOLENS_STAGING_PUBLIC_GIT'] = '1'
 os.environ['REPOLENS_STAGING_GIT_PROXY'] = proxy
 from app.execution.staging_workers import acquire
@@ -180,10 +181,13 @@ def pod_template(name, namespace, command, labels, *, readiness=False):
     return {"metadata": {"name": name, "namespace": namespace, "labels": labels}, "spec": spec}
 
 
-def create_job(name, namespace, command, profile, *, deadline=80, ttl=300, scratch=None, memory_limit=None):
+def create_job(name, namespace, command, profile, *, deadline=80, ttl=300, scratch=None, memory_limit=None,
+               image=None):
     template = pod_template(name, namespace, command, {"repolens.io/workload": profile})
     pod = template["spec"]
     worker = pod["containers"][0]
+    if image:
+        worker["image"] = image
     if memory_limit:
         worker["resources"]["limits"]["memory"] = memory_limit
     if scratch:
@@ -417,13 +421,26 @@ def verify_actual_proxy(out):
         for profile in ("acquisition", "scanner"):
             name = f"worker-actual-proxy-{profile}"
             create_job(name, WORKERS, [ACTUAL_GIT, profile, proxy, github_address], profile, deadline=95,
-                       scratch="192Mi" if profile == "acquisition" else None, memory_limit="768Mi")
+                       scratch="192Mi" if profile == "acquisition" else None, memory_limit="768Mi",
+                       image="repolens-acquisition:local" if profile == "acquisition" else None)
             try:
-                kubectl("-n", WORKERS, "wait", "--for=condition=complete", f"job/{name}", "--timeout=100s")
-                result[profile] = json.loads(kubectl("-n", WORKERS, "logs", f"job/{name}"))
-                (out / "worker-actual-proxy.json").write_text(json.dumps(result, indent=2) + "\n")
+                deadline = time.monotonic() + 105
+                while time.monotonic() < deadline:
+                    job = json.loads(kubectl("-n", WORKERS, "get", f"job/{name}", "-o", "json"))
+                    conditions = {item["type"] for item in job.get("status", {}).get("conditions", [])
+                                  if item["status"] == "True"}
+                    if {"Complete", "Failed"} & conditions:
+                        break
+                    time.sleep(1)
+                result[profile] = {"passed": "Complete" in conditions}
             finally:
-                (out / f"worker-actual-proxy-{profile}.log").write_text(kubectl("-n", WORKERS, "logs", f"job/{name}"))
+                logs = kubectl("-n", WORKERS, "logs", f"job/{name}")
+                (out / f"worker-actual-proxy-{profile}.log").write_text(logs)
+            observations = [json.loads(line) for line in logs.splitlines() if line.startswith("{")]
+            if result[profile]["passed"] or observations:
+                result[profile]["observations"] = observations[-1]
+            (out / "worker-actual-proxy.json").write_text(json.dumps(result, indent=2) + "\n")
+        assert all(result[profile]["passed"] for profile in ("acquisition", "scanner")), result
     finally:
         logs = subprocess.run(["sudo", "k3s", "kubectl", "-n", EGRESS, "logs", "deployment/github-egress"],
                               capture_output=True, text=True, timeout=15)

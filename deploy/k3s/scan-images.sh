@@ -16,7 +16,9 @@ curl --fail --silent --show-error --location --retry 3 "https://github.com/aquas
 "$work/trivy" --cache-dir "$work/cache" --version > "$out/trivy-version.txt"
 cp "$work/cache/db/metadata.json" "$out/trivy-db-metadata.json"
 sha256sum "$work/cache/db/trivy.db" | cut -d ' ' -f 1 > "$out/trivy-db-sha256.txt"
-for component in backend frontend; do
+components=(backend frontend)
+if [[ -s "$out/acquisition-image.txt" ]]; then components+=(acquisition); fi
+for component in "${components[@]}"; do
   image="repolens-$component:local"
   "$work/trivy" --cache-dir "$work/cache" image --image-src docker --skip-db-update \
     --scanners vuln --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
@@ -65,8 +67,12 @@ database = {"sha256": (p / "trivy-db-sha256.txt").read_text().strip(),
             "updated_at": updated_at.isoformat(), "observed_at": observed_at.isoformat(),
             "age_seconds": round(age_seconds)}
 images = (p / "application-images.txt").read_text().splitlines()
+components = ["backend", "frontend"]
+if (p / "acquisition-image.txt").is_file():
+    components.append("acquisition")
+    images.extend((p / "acquisition-image.txt").read_text().splitlines())
 summary = {}
-for name, built in zip(("backend", "frontend"), images, strict=True):
+for name, built in zip(components, images, strict=True):
     image_id, architecture = built.split()
     report = json.loads((p / f"{name}-vulnerabilities.json").read_text())
     sbom = json.loads((p / f"{name}-sbom.json").read_text())

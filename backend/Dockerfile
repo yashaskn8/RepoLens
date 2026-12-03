@@ -7,7 +7,7 @@ COPY pyproject.toml uv.lock README.md ./
 COPY app ./app
 RUN uv sync --locked --no-dev --extra production --extra observability --no-editable --no-cache
 
-FROM ${PYTHON_BASE}
+FROM ${PYTHON_BASE} AS runtime
 ARG SOURCE_COMMIT
 LABEL org.opencontainers.image.source="https://github.com/yashaskn8/RepoLens" \
       org.opencontainers.image.revision="${SOURCE_COMMIT}"
@@ -25,3 +25,14 @@ RUN apt-get update \
 USER 10001:10001
 EXPOSE 8000
 CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+FROM runtime AS acquisition
+USER 0
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+USER 10001:10001
+ENTRYPOINT ["python", "-I", "-B", "-m", "app.execution.staging_workers"]
+CMD ["--help"]
+
+FROM runtime AS application
