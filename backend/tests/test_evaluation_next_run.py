@@ -35,6 +35,46 @@ async def test_local_smoke_requires_explicit_live_permission():
         await local_smoke.run_local_smoke("local")
 
 
+@pytest.mark.parametrize(("primary_gaps", "verifier_gaps", "verifier_status", "enters_graph"), [
+    (["VERIFICATION"], ["CODE_REASONING"], "READY_WITH_CAPABILITY_WARNINGS", True),
+    (["VERIFICATION"], ["VERIFICATION"], "READY_WITH_CAPABILITY_WARNINGS", False),
+    (["VERIFICATION"], [], "NO_STRUCTURED_OUTPUT", False),
+    (["CODE_REASONING", "VERIFICATION"], [], "READY", False),
+])
+def test_pinned_full_analysis_assigns_required_verification_only_to_the_explicit_verifier(
+    monkeypatch, primary_gaps, verifier_gaps, verifier_status, enters_graph,
+):
+    verifier = SimpleNamespace(
+        status=verifier_status, capability_gaps=verifier_gaps, registry_enabled=True,
+        structured_output=verifier_status != "NO_STRUCTURED_OUTPUT", credential_configured=True,
+    )
+
+    def ready(arms):
+        assert arms == [("candidate", "nvidia", "primary"), ("verifier", "groq", "verifier")]
+        return SimpleNamespace(candidate_readiness=[
+            SimpleNamespace(status="READY_WITH_CAPABILITY_WARNINGS", capability_gaps=primary_gaps),
+            verifier,
+        ])
+
+    report = SimpleNamespace(
+        execution_status=SimpleNamespace(value="COMPLETED"), metrics=SimpleNamespace(failed_trials=0),
+        model_dump=lambda **_: {},
+    )
+    run = AsyncMock(return_value=report)
+    monkeypatch.setattr(preflight, "run_campaign_preflight", ready)
+    monkeypatch.setattr(cli, "run_full_analysis_evaluation", run)
+    exit_code = cli.main([
+        "run", "--scope", "full-analysis", "--mode", "live", "--allow-live",
+        "--provider", "nvidia", "--model", "primary", "--require-full-capabilities",
+        "--verifier-provider", "groq", "--verifier-model", "verifier",
+    ])
+    assert exit_code == (0 if enters_graph else 2)
+    assert run.await_count == int(enters_graph)
+    if enters_graph:
+        assert run.await_args.kwargs["verifier_provider"] == "groq"
+        assert run.await_args.kwargs["verifier_model"] == "verifier"
+
+
 @pytest.mark.asyncio
 async def test_local_smoke_rejects_unregistered_identity(monkeypatch):
     monkeypatch.setattr(local_smoke, "get_settings", lambda: SimpleNamespace(

@@ -1,6 +1,9 @@
 """Regression coverage for RepoLens-owned security and request-contract analysis."""
 
+import hashlib
 from pathlib import Path
+
+import pytest
 
 from app.analysis.core import analyze_core_repository
 from app.graph.builder import build_repository_graph
@@ -15,6 +18,7 @@ def _entry(path: str, language: str | None, source: str) -> FileEntry:
         path=path,
         language=language,
         size_bytes=len(source.encode()),
+        content_sha256=hashlib.sha256(source.encode()).hexdigest(),
         lines_count=len(source.splitlines()),
         symbols=symbols,
         calls=calls,
@@ -28,6 +32,50 @@ def _manifest(entries: list[FileEntry]) -> RepositoryManifest:
         total_files=len(entries),
         files=entries,
     )
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("import time as clock\nasync def poll():\n    clock.sleep(1)\n", "ASYNC_BLOCKING_CALL"),
+    ("from time import sleep as pause\nasync def poll():\n    pause(1)\n", "ASYNC_BLOCKING_CALL"),
+    ("import time\nasync def poll(time):\n    time.sleep(1)\n", None),
+    ("import time\nasync def poll():\n    def later():\n        time.sleep(1)\n    return later\n", None),
+    ("import time\ntime.sleep = replacement\nasync def poll():\n    time.sleep(1)\n", None),
+    ("import time\nclock = time\nclock.sleep = replacement\nasync def poll():\n    time.sleep(1)\n", None),
+    ("import time\nasync def poll():\n    time.sleep(-1)\n", None),
+    ("import time\nasync def poll(delay):\n    time.sleep(delay)\n", None),
+    ("import time\nasync def poll():\n    if False:\n        time.sleep(1)\n", None),
+    ("def read():\n    try:\n        fetch()\n    except Exception:\n        pass\n", "BROAD_EXCEPTION_SWALLOW"),
+    ("def read():\n    try:\n        fetch()\n    except:\n        pass\n", "BROAD_EXCEPTION_SWALLOW"),
+    ("def read():\n    try:\n        pass\n    except Exception:\n        pass\n", None),
+    ("def read(Exception):\n    try:\n        fetch()\n    except Exception:\n        pass\n", None),
+    ("def read():\n    try:\n        fetch()\n    except Exception:\n        raise\n", None),
+    ("def read():\n    try:\n        fetch()\n    except Exception:\n        raise\n    except Exception:\n        pass\n", None),
+    ("async def store(key, /, *, urgent=False):\n    pass\ndef run():\n    store('x', urgent=True)\n", "UNAWAITED_ASYNC_CALL"),
+    ("async def store(key):\n    pass\ndef run():\n    store()\n", None),
+    ("async def store():\n    yield 1\ndef run():\n    store()\n", None),
+    ("async def store():\n    if False:\n        yield 1\ndef run():\n    store()\n", None),
+    ("@wrap\nasync def store():\n    pass\ndef run():\n    store()\n", None),
+    ("async def store():\n    pass\nasync def run():\n    await store()\n", None),
+    ("async def store():\n    pass\ndef run():\n    return store()\n", None),
+])
+def test_python_correctness_requires_a_static_binding_and_causal_evidence(tmp_path, source, expected):
+    path = "worker.py"
+    (tmp_path / path).write_bytes(source.encode("utf-8"))
+    result = analyze_core_repository(str(tmp_path), _manifest([_entry(path, "python", source)]))
+    findings = [finding for finding in result.findings if finding.category == "correctness"]
+
+    assert [finding.rule_id for finding in findings] == ([expected] if expected else [])
+    assert all(finding.evidence.file_path == path and finding.evidence.start_line >= 3 for finding in findings)
+
+
+def test_python_correctness_rejects_source_outside_manifest_digest(tmp_path):
+    path = "worker.py"
+    entry = _entry(path, "python", "def read():\n    return 'unchanged'\n")
+    (tmp_path / path).write_bytes(b"def read():\n    try:\n        fetch()\n    except Exception:\n        pass\n")
+
+    result = analyze_core_repository(str(tmp_path), _manifest([entry]))
+
+    assert not any(finding.category == "correctness" for finding in result.findings)
 
 
 def test_client_controlled_identity_is_detected_but_verified_identity_is_not(tmp_path: Path):

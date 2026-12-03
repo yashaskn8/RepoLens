@@ -158,19 +158,23 @@ class RetrievalService:
             if index.file_entry(query.strip()):
                 return [(chunk_id(index, row.projection_id, row.fact_id), 1.0)
                     for row in index.file_facts(query.strip(), "CHUNK", limit=64)]
+            # A leading identifier can name the symbol even when the rest of the query describes it.
+            leading = q_clean.split(maxsplit=1)[0]
+            lookups = (q_clean, leading) if leading != q_clean and leading.isidentifier() else (q_clean,)
             paths = index.query_rows(select(IndexFactModel.path).where(
                 IndexFactModel.tenant_id == index.tenant_id,
                 IndexFactModel.repository_id == index.repository_id,
-                IndexFactModel.kind == "CHUNK", IndexFactModel.lookup == q_clean,
+                IndexFactModel.kind == "CHUNK", IndexFactModel.lookup.in_(lookups),
             ).distinct().order_by(IndexFactModel.path).limit(32), scalars=True)
             results = []
             for path in paths:
                 for fact in index.file_facts(path, "CHUNK", limit=128):
-                    if fact.lookup == q_clean:
-                        results.append((chunk_id(index, fact.projection_id, fact.fact_id), 1.0))
+                    if fact.lookup in lookups:
+                        score = 1.0 if fact.lookup == q_clean else 0.8
+                        results.append((chunk_id(index, fact.projection_id, fact.fact_id), score))
                         if len(results) >= 64:
-                            return results
-            return results
+                            return sorted(results, key=lambda item: -item[1])
+            return sorted(results, key=lambda item: -item[1])
         scored: List[Tuple[str, float]] = []
 
         exact_symbol_ids = set(self.chunk_ids_by_symbol.get(q_clean, []))

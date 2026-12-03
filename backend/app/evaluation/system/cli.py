@@ -114,7 +114,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     preflight_targets.append(("verifier", args.verifier_provider, args.verifier_model))
                 preflight_report = run_campaign_preflight(preflight_targets)
                 readiness = preflight_report.candidate_readiness[0]
-                if readiness.status != "READY":
+                # The pinned route sends every verification request to the explicit verifier.
+                verification_delegated = (
+                    len(preflight_targets) == 2
+                    and readiness.status == "READY_WITH_CAPABILITY_WARNINGS"
+                    and readiness.capability_gaps == ["VERIFICATION"]
+                )
+                if readiness.status != "READY" and not verification_delegated:
                     print(
                         f"Full-analysis model blocked: {readiness.status}; "
                         f"capability gaps: {', '.join(readiness.capability_gaps) or 'none'}. "

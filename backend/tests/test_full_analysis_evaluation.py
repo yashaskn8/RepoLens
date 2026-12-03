@@ -121,6 +121,38 @@ def _positive_case() -> BenchmarkCase:
     return BenchmarkCase.model_validate_json(_CASE_PATH.read_text(encoding="utf-8"))
 
 
+@pytest.mark.asyncio
+async def test_correctness_detector_results_are_verified_without_a_model_findings_response():
+    analysis_input = AnalysisInput(
+        case_id="development-snapshot", target_pipeline=TargetPipeline.REPOSITORY_SCAN,
+        fixture=RepositoryFixture(files={
+            "io_workers/refresh.py": (
+                "from time import sleep as pause\n"
+                "async def refresh():\n    pause(2)\n"
+                "async def flush():\n    pass\n"
+                "def update():\n    flush()\n"
+                "def refresh_cache():\n    try:\n        fetch()\n    except Exception:\n        pass\n"
+            ),
+            "io_workers/clean.py": (
+                "import asyncio\n"
+                "async def run():\n    await asyncio.sleep(2)\n"
+                "def forward():\n    return run()\n"
+            ),
+        }),
+    )
+    state, _, _, _ = await _execute_trial(
+        analysis_input, mode=SystemEvalMode.SCRIPTED, provider=None, model="scripted-full-analysis-harness",
+    )
+    findings = state["verified_findings"]
+    assert {(finding.rule_id, finding.evidences[0].start_line) for finding in findings} == {
+        ("ASYNC_BLOCKING_CALL", 3), ("UNAWAITED_ASYNC_CALL", 7), ("BROAD_EXCEPTION_SWALLOW", 11),
+    }
+    assert all(finding.evidences[0].file_path == "io_workers/refresh.py" for finding in findings)
+    assert all(finding.verification_verdict.value == "CONFIRMED" for finding in findings)
+    assert all(finding.model_metadata is None for finding in findings)
+    assert all("attested_source=checked_repository" in finding.evidences[0].context_notes for finding in findings)
+
+
 def _event(
     node: str,
     *,
@@ -180,9 +212,9 @@ def test_full_analysis_scope_runs_real_graph_and_grades_structurally(one_case_fu
     detail = report.full_analysis.trial_details[0]
     nodes = {event.node for event in detail.workflow_trace}
     assert {"mapper", "architecture", "integration", "security", "bug", "verifier", "finalize"} <= nodes
-    assert detail.fn == 1
-    assert detail.failure_attribution is not None
-    assert detail.failure_attribution.failure_class == FailureClass.UNKNOWN_ATTRIBUTION
+    assert detail.tp == 1 and detail.fn == 0
+    assert detail.failure_attribution is None
+    assert detail.published_matched_claim_ids == detail.matched_claim_ids
 
     serialized = json.dumps(report.model_dump(mode="json"), sort_keys=True)
     case = _positive_case()

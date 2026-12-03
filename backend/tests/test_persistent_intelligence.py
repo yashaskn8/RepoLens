@@ -364,6 +364,37 @@ def indexed_repository(tmp_path):
     engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_persistent_retrieval_prioritizes_a_query_identifier_over_prose(indexed_repository):
+    from app.graph.persistent import PersistentRepositoryGraph
+    from app.retrieval.schemas import RetrievalQuery
+    from app.retrieval.service import RetrievalService
+
+    repo, git, _, factory = indexed_repository
+    decoys = "\n".join(
+        f"def archived_{i}():\n    '''{('retry_delay count ' * 16).strip()}'''\n    return 0\n"
+        for i in range(24)
+    )
+    (repo / "archive.py").write_text(decoys, encoding="utf-8")
+    (repo / "policy.py").write_text("def retry_delay(count):\n    return count * 2\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "retrieval fixture")
+    index = factory()
+    try:
+        index.build_manifest()
+        service = RetrievalService(
+            chunks=[], persistent_index=index, repository_graph=PersistentRepositoryGraph(index),
+        )
+        hits = await service.retrieve(RetrievalQuery(query="retry_delay count", top_k=10, use_reranker=False))
+        direct = await service.retrieve(RetrievalQuery(query="archive.py", top_k=1, use_reranker=False))
+    finally:
+        index.close()
+
+    assert hits[0].chunk.file_path == "policy.py"
+    assert hits[0].chunk.symbol == "retry_delay"
+    assert direct[0].chunk.file_path == "archive.py"
+
+
 def test_warm_projection_reuse_does_not_parse_or_read_source(indexed_repository):
     _, _, db, factory = indexed_repository
     index = factory()

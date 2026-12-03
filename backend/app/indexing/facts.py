@@ -1,6 +1,7 @@
 """Projection-owned facts and bounded candidate/retrieval queries."""
 
 from collections import defaultdict
+from functools import cache
 import hashlib
 import json
 import re
@@ -271,7 +272,33 @@ def select_candidates(index, intent: str, *, limit: int = 12, examined_limit: in
 def search_postings(index, query: str, *, limit: int = 64, examined_limit: int = 512):
     tokens = list(lexical_tokens(query))[:12]
     scores = defaultdict(float)
-    examined = 0
+
+    @cache
+    def current_projection_id(path):
+        projection = index.file_projection(path)
+        return projection.id if projection else None
+
+    # Seed exact identifiers before common prose can consume the per-token posting cap.
+    symbols = []
+    if tokens and examined_limit > 0:
+        symbols = index.query_rows(
+            select(IndexFactModel.lookup, IndexFactModel.path, IndexFactModel.fact_id)
+            .where(
+                IndexFactModel.tenant_id == index.tenant_id,
+                IndexFactModel.repository_id == index.repository_id,
+                IndexFactModel.kind == "CHUNK",
+                IndexFactModel.lookup.in_(tokens),
+            )
+            .distinct()
+            .order_by(IndexFactModel.lookup, IndexFactModel.path, IndexFactModel.fact_id)
+            .limit(min(32, examined_limit))
+        )
+    for symbol in symbols:
+        projection_id = current_projection_id(symbol.path)
+        row = index.db.get(IndexFactModel, (projection_id, symbol.fact_id)) if projection_id else None
+        if row is not None and row.kind == "CHUNK" and row.lookup == symbol.lookup:
+            scores[chunk_id(index, row.projection_id, row.fact_id)] = 2.0
+    examined = len(symbols)
     for token in tokens:
         allowance = min(64, examined_limit - examined)
         if allowance <= 0:
@@ -283,8 +310,8 @@ def search_postings(index, query: str, *, limit: int = 64, examined_limit: int =
         ).distinct().order_by(IndexPostingModel.component, IndexPostingModel.path, IndexPostingModel.chunk_key).limit(allowance))
         examined += len(rows)
         for logical in rows:
-            projection = index.file_projection(logical.path)
-            row = index.db.get(IndexPostingModel, (projection.id, token, logical.chunk_key)) if projection else None
+            projection_id = current_projection_id(logical.path)
+            row = index.db.get(IndexPostingModel, (projection_id, token, logical.chunk_key)) if projection_id else None
             if row is not None:
                 scores[chunk_id(index, row.projection_id, row.chunk_key)] += row.frequency / (row.frequency + 1.2)
     index.query_coverage = {"postings_examined": examined, "exhaustive": False,

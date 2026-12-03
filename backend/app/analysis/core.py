@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 from pathlib import Path
 
+from app.analysis.python_correctness import python_correctness_findings
 from app.analysis.schemas import ScannerResult, StaticFinding, ToolStatus
 from app.ingestion.schemas import RepositoryManifest
 from app.schemas.enums import Severity
@@ -88,11 +90,7 @@ def _assignment_header_sources(node: ast.FunctionDef | ast.AsyncFunctionDef) -> 
     return sources
 
 
-def _authorization_header_findings(path: str, text: str, *, gateway_auth_visible: bool) -> list[StaticFinding]:
-    try:
-        tree = ast.parse(text)
-    except (SyntaxError, ValueError):
-        return []
+def _authorization_header_findings(path: str, text: str, tree: ast.Module, *, gateway_auth_visible: bool) -> list[StaticFinding]:
     findings: list[StaticFinding] = []
     source_lines = text.splitlines()
     for function in (node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))):
@@ -316,13 +314,8 @@ def _parameter_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
     return {arg.arg for arg in params if arg.arg not in {"self", "cls"}}
 
 
-def _python_taint_flow_findings(path: str, text: str) -> list[StaticFinding]:
+def _python_taint_flow_findings(path: str, tree: ast.Module) -> list[StaticFinding]:
     """Detect intraprocedural Python command-injection and dynamic-SQL flows without false positives."""
-    try:
-        tree = ast.parse(text)
-    except (SyntaxError, ValueError):
-        return []
-
     findings: list[StaticFinding] = []
     for function in (
         node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -461,7 +454,7 @@ def _python_taint_flow_findings(path: str, text: str) -> list[StaticFinding]:
 def analyze_core_repository(repo_dir: str, manifest: RepositoryManifest) -> ScannerResult:
     """Analyze bounded, manifest-authorized source/configuration files without execution."""
     root = Path(repo_dir).resolve()
-    contents: list[tuple[str, str]] = []
+    contents: list[tuple[str, str, bool]] = []
     for entry in sorted(manifest.files, key=lambda item: item.path):
         if entry.is_binary or entry.skipped_reason or entry.size_bytes > _MAX_CORE_FILE_BYTES:
             continue
@@ -469,22 +462,40 @@ def analyze_core_repository(repo_dir: str, manifest: RepositoryManifest) -> Scan
         if not candidate.is_relative_to(root) or not candidate.is_file():
             continue
         try:
-            contents.append((entry.path.replace("\\", "/"), candidate.read_text(encoding="utf-8", errors="ignore")))
+            with candidate.open("rb") as stream:
+                data = stream.read(_MAX_CORE_FILE_BYTES + 1)
         except OSError:
             continue
+        if len(data) > _MAX_CORE_FILE_BYTES:
+            continue
+        text = data.decode("utf-8", errors="ignore")
+        source_is_attested = (
+            candidate.suffix.lower() == ".py" and entry.content_sha256
+            and len(data) == entry.size_bytes
+            and hashlib.sha256(data).hexdigest() == entry.content_sha256
+            and text.encode("utf-8") == data
+        )
+        contents.append((entry.path.replace("\\", "/"), text, bool(source_is_attested)))
 
     config_text = "\n".join(
-        text for path, text in contents if Path(path).suffix.lower() in _CONFIG_SUFFIXES
+        text for path, text, _ in contents if Path(path).suffix.lower() in _CONFIG_SUFFIXES
     ).lower()
     gateway_auth_visible = bool(re.search(
         r"(?:konghq\.com/plugins:.*(?:jwt|openid|oauth|auth[-_])|auth-url:|forwardauth|oauth2-proxy)",
         config_text,
     ))
     findings: list[StaticFinding] = []
-    for path, text in contents:
+    for path, text, source_is_attested in contents:
         if Path(path).suffix.lower() == ".py":
-            findings.extend(_authorization_header_findings(path, text, gateway_auth_visible=gateway_auth_visible))
-            findings.extend(_python_taint_flow_findings(path, text))
+            try:
+                tree = ast.parse(text)
+            except (SyntaxError, ValueError, RecursionError):
+                tree = None
+            if tree is not None:
+                findings.extend(_authorization_header_findings(path, text, tree, gateway_auth_visible=gateway_auth_visible))
+                findings.extend(_python_taint_flow_findings(path, tree))
+                if source_is_attested:
+                    findings.extend(python_correctness_findings(path, tree))
         findings.extend(_hardcoded_credential_findings(path, text))
     deduplicated = {
         (finding.detector_id, finding.evidence.file_path, finding.evidence.start_line): finding

@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 from uuid import UUID
 
+from app.analysis.python_correctness import PYTHON_CORRECTNESS_SOURCE
 from app.graph.schemas import ContractMatchStatus, RouteContractMatch
 from app.schemas.enums import FindingStatus, Severity
 from app.schemas.evidence import Evidence
@@ -17,12 +18,15 @@ def scanner_candidates(
     raw_findings: Iterable[StaticFinding | Mapping[str, Any]],
     *,
     scan_id: UUID,
+    python_correctness: bool = False,
 ) -> list[Finding]:
     """Project canonical scanner output without asking a model to restate it."""
     candidates: list[Finding] = []
     for raw in raw_findings:
         try:
             finding = raw if isinstance(raw, StaticFinding) else StaticFinding.model_validate(raw)
+            if (finding.source_tool == PYTHON_CORRECTNESS_SOURCE) != python_correctness:
+                continue
             evidence = finding.evidence.model_copy(deep=True)
             candidates.append(
                 Finding(
