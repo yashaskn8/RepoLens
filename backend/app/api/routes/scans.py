@@ -6,7 +6,9 @@ import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
 from typing import List, Optional
 from uuid import UUID, uuid4
 
@@ -25,6 +27,7 @@ from app.artifacts.scan_provenance import (
     publish_finding_provenance,
     publish_graph_artifacts,
     publish_repository_revision,
+    publish_worker_snapshot,
     scan_policy_snapshot_id,
 )
 from app.api.dependencies import get_current_user, verify_csrf
@@ -171,6 +174,7 @@ async def execute_background_scan(
     """Asynchronously execute repository cloning, intelligence analysis, and durable multi-agent workflow."""
     db: Session = SessionLocal()
     workspace_dir: Optional[str] = None
+    isolated_directory: TemporaryDirectory | None = None
     index_db = None
     persistent_index = None
 
@@ -197,7 +201,28 @@ async def execute_background_scan(
         requested_branch = branch
         resolved_branch = None
 
-        if scan_model.commit_hash and scan_model.commit_hash != "unknown" and len(scan_model.commit_hash.strip()) == 40:
+        isolated = None
+        acquired = None
+        settings = get_settings()
+        if getattr(settings, "WORKER_EXECUTION_EXCHANGE", ""):
+            from app.execution.isolated_scan import IsolatedScanExecution
+
+            isolated = IsolatedScanExecution(settings, scan_id=scan_id, tenant_id=tenant_id, repository=repo_url)
+            isolated_directory = TemporaryDirectory(prefix="repolens-isolated-")
+            root = Path(isolated_directory.name)
+            isolated_path = root / "workspace"
+            isolated_path.mkdir(mode=0o700)
+            recorded_commit = scan_model.commit_hash
+            exact_commit = recorded_commit if recorded_commit and recorded_commit != "unknown" else None
+            acquired = await asyncio.to_thread(
+                isolated.acquire, isolated_path, root / "source.zip",
+                commit=exact_commit, branch=None if exact_commit is not None else branch,
+            )
+            workspace_dir, commit_sha = str(isolated_path), acquired.commit
+            resolved_branch = requested_branch or f"HEAD@{commit_sha[:8]}"
+            scan_model.commit_hash = commit_sha
+            scan_model.branch = resolved_branch
+        elif scan_model.commit_hash and scan_model.commit_hash != "unknown" and len(scan_model.commit_hash.strip()) == 40:
             workspace_dir = await asyncio.to_thread(
                 snapshot_service.materialize_snapshot_from_metadata,
                 repository_url=repo_url,
@@ -233,6 +258,11 @@ async def execute_background_scan(
         )
         revision_meta = dict(scan_model.model_metadata or {})
         revision_meta["repository_revision_artifact_id"] = revision_artifact_id
+        if acquired is not None:
+            revision_meta["source_snapshot_artifact_id"] = publish_worker_snapshot(
+                db, scan=scan_model, path=acquired.archive, commit_sha=commit_sha,
+                revision_artifact_id=revision_artifact_id, coverage=acquired.coverage,
+            )
         scan_model.model_metadata = revision_meta
         flag_modified(scan_model, "model_metadata")
         _commit_scan_execution(db, scan_id=scan_id, tenant_id=tenant_id)
@@ -267,6 +297,9 @@ async def execute_background_scan(
                 gc_rows=get_settings().INDEX_GC_ROWS,
             ),
         )
+        async def run_isolated_scanners():
+            return await asyncio.to_thread(isolated.scan, acquired)
+
         evidence_store = await service.analyze_repository(
             repo_dir=workspace_dir,
             repository_url=repo_url,
@@ -275,6 +308,7 @@ async def execute_background_scan(
             requested_branch=requested_branch,
             resolved_branch_or_ref=resolved_branch,
             persistent_index=persistent_index,
+            **({"external_scanner_run": run_isolated_scanners} if isolated is not None else {}),
         )
         if evidence_store.persistent_index is persistent_index:
             persistent_index.pin(scan_id)
@@ -854,7 +888,9 @@ async def execute_background_scan(
             index_db.close()
         db.close()
         # Clean up temporary workspace directory
-        if workspace_dir and os.path.exists(workspace_dir):
+        if isolated_directory is not None:
+            isolated_directory.cleanup()
+        elif workspace_dir and os.path.exists(workspace_dir):
             shutil.rmtree(workspace_dir, ignore_errors=True)
 
 

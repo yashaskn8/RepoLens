@@ -43,6 +43,10 @@ on:
         description: Exercise an approved fixture with the pinned offline Trivy binary and database
         type: boolean
         default: false
+      verify_api_worker_scan:
+        description: Exercise authenticated API, broker, Git rehydration, Trivy and cleanup on the disposable node
+        type: boolean
+        default: false
       verify_guest_pid_limit:
         description: Verify whether gVisor enforces a bounded per-worker guest process limit
         type: boolean
@@ -253,5 +257,17 @@ jobs:
       - name: Verify host CPU and process limits for matched worker Pods
         if: ${{ !cancelled() && steps.scan_images.outcome == 'success' && inputs.verify_worker_compute }}
         run: python3 deploy/k3s/private/verify-worker-compute.py k3s-evidence
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        if: ${{ inputs.verify_api_worker_scan }}
+        with:
+          version: 0.12.10
+      - name: Verify the authenticated API-to-worker execution path
+        if: ${{ inputs.verify_api_worker_scan }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: |
+          test "${{ inputs.verify_acquisition_proxy && inputs.verify_offline_trivy && inputs.verify_worker_compute && inputs.verify_guest_pid_limit }}" = true
+          uv sync --project backend --locked --python /usr/bin/python3 --no-dev --extra production --extra observability --extra local-sqlite
+          backend/.venv/bin/python deploy/k3s/private/verify-api-worker-scan.py k3s-evidence
       - *collect_diagnostics
       - *upload_evidence

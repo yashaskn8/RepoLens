@@ -45,6 +45,31 @@ scanner does not prove whole-repository coverage. The artifact format is
 not a substitute for kernel-enforced quotas, signed controller attestation,
 immutable object-store publication, lease fencing, or cleanup reconciliation.
 
+The API worker path uses the version 2 handoff. It carries the exact Git
+commit and trees plus the source records. The application reconstructs only
+verified Git objects without importing configuration, hooks, remotes or
+alternates. The scanner receives the regular source view without Git
+metadata. The application registers the verified archive under the scan's
+canonical repository revision and keeps the coverage of omitted entries.
+
+`WORKER_EXECUTION_EXCHANGE` and `WORKER_EXECUTION_AUTHORITY_KEY` configure
+the isolated execution path for a leased scan. The API writes bounded
+requests into the operator-provisioned exchange. The separate provisioner
+owns the delivery directory and must issue the signed admission receipt,
+bind the output digest to the actual Kubernetes Job UID, and attest cleanup
+after the broker's UID-fenced deletion. Neither the API nor the worker holds
+the signing key. Operators must keep the delivery directory and signing key
+outside both accounts' write access. The staging exercise uses separate
+Unix identities and the existing broker service account.
+
+The private K3s workflow accepts `verify_api_worker_scan` on an exact
+qualification tag. It uses disposable tmpfs-backed claims with per-run byte
+and inode limits and the existing Squid and offline Trivy profiles. It
+records success only after the authenticated API has reported completion,
+the isolated snapshot and scanner artifacts exist in the canonical store,
+the exact revision is indexed, and the worker Jobs, Pods and claims are
+removed. This exercise belongs to the disposable staging deployment.
+
 Before networked acquisition, independently provision and test a dedicated
 egress proxy and kernel quota/PID enforcement. Keep scanners default-deny.
 Do not enable the production gates until all acquisition and rehydration

@@ -29,13 +29,12 @@ class GitInventory:
         self._batch_lock = threading.Lock()
 
     def _open(self, *args: str, input_pipe: bool = False):
-        if os.environ.get("REPOLENS_STAGING_PUBLIC_GIT") == "1":
-            from app.ingestion.clone import safe_git_environment
-            env = safe_git_environment()
-        else:
-            env = dict(os.environ)
+        # A passive object reader must never use ambient repository pointers,
+        # object alternates, or a promisor remote.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                   GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+                   GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0",
+                   GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
         return subprocess.Popen(
             ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
              "-c", "core.pager=cat", *args], cwd=self.repo_dir, env=env,
@@ -76,7 +75,7 @@ class GitInventory:
 
     def read_object(self, oid: str, *, kind: str, max_bytes: int) -> bytes:
         self.validate_oid(oid)
-        if kind not in {"blob", "tree"}:
+        if kind not in {"blob", "tree", "commit"}:
             raise InventoryBound("unsupported Git object kind")
         with self._batch_lock:
             process = self._batch_process

@@ -115,7 +115,7 @@ def acquire(args):
         workspace, commit = clone_repository(url, args.branch)
     try:
         return publish_snapshot(workspace, identity(args.tenant, args.job, url, commit.lower()),
-                                Path(args.output))
+                                Path(args.output), include_git=True)
     finally:
         shutil.rmtree(workspace, ignore_errors=False)
 

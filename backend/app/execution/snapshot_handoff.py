@@ -15,6 +15,7 @@ import re
 import tempfile
 from uuid import UUID
 from zipfile import BadZipFile, ZIP_STORED, ZipFile, ZipInfo
+from zlib import compress
 
 from app.ingestion.git_inventory import GitInventory
 
@@ -24,6 +25,7 @@ MAX_SOURCE_BYTES = 50 * 1024 * 1024
 MAX_BUNDLE_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_TREE_ENTRIES = 20000
+MAX_GIT_OBJECT_BYTES = 8 * 1024 * 1024
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _REPOSITORY = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git\Z")
@@ -88,8 +90,11 @@ def _register_path(path: str, files: set[str], directories: set[str], spelling: 
 
 
 def _blob_sha(data: bytes) -> str:
-    return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data,
-                        usedforsecurity=False).hexdigest()
+    return hashlib.sha1(_git_object("blob", data), usedforsecurity=False).hexdigest()
+
+
+def _git_object(kind: str, data: bytes) -> bytes:
+    return f"{kind} {len(data)}\0".encode("ascii") + data
 
 
 def _json(value: dict) -> bytes:
@@ -106,7 +111,7 @@ def _write(z: ZipFile, name: str, data: bytes) -> None:
     z.writestr(info, data)
 
 
-def publish_snapshot(repository_dir: str, binding: dict, output: Path) -> dict:
+def publish_snapshot(repository_dir: str, binding: dict, output: Path, *, include_git: bool = False) -> dict:
     """Export exact tracked regular blobs, never repository files or symlinks."""
     if identity(**binding) != binding:
         raise HandoffError("Invalid binding")
@@ -116,13 +121,27 @@ def publish_snapshot(repository_dir: str, binding: dict, output: Path) -> dict:
     inventory = GitInventory(repository_dir)
     records, total, omitted, visited = [], 0, 0, 0
     paths, directories, spelling = set(), set(), {}
+    objects = {}
+    git_bytes = 0
     temp = None
     try:
         with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".handoff-", delete=False) as f:
             temp = Path(f.name)
         with ZipFile(temp, "w", compression=ZIP_STORED, allowZip64=False) as z:
+            def include_object(kind: str, oid: str) -> None:
+                nonlocal git_bytes
+                if not include_git or oid in objects:
+                    return
+                data = inventory.read_object(oid, kind=kind, max_bytes=MAX_GIT_OBJECT_BYTES - git_bytes)
+                if hashlib.sha1(_git_object(kind, data), usedforsecurity=False).hexdigest() != oid:
+                    raise HandoffError("Git object identity mismatch")
+                git_bytes += len(data)
+                _write(z, "git/" + oid, data)
+                objects[oid] = kind
+
             def walk(tree: str, prefix: str = "") -> None:
                 nonlocal total, omitted, visited
+                include_object("tree", tree)
                 for entry in inventory.entries(tree):
                     visited += 1
                     if visited > MAX_TREE_ENTRIES:
@@ -133,6 +152,8 @@ def publish_snapshot(repository_dir: str, binding: dict, output: Path) -> dict:
                         continue
                     if entry.kind != "blob" or entry.mode not in {"100644", "100755"}:
                         # Git links and symlinks are never materialized.
+                        if entry.kind == "blob" and entry.mode == "120000":
+                            include_object("blob", entry.object_id)
                         omitted += 1
                         continue
                     if len(records) >= MAX_FILES or path in paths:
@@ -148,10 +169,13 @@ def publish_snapshot(repository_dir: str, binding: dict, output: Path) -> dict:
                                     "sha256": hashlib.sha256(data).hexdigest(),
                                     "git_blob": entry.object_id})
                     _write(z, "source/" + path, data)
+            include_object("commit", binding["commit"])
             walk(inventory.root_tree(binding["commit"]))
-            manifest = {"version": 1, "identity": binding,
+            manifest = {"version": 2 if include_git else 1, "identity": binding,
                         "coverage": "PARTIAL" if omitted else "REGULAR_BLOBS_ONLY",
                         "omitted_entries": omitted, "files": records}
+            if include_git:
+                manifest["git_objects"] = objects
             encoded = _json(manifest)
             if len(encoded) > MAX_MANIFEST_BYTES:
                 raise HandoffError("Manifest budget exceeded")
@@ -172,7 +196,9 @@ def publish_snapshot(repository_dir: str, binding: dict, output: Path) -> dict:
             temp.unlink(missing_ok=True)
 
 
-def materialize_snapshot(bundle: Path, digest: str, binding: dict, destination: Path) -> dict:
+def materialize_snapshot(
+    bundle: Path, digest: str, binding: dict, destination: Path, *, restore_git: bool = False,
+) -> dict:
     """Verify the complete artifact and extract only regular, declared files.
 
     Destination must be an empty, private directory created by the worker.
@@ -197,13 +223,13 @@ def materialize_snapshot(bundle: Path, digest: str, binding: dict, destination: 
     with archive as z:
         entries = z.infolist()
         names = [entry.filename for entry in entries]
-        if len(entries) > MAX_FILES + 1 or len(names) != len(set(names)):
+        if len(entries) > MAX_FILES + MAX_TREE_ENTRIES + 2 or len(names) != len(set(names)):
             raise HandoffError("Invalid artifact entry count")
         for entry in entries:
             if (entry.orig_filename != entry.filename or entry.is_dir()
                     or entry.compress_type != ZIP_STORED
                     or entry.flag_bits & 1
-                    or entry.file_size > (MAX_MANIFEST_BYTES if entry.filename == "manifest.json"
+                    or entry.file_size > (MAX_MANIFEST_BYTES if entry.filename == "manifest.json" or entry.filename.startswith("git/")
                                           else MAX_FILE_BYTES)
                     or (entry.external_attr >> 16) != 0o100400):
                 raise HandoffError("Unsupported artifact entry")
@@ -213,11 +239,17 @@ def materialize_snapshot(bundle: Path, digest: str, binding: dict, destination: 
             manifest = json.loads(z.read("manifest.json"), object_pairs_hook=_unique_object)
         except (ValueError, UnicodeError, BadZipFile, RuntimeError, RecursionError):
             raise HandoffError("Invalid source manifest") from None
-        if (not isinstance(manifest, dict)
-                or set(manifest) != {"version", "identity", "coverage", "omitted_entries", "files"}
-                or type(manifest.get("version")) is not int or manifest["version"] != 1
-                or manifest.get("identity") != binding):
+        if (not isinstance(manifest, dict) or type(manifest.get("version")) is not int
+                or manifest["version"] not in (1, 2) or manifest.get("identity") != binding):
             raise HandoffError("Artifact binding mismatch")
+        version = manifest["version"]
+        fields = {"version", "identity", "coverage", "omitted_entries", "files"}
+        if version == 2:
+            fields.add("git_objects")
+        if set(manifest) != fields:
+            raise HandoffError("Artifact binding mismatch")
+        if restore_git and version != 2:
+            raise HandoffError("Git provenance is required for the canonical workspace")
         omitted = manifest.get("omitted_entries")
         if (type(omitted) is not int or not 0 <= omitted <= MAX_TREE_ENTRIES
                 or manifest.get("coverage") != ("PARTIAL" if omitted else "REGULAR_BLOBS_ONLY")):
@@ -248,12 +280,38 @@ def materialize_snapshot(bundle: Path, digest: str, binding: dict, destination: 
                     or hashlib.sha256(data).hexdigest() != record["sha256"]
                     or _blob_sha(data) != record["git_blob"]):
                 raise HandoffError("Source integrity mismatch")
-            verified.append((path, data))
+            verified.append((path, data, record["git_blob"]))
+        git_objects = {}
+        if version == 2:
+            object_types = manifest["git_objects"]
+            if (not isinstance(object_types, dict) or len(object_types) > MAX_TREE_ENTRIES + 1
+                    or object_types.get(binding["commit"]) != "commit"):
+                raise HandoffError("Git provenance inventory does not match")
+            git_bytes = 0
+            for oid, kind in object_types.items():
+                if not _SHA.fullmatch(oid) or kind not in ("blob", "tree", "commit"):
+                    raise HandoffError("Invalid Git provenance entry")
+                git_name = "git/" + oid
+                try:
+                    info = z.getinfo(git_name)
+                    git_bytes += info.file_size
+                    if git_bytes > MAX_GIT_OBJECT_BYTES:
+                        raise HandoffError("Git provenance exceeds its byte budget")
+                    object_bytes = _git_object(kind, z.read(info))
+                except (BadZipFile, KeyError, OSError, RuntimeError):
+                    raise HandoffError("Malformed Git provenance object") from None
+                if hashlib.sha1(object_bytes, usedforsecurity=False).hexdigest() != oid:
+                    raise HandoffError("Git provenance object digest does not match")
+                expected.add(git_name)
+                if restore_git:
+                    git_objects[oid] = object_bytes
         if expected != set(names):
             raise HandoffError("Undeclared artifact entries")
         # Do not materialize any source until the entire inventory, bytes,
         # coverage and name set have been verified.
-        for path, data in verified:
+        if restore_git:
+            _restore_git(destination, binding["commit"], git_objects, verified, omitted)
+        for path, data, _ in verified:
             target = destination / path
             target.parent.mkdir(parents=True, exist_ok=True)
             with target.open("xb") as f:
@@ -261,3 +319,46 @@ def materialize_snapshot(bundle: Path, digest: str, binding: dict, destination: 
             if os.name == "posix":
                 target.chmod(0o400)
     return manifest
+
+
+def _restore_git(destination, commit, git_objects, verified, expected_omitted):
+    """Restore data objects only. No inherited configuration, remotes, hooks or checkout."""
+    git = destination / ".git"
+    (git / "refs").mkdir(parents=True)
+    (git / "objects").mkdir()
+    (git / "HEAD").write_text(commit + "\n", encoding="ascii")
+    (git / "shallow").write_text(commit + "\n", encoding="ascii")
+    blobs = {}
+    paths = {}
+    for path, data, oid in verified:
+        blobs[oid] = _git_object("blob", data)
+        paths[path] = oid
+    for oid, data in {**git_objects, **blobs}.items():
+        target = git / "objects" / oid[:2] / oid[2:]
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(compress(data))
+
+    inventory = GitInventory(str(destination))
+    remaining = MAX_TREE_ENTRIES
+    omitted = 0
+
+    def walk(tree, prefix=""):
+        nonlocal remaining, omitted
+        for entry in inventory.entries(tree):
+            remaining -= 1
+            if remaining < 0:
+                raise HandoffError("Git provenance tree budget exceeded")
+            path = _path(prefix + entry.name)
+            if entry.kind == "tree" and entry.mode == "040000":
+                walk(entry.object_id, path + "/")
+            elif entry.kind == "blob" and entry.mode in {"100644", "100755"}:
+                if paths.pop(path, None) != entry.object_id:
+                    raise HandoffError("Regular source does not match Git provenance")
+            else:
+                omitted += 1
+    try:
+        walk(inventory.root_tree(commit))
+    finally:
+        inventory.close()
+    if paths or omitted != expected_omitted:
+        raise HandoffError("Source coverage does not match Git provenance")

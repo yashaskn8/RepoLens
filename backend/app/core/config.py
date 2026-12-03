@@ -366,6 +366,8 @@ class Settings(BaseSettings):
     # Trusted Linux peer-authenticated worker admission broker (fails closed unless live)
     WORKER_ADMISSION_SOCKET_PATH: str = Field(default="", max_length=100)
     WORKER_ADMISSION_BROKER_UID: Optional[int] = Field(default=None, gt=0, lt=2**32 - 1)
+    WORKER_EXECUTION_EXCHANGE: str = Field(default="", max_length=240)
+    WORKER_EXECUTION_AUTHORITY_KEY: str = Field(default="", max_length=64)
 
     # Canonical artifact authority and lifecycle defaults
     ARTIFACT_STORAGE_BACKEND: Literal["local", "blob"] = "local"

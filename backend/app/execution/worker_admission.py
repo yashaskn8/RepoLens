@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.execution.kubernetes_isolation import IsolationBrokerError, KubernetesProbeBroker, ProbeIdentity, _uuid
 from app.execution.kubernetes_worker_jobs import DIGEST, worker_job
 from app.execution.snapshot_handoff import identity
+from app.ingestion.clone import IngestionError, validate_git_branch_name
 
 _RECEIPT_DOMAIN = b"repolens.worker-admission.v1\n"
 _MAX_RECEIPT_AGE = 60
@@ -39,20 +40,31 @@ class WorkerRequest(BaseModel):
     tenant: str = Field(max_length=36)
     job: str = Field(max_length=36)
     repository: str = Field(max_length=256)
-    commit: str = Field(max_length=40)
+    commit: str | None = Field(default=None, max_length=40)
+    branch: str | None = Field(default=None, max_length=255)
+    default_head: bool = False
     scanner: Literal["semgrep", "trivy", "osv"] | None = None
     digest: str | None = Field(default=None, max_length=64)
 
     @model_validator(mode="after")
     def check_binding(self) -> WorkerRequest:
         _uuid(self.run_id)
-        identity(self.tenant, self.job, self.repository, self.commit)
+        identity(self.tenant, self.job, self.repository, self.commit if self.commit is not None else "0" * 40)
+        if self.default_head != (self.commit is None and self.branch is None):
+            raise ValueError("Expected an immutable commit, a branch, or an explicit default-head acquisition")
         if self.profile == "scanner":
             require_digest(self.digest)
-            if self.scanner is None:
-                raise ValueError("Scanner selection is required")
+            if self.scanner is None or self.commit is None or self.branch is not None:
+                raise ValueError("A scanner requires an immutable commit and scanner selection")
         elif self.scanner is not None or self.digest is not None:
             raise ValueError("Scanner fields require the scanner profile")
+        if self.branch is not None:
+            if self.commit is not None:
+                raise ValueError("An immutable acquisition request must not include a branch")
+            try:
+                validate_git_branch_name(self.branch)
+            except IngestionError as exc:
+                raise ValueError("Invalid acquisition branch") from exc
         return self
 
 
@@ -66,7 +78,7 @@ def _canonical(value: dict) -> bytes:
 
 
 def _manifest(request: WorkerRequest, options: Mapping[str, str]) -> dict:
-    return worker_job(**request.model_dump(), **options)
+    return worker_job(**request.model_dump(exclude={"default_head"}), **options)
 
 
 def _receipt_bytes(manifest: dict, database: str | None, controls: str, issued: int, expires: int) -> bytes:
