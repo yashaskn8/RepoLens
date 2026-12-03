@@ -39,11 +39,11 @@ def reciprocal_rank_fusion(
             if channel not in contributing_channels[chunk_id]:
                 contributing_channels[chunk_id].append(channel)
 
-    # Sort deterministically by descending RRF score, then ascending chunk_id for tie-breaking
+    # Exact names and paths win tied votes before projection IDs (which change across producers).
     fused_results = [
         (chunk_id, score, contributing_channels[chunk_id])
         for chunk_id, score in rrf_scores.items()
     ]
-    fused_results.sort(key=lambda item: (-item[1], item[0]))
+    fused_results.sort(key=lambda item: (-item[1], RetrievalChannel.EXACT not in item[2], item[0]))
 
     return fused_results
