@@ -70,9 +70,19 @@ public key and consumes the run in a durable broker-owned ledger before the
 Kubernetes request. Keep the signing key, provisioning map and ledger out of
 the API and worker accounts. An ambiguous submission is never retried with
 the same receipt. `worker_admission_socket` implements a bounded local packet
-transport that verifies Linux peer UIDs in both directions. This path still
-requires a separately provisioned listener and issuer, live qualification with
-approved scanner artifacts, and migration of the canonical production callers.
+transport that verifies Linux peer UIDs in both directions.
+
+The host can launch an admission listener with
+`python -m app.execution.worker_admission_service`. The process requires a
+dedicated non-root Linux identity and a root-owned policy at
+`/etc/repolens/isolation/worker-admission.json`. The policy selects the trusted
+Ed25519 public key, caller UID, pinned profiles and Kubernetes TLS origin. The
+broker uses separately mounted Kubernetes CA and service-account credentials.
+Give the broker sole write access to the socket directory and a private state
+directory for its replay database. The socket is group-accessible and checks
+the application UID independently. Provision the signer outside the broker and
+the API. Qualify the live controls, approved scanner artifacts and canonical
+production callers before admitting production work.
 
 An administrator must create the per-run scratch, extracted input and result
 claims and the per-job snapshot claim using the exact derived names in the
