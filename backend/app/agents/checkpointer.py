@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from enum import Enum
-from typing import Any, AsyncIterator, Literal, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Optional
 
 import aiosqlite
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from sqlalchemy.engine import URL, make_url
+
+if TYPE_CHECKING:
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from app.core.config import Settings, get_settings
 
@@ -252,6 +254,12 @@ async def get_analysis_checkpointer(
     serde = _strict_serializer(state_profile)
 
     if selected == CheckpointBackend.SQLITE:
+        try:
+            from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+        except ImportError:
+            raise CheckpointerConfigurationError(
+                "SQLite checkpointing requires the optional 'local-sqlite' or 'dev' dependencies."
+            ) from None
         target_path = db_path if db_path is not None else settings.CHECKPOINT_DB_FILE
         # sqlite3.connect("") succeeds but creates a temporary database that
         # disappears when closed. A blank configured path must never silently
