@@ -278,6 +278,10 @@ jobs:
           chmod 0755 "$runtime"
           export UV_PROJECT_ENVIRONMENT="$runtime/venv"
           uv sync --locked --project backend --python /usr/bin/python3 --no-editable --no-dev --extra production --extra observability
+          # Mirror the production image's Alembic layout beside the installed app.
+          app_root=$("$runtime/venv/bin/python" -I -c 'from app.core import schema_readiness as s; from pathlib import Path; print(Path(s.__file__).resolve().parents[2])')
+          cp -R backend/alembic backend/alembic.ini "$app_root/"
+          "$runtime/venv/bin/python" -I -c 'from app.core.schema_readiness import expected_alembic_heads; expected_alembic_heads()'
           "$runtime/venv/bin/python" deploy/k3s/private/verify-api-worker-scan.py k3s-evidence
       - *collect_diagnostics
       - *upload_evidence
