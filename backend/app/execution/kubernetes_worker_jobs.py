@@ -9,15 +9,12 @@ from __future__ import annotations
 import argparse
 from ipaddress import IPv4Address
 import json
-import re
 from uuid import UUID
 
 from app.execution.kubernetes_isolation import _uuid, probe_job
+from app.execution.worker_contracts import DIGEST
 from app.execution.snapshot_handoff import identity
 from app.ingestion.clone import validate_github_url, validate_git_branch_name
-
-DIGEST = re.compile(r"[0-9a-f]{64}\Z")
-
 
 def _claim(prefix, value):
     return prefix + UUID(_uuid(value)).hex

@@ -13,10 +13,12 @@ import json
 from pathlib import Path, PurePosixPath
 import socket
 from struct import Struct
-from typing import Any, Literal
+from typing import Any, Literal, TYPE_CHECKING
 
-from app.execution.kubernetes_isolation import IsolationBrokerError, ProbeIdentity
-from app.execution.worker_admission import WorkerAdmission, WorkerRequest
+from app.execution.worker_contracts import IsolationBrokerError, WorkerIdentity, WorkerRequest
+
+if TYPE_CHECKING:
+    from app.execution.worker_admission import WorkerAdmission
 
 _PEER_CREDENTIALS = Struct("iII")
 _MAX_REQUEST = 8192
@@ -142,8 +144,8 @@ def configured_admission_profiles(settings: Any) -> frozenset[tuple[str, str | N
     return probe_admission_capabilities(Path(raw_path.strip()), broker_uid)
 
 
-class ProductionWorkerBrokerClient:
-    """Thin broker client bound to operator-configured socket coordinates."""
+class WorkerBrokerClient:
+    """Worker provider bound to the operator-configured host admission socket."""
 
     def __init__(self, settings: Any) -> None:
         raw_path = getattr(settings, "WORKER_ADMISSION_SOCKET_PATH", "")
@@ -156,10 +158,10 @@ class ProductionWorkerBrokerClient:
     def available_profiles(self) -> frozenset[tuple[str, str | None]]:
         return probe_admission_capabilities(self.socket_path, self.broker_uid)
 
-    def submit(self, binding: WorkerRequest, payload: bytes, signature: bytes) -> ProbeIdentity:
+    def submit(self, binding: WorkerRequest, payload: bytes, signature: bytes) -> WorkerIdentity:
         return request_admission(self.socket_path, self.broker_uid, binding, payload, signature)
 
-    def recover(self, binding: WorkerRequest) -> ProbeIdentity:
+    def recover(self, binding: WorkerRequest) -> WorkerIdentity:
         response = _exchange(self.socket_path, self.broker_uid, {"request": binding.model_dump(), "action": "recover"})
         return _response_identity(response, binding)
 
@@ -170,16 +172,19 @@ class ProductionWorkerBrokerClient:
         return request_worker_lifecycle(self.socket_path, self.broker_uid, binding, uid, "cancel")
 
 
+ProductionWorkerBrokerClient = WorkerBrokerClient
+
+
 def request_admission(path: Path, broker_uid: int, binding: WorkerRequest, payload: bytes,
-                      signature: bytes) -> ProbeIdentity:
+                      signature: bytes) -> WorkerIdentity:
     response = _exchange(path, broker_uid, {"request": binding.model_dump(), "payload": payload.hex(),
                                            "signature": signature.hex()})
     return _response_identity(response, binding)
 
 
-def _response_identity(response: dict, binding: WorkerRequest) -> ProbeIdentity:
+def _response_identity(response: dict, binding: WorkerRequest) -> WorkerIdentity:
     try:
-        admitted = ProbeIdentity(**response)
+        admitted = WorkerIdentity(**response)
         if admitted.profile != binding.profile or admitted.run_id != binding.run_id:
             raise ValueError("Worker admission response mismatch")
         return admitted

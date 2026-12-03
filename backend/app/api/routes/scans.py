@@ -206,8 +206,10 @@ async def execute_background_scan(
         settings = get_settings()
         if getattr(settings, "WORKER_EXECUTION_EXCHANGE", ""):
             from app.execution.isolated_scan import IsolatedScanExecution
+            from app.execution.worker_admission_socket import WorkerBrokerClient
 
-            isolated = IsolatedScanExecution(settings, scan_id=scan_id, tenant_id=tenant_id, repository=repo_url)
+            isolated = IsolatedScanExecution(settings, WorkerBrokerClient(settings), scan_id=scan_id,
+                                             tenant_id=tenant_id, repository=repo_url)
             isolated_directory = TemporaryDirectory(prefix="repolens-isolated-")
             root = Path(isolated_directory.name)
             isolated_path = root / "workspace"
@@ -362,6 +364,8 @@ async def execute_background_scan(
                 "status": result.status.value,
                 "findings_count": findings_count,
                 "failure_reason": safe_reason,
+                **({"isolated_execution": isolated.scanner_provenance[tool_name]}
+                   if isolated is not None and tool_name in isolated.scanner_provenance else {}),
             })
 
         # Update scan metadata with analysis scope and scanner coverage

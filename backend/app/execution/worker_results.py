@@ -6,7 +6,7 @@ import math
 from typing import Mapping
 
 from app.execution.snapshot_handoff import _unique_object, identity
-from app.execution.worker_admission import WorkerRequest, require_digest
+from app.execution.worker_contracts import WorkerRequest, require_digest
 from app.schemas.static_finding import ScannerResult, ToolStatus
 
 MAX_SCANNER_RESULT_BYTES = 32 * 1024 * 1024

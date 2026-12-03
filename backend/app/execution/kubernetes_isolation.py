@@ -11,17 +11,19 @@ import argparse
 import json
 import re
 import ssl
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 from uuid import UUID, uuid4
 
 import httpx
 
+from app.execution.worker_contracts import (
+    IsolationBrokerError, PROFILES, WorkerIdentity as ProbeIdentity, worker_uuid as _uuid,
+)
+
 NAMESPACE = "repolens-workers"
 API_PATH = f"/apis/batch/v1/namespaces/{NAMESPACE}/jobs"
 SA_DIR = Path("/var/run/secrets/kubernetes.io/serviceaccount")
-PROFILES = frozenset({"acquisition", "scanner"})
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}\Z")
 # Fixed operator-owned program. No repository contents or tenant strings enter it.
 PROBE = """
@@ -43,20 +45,6 @@ print(json.dumps({'probe': 'LOCAL_PROPERTIES_OK',
                   'scratch_total_inodes': scratch.f_files,
                   'production_certification': False}))
 """
-
-
-class IsolationBrokerError(RuntimeError):
-    """Sanitized failure; never echo control-plane responses or credentials."""
-
-
-def _uuid(value: str) -> str:
-    try:
-        parsed = UUID(value)
-    except (TypeError, ValueError, AttributeError):
-        raise ValueError("Expected canonical UUIDv4") from None
-    if parsed.version != 4 or str(parsed) != value:
-        raise ValueError("Expected canonical UUIDv4")
-    return value
 
 
 def _profile(value: str) -> str:
@@ -131,21 +119,6 @@ def probe_job(profile: str, run_id: str, image: str) -> dict:
             },
         },
     }
-
-
-@dataclass(frozen=True)
-class ProbeIdentity:
-    profile: str
-    run_id: str
-    uid: str
-
-    def __post_init__(self) -> None:
-        job_name(self.profile, self.run_id)
-        try:
-            if not self.uid or str(UUID(self.uid)) != self.uid:
-                raise ValueError
-        except (ValueError, TypeError, AttributeError):
-            raise ValueError("Invalid Kubernetes job UID") from None
 
 
 class KubernetesProbeBroker:

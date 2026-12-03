@@ -18,19 +18,26 @@ cp "$work/cache/db/metadata.json" "$out/trivy-db-metadata.json"
 sha256sum "$work/cache/db/trivy.db" | cut -d ' ' -f 1 > "$out/trivy-db-sha256.txt"
 if [[ "${VERIFY_OFFLINE_TRIVY:-false}" == true ]]; then
   assets="$work/verified-scanner-assets"
-  mkdir -p "$assets/db"
-  install -m 0555 "$work/trivy" "$assets/trivy"
-  install -m 0444 "$work/cache/db/trivy.db" "$work/cache/db/metadata.json" "$assets/db/"
-  printf '{}\n' > "$assets/trivy.yaml"
-  python3 - "$assets" "$out/trivy-worker-assets.json" <<'PY'
+  assetroot="$assets/rootfs"
+  dbdir="$assetroot/opt/repolens/scanner-data/trivy/db"
+  binaries="$assetroot/usr/local/bin"
+  rules="$assetroot/opt/repolens/rules"
+  mkdir -p "$dbdir" "$binaries" "$rules"
+  install -m 0555 "$work/trivy" "$binaries/trivy"
+  install -m 0444 "$work/cache/db/trivy.db" "$work/cache/db/metadata.json" "$dbdir/"
+  printf '{}\n' > "$rules/trivy.yaml"
+  if [[ "${VERIFY_API_WORKER_SCAN:-false}" == true ]]; then
+    bash deploy/k3s/private/prepare-offline-scanner-assets.sh "$assetroot" "$out"
+  fi
+  python3 - "$assetroot" "$out/trivy-worker-assets.json" <<'PY'
 from hashlib import sha256, file_digest
 import json, pathlib, sys
 assets = pathlib.Path(sys.argv[1])
 def digest(name):
     with (assets / name).open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
-database = {name: digest(name) for name in ("db/trivy.db", "db/metadata.json")}
-record = {"binary_sha256": digest("trivy"), "config_sha256": digest("trivy.yaml"),
+database = {name: digest("opt/repolens/scanner-data/trivy/" + name) for name in ("db/trivy.db", "db/metadata.json")}
+record = {"binary_sha256": digest("usr/local/bin/trivy"), "config_sha256": digest("opt/repolens/rules/trivy.yaml"),
           "database_sha256": sha256(json.dumps(database, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
 pathlib.Path(sys.argv[2]).write_text(json.dumps(record, sort_keys=True))
 PY
@@ -39,6 +46,33 @@ PY
     --build-arg "SOURCE_COMMIT=$(cat "$out/source-revision.txt")" -t repolens-trivy-worker:local backend
   docker image inspect --format '{{.Id}} {{.Architecture}}' repolens-trivy-worker:local > "$out/trivy-worker-image.txt"
   docker save repolens-trivy-worker:local | sudo k3s ctr images import -
+  if [[ "${VERIFY_API_WORKER_SCAN:-false}" == true ]]; then
+    docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+      --tmpfs /scratch:rw,nodev,nosuid,noexec,mode=1777,size=8m --env HOME=/scratch --env TMPDIR=/scratch \
+      --entrypoint python3 repolens-trivy-worker:local -I -B - <<'PY' > "$out/real-offline-scanner-fixtures.json"
+import asyncio
+import json
+from pathlib import Path
+from app.execution.staging_workers import OfflineOSV, OfflineSemgrep
+from app.schemas.static_finding import ToolStatus
+
+root = Path("/scratch/source")
+root.mkdir()
+(root / "fixture.py").write_text("print('controlled marker')\n")
+(root / "requirements.txt").write_text("urllib3==1.25.2\n")
+
+async def main():
+    semgrep = await OfflineSemgrep().scan(str(root))
+    osv = await OfflineOSV().scan(str(root))
+    assert semgrep.status is ToolStatus.COMPLETED, (semgrep.status, semgrep.error_message)
+    assert osv.status is ToolStatus.COMPLETED, (osv.status, osv.error_message)
+    assert any(finding.evidence.file_path == "fixture.py" for finding in semgrep.findings)
+    assert any("urllib3" in finding.title for finding in osv.findings)
+    print(json.dumps({tool.tool: len(tool.findings) for tool in (semgrep, osv)}))
+
+asyncio.run(main())
+PY
+  fi
 fi
 components=(backend frontend)
 for component in acquisition trivy-worker; do

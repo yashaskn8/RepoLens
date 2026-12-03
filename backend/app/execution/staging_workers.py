@@ -22,7 +22,7 @@ from app.analysis.adapters.semgrep import SemgrepAdapter
 from app.analysis.adapters.trivy import TrivyAdapter
 from app.analysis.adapters.osv import OSVScannerAdapter
 from app.core.config import get_settings
-from app.execution.kubernetes_isolation import _uuid
+from app.execution.worker_contracts import worker_uuid
 from app.execution.snapshot_handoff import identity, materialize_snapshot, publish_snapshot
 from app.ingestion.clone import clone_repository, validate_github_url
 from app.ingestion.snapshot import RepositorySnapshotService
@@ -53,7 +53,7 @@ class _OfflineMixin:
 class OfflineSemgrep(_OfflineMixin, SemgrepAdapter):
     @property
     def tool_path(self):
-        return "/usr/local/bin/semgrep"
+        return "/usr/local/bin/osemgrep"
 
     @property
     def config_path(self):
@@ -123,7 +123,7 @@ def acquire(args):
 def prepare_scan(args) -> None:
     """Validate and extract in the init container before the scanner starts."""
     binding = identity(args.tenant, args.job, validate_github_url(args.repository), args.commit)
-    run_id = _uuid(args.run_id)
+    run_id = worker_uuid(args.run_id)
     root = _SCAN_INPUT / "repository"
     root.mkdir(mode=0o700)
     manifest = materialize_snapshot(Path(args.bundle), args.digest, binding, root)
@@ -197,7 +197,7 @@ def scanner_database_digest(tool: str, root: Path) -> str:
 
 async def scan(args):
     binding = identity(args.tenant, args.job, validate_github_url(args.repository), args.commit)
-    run_id = _uuid(args.run_id)
+    run_id = worker_uuid(args.run_id)
     root = _SCAN_INPUT / "repository"
     if root.is_symlink() or not root.is_dir() or not _mounted_read_only(root):
         raise RuntimeError("Prepared scanner source requires a read-only mount")

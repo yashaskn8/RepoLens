@@ -11,6 +11,10 @@ on:
         description: Verify Linux filesystem and broker boundaries on a native ARM64 runner
         type: boolean
         default: false
+      native_isolation_feasibility:
+        description: Exercise standalone Linux worker boundaries on a disposable ARM64 runner
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       candidate_sha:
@@ -304,7 +308,7 @@ jobs:
 
   native-arm64-tests:
     name: Native ARM64 filesystem and broker checks
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.native_arm64_tests }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.native_arm64_tests || inputs.native_isolation_feasibility) }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     env:
@@ -339,8 +343,14 @@ jobs:
             tests/test_manifest_builder.py tests/test_patch_verification.py tests/test_scan_intelligence_runtime.py \
             tests/test_scanner_adapters.py tests/test_workflow_security.py tests/test_worker_admission.py \
             tests/test_worker_admission_service.py tests/test_worker_admission_lifecycle.py
+      - name: Evaluate standalone Linux worker controls
+        if: ${{ inputs.native_isolation_feasibility }}
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT /usr/bin/python3 +            deploy/linux/verify-native-worker-controls.py > backend/native-worker-feasibility.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: native-arm64-test-evidence
-          path: backend/ci-arm64.xml
+          path: |
+            backend/ci-arm64.xml
+            backend/native-worker-feasibility.json

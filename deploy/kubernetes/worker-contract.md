@@ -64,7 +64,8 @@ Unix identities and the existing broker service account.
 
 The private K3s workflow accepts `verify_api_worker_scan` on an exact
 qualification tag. It uses disposable tmpfs-backed claims with per-run byte
-and inode limits and the existing Squid and offline Trivy profiles. It
+and inode limits, the existing Squid policy, and the Semgrep, Trivy, and
+OSV offline profiles. It
 records success only after the authenticated API has reported completion,
 the isolated snapshot and scanner artifacts exist in the canonical store,
 the exact revision is indexed, and the worker Jobs, Pods and claims are

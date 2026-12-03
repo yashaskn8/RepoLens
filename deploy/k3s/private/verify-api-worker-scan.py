@@ -15,7 +15,7 @@ from time import monotonic, sleep, time
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import httpx
 
-from app.execution.isolated_scan import delivery_payload
+from app.execution.isolated_scan import _bounded_file, delivery_payload
 from app.execution.kubernetes_isolation import NAMESPACE, job_name
 from app.execution.snapshot_handoff import MAX_BUNDLE_BYTES, MAX_MANIFEST_BYTES
 from app.execution.worker_admission import WorkerRequest, receipt_payload
@@ -25,6 +25,7 @@ API_UID = 59182
 BROKER_UID = 59181
 URL = "https://github.com/yashaskn8/RepoLens.git"
 SCOPE = "disposable hosted private execution"
+SCANNERS = ("semgrep", "trivy", "osv")
 SQUID = "docker.io/ubuntu/squid@sha256:eecf35336788c1ab143566bca99ac58f213e9f17906a9a684346d7b323b6696c"
 
 
@@ -207,14 +208,15 @@ def main(out):
     proxy = kubectl("-n", "repolens-egress", "get", "service", "github-egress", "-o", "jsonpath={.spec.clusterIP}").strip()
     key = Ed25519PrivateKey.generate()
     options = {}
-    for profile, scanner, worker in (("acquisition", None, "acquisition"), ("scanner", "trivy", "trivy-worker")):
-        name = f"repolens-{worker}:local"
-        canonical_name = "docker.io/library/" + name
-        image = pinned_local_image(canonical_name)
+    images = {worker: pinned_local_image("docker.io/library/repolens-" + worker + ":local")
+              for worker in ("acquisition", "trivy-worker")}
+    profiles = [("acquisition", None, "acquisition"),
+                *(("scanner", scanner, "trivy-worker") for scanner in SCANNERS)]
+    for profile, scanner, worker in profiles:
         build_id = (out / (worker + "-image.txt")).read_text().split()[0]
-        settings = {"image": image}
+        settings = {"image": images[worker]}
         if scanner:
-            settings.update(json.loads((out / "trivy-worker-assets.json").read_bytes()))
+            settings.update(json.loads((out / (scanner + "-worker-assets.json")).read_bytes()))
         else:
             settings["proxy_ip"] = proxy
         options[(profile, scanner)] = {
@@ -264,14 +266,17 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out):
            "CHECKPOINT_DB_FILE": str(work / "app/checkpoint.db"), "AUTH_COOKIE_SECURE": "false",
            "GITHUB_DELIVERY_ENABLED": "false", "GITHUB_APP_ENABLED": "false", "GITHUB_PR_REVIEW_WRITE_ENABLED": "false",
            "LOCAL_LLM_ENABLED": "false", "LOCAL_EMBEDDING_ENABLED": "false", "GITHUB_TOKEN": "",
-           "SEMGREP_ENABLED": "false", "OSV_SCANNER_ENABLED": "false", "TRIVY_ENABLED": "true",
+           "SEMGREP_ENABLED": "true", "OSV_SCANNER_ENABLED": "true", "TRIVY_ENABLED": "true",
            "WORKER_ADMISSION_SOCKET_PATH": str(socket), "WORKER_ADMISSION_BROKER_UID": str(BROKER_UID),
            "WORKER_EXECUTION_EXCHANGE": str(work / "exchange"), "WORKER_EXECUTION_AUTHORITY_KEY": public_key}
 
     def launch(uid, *args):
+        directory = work / ("app" if uid == API_UID else "ledger")
         return subprocess.Popen(["sudo", "setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups",
                                  "--no-new-privs", "env", "-i", *(k + "=" + v for k, v in env.items()),
-                                 sys.executable, *args], cwd=work / "app")
+                                 sys.executable, "-c",
+                                 "import os,sys; os.chdir(sys.argv[1]); os.execv(sys.executable,[sys.executable,*sys.argv[2:]])",
+                                 str(directory), *args], cwd=work)
 
     migration = launch(
         API_UID, "-c",
@@ -300,16 +305,16 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out):
             assert response.status_code == 202
             scan_id = response.json()["id"]
             seen, evidence = set(), []
-            for profile in ("acquisition", "scanner"):
+            for scanner in (None, *SCANNERS):
                 def new_request():
                     files = [file for file in (work / "exchange/requests").glob("*.json") if file not in seen]
                     return files[0] if len(files) == 1 else None
                 file = wait_for(new_request, 180, "The scan never requested its next worker")
                 seen.add(file)
-                request = WorkerRequest.model_validate_json(file.read_bytes())
-                assert request.profile == profile
+                request = WorkerRequest.model_validate_json(_bounded_file(file, 8192))
+                assert (request.profile, request.scanner) == ("acquisition" if scanner is None else "scanner", scanner)
                 owned_jobs.append(job_name(request.profile, request.run_id))
-                evidence.append(controller.phase(request, last=(profile == "scanner")))
+                evidence.append(controller.phase(request, last=(scanner == SCANNERS[-1])))
 
             def completed():
                 result = client.get("/api/v1/scans/" + scan_id).json()
@@ -320,25 +325,35 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out):
             assert result["commit_hash"] and not controller.active
             metadata = result["model_metadata"]
             snapshot_id = metadata["source_snapshot_artifact_id"]
-            trivy_artifact = metadata["scanner_artifact_ids"]["trivy"]
-            assert any(record["tool"] == "trivy" and record["status"] == "COMPLETED"
-                       for record in metadata["scanner_coverage"])
+            tools = {"semgrep", "trivy", "osv-scanner"}
+            scanner_artifacts = {tool: metadata["scanner_artifact_ids"][tool] for tool in tools}
+            coverage = {record["tool"]: record for record in metadata["scanner_coverage"]}
+            assert all(coverage[tool]["status"] == "COMPLETED" for tool in tools)
+            assert coverage["semgrep"]["findings_count"] > 0
+            for job in evidence[1:]:
+                tool = "osv-scanner" if job["scanner"] == "osv" else job["scanner"]
+                provenance = coverage[tool]["isolated_execution"]
+                assert provenance["job_uid"] == job["uid"] and provenance["run_id"] == job["run_id"]
+                assert provenance["source_sha256"] == evidence[0]["sha256"]
+                assert provenance["result_sha256"] == job["sha256"] and provenance["cleanup_verified"] is True
             # Verify the actual canonical SQL rows and persisted snapshot, in
             # addition to the API response and the provisioner's file evidence.
             verification = root_command(
                 sys.executable, "-c",
                 "import sqlite3,sys; db=sqlite3.connect(f'file:{sys.argv[1]}?mode=ro',uri=True); "
                 "a=db.execute('select content_digest,revision_id,media_type from artifacts where artifact_id=?',"
-                "(sys.argv[2],)).fetchone(); s=db.execute('select revision_id,artifact_type from artifacts "
-                "where artifact_id=?',(sys.argv[3],)).fetchone(); "
+                "(sys.argv[2],)).fetchone(); s=[db.execute('select revision_id,artifact_type from artifacts "
+                "where artifact_id=?',(aid,)).fetchone() for aid in sys.argv[5:]]; "
                 "i=db.execute('select count(*) from index_snapshots where commit_sha=? and status=?',"
-                "(sys.argv[4],'SEALED')).fetchone()[0]; "
-                "assert a==(sys.argv[5],sys.argv[4],'application/zip') and s==(sys.argv[4],'SCANNER') and i>0; print(i)",
-                str(work / "app/db.sqlite"), snapshot_id, trivy_artifact, result["commit_hash"], evidence[0]["sha256"],
+                "(sys.argv[3],'SEALED')).fetchone()[0]; "
+                "assert a==(sys.argv[4],sys.argv[3],'application/zip') and s==[(sys.argv[3],'SCANNER')]*3 and i>0; print(i)",
+                str(work / "app/db.sqlite"), snapshot_id, result["commit_hash"], evidence[0]["sha256"],
+                *scanner_artifacts.values(),
             )
             state = {"scope": SCOPE, "production_certification": False, "scan_state": result["status"],
                      "scan_id": scan_id, "commit": result["commit_hash"], "jobs": evidence,
-                     "source_artifact": snapshot_id, "scanner_artifact": trivy_artifact,
+                     "source_artifact": snapshot_id, "scanner_artifacts": scanner_artifacts,
+                     "scanner_finding_counts": {tool: coverage[tool]["findings_count"] for tool in tools},
                      "sealed_snapshot_count": int(verification)}
             (out / "api-worker-scan.json").write_text(json.dumps(state, indent=2))
     finally:

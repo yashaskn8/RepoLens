@@ -35,8 +35,6 @@ ENTRYPOINT ["python", "-I", "-B", "-m", "app.execution.staging_workers"]
 CMD ["--help"]
 
 FROM runtime AS offline-trivy
-COPY --from=verified_scanner_assets /trivy /usr/local/bin/trivy
-COPY --from=verified_scanner_assets /trivy.yaml /opt/repolens/rules/trivy.yaml
-COPY --from=verified_scanner_assets /db /opt/repolens/scanner-data/trivy/db
+COPY --from=verified_scanner_assets /rootfs/ /
 
 FROM runtime AS application

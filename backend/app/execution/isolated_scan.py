@@ -15,10 +15,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from app.core.config import Settings
 from app.execution.context import assert_current_claim
-from app.execution.kubernetes_isolation import IsolationBrokerError
 from app.execution.snapshot_handoff import MAX_BUNDLE_BYTES, _unique_object, identity, materialize_snapshot
-from app.execution.worker_admission import WorkerRequest, _binding_digest, _canonical, require_digest
-from app.execution.worker_admission_socket import ProductionWorkerBrokerClient
+from app.execution.worker_contracts import (
+    IsolationBrokerError, WorkerExecutionProvider, WorkerRequest, _binding_digest, _canonical, require_digest,
+)
 from app.execution.worker_results import MAX_SCANNER_RESULT_BYTES, verify_scanner_result
 from app.schemas.static_finding import ScannerResult
 
@@ -56,7 +56,8 @@ class AcquiredWorkspace:
 class IsolatedScanExecution:
     """Coordinate the exact broker binding and verify independent result, cleanup and provenance."""
 
-    def __init__(self, settings: Settings, *, scan_id: str, tenant_id: str, repository: str):
+    def __init__(self, settings: Settings, provider: WorkerExecutionProvider, *,
+                 scan_id: str, tenant_id: str, repository: str):
         location = settings.WORKER_EXECUTION_EXCHANGE
         key = settings.WORKER_EXECUTION_AUTHORITY_KEY
         require_digest(key)
@@ -64,7 +65,8 @@ class IsolatedScanExecution:
             raise IsolationBrokerError("Worker execution exchange unavailable")
         self._root = Path(location)
         self._key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(key))
-        self._broker = ProductionWorkerBrokerClient(settings)
+        self._broker = provider
+        self.scanner_provenance: dict[str, dict] = {}
         self._lease_scope = {"work_kind": "SCAN", "resource_type": "SCAN", "resource_id": scan_id,
                              "tenant_id": tenant_id, "required": True}
         claim = assert_current_claim(**self._lease_scope)
@@ -143,12 +145,12 @@ class IsolatedScanExecution:
         if self._deliver(request, job.uid, "cleanup") != {"verified": True}:
             raise IsolationBrokerError("Worker cleanup was not independently verified")
         assert_current_claim(**self._lease_scope)
-        return raw, result
+        return raw, result, job
 
     def acquire(self, destination: Path, archive: Path, *, commit: str | None, branch: str | None) -> AcquiredWorkspace:
         request = WorkerRequest(profile="acquisition", run_id=str(uuid4()), commit=commit,
                                 branch=branch, default_head=commit is None and branch is None, **self._binding)
-        raw, result = self._run(request, MAX_BUNDLE_BYTES)
+        raw, result, _ = self._run(request, MAX_BUNDLE_BYTES)
         if result.keys() != {"commit", "sha256"} or (commit is not None and result["commit"] != commit):
             raise IsolationBrokerError("Worker returned a different commit")
         expected = identity(**self._binding, commit=result["commit"])
@@ -161,11 +163,19 @@ class IsolatedScanExecution:
         for scanner in self._enabled:
             request = WorkerRequest(profile="scanner", run_id=str(uuid4()), commit=workspace.commit, scanner=scanner,
                                     digest=workspace.archive_sha256, **self._binding)
-            raw, result = self._run(request, MAX_SCANNER_RESULT_BYTES)
+            raw, result, job = self._run(request, MAX_SCANNER_RESULT_BYTES)
             if result.keys() != {"sha256", "scanner_artifacts"}:
                 raise IsolationBrokerError("Invalid signed scanner result metadata")
             verified = verify_scanner_result(raw, request=request, result_sha256=result["sha256"],
                                              scanner_artifacts=result["scanner_artifacts"],
                                              source_coverage=workspace.coverage)
             results[verified.tool] = verified
+            self.scanner_provenance[verified.tool] = {
+                "run_id": job.run_id,
+                "job_uid": job.uid,
+                "source_sha256": request.digest,
+                "result_sha256": result["sha256"],
+                "scanner_artifacts": result["scanner_artifacts"],
+                "cleanup_verified": True,
+            }
         return results
