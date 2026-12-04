@@ -398,3 +398,85 @@ def test_registry_proposal_corruption_fails_closed(tmp_path):
     with pytest.raises(ValueError, match="identity mismatch"):
         db.rollback(version, digest("approval"))
     db.close()
+
+
+def _git_fixture(tmp_path, contents):
+    import subprocess
+    from app.ingestion.schemas import AnalysisScope, FileEntry, RepositoryManifest
+    root = tmp_path / "repo"
+    root.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root).decode().strip()
+    git("init", "-q")
+    git("config", "user.email", "fixture@example.invalid")
+    git("config", "user.name", "Fixture")
+    entries = []
+    for name, source in contents.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = source.encode()
+        path.write_bytes(raw)
+        entries.append(FileEntry(path=name, language="python", size_bytes=len(raw),
+                                 content_sha256=hashlib.sha256(raw).hexdigest()))
+    git("add", ".")
+    git("-c", "core.hooksPath=" + __import__("os").devnull, "commit", "-qm", "fixture")
+    revision = git("rev-parse", "HEAD")
+    return root, RepositoryManifest(repository_url="https://github.com/fixture/repo",
+        commit_hash=revision, files=entries, analysis_scope=AnalysisScope())
+
+
+def test_manifest_advisory_immutable_snapshot_and_ablation(tmp_path):
+    from app.adaptive.repository import analyze_manifest
+    root, manifest = _git_fixture(tmp_path, {
+        "a.py": "def f() -> int:\n    return None\n",
+        "pkg/b.py": "def f() -> int:\n    return 1\n",
+        "c.py": "def f():\n    return None\n",
+    })
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("experiment"))
+    disabled = db.disable(digest("disabled"))
+    before = analyze_manifest(db, str(root), manifest)
+    assert before["version"] == disabled and before["advisories"] == []
+    assert before["coverage"]["complete"] and len(before["facts"]) == 3
+    for e in corpus("development", "base"):
+        db.record(e)
+    active = _qualify_and_activate(db, corpus("validation", "val"))
+    after = analyze_manifest(db, str(root), manifest)
+    assert after["version"] == active and len(after["advisories"]) == 1
+    assert after["facts"] == before["facts"]
+    # Dirty worktree bytes cannot change immutable historical evaluation.
+    (root / "a.py").write_text("def f() -> int: return 7", encoding="utf-8")
+    assert analyze_manifest(db, str(root), manifest, version=active) == after
+    assert analyze_manifest(db, str(root), manifest, version=disabled) == before
+    assert db.corpus_digest(db.examples("validation")) == db.corpus_digest(corpus("validation", "val"))
+    db.close()
+
+
+def test_manifest_rejects_unattested_or_partial_sources(tmp_path):
+    from app.adaptive.repository import analyze_manifest
+    from app.ingestion.schemas import FileEntry
+    root, manifest = _git_fixture(tmp_path, {"a.py": "def f(): return 1\n"})
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("experiment"))
+    manifest.files[0].content_sha256 = digest("wrong")
+    manifest.files.append(FileEntry(path="../outside.py", language="python",
+                        size_bytes=1, content_sha256=digest("outside")))
+    result = analyze_manifest(db, str(root), manifest)
+    assert result["facts"] == [] and result["advisories"] == []
+    assert result["coverage"]["unavailable"] == 2 and not result["coverage"]["complete"]
+    manifest.files.append(manifest.files[0])
+    with pytest.raises(ValueError, match="duplicate manifest"):
+        analyze_manifest(db, str(root), manifest)
+    db.close()
+
+
+def test_manifest_budget_reports_partial_and_pins_version(tmp_path, monkeypatch):
+    from app.adaptive import repository
+    root, manifest = _git_fixture(tmp_path, {
+        "a.py": "def f(): return 1\n", "b.py": "def f(): return 2\n",
+    })
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("experiment"))
+    monkeypatch.setattr(repository, "MAX_FILES", 1)
+    result = repository.analyze_manifest(db, str(root), manifest)
+    assert result["coverage"]["stop_reason"] == "file_limit"
+    assert not result["coverage"]["complete"] and len(result["facts"]) == 1
+    assert result["version"] is None
+    db.close()

@@ -30,6 +30,10 @@ def main():
     for name in ("repository", "revision", "path-digest", "expected-digest"):
         analyze.add_argument("--" + name, required=True)
     analyze.add_argument("--version", type=int)
+    manifest_scan = sub.add_parser("analyze-manifest")
+    manifest_scan.add_argument("workspace")
+    manifest_scan.add_argument("manifest")
+    manifest_scan.add_argument("--version", type=int)
     inherit = sub.add_parser("inherit")
     inherit.add_argument("previous_experiment")
     disable = sub.add_parser("disable")
@@ -61,7 +65,12 @@ def main():
     else:
         db = LocalKnowledge(args.db, args.scope, args.experiment)
         try:
-            if args.command == "analyze-source":
+            if args.command == "analyze-manifest":
+                from app.adaptive.repository import analyze_manifest
+                from app.ingestion.schemas import RepositoryManifest
+                manifest = RepositoryManifest.model_validate_json(_read(args.manifest, 8 * 1024 * 1024))
+                result = analyze_manifest(db, args.workspace, manifest, version=args.version)
+            elif args.command == "analyze-source":
                 facts = extract_facts(_read(args.source, 131072), repository=args.repository,
                     revision=args.revision, path_digest=args.path_digest, expected_digest=args.expected_digest)
                 result = {**db.evaluate(facts, args.version), "source_digest": args.expected_digest,
