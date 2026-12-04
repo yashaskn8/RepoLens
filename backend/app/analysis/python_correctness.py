@@ -129,9 +129,14 @@ def python_correctness_findings(path: str, tree: ast.Module) -> Iterator[StaticF
             except ValueError:
                 continue
 
-    for function in tree.body:
-        if not isinstance(function, _FUNCTIONS):
-            continue
+    functions = [statement for statement in tree.body if isinstance(statement, _FUNCTIONS)]
+    # A method body in a module-level class resolves nonlocals against the
+    # module rather than the class namespace. Do not descend into nested
+    # functions or classes, whose lexical bindings need additional proof.
+    for statement in tree.body:
+        if isinstance(statement, ast.ClassDef):
+            functions.extend(member for member in statement.body if isinstance(member, _FUNCTIONS))
+    for function in functions:
         local = _function_scope(function)
         for node in _body_nodes(function.body):
             if isinstance(node, ast.Try) and any(isinstance(child, (ast.Call, ast.Raise))
