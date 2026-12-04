@@ -140,3 +140,24 @@ async def test_direct_local_adapter_keeps_capability_and_identity_limits(monkeyp
     with pytest.raises(LLMError, match="not admitted"):
         await OllamaAdapter(enabled=True).generate(request(**kwargs))
     post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [
+    {},
+    {"done": True},
+    {"model": "local-test"},
+    {"model": "different-model", "done": True},
+])
+async def test_local_mode_requires_explicit_response_identity_and_completion(monkeypatch, identity):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "AI_EXECUTION_MODE", "LOCAL_ONLY")
+    monkeypatch.setattr(settings, "LOCAL_LLM_ENABLED", True)
+    monkeypatch.setattr(settings, "OLLAMA_MODEL", "local-test")
+    response = MagicMock(status_code=200)
+    response.json.return_value = {"message": {"content": "Classification"}, **identity}
+    monkeypatch.setattr("httpx.AsyncClient.post", AsyncMock(return_value=response))
+    with pytest.raises(LLMError, match="invalid chat response"):
+        await OllamaAdapter(enabled=True, model="local-test").generate(
+            request(capability=ModelCapability.CLASSIFICATION, max_tokens=32)
+        )

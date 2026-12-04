@@ -17,6 +17,8 @@ from app.agent_runtime.context import (
     pack_decision_context,
 )
 from app.agent_runtime.prompt_overlay import resolve_agent_prompt_version
+from app.agent_runtime.local_planner import select_local_observation
+from app.llm.execution_mode import execution_mode
 from app.evaluation.context_tool.overlay import record_model_presentation
 from app.agent_runtime.policy import (
     InvestigatorPolicyViolation,
@@ -220,6 +222,33 @@ async def run_investigator_decide_node(
     tools = compact_tool_definitions(registry, target.finding.category)
     if not tools:
         return _terminal_without_model(run, InvestigatorStopReason.POLICY_BLOCKED)
+    if execution_mode() != "HYBRID":
+        started = time.perf_counter()
+        decision = select_local_observation(
+            target,
+            available_tools={tool.name for tool in tools},
+            snapshot_id=registry.default_snapshot_id,
+        )
+        target.pending_decision = decision if decision.action == InvestigatorAction.TOOL_CALL else None
+        if decision.action == InvestigatorAction.ABSTAIN:
+            target.stop_reason = InvestigatorStopReason.INSUFFICIENT_EVIDENCE
+        target.trajectory.append(InvestigatorTrajectoryStep(
+            step_number=target.budget.step_number,
+            action=decision.action,
+            reason=decision.reason,
+            tool_name=decision.tool_name,
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            status="LOCAL_DETERMINISTIC_DECISION",
+            remaining_steps=target.budget.max_steps - target.budget.step_number,
+            remaining_tool_calls=target.budget.max_tool_calls - target.budget.tool_calls,
+            stop_reason=target.stop_reason,
+        ))
+        run.active = target
+        return {
+            "investigator": run.model_dump(mode="json"),
+            "completed_nodes": ["investigator_decide"],
+            "status": "INVESTIGATING",
+        }
     try:
         packed = pack_decision_context(
             target,
@@ -622,7 +651,8 @@ async def run_investigator_complete_node(
             unresolved_uncertainty=unresolved,
             trajectory_summary=(
                 f"Investigation stopped with {stop.value} after {target.budget.step_number} "
-                f"model decisions and {target.budget.tool_calls} tool executions."
+                f"{'model' if execution_mode() == 'HYBRID' else 'local'} decisions and "
+                f"{target.budget.tool_calls} tool executions."
             ),
         )
         target.result = result
@@ -644,6 +674,10 @@ def route_after_investigator_complete(state: AnalysisState) -> str:
     run = _run_state(state)
     if run.target_index < len(run.targets):
         return "prepare"
+    if execution_mode() != "HYBRID":
+        # Local evidence collection is not an independent semantic verdict.
+        # Preserve unresolved claims instead of sending them to a cloud revision.
+        return "uncertain"
     fail_closed = {
         InvestigatorStopReason.INVALID_MODEL_OUTPUT,
         InvestigatorStopReason.CONTEXT_BUDGET_EXCEEDED,

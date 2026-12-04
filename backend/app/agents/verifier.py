@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from app.agents.helpers import extract_json_block
+from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR, PYTHON_CORRECTNESS_SOURCE
 from app.agent_runtime.prompt_overlay import resolve_agent_prompt, resolve_agent_prompt_version
 from app.evaluation.context_tool.overlay import evidence_ids_from_payload, record_model_presentation
 from app.agents.state import AnalysisState
@@ -265,6 +266,9 @@ def _attest_repository_evidence(
     end_line: Optional[int],
     commit_hash: str,
     manifest: Any,
+    *,
+    persistent_index=None,
+    tenant_id: str = "",
 ) -> Tuple[Optional[_SourceAttestation], str]:
     """Validate a locator and bind it to exact bytes from the checked repository."""
     if not repo_dir or not rel_path or manifest is None:
@@ -293,8 +297,17 @@ def _attest_repository_evidence(
         ),
         None,
     )
+    if file_entry is None and persistent_index is not None:
+        from app.indexing.evidence_authority import resolve_indexed_evidence_file
+
+        if rel_path != canonical_path:
+            return None, "Noncanonical indexed evidence path."
+        file_entry = resolve_indexed_evidence_file(
+            persistent_index, manifest, canonical_path,
+            repo_dir=repo_dir, commit_sha=commit_hash, tenant_id=tenant_id,
+        )
     if file_entry is None:
-        return None, f"Unauthorized evidence file: '{canonical_path}' is not present in the repository manifest."
+        return None, f"Unauthorized evidence file: '{canonical_path}' is not present in the repository manifest or sealed index."
     if getattr(file_entry, "is_binary", False) or getattr(file_entry, "skipped_reason", None):
         return None, f"Unsupported evidence file: '{canonical_path}' is binary or was skipped during ingestion."
 
@@ -378,6 +391,32 @@ def _rejection_record(
         "verdict": verdict.value,
         "reason": _bounded_text(reason, 2_000),
     }
+
+
+def _attest_coroutine_proof(candidate, repo_dir, commit_hash, manifest) -> str:
+    """Recheck every binding in a source-issued interprocedural proof."""
+    if (candidate.source_tool != PYTHON_CORRECTNESS_SOURCE or candidate.model_metadata is not None
+        or not 3 <= len(candidate.evidences) <= 7):
+        return "Missing trusted cross-file coroutine proof."
+    primary, *support = candidate.evidences
+    attested = []
+    for evidence in support:
+        if evidence.start_line is None or evidence.end_line is None:
+            return "Cross-file coroutine proof has an unlocalized binding."
+        locator, error = _attest_repository_evidence(
+            repo_dir, evidence.file_path, evidence.start_line, evidence.end_line, commit_hash, manifest,
+        )
+        if locator is None:
+            return error
+        attested.append(evidence.model_copy(update={
+            "file_path": locator.file_path, "start_line": locator.start_line,
+            "end_line": locator.end_line, "code_snippet": locator.code_snippet,
+            "context_notes": locator.context_notes,
+        }))
+    if all(evidence.file_path == primary.file_path for evidence in attested):
+        return "Cross-file coroutine proof does not cite another file."
+    candidate.evidences = [primary, *attested]
+    return ""
 
 
 def _confirm_deterministic_detection(finding: Finding) -> bool:
@@ -523,7 +562,9 @@ async def run_verifier_agent(
     if active_runtime is None:
         active_runtime = get_scan_runtime(str(scan_id))
 
-    active_manifest = getattr(getattr(active_runtime, "evidence_store", None), "manifest", None)
+    active_store = getattr(active_runtime, "evidence_store", None)
+    active_manifest = getattr(active_store, "manifest", None)
+    persistent_index = getattr(active_store, "persistent_index", None)
     commit_hash = str(
         state.get("commit_hash")
         or getattr(active_manifest, "commit_sha", None)
@@ -578,6 +619,8 @@ async def run_verifier_agent(
             evidence.end_line,
             str(commit_hash),
             active_manifest,
+            persistent_index=persistent_index,
+            tenant_id=str(state.get("tenant_id") or ""),
         )
         if attestation is None:
             rejected_findings.append(_rejection_record(
@@ -592,6 +635,14 @@ async def run_verifier_agent(
         evidence.end_line = attestation.end_line
         evidence.code_snippet = attestation.code_snippet
         evidence.context_notes = attestation.context_notes
+
+        if candidate.detector_id == CROSS_FILE_COROUTINE_DETECTOR:
+            proof_error = _attest_coroutine_proof(candidate, repo_dir, str(commit_hash), active_manifest)
+            if proof_error:
+                rejected_findings.append(_rejection_record(
+                    candidate, verdict=VerificationVerdict.REJECTED, reason=proof_error,
+                ))
+                continue
 
         # 2. Deduplicate against the canonical repository path/range so path
         # aliases cannot evade the publication boundary.

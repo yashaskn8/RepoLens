@@ -2,6 +2,7 @@
 
 from typing import Any, Dict, Optional
 from langgraph.runtime import Runtime
+from app.agents.deterministic import scanner_candidates
 from app.agents.helpers import parse_llm_findings, safe_to_uuid, validated_candidate_findings_payload
 from app.agent_runtime.prompt_overlay import resolve_agent_prompt, resolve_agent_prompt_version
 from app.evaluation.context_tool.overlay import record_model_presentation
@@ -26,6 +27,9 @@ async def run_bug_agent(
 ) -> Dict[str, Any]:
     """Analyze code logic, exception handling, resource management, and asynchronous patterns using targeted ContextBundle."""
     scan_id = safe_to_uuid(state["scan_id"])
+    deterministic_findings = scanner_candidates(
+        state.get("static_findings", []), scan_id=scan_id, python_correctness=True,
+    )
     context_engine = None
     if runtime is not None and getattr(runtime, "context", None) is not None:
         context_engine = runtime.context.context_engine
@@ -72,7 +76,7 @@ async def run_bug_agent(
 
     if not deterministic_hypotheses:
         return with_opportunity({
-            "candidate_findings": [],
+            "candidate_findings": deterministic_findings,
             "completed_nodes": ["bug"],
             "model_executions": [],
             "errors": [],
@@ -81,7 +85,7 @@ async def run_bug_agent(
     admission = admission_for_state(state, "bug")
     if admission.decision != AdmissionDecision.CLOUD_REQUIRED or not context_engine:
         return with_opportunity({
-            "candidate_findings": [],
+            "candidate_findings": deterministic_findings,
             "completed_nodes": ["bug"],
             "model_executions": [],
             "errors": [],
@@ -158,7 +162,7 @@ async def run_bug_agent(
 
     if not any(anchor.is_locatable for anchor in evidence_index.values()):
         return with_opportunity({
-            "candidate_findings": [],
+            "candidate_findings": deterministic_findings,
             "completed_nodes": ["bug"],
             "model_executions": [],
             "errors": [],
@@ -236,8 +240,15 @@ async def run_bug_agent(
         safe_msg = redact_secrets(str(exc))[:2048]
         errors.append(f"Bug Agent error: {safe_msg}")
 
+    anchored_detections = {
+        (finding.rule_id, finding.evidences[0].file_path, finding.evidences[0].start_line)
+        for finding in deterministic_findings
+    }
     return with_opportunity({
-        "candidate_findings": candidate_findings,
+        "candidate_findings": deterministic_findings + [
+            finding for finding in candidate_findings
+            if (finding.rule_id, finding.evidences[0].file_path, finding.evidences[0].start_line) not in anchored_detections
+        ],
         "completed_nodes": ["bug"],
         "model_executions": model_executions,
         "errors": errors,
