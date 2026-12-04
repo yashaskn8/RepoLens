@@ -43,3 +43,31 @@ async def test_local_embedding_adapter_blocks_injected_service(monkeypatch):
         await adapter.embed(request)
     service.embed_queries.assert_not_called()
     service.embed_documents.assert_not_called()
+
+
+@pytest.mark.parametrize("body", [
+    "False and time.sleep(1)",
+    "True or time.sleep(1)",
+    "flag and False and time.sleep(1)",
+    "flag or True or time.sleep(1)",
+    "time.sleep(1) if False else 0",
+    "0 if True else time.sleep(1)",
+    "assert True, time.sleep(1)",
+])
+def test_literal_short_circuit_skips_unreachable_expression(body):
+    source = "import time\nasync def f(flag):\n    " + body + "\n"
+    assert not any(f.rule_id == "ASYNC_BLOCKING_CALL"
+                   for f in python_correctness_findings("module.py", ast.parse(source)))
+
+
+@pytest.mark.parametrize("body", [
+    "True and time.sleep(1)",
+    "False or time.sleep(1)",
+    "flag and time.sleep(1)",
+    "time.sleep(1) if flag else 0",
+    "assert False, time.sleep(1)",
+])
+def test_possible_expression_evaluation_is_not_dropped(body):
+    source = "import time\nasync def f(flag):\n    " + body + "\n"
+    assert any(f.rule_id == "ASYNC_BLOCKING_CALL"
+               for f in python_correctness_findings("module.py", ast.parse(source)))

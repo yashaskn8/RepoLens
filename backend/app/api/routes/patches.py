@@ -347,6 +347,11 @@ async def request_patch_revision(
             return existing_child
         raise HTTPException(status_code=400, detail="A revision child has already been created for this patch proposal.")
 
+    if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+        raise HTTPException(status_code=503, detail={
+            "error_code": "MODEL_FREE_CAPABILITY_UNAVAILABLE",
+            "message": "Automated patch revision has no qualified deterministic implementation.",
+        })
     feedback_digest = hashlib.sha256(payload.user_feedback.encode("utf-8")).hexdigest()
     client_identity = idempotency_identity(
         "patch-revision",

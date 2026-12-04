@@ -10,6 +10,8 @@ from app.ingestion.schemas import RepositoryManifest
 from app.llm.router import get_llm_router
 from app.llm.types import LLMMessage, LLMRequest, ModelCapability, TaskPolicy
 from app.llm.workflow_contracts import OBJECT_OUTPUT_SCHEMA, lineage_for_finding
+from app.core.config import get_settings
+from app.planning.model_free import build_model_free_plan
 from app.planning.schemas import FixPlan
 from app.planning.validator import validate_fix_plan
 from app.research.schemas import ResearchResult
@@ -128,6 +130,9 @@ class FixPlannerAgent:
         # Both the service and direct agent callers must fail closed.
         if finding.verification_verdict != VerificationVerdict.CONFIRMED:
             raise ValueError("Only verified, confirmed findings may receive a remediation plan.")
+
+        if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+            return build_model_free_plan(finding, manifest=manifest, context_bundle=context_bundle, repository_graph=repository_graph)
 
         system_prompt = self._build_system_prompt()
         user_prompt = self._build_user_prompt(finding, context_bundle, repository_graph, research_result)

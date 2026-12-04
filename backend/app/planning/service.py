@@ -4,6 +4,8 @@ import asyncio
 from typing import List, Optional
 
 from app.context.engine import ContextEngine
+from app.core.config import get_settings
+from app.planning.model_free import build_model_free_plan
 from app.graph.repository_graph import RepositoryGraph
 from app.ingestion.schemas import RepositoryManifest
 from app.planning.agent import FixPlannerAgent
@@ -33,6 +35,13 @@ class FixPlanningService:
             raise ValueError(
                 f"Remediation fix planning rejected: finding '{finding.id}' is not eligible. "
                 f"Only findings with verification_verdict == 'CONFIRMED' are eligible (current verdict: '{verdict_str}')."
+            )
+
+        if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+            # The bounded rule needs the authoritative manifest, not ranked
+            # snippets or a model-generated interpretation.
+            return build_model_free_plan(
+                finding, manifest=manifest, repository_graph=repository_graph,
             )
 
         evidence = finding.evidences[0] if finding.evidences else None
