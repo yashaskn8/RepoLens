@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: b9d41f2e4c0cdc066027f10edf3db0226159ef12
+      CANDIDATE_SHA: db671b600b646e213bdbc933af888d5d9527dc40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -51,7 +51,7 @@ jobs:
               export DATABASE_URL="sqlite:///$results/security-test.db"
               "$python" -m alembic upgrade head
               "$python" -m pytest -q tests/test_request_body_limit.py --junitxml="$results/request-boundary.xml"
-              "$python" -m pytest -q tests/test_agent_security_harness.py tests/test_ai_execution_mode.py tests/test_model_free_boundaries.py tests/test_model_free_reachability.py tests/test_change_review_agent.py tests/test_deterministic_core_contracts.py tests/test_python_numeric_witness.py tests/test_verifier_rigor.py tests/test_ai_admission_economy.py tests/test_local_embeddings.py tests/test_offline_llm_path_qualification.py tests/test_ollama_adapter.py tests/test_verifier_attestation_bounds.py tests/test_phase4_security.py tests/test_phase5_security.py tests/test_phase6_security.py tests/test_phase7_security.py tests/test_phase8_security.py tests/test_scanner_process_isolation.py tests/test_scanner_adapters.py tests/test_scanner_completeness.py tests/test_chainbrain_supply_chain.py tests/test_chainbrain_ai_explanations.py --junitxml="$results/security-regressions.xml"
+              "$python" -m pytest -q tests/test_agent_security_harness.py tests/test_ai_execution_mode.py tests/test_model_free_boundaries.py tests/test_model_free_reachability.py tests/test_change_review_agent.py tests/test_config.py tests/test_model_free_remediation.py tests/test_fix_planner.py tests/test_remediation_api.py tests/test_model_free_chunk_identity.py tests/test_deterministic_core_contracts.py tests/test_python_numeric_witness.py tests/test_verifier_rigor.py tests/test_ai_admission_economy.py tests/test_local_embeddings.py tests/test_offline_llm_path_qualification.py tests/test_ollama_adapter.py tests/test_verifier_attestation_bounds.py tests/test_phase4_security.py tests/test_phase5_security.py tests/test_phase6_security.py tests/test_phase7_security.py tests/test_phase8_security.py tests/test_scanner_process_isolation.py tests/test_scanner_adapters.py tests/test_scanner_completeness.py tests/test_chainbrain_supply_chain.py tests/test_chainbrain_ai_explanations.py --junitxml="$results/security-regressions.xml"
               "$python" -m app.evaluation.security --mode scripted --output "$results/agent-security.json" > "$results/agent-security-summary.log"
             '"'"' bash "$3" "$4"
           ' bash "$USER" "$HOME" "$PWD/.venv/bin/python" "$RUNNER_TEMP/defensive-security"
@@ -72,5 +72,5 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: b9d41f2e4c0cdc066027f10edf3db0226159ef12
+      candidate_sha: db671b600b646e213bdbc933af888d5d9527dc40
 
