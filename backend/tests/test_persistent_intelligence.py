@@ -1214,3 +1214,28 @@ def test_omitted_index_evidence_requires_sealed_authority_and_unchanged_bytes(in
     (repo / path).write_bytes(b"def load(value):\n    return False\n")
     assert attest("tenant-a") is None
     assert not publish("tenant-a")
+
+
+def test_omitted_python_correctness_retains_digest_bound_method_proofs(indexed_repository):
+    from app.analysis.indexed_correctness import analyze_omitted_python
+
+    repo, git, _, factory = indexed_repository
+    (repo / "worker.py").write_bytes(
+        b"import time\nclass Worker:\n    async def poll(self):\n        time.sleep(1)\n"
+    )
+    git("add", "worker.py")
+    git("commit", "-qm", "add worker")
+    index = factory(limits=replace(IndexLimits(), manifest_bytes=1))
+    manifest = index.build_manifest()
+    assert not manifest.files
+    findings = analyze_omitted_python(index, manifest)
+    assert any(
+        f.rule_id == "ASYNC_BLOCKING_CALL" and f.evidence.file_path == "worker.py"
+        for f in findings
+    )
+    assert index.stats["omitted_python_correctness"]["analyzed"] == 3
+    (repo / "worker.py").write_bytes(b"pass\n")
+    findings = analyze_omitted_python(index, manifest)
+    assert not any(f.evidence.file_path == "worker.py" for f in findings)
+    assert index.stats["omitted_python_correctness"]["unavailable"] == 1
+    assert not index.stats["omitted_python_correctness"]["complete"]

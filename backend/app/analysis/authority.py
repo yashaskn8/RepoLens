@@ -110,6 +110,7 @@ def runtime_authorities(
         root / "analysis" / "service.py",
         root / "analysis" / "core.py",
         root / "analysis" / "python_correctness.py",
+        root / "analysis" / "indexed_correctness.py",
         root / "analysis" / "python_coroutine_flow.py",
         root / "analysis" / "chainbrain.py",
         root / "analysis" / "workflow_security.py",

@@ -91,6 +91,23 @@ class RepositoryIntelligenceService:
                 error_message="RepoLens core deterministic analysis failed.",
             )
         scanner_results[core_result.tool] = core_result
+        if persistent_index is not None and persistent_index.stats.get("manifest_truncated"):
+            # The active manifest bounds graph/context memory, not the scope of
+            # independently attested single-file correctness proofs.
+            from app.analysis.indexed_correctness import analyze_omitted_python
+
+            try:
+                omitted = await asyncio.to_thread(analyze_omitted_python, persistent_index, manifest)
+                scanner_results["repolens-indexed-correctness"] = ScannerResult(
+                    tool="repolens-indexed-correctness", status=ToolStatus.COMPLETED,
+                    findings=omitted,
+                )
+            except Exception:
+                logger.warning("Indexed correctness coverage unavailable")
+                scanner_results["repolens-indexed-correctness"] = ScannerResult(
+                    tool="repolens-indexed-correctness", status=ToolStatus.FAILED,
+                    error_message="Indexed correctness analysis could not complete.",
+                )
 
         # Passive GitHub Actions workflow checks use bounded read-only source inspection.
         # An incomplete workflow audit is never reported as a clean result.
