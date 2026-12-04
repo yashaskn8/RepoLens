@@ -24,6 +24,8 @@ MAX_FACTS = 128
 MAX_EXAMPLES = 256
 MAX_RULES = 128
 MAX_ACTIVATIONS = 256
+MAX_CAPTURES = 128
+MAX_CAPTURE_BYTES = 256 * 1024
 VOCABULARY = "literal-return/1"
 HEX = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -333,6 +335,18 @@ class LocalKnowledge:
             CREATE TABLE IF NOT EXISTS qualifications (
                 scope TEXT NOT NULL, rule_id TEXT NOT NULL, qualification_digest TEXT NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY(scope,rule_id));
+            CREATE TABLE IF NOT EXISTS review_policies (
+                owner TEXT PRIMARY KEY, development_key TEXT NOT NULL,
+                validation_key TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS captured_reports (
+                owner TEXT NOT NULL, scope TEXT NOT NULL, id TEXT NOT NULL,
+                payload TEXT NOT NULL, PRIMARY KEY(owner,scope,id));
+            CREATE TABLE IF NOT EXISTS review_receipts (
+                owner TEXT NOT NULL, id TEXT NOT NULL, scope TEXT NOT NULL,
+                payload TEXT NOT NULL, PRIMARY KEY(owner,id));
+            CREATE TABLE IF NOT EXISTS registry_fact_labels (
+                owner TEXT NOT NULL, fact TEXT NOT NULL, label TEXT NOT NULL,
+                PRIMARY KEY(owner,fact));
             CREATE TABLE IF NOT EXISTS registry_experiments (
                 owner TEXT NOT NULL, experiment TEXT NOT NULL, scope TEXT NOT NULL,
                 PRIMARY KEY(owner,experiment), UNIQUE(scope));
@@ -356,6 +370,130 @@ class LocalKnowledge:
                 approval_digest TEXT NOT NULL);
         """)
 
+    def _review_policy(self):
+        if self.experiment is None:
+            return None
+        return self.db.execute(
+            "SELECT development_key,validation_key FROM review_policies WHERE owner=?",
+            (self.owner,)).fetchone()
+
+    def enroll_reviewers(self, development_key, validation_key):
+        """Pin separate reviewer keys before an owner has any managed experiments."""
+        from app.adaptive.experience import public_key
+        public_key(development_key)
+        public_key(validation_key)
+        if self.experiment is None or development_key == validation_key:
+            raise ValueError("distinct reviewer keys and managed experiment required")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            existing = self._review_policy()
+            if existing is not None:
+                if existing != (development_key, validation_key):
+                    raise ValueError("review policy already frozen")
+                return
+            if self.db.execute("SELECT 1 FROM registry_experiments WHERE owner=? LIMIT 1",
+                               (self.owner,)).fetchone():
+                raise ValueError("review policy requires fresh owner registry")
+            self.db.execute("INSERT INTO review_policies VALUES (?,?,?)",
+                            (self.owner, development_key, validation_key))
+
+    def capture_manifest(self, repo_dir, manifest, *, version=None):
+        """Capture actual immutable-source analysis, never a caller-authored report."""
+        from app.adaptive.repository import analyze_manifest
+        if self.experiment is None:
+            raise ValueError("managed experiment required")
+        report = analyze_manifest(self, repo_dir, manifest, version=version)
+        payload = canonical(report)
+        if len(payload) > MAX_CAPTURE_BYTES:
+            raise ValueError("capture byte budget exceeded")
+        identity = report["report_digest"]
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._register_experiment()
+            existing = self.db.execute(
+                "SELECT payload FROM captured_reports WHERE owner=? AND scope=? AND id=?",
+                (self.owner, self.scope, identity)).fetchone()
+            if existing is not None:
+                if existing[0] != payload:
+                    raise ValueError("captured report identity mismatch")
+                return report
+            count = self.db.execute(
+                "SELECT count(*) FROM captured_reports WHERE owner=?",
+                (self.owner,)).fetchone()[0]
+            if count >= MAX_CAPTURES:
+                raise ValueError("capture budget exceeded")
+            self.db.execute("INSERT INTO captured_reports VALUES (?,?,?,?)",
+                            (self.owner, self.scope, identity, payload))
+        return report
+
+    def _captured_fact(self, scope, report_id, fact_id):
+        _check_hex(report_id)
+        _check_hex(fact_id)
+        row = self.db.execute(
+            "SELECT payload FROM captured_reports WHERE owner=? AND scope=? AND id=?",
+            (self.owner, scope, report_id)).fetchone()
+        if row is None:
+            raise ValueError("captured report unavailable")
+        if len(row[0]) > MAX_CAPTURE_BYTES:
+            raise ValueError("capture byte budget exceeded")
+        report = json.loads(row[0])
+        if report.pop("report_digest") != report_id or digest(report) != report_id:
+            raise ValueError("captured report identity mismatch")
+        if report["policy"] != "manifest-advisory/1" or len(report["facts"]) > MAX_FACTS:
+            raise ValueError("unsupported captured report")
+        for data in report["facts"]:
+            fact = Fact(**data)
+            if fact.identity == fact_id:
+                if fact.repository != report["repository"] or fact.revision != report["revision"]:
+                    raise ValueError("captured fact identity mismatch")
+                return fact
+        raise ValueError("fact absent from captured report")
+
+    def record_review(self, report, fact, label, partition, evidence, signature):
+        from app.adaptive.experience import review_statement, verify_statement
+        if self.experiment is None:
+            raise ValueError("managed experiment required")
+        statement = review_statement(owner=self.owner, scope=self.scope, report=report,
+                                     fact=fact, label=label, partition=partition, evidence=evidence)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            policy = self._review_policy()
+            if policy is None:
+                raise ValueError("review policy required")
+            key = policy[0 if partition == "development" else 1]
+            receipt = verify_statement(key, statement, signature)
+            observation = self._captured_fact(self.scope, report, fact)
+            example = Example(observation, label, receipt, partition)
+            payload = canonical({"statement": statement, "signature": signature})
+            existing = self.db.execute(
+                "SELECT payload FROM review_receipts WHERE owner=? AND id=?",
+                (self.owner, receipt)).fetchone()
+            if existing is not None and existing[0] != payload:
+                raise ValueError("review receipt identity mismatch")
+            self._record(example)
+            if existing is None:
+                self.db.execute("INSERT INTO review_receipts VALUES (?,?,?,?)",
+                                (self.owner, receipt, self.scope, payload))
+            return receipt
+
+    def _verify_review_receipt(self, example, policy):
+        from app.adaptive.experience import review_statement, verify_statement
+        row = self.db.execute(
+            "SELECT scope,payload FROM review_receipts WHERE owner=? AND id=?",
+            (self.owner, example.review_digest)).fetchone()
+        if row is None:
+            raise ValueError("signed review receipt missing")
+        data = json.loads(row[1])
+        statement = data["statement"]
+        expected = review_statement(owner=self.owner, scope=row[0],
+            report=statement["report"], fact=example.fact.identity, label=example.label,
+            partition=example.partition, evidence=statement["evidence"])
+        key = policy[0 if example.partition == "development" else 1]
+        if statement != expected or verify_statement(key, statement, data["signature"]) != example.review_digest:
+            raise ValueError("signed review receipt mismatch")
+        if self._captured_fact(row[0], statement["report"], statement["fact"]) != example.fact:
+            raise ValueError("signed review fact mismatch")
+
     def _register_experiment(self):
         if self.experiment is None:
             raise ValueError("experiment required")
@@ -377,6 +515,21 @@ class LocalKnowledge:
         if self.experiment is None:
             return
         self._register_experiment()
+        label = self.db.execute(
+            "SELECT label FROM registry_fact_labels WHERE owner=? AND fact=?",
+            (self.owner, example.fact.identity)).fetchone()
+        if label is not None and label[0] != example.label:
+            raise ValueError("contradictory cross-experiment observation")
+        if label is None:
+            # Legacy registries can have observations predating this index.
+            previous = self.db.execute(
+                "SELECT o.payload FROM observations o JOIN registry_experiments e ON e.scope=o.scope "
+                "WHERE e.owner=? AND o.id=? LIMIT ?",
+                (self.owner, example.fact.identity, MAX_RULES + 1)).fetchall()
+            if len(previous) > MAX_RULES or any(_example(row[0]).label != example.label for row in previous):
+                raise ValueError("contradictory cross-experiment observation")
+            self.db.execute("INSERT INTO registry_fact_labels VALUES (?,?,?)",
+                            (self.owner, example.fact.identity, example.label))
         keys = [("repository", example.fact.repository),
                 ("source", example.fact.source_digest),
                 ("review", example.review_digest)]
@@ -407,7 +560,12 @@ class LocalKnowledge:
             (self.scope, partition, MAX_EXAMPLES + 1)).fetchall()
         if len(rows) > MAX_EXAMPLES:
             raise ValueError("example budget exceeded")
-        return [_example(row[0]) for row in rows]
+        examples = [_example(row[0]) for row in rows]
+        policy = self._review_policy()
+        if policy is not None:
+            for example in examples:
+                self._verify_review_receipt(example, policy)
+        return examples
 
     @staticmethod
     def corpus_digest(examples):
@@ -449,6 +607,8 @@ class LocalKnowledge:
     def record(self, example):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            if self._review_policy() is not None:
+                raise ValueError("signed review required")
             self._record(example)
 
     def _record(self, example):
@@ -492,8 +652,12 @@ class LocalKnowledge:
                 (row[0], MAX_EXAMPLES + 1)).fetchall()
             if not rows or len(rows) > MAX_EXAMPLES:
                 raise ValueError("invalid previous development corpus")
+            policy = self._review_policy()
             for (payload,) in rows:
-                self._record(_example(payload))
+                example = _example(payload)
+                if policy is not None:
+                    self._verify_review_receipt(example, policy)
+                self._record(example)
             return len(rows)
 
     def propose(self):

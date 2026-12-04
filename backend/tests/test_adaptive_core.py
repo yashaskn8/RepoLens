@@ -480,3 +480,132 @@ def test_manifest_budget_reports_partial_and_pins_version(tmp_path, monkeypatch)
     assert not result["coverage"]["complete"] and len(result["facts"]) == 1
     assert result["version"] is None
     db.close()
+
+
+def _review_keys():
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    return Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+
+
+def _review_args(db, report, fact, label, partition, signer):
+    from app.adaptive.core import Fact, canonical
+    from app.adaptive.experience import review_statement
+    args = {"report": report["report_digest"], "fact": Fact(**fact).identity,
+            "label": label, "partition": partition, "evidence": digest(["review", fact])}
+    statement = review_statement(owner=db.owner, scope=db.scope, **args)
+    return {**args, "signature": signer.sign(canonical(statement).encode("ascii")).hex()}
+
+
+def test_signed_capture_review_and_inheritance(tmp_path):
+    from app.adaptive.core import Fact
+    path = tmp_path / "db"
+    owner = digest("owner")
+    db = LocalKnowledge(path, owner, digest("first"))
+    dev, val = _review_keys()
+    db.enroll_reviewers(dev.public_key().public_bytes_raw().hex(),
+                       val.public_key().public_bytes_raw().hex())
+    root, manifest = _git_fixture(tmp_path, {"a.py": "def f() -> int: return None\n"})
+    captured = db.capture_manifest(str(root), manifest)
+    assert db.capture_manifest(str(root), manifest) == captured
+    assert db.examples("development") == []
+    fact = Fact(**captured["facts"][0])
+    with pytest.raises(ValueError, match="signed review required"):
+        db.record(Example(fact, "positive", digest("unsigned"), "development"))
+    args = _review_args(db, captured, captured["facts"][0], "positive", "development", dev)
+    wrong = _review_args(db, captured, captured["facts"][0], "positive", "development", val)
+    with pytest.raises(ValueError, match="signature"):
+        db.record_review(**wrong)
+    with pytest.raises(ValueError, match="signature"):
+        db.record_review(**{**args, "label": "negative"})
+    receipt = db.record_review(**args)
+    assert db.record_review(**args) == receipt
+    assert db.examples("development") == [Example(fact, "positive", receipt, "development")]
+    new = LocalKnowledge(path, owner, digest("next"))
+    assert new.inherit_development(digest("first")) == 1
+    assert new.examples("development") == db.examples("development")
+    with pytest.raises(ValueError, match="signature"):
+        new.record_review(**args)
+    foreign = LocalKnowledge(path, digest("foreign"), digest("first"))
+    foreign.enroll_reviewers(dev.public_key().public_bytes_raw().hex(),
+                            val.public_key().public_bytes_raw().hex())
+    foreign_args = _review_args(foreign, captured, captured["facts"][0], "positive", "development", dev)
+    with pytest.raises(ValueError, match="captured report unavailable"):
+        foreign.record_review(**foreign_args)
+    with pytest.raises(ValueError, match="already frozen"):
+        db.enroll_reviewers(val.public_key().public_bytes_raw().hex(),
+                           dev.public_key().public_bytes_raw().hex())
+    db.close()
+    new.close()
+    foreign.close()
+    reopened = LocalKnowledge(path, owner, digest("next"))
+    assert reopened.examples("development")[0].review_digest == receipt
+    with reopened.db:
+        reopened.db.execute("UPDATE captured_reports SET payload='{}' WHERE owner=?", (owner,))
+    with pytest.raises((ValueError, KeyError), match="report_digest|identity mismatch"):
+        reopened.examples("development")
+    reopened.close()
+
+
+def test_registry_rejects_cross_experiment_contradiction(tmp_path):
+    a = LocalKnowledge(tmp_path / "db", digest("owner"), digest("a"))
+    b = LocalKnowledge(tmp_path / "db", digest("owner"), digest("b"))
+    example = corpus("development", "base")[0]
+    a.record(example)
+    with pytest.raises(ValueError, match="contradictory cross-experiment"):
+        b.record(replace(example, label="negative"))
+    assert b.examples("development") == []
+    a.close()
+    b.close()
+
+
+def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
+    from app.adaptive.core import Fact, canonical
+    from app.adaptive.experience import review_statement
+    db = LocalKnowledge(tmp_path / "db", digest("owner"), digest("experiment"))
+    dev, val = _review_keys()
+    db.enroll_reviewers(dev.public_key().public_bytes_raw().hex(),
+                       val.public_key().public_bytes_raw().hex())
+    validation = []
+    for partition, signer in (("development", dev), ("validation", val)):
+        for repo_id in range(2):
+            directory = tmp_path / f"{partition}-{repo_id}"
+            directory.mkdir()
+            # Distinct source bytes and repository identities for each fixture.
+            suffix = f"# {partition}-{repo_id}\n"
+            root, manifest = _git_fixture(directory, {
+                "positive.py": suffix + "def f() -> int: return None\n",
+                "negative.py": suffix + "def f() -> int: return 1\n",
+                "ambiguous.py": suffix + "def f(): return None\n",
+            })
+            manifest.repository_url = f"https://github.com/fixture/{partition}-{repo_id}"
+            report = db.capture_manifest(str(root), manifest)
+            for item in report["facts"]:
+                fact = Fact(**item)
+                label = ("ambiguous" if fact.annotation == "unknown" else
+                         "positive" if fact.returned == "none" else "negative")
+                args = _review_args(db, report, item, label, partition, signer)
+                if partition == "development":
+                    db.record_review(**args)
+                else:
+                    statement = review_statement(owner=db.owner, scope=db.scope,
+                                                 **{k: v for k, v in args.items() if k != "signature"})
+                    receipt = digest({"statement": statement, "signature": args["signature"]})
+                    validation.append((args, Example(fact, label, receipt, partition)))
+    assert db.examples("validation") == []
+    with pytest.raises(ValueError, match="seal required"):
+        db.record_review(**validation[0][0])
+    proposal = db.propose()
+    assert proposal
+    db.seal_validation(proposal, db.corpus_digest([e for _, e in validation]))
+    first = validation[0][0]
+    body = review_statement(owner=db.owner, scope=db.scope,
+                            **{k: v for k, v in first.items() if k != "signature"})
+    with pytest.raises(ValueError, match="signature"):
+        db.record_review(**{**first, "signature": dev.sign(canonical(body).encode("ascii")).hex()})
+    for args, _ in validation:
+        db.record_review(**args)
+    result = db.validate(proposal)
+    assert result["passed"] and result["metrics"]["tp"] == 2
+    version = db.activate(proposal, result["qualification_digest"], digest("operator approval"))
+    assert db.evaluate([e.fact for _, e in validation], version)["advisories"]
+    db.close()

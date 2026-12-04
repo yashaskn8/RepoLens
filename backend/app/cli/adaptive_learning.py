@@ -34,6 +34,15 @@ def main():
     manifest_scan.add_argument("workspace")
     manifest_scan.add_argument("manifest")
     manifest_scan.add_argument("--version", type=int)
+    capture = sub.add_parser("capture-manifest")
+    capture.add_argument("workspace")
+    capture.add_argument("manifest")
+    capture.add_argument("--version", type=int)
+    enroll = sub.add_parser("enroll-reviewers")
+    enroll.add_argument("development_key")
+    enroll.add_argument("validation_key")
+    review = sub.add_parser("record-review")
+    review.add_argument("attestation")
     inherit = sub.add_parser("inherit")
     inherit.add_argument("previous_experiment")
     disable = sub.add_parser("disable")
@@ -65,11 +74,23 @@ def main():
     else:
         db = LocalKnowledge(args.db, args.scope, args.experiment)
         try:
-            if args.command == "analyze-manifest":
+            if args.command in {"analyze-manifest", "capture-manifest"}:
                 from app.adaptive.repository import analyze_manifest
                 from app.ingestion.schemas import RepositoryManifest
                 manifest = RepositoryManifest.model_validate_json(_read(args.manifest, 8 * 1024 * 1024))
-                result = analyze_manifest(db, args.workspace, manifest, version=args.version)
+                if args.command == "capture-manifest":
+                    result = db.capture_manifest(args.workspace, manifest, version=args.version)
+                else:
+                    result = analyze_manifest(db, args.workspace, manifest, version=args.version)
+            elif args.command == "enroll-reviewers":
+                db.enroll_reviewers(args.development_key, args.validation_key)
+                result = {"enrolled": True}
+            elif args.command == "record-review":
+                attestation = json.loads(_read(args.attestation, 4096))
+                expected = {"report", "fact", "label", "partition", "evidence", "signature"}
+                if not isinstance(attestation, dict) or set(attestation) != expected:
+                    raise ValueError("invalid review attestation fields")
+                result = {"review_digest": db.record_review(**attestation)}
             elif args.command == "analyze-source":
                 facts = extract_facts(_read(args.source, 131072), repository=args.repository,
                     revision=args.revision, path_digest=args.path_digest, expected_digest=args.expected_digest)
