@@ -52,6 +52,8 @@ jobs:
             exec runuser -u "$1" -- env -i HOME="$2" PATH="/usr/bin:/bin" TESTING=true ENVIRONMENT=development GITHUB_DELIVERY_ENABLED=false GITHUB_PR_REVIEW_WRITE_ENABLED=false PYTHONDONTWRITEBYTECODE=1 bash -euc '"'"'
               python="$1"
               results="$2"
+              export DATABASE_URL="sqlite:///$results/security-test.db"
+              "$python" -m alembic upgrade head
               target=app/security/request_body.py
               cp "$target" "$results/candidate.py"
               trap "cp \"$results/candidate.py\" \"$target\"" EXIT
