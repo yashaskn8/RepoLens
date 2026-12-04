@@ -563,10 +563,10 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     from app.adaptive.experience import review_statement
     from app.adaptive.scan_bridge import analyze_scan_advisories, scan_owner_scope
     owner_user_id = "fixture-owner"
-    directory = tmp_path / "registries"
-    directory.mkdir()
+    registry_directory = tmp_path / "registries"
+    registry_directory.mkdir()
     owner = scan_owner_scope(owner_user_id)
-    registry_path = directory / (owner + ".sqlite3")
+    registry_path = registry_directory / (owner + ".sqlite3")
     db = LocalKnowledge(registry_path, owner, digest("experiment"))
     dev, val = _review_keys()
     db.enroll_reviewers(dev.public_key().public_bytes_raw().hex(),
@@ -645,13 +645,61 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     target = [e.fact for _, e in validation]
     active = db.evaluate(target, version)
     assert active["advisories"]
-    scan_args = {"directory": str(directory), "owner_user_id": owner_user_id,
+    scan_args = {"directory": str(registry_directory), "owner_user_id": owner_user_id,
                  "workspace": str(root), "manifest": manifest}
     scan = analyze_scan_advisories(**scan_args)
     assert scan["status"] == "completed" and scan["report"]["version"] == version
     assert scan["report"]["advisories"]
     assert analyze_scan_advisories(**{**scan_args, "owner_user_id": "other-owner"})["status"] == "unavailable"
     assert analyze_scan_advisories(**{**scan_args, "directory": ""})["status"] == "disabled"
+    # Use a distinct, never-held-out repository for application experience.
+    from app.adaptive.scan_experience import import_completed_scan
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+    from uuid import uuid4
+    import json
+    fresh_dir = tmp_path / "production-fixture"
+    fresh_dir.mkdir()
+    fresh_root, fresh_manifest = _git_fixture(fresh_dir, {
+        "review.py": "# production fixture\n" + "def f() -> int: return None\n",
+    })
+    fresh_manifest.repository_url = "https://github.com/fixture/production"
+    fresh_scan = analyze_scan_advisories(**{**scan_args, "workspace": str(fresh_root),
+                                          "manifest": fresh_manifest})
+    assert fresh_scan["status"] == "completed"
+    scan_id = str(uuid4())
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE scans (id TEXT PRIMARY KEY, owner_user_id TEXT, "
+                          "status TEXT, repository_url TEXT, commit_hash TEXT, model_metadata JSON)"))
+        conn.execute(text("INSERT INTO scans VALUES (:id,:owner,:status,:url,:sha,:meta)"),
+                     {"id": scan_id, "owner": owner_user_id, "status": "COMPLETED",
+                      "url": fresh_manifest.repository_url, "sha": fresh_manifest.commit_hash,
+                      "meta": json.dumps({"adaptive_analysis": fresh_scan})})
+    next_db = LocalKnowledge(registry_path, owner, digest("next-experiment"))
+    with Session(engine) as session:
+        imported = import_completed_scan(next_db, session, owner_user_id=owner_user_id, scan_id=scan_id)
+        assert imported["fact_count"] == 1 and imported["review_required"]
+        assert import_completed_scan(next_db, session, owner_user_id=owner_user_id, scan_id=scan_id) == imported
+        assert next_db.examples("development") == []
+        with pytest.raises(ValueError, match="registry owner mismatch"):
+            import_completed_scan(next_db, session, owner_user_id="other-owner", scan_id=scan_id)
+        with pytest.raises(ValueError, match="completed owned scan unavailable"):
+            import_completed_scan(next_db, session, owner_user_id=owner_user_id, scan_id=str(uuid4()))
+        session.execute(text("UPDATE scans SET status='RUNNING'"))
+        session.commit()
+        with pytest.raises(ValueError, match="completed owned scan unavailable"):
+            import_completed_scan(next_db, session, owner_user_id=owner_user_id, scan_id=scan_id)
+    fresh_report = fresh_scan["report"]
+    feedback = _review_args(next_db, fresh_report, fresh_report["facts"][0], "positive", "development", dev)
+    next_db.record_review(**feedback)
+    assert len(next_db.examples("development")) == 1
+    assert next_db.examples("validation") == []
+    invalid = _review_args(next_db, fresh_report, fresh_report["facts"][0], "positive", "validation", val)
+    with pytest.raises(ValueError, match="development only"):
+        next_db.record_review(**invalid)
+    next_db.close()
+    engine.dispose()
     with pytest.raises(ValueError, match="already consumed"):
         db.apply_approval(**args)
     with pytest.raises(ValueError, match="stale approval"):

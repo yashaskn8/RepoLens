@@ -47,6 +47,9 @@ def main():
     approval.add_argument("attestation")
     review = sub.add_parser("record-review")
     review.add_argument("attestation")
+    import_scan = sub.add_parser("import-scan")
+    import_scan.add_argument("owner_user_id")
+    import_scan.add_argument("scan_id")
     inherit = sub.add_parser("inherit")
     inherit.add_argument("previous_experiment")
     disable = sub.add_parser("disable")
@@ -111,6 +114,12 @@ def main():
                 result = {**db.evaluate(facts, args.version), "source_digest": args.expected_digest,
                           "repository": args.repository, "revision": args.revision,
                           "path_digest": args.path_digest, "fact_count": len(facts)}
+            elif args.command == "import-scan":
+                from app.adaptive.scan_experience import import_completed_scan
+                from app.core.database import SessionLocal
+                with SessionLocal() as session:
+                    result = import_completed_scan(db, session, owner_user_id=args.owner_user_id,
+                                                   scan_id=args.scan_id)
             elif args.command == "inherit":
                 result = {"inherited": db.inherit_development(args.previous_experiment)}
             elif args.command == "disable":

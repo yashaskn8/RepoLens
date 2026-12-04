@@ -351,6 +351,9 @@ class LocalKnowledge:
             CREATE TABLE IF NOT EXISTS captured_reports (
                 owner TEXT NOT NULL, scope TEXT NOT NULL, id TEXT NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY(owner,scope,id));
+            CREATE TABLE IF NOT EXISTS scan_capture_origins (
+                owner TEXT NOT NULL, scope TEXT NOT NULL, report TEXT NOT NULL,
+                scan_id TEXT NOT NULL, PRIMARY KEY(owner,scope,report,scan_id));
             CREATE TABLE IF NOT EXISTS review_receipts (
                 owner TEXT NOT NULL, id TEXT NOT NULL, scope TEXT NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY(owner,id));
@@ -497,28 +500,32 @@ class LocalKnowledge:
         if self.experiment is None:
             raise ValueError("managed experiment required")
         report = analyze_manifest(self, repo_dir, manifest, version=version)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._store_capture(report)
+        return report
+
+    def _store_capture(self, report):
+        """Store a verified capture inside the caller's transaction."""
         payload = canonical(report)
         if len(payload) > MAX_CAPTURE_BYTES:
             raise ValueError("capture byte budget exceeded")
         identity = report["report_digest"]
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            self._register_experiment()
-            existing = self.db.execute(
-                "SELECT payload FROM captured_reports WHERE owner=? AND scope=? AND id=?",
-                (self.owner, self.scope, identity)).fetchone()
-            if existing is not None:
-                if existing[0] != payload:
-                    raise ValueError("captured report identity mismatch")
-                return report
-            count = self.db.execute(
-                "SELECT count(*) FROM captured_reports WHERE owner=?",
-                (self.owner,)).fetchone()[0]
-            if count >= MAX_CAPTURES:
-                raise ValueError("capture budget exceeded")
-            self.db.execute("INSERT INTO captured_reports VALUES (?,?,?,?)",
-                            (self.owner, self.scope, identity, payload))
-        return report
+        self._register_experiment()
+        existing = self.db.execute(
+            "SELECT payload FROM captured_reports WHERE owner=? AND scope=? AND id=?",
+            (self.owner, self.scope, identity)).fetchone()
+        if existing is not None:
+            if existing[0] != payload:
+                raise ValueError("captured report identity mismatch")
+            return
+        count = self.db.execute(
+            "SELECT count(*) FROM captured_reports WHERE owner=?",
+            (self.owner,)).fetchone()[0]
+        if count >= MAX_CAPTURES:
+            raise ValueError("capture budget exceeded")
+        self.db.execute("INSERT INTO captured_reports VALUES (?,?,?,?)",
+                        (self.owner, self.scope, identity, payload))
 
     def _captured_fact(self, scope, report_id, fact_id):
         _check_hex(report_id)
@@ -557,6 +564,10 @@ class LocalKnowledge:
             key = policy[0 if partition == "development" else 1]
             receipt = verify_statement(key, statement, signature)
             observation = self._captured_fact(self.scope, report, fact)
+            if partition == "validation" and self.db.execute(
+                "SELECT 1 FROM scan_capture_origins WHERE owner=? AND scope=? AND report=? LIMIT 1",
+                (self.owner, self.scope, report)).fetchone():
+                raise ValueError("production scan captures are development only")
             example = Example(observation, label, receipt, partition)
             payload = canonical({"statement": statement, "signature": signature})
             existing = self.db.execute(
