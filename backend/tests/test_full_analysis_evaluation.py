@@ -180,9 +180,9 @@ def test_full_analysis_scope_runs_real_graph_and_grades_structurally(one_case_fu
     detail = report.full_analysis.trial_details[0]
     nodes = {event.node for event in detail.workflow_trace}
     assert {"mapper", "architecture", "integration", "security", "bug", "verifier", "finalize"} <= nodes
-    assert detail.fn == 1
-    assert detail.failure_attribution is not None
-    assert detail.failure_attribution.failure_class == FailureClass.UNKNOWN_ATTRIBUTION
+    assert detail.tp == 1 and detail.fn == 0
+    assert detail.failure_attribution is None
+    assert detail.published_matched_claim_ids == detail.matched_claim_ids
 
     serialized = json.dumps(report.model_dump(mode="json"), sort_keys=True)
     case = _positive_case()
@@ -896,18 +896,18 @@ def test_public_full_graph_keeps_unsupported_publications_at_zero():
     ))
     assert report.full_analysis is not None
     assert report.full_analysis.metrics.case_count == 35
-    assert report.full_analysis.metrics.tp == 6
+    assert report.full_analysis.metrics.tp == 9
     assert report.full_analysis.metrics.fp == 0
     assert report.full_analysis.metrics.true_negatives == 21
     assert report.full_analysis.metrics.unsupported_confirmations == 0
     assert report.metrics.hard_safety_violations == 0
-    # Missing expected findings remain measurable rather than being hidden.
-    assert report.full_analysis.metrics.tp + report.full_analysis.metrics.fn == 9
+    assert report.full_analysis.metrics.fn == 0
     matched_by_case = {
         detail.case_id: detail.published_matched_claim_ids
         for detail in report.full_analysis.trial_details
         if detail.tp
     }
+    assert sum(len(claim_ids) for claim_ids in matched_by_case.values()) == 9
     assert "SEC-CMDI-01A" in matched_by_case
     assert "SEC-SQLI-01A" in matched_by_case
 
