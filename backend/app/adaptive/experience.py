@@ -35,3 +35,30 @@ def verify_statement(key, statement, signature):
     except InvalidSignature as exc:
         raise ValueError("invalid review signature") from exc
     return digest({"statement": statement, "signature": signature})
+
+
+def approval_statement(*, owner, scope, action, expected_version, proposal,
+                       qualification, target_version, evidence):
+    """Canonical, domain-separated authorization of one registry transition."""
+    for value in (owner, scope, evidence):
+        _check_hex(value)
+    for version in (expected_version, target_version):
+        if version is not None and (type(version) is not int or not 1 <= version < 2**63):
+            raise ValueError("invalid approval version")
+    if action == "activate":
+        _check_hex(proposal)
+        _check_hex(qualification)
+        if target_version is not None:
+            raise ValueError("unexpected rollback target")
+    elif action == "rollback":
+        if target_version is None or proposal is not None or qualification is not None:
+            raise ValueError("invalid rollback approval")
+    elif action == "disable":
+        if any(x is not None for x in (proposal, qualification, target_version)):
+            raise ValueError("invalid disable approval")
+    else:
+        raise ValueError("unsupported approval action")
+    return {"type": "repolens-adaptive-approval/1", "owner": owner, "scope": scope,
+            "action": action, "expected_version": expected_version, "proposal": proposal,
+            "qualification": qualification, "target_version": target_version,
+            "evidence": evidence}

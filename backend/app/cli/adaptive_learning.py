@@ -41,6 +41,10 @@ def main():
     enroll = sub.add_parser("enroll-reviewers")
     enroll.add_argument("development_key")
     enroll.add_argument("validation_key")
+    approver = sub.add_parser("enroll-approver")
+    approver.add_argument("approval_key")
+    approval = sub.add_parser("apply-approval")
+    approval.add_argument("attestation")
     review = sub.add_parser("record-review")
     review.add_argument("attestation")
     inherit = sub.add_parser("inherit")
@@ -85,6 +89,16 @@ def main():
             elif args.command == "enroll-reviewers":
                 db.enroll_reviewers(args.development_key, args.validation_key)
                 result = {"enrolled": True}
+            elif args.command == "enroll-approver":
+                db.enroll_approver(args.approval_key)
+                result = {"enrolled": True}
+            elif args.command == "apply-approval":
+                attestation = json.loads(_read(args.attestation, 4096))
+                expected = {"action", "expected_version", "proposal", "qualification",
+                            "target_version", "evidence", "signature"}
+                if not isinstance(attestation, dict) or set(attestation) != expected:
+                    raise ValueError("invalid approval attestation fields")
+                result = {"version": db.apply_approval(**attestation)}
             elif args.command == "record-review":
                 attestation = json.loads(_read(args.attestation, 4096))
                 expected = {"report", "fact", "label", "partition", "evidence", "signature"}

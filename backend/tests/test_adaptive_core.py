@@ -606,6 +606,55 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
         db.record_review(**args)
     result = db.validate(proposal)
     assert result["passed"] and result["metrics"]["tp"] == 2
-    version = db.activate(proposal, result["qualification_digest"], digest("operator approval"))
-    assert db.evaluate([e.fact for _, e in validation], version)["advisories"]
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from app.adaptive.experience import approval_statement
+    approver = Ed25519PrivateKey.generate()
+    key = approver.public_key().public_bytes_raw().hex()
+    with pytest.raises(ValueError, match="distinct approver"):
+        db.enroll_approver(dev.public_key().public_bytes_raw().hex())
+    db.enroll_approver(key)
+    db.enroll_approver(key)
+    with pytest.raises(ValueError, match="already frozen"):
+        db.enroll_approver(Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex())
+    with pytest.raises(ValueError, match="signed approval required"):
+        db.activate(proposal, result["qualification_digest"], digest("operator approval"))
+    with pytest.raises(ValueError, match="signed approval required"):
+        db.disable(digest("operator approval"))
+
+    def signed(action, expected_version, *, proposal=None, qualification=None,
+               target_version=None, signer=approver):
+        args = {"action": action, "expected_version": expected_version, "proposal": proposal,
+                "qualification": qualification, "target_version": target_version,
+                "evidence": digest("operator approval")}
+        statement = approval_statement(owner=db.owner, scope=db.scope, **args)
+        return {**args, "signature": signer.sign(canonical(statement).encode("ascii")).hex()}
+
+    args = signed("activate", None, proposal=proposal, qualification=result["qualification_digest"])
+    wrong = signed("activate", None, proposal=proposal, qualification=result["qualification_digest"], signer=val)
+    with pytest.raises(ValueError, match="signature"):
+        db.apply_approval(**wrong)
+    with pytest.raises(ValueError, match="signature"):
+        db.apply_approval(**{**args, "evidence": digest("changed")})
+    version = db.apply_approval(**args)
+    target = [e.fact for _, e in validation]
+    active = db.evaluate(target, version)
+    assert active["advisories"]
+    with pytest.raises(ValueError, match="already consumed"):
+        db.apply_approval(**args)
+    with pytest.raises(ValueError, match="stale approval"):
+        db.apply_approval(**signed("disable", None))
+    with pytest.raises(ValueError, match="signed approval required"):
+        db.rollback(version, digest("unsigned"))
+    disabled = db.apply_approval(**signed("disable", version))
+    assert db.evaluate(target) == {"version": disabled, "advisories": []}
+    assert db.evaluate(target, version) == active
+    restored = db.apply_approval(**signed("rollback", disabled, target_version=version))
+    assert db.evaluate(target)["advisories"] == active["advisories"]
+    assert db.evaluate(target)["version"] == restored
+    # A valid signature cannot authorize a qualification whose evidence changed.
+    with db.db:
+        db.db.execute("DELETE FROM review_receipts WHERE owner=?", (db.owner,))
+    with pytest.raises(ValueError, match="signed review receipt missing"):
+        db.apply_approval(**signed("rollback", restored, target_version=version))
+    assert db.evaluate(target)["version"] == restored
     db.close()

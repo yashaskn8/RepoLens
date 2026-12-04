@@ -338,6 +338,11 @@ class LocalKnowledge:
             CREATE TABLE IF NOT EXISTS review_policies (
                 owner TEXT PRIMARY KEY, development_key TEXT NOT NULL,
                 validation_key TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS approval_policies (
+                owner TEXT PRIMARY KEY, approval_key TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS approval_receipts (
+                owner TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL,
+                payload TEXT NOT NULL, PRIMARY KEY(owner,id), UNIQUE(version));
             CREATE TABLE IF NOT EXISTS captured_reports (
                 owner TEXT NOT NULL, scope TEXT NOT NULL, id TEXT NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY(owner,scope,id));
@@ -396,6 +401,90 @@ class LocalKnowledge:
                 raise ValueError("review policy requires fresh owner registry")
             self.db.execute("INSERT INTO review_policies VALUES (?,?,?)",
                             (self.owner, development_key, validation_key))
+
+    def enroll_approver(self, approval_key):
+        """Pin a distinct operator-selected approval key for a signed-review owner."""
+        from app.adaptive.experience import public_key
+        public_key(approval_key)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            policy = self._review_policy()
+            if policy is None or approval_key in policy:
+                raise ValueError("distinct approver and enrolled reviewers required")
+            row = self.db.execute("SELECT approval_key FROM approval_policies WHERE owner=?",
+                                  (self.owner,)).fetchone()
+            if row is not None:
+                if row[0] != approval_key:
+                    raise ValueError("approval policy already frozen")
+                return
+            self.db.execute("INSERT INTO approval_policies VALUES (?,?)",
+                            (self.owner, approval_key))
+
+    def apply_approval(self, action, expected_version, proposal, qualification,
+                       target_version, evidence, signature):
+        """Apply a signed compare-and-swap transition under one write transaction."""
+        from app.adaptive.experience import approval_statement, verify_statement
+        if self.experiment is None:
+            raise ValueError("managed experiment required")
+        statement = approval_statement(owner=self.owner, scope=self.scope, action=action,
+            expected_version=expected_version, proposal=proposal, qualification=qualification,
+            target_version=target_version, evidence=evidence)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            key = self.db.execute("SELECT approval_key FROM approval_policies WHERE owner=?",
+                                  (self.owner,)).fetchone()
+            if key is None or self._review_policy() is None:
+                raise ValueError("approval policy required")
+            receipt = verify_statement(key[0], statement, signature)
+            if self.db.execute("SELECT 1 FROM approval_receipts WHERE owner=? AND id=?",
+                               (self.owner, receipt)).fetchone():
+                raise ValueError("approval already consumed")
+            current = self._registry_version(None)
+            if expected_version != (current[0] if current else None):
+                raise ValueError("stale approval version")
+            scope = self.scope
+            if action == "rollback":
+                old = self._registry_version(target_version)
+                scope, proposal, qualification = old[1:]
+            if proposal is not None:
+                self._qualified_rule(proposal, qualification, scope)
+                # Recompute the report from signed evidence on the activation path.
+                self._verify_qualified_corpus(scope, proposal, qualification)
+            self._register_experiment()
+            version = self._append_registry_version(scope, proposal, qualification, receipt)
+            payload = canonical({"statement": statement, "signature": signature})
+            self.db.execute("INSERT INTO approval_receipts VALUES (?,?,?,?)",
+                            (self.owner, receipt, version, payload))
+            return version
+
+    def _verify_qualified_corpus(self, scope, identity, qualification):
+        rule, development_digest = self._proposal(identity, scope)
+        policy = self._review_policy()
+        corpora = []
+        for partition in ("development", "validation"):
+            rows = self.db.execute(
+                "SELECT payload FROM observations WHERE scope=? AND partition=? ORDER BY id LIMIT ?",
+                (scope, partition, MAX_EXAMPLES + 1)).fetchall()
+            if len(rows) > MAX_EXAMPLES:
+                raise ValueError("example budget exceeded")
+            examples = [_example(row[0]) for row in rows]
+            for example in examples:
+                self._verify_review_receipt(example, policy)
+            corpora.append(examples)
+        development, validation = corpora
+        if self.corpus_digest(development) != development_digest:
+            raise ValueError("signed development corpus mismatch")
+        row = self.db.execute(
+            "SELECT payload FROM qualifications WHERE scope=? AND rule_id=? AND qualification_digest=?",
+            (scope, identity, qualification)).fetchone()
+        report = json.loads(row[0])
+        if (self.corpus_digest(validation) != report["validation"]
+                or qualify(rule, development, validation) != report["metrics"]):
+            raise ValueError("signed qualification corpus mismatch")
+
+    def _require_legacy_approval(self):
+        if self._review_policy() is not None:
+            raise ValueError("signed approval required")
 
     def capture_manifest(self, repo_dir, manifest, *, version=None):
         """Capture actual immutable-source analysis, never a caller-authored report."""
@@ -758,6 +847,7 @@ class LocalKnowledge:
         _check_hex(approval_digest)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            self._require_legacy_approval()
             self._qualified_rule(identity, qualification_digest, self.scope)
             if self.experiment is not None:
                 self._register_experiment()
@@ -773,6 +863,7 @@ class LocalKnowledge:
             raise ValueError("experiment required")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            self._require_legacy_approval()
             self._register_experiment()
             return self._append_registry_version(self.scope, None, None, approval_digest)
 
@@ -821,6 +912,7 @@ class LocalKnowledge:
                 raise ValueError("unknown version")
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
+                self._require_legacy_approval()
                 row = self._registry_version(version)
                 if row[2] is not None:
                     self._qualified_rule(row[2], row[3], row[1])
