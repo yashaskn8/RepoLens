@@ -133,7 +133,7 @@ class OllamaAdapter(BaseLLMAdapter):
             request.max_tokens if request.max_tokens is not None else request.budget.max_output_tokens
         )
         if request.json_mode:
-            payload["format"] = "json"
+            payload["format"] = request.output_schema if request.output_schema is not None else "json"
             # Disable hidden chain-of-thought preamble on thinking-capable local
             # models so structured JSON occupies message.content within num_predict.
             payload["think"] = False

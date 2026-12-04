@@ -76,9 +76,27 @@ class TrivyAdapter(BaseScannerAdapter):
 
         # Trivy output may be a dict with "Results" or a list of result objects
         if isinstance(data, dict):
-            if "Results" not in data or not isinstance(data["Results"], list):
+            # Trivy v0.77.0 declares Results with json:",omitempty".
+            # Only accept omission in a versioned report for the scanned root.
+            if "Results" not in data:
+                artifact = data.get("ArtifactName")
+                version = data.get("Trivy")
+                if (
+                    type(data.get("SchemaVersion")) is not int or data["SchemaVersion"] != 2
+                    or data.get("ArtifactType") not in ("filesystem", "repository")
+                    or not isinstance(artifact, str) or not os.path.isabs(artifact)
+                    or os.path.realpath(artifact) != os.path.realpath(repo_dir)
+                    or not isinstance(version, dict)
+                    or not isinstance(version.get("Version"), str) or not version["Version"]
+                    or not isinstance(data.get("ReportID"), str) or not data["ReportID"]
+                    or not isinstance(data.get("CreatedAt"), str) or not data["CreatedAt"]
+                ):
+                    raise ScannerOutputError(self.tool_name, "Expected 'Results' to be a JSON array")
+                results = []
+            elif not isinstance(data["Results"], list):
                 raise ScannerOutputError(self.tool_name, "Expected 'Results' to be a JSON array")
-            results = data["Results"]
+            else:
+                results = data["Results"]
             reported_errors = data.get("Errors")
             if reported_errors is not None and (
                 not isinstance(reported_errors, list) or bool(reported_errors)

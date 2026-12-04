@@ -345,7 +345,7 @@ async def test_ollama_requests_configured_context_window_and_disables_thinking_f
         await adapter.generate(schema_request)
         schema_payload = post.await_args.kwargs["json"]
         assert schema_payload["options"]["num_ctx"] == 8192
-        assert schema_payload["format"] == "json"
+        assert schema_payload["format"] == schema_request.output_schema
         assert schema_payload["think"] is False
 
         await adapter.generate(plain_request)
