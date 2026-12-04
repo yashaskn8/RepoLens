@@ -590,6 +590,8 @@ async def run_verifier_agent(
             "revision_target_ids": [],
         }
 
+    deterministic_mode = get_settings().AI_EXECUTION_MODE == "DETERMINISTIC"
+    unresolved_without_model = False
     seen_signatures: Set[Tuple[str, Optional[str], Optional[int]]] = set()
     attested_candidate_ids: Set[str] = set()
     candidates_for_llm: List[Tuple[Finding, str, TaskPolicy, str, str]] = []
@@ -664,6 +666,18 @@ async def run_verifier_agent(
             verified_findings.append(candidate)
             continue
 
+        if deterministic_mode:
+            # An exact source locator is not a semantic proof. Preserve the
+            # diagnostic without retrieval, generation, or autonomous revision.
+            unresolved_without_model = True
+            reason = "Deterministic verification lacks a supported proof; the claim remains unconfirmed."
+            candidate.verification_verdict = VerificationVerdict.POSSIBLE
+            candidate.verification_reason = reason
+            rejected_findings.append(_rejection_record(
+                candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason,
+            ))
+            continue
+
         code_slice = _bounded_text(attestation.code_snippet, 5_000)
 
         # 4. Independent Supporting Evidence Retrieval
@@ -717,7 +731,7 @@ async def run_verifier_agent(
             "model_executions": model_executions,
             "errors": errors,
             "status": "VERIFIED",
-            "verification_decision": "verified",
+            "verification_decision": "uncertain" if unresolved_without_model else "verified",
             "revision_target_ids": [],
         }
 

@@ -39,6 +39,20 @@ def _extract_content(file_content: str, start_line: int, end_line: int) -> str:
     return "\n".join(selected)
 
 
+def unique_chunkable_symbols(file_entry: FileEntry):
+    """Deduplicate exact line-based chunk identities before applying bounds."""
+    seen = set()
+    result = []
+    for symbol in file_entry.symbols:
+        if symbol.kind not in _CHUNKABLE_KINDS:
+            continue
+        identity = (symbol.name, _SYMBOL_KIND_MAP[symbol.kind], symbol.start_line, symbol.end_line)
+        if identity not in seen:
+            seen.add(identity)
+            result.append(symbol)
+    return result
+
+
 def chunk_file(
     file_entry: FileEntry,
     commit_sha: str,
@@ -60,7 +74,7 @@ def chunk_file(
     lines = file_content.split("\n")
     content_bytes = 0
 
-    chunkable_symbols = [s for s in file_entry.symbols if s.kind in _CHUNKABLE_KINDS]
+    chunkable_symbols = unique_chunkable_symbols(file_entry)
 
     if chunkable_symbols:
         for sym in chunkable_symbols:

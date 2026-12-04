@@ -32,6 +32,18 @@ CASES = [
 ]
 
 
+# Independent production-source coverage observations, not labeled accuracy cases.
+PRODUCTION_PORTFOLIO = {
+    "django": ("django", "django/django", "936ffb0bbeae533b8abbd8b8053b3c880e58f6a6"),
+    "fastapi": ("fastapi", "fastapi/fastapi", "8e36534d99c08c75ee1cbaa76c2e902235bfe402"),
+    "celery": ("celery", "celery/celery", "26ac5f57add029f77c4c667ebc944b78a53e04d8"),
+    "nest": ("nest", "nestjs/nest", "18326f418519b732805a8fbea0974fabf5189bf3"),
+}
+portfolio_target = os.environ.get("REPOLENS_OFFLINE_PORTFOLIO")
+if portfolio_target:
+    CASES = [PRODUCTION_PORTFOLIO[portfolio_target]]
+
+
 @pytest.mark.skipif(not os.environ.get("REPOLENS_OFFLINE_CORPUS"), reason="requires provisioned public corpus")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name,repository,revision", CASES)
@@ -39,6 +51,7 @@ async def test_preprovisioned_public_scan(e2e_client, tmp_path, name, repository
     settings = get_settings()
     assert settings.AI_EXECUTION_MODE == "DETERMINISTIC"
     assert not settings.LOCAL_LLM_ENABLED
+    assert not settings.LOCAL_EMBEDDING_ENABLED
     assert not any(getattr(settings, key) for key in (
         "GEMINI_API_KEY", "NVIDIA_API_KEY", "GROQ_API_KEY", "HUGGINGFACE_API_KEY",
         "CLOUDFLARE_API_TOKEN", "MISTRAL_API_KEY", "OPENROUTER_API_KEY", "COHERE_API_KEY",
@@ -124,6 +137,13 @@ async def test_preprovisioned_public_scan(e2e_client, tmp_path, name, repository
                     } for f in findings
                 ],
             }
+            if portfolio_target:
+                # This exploratory corpus has no independent finding labels.
+                # Publish only coverage and aggregate counts, not third-party issue details.
+                report["scope"] = "PRODUCTION_SOURCE_COVERAGE_OBSERVATION"
+                report["finding_count"] = len(findings)
+                report["accuracy_measured"] = False
+                report.pop("findings")
             output = Path(os.environ["REPOLENS_OFFLINE_REPORT_DIR"])
             output.mkdir(parents=True, exist_ok=True)
             (output / f"{name}.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
