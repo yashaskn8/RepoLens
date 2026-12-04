@@ -14,7 +14,7 @@ RepoLens treats all submitted codebases as untrusted passive data, enforcing hos
 - **Cross-Layer Contract Intelligence**: Builds bounded, provenance-carrying dependency and route views between frontend client endpoints (`fetch`/`axios`) and backend route handlers (FastAPI). Repository-wide absence remains `UNKNOWN` whenever traversal is partial.
 - **Pull Request & Change Intelligence**: Uses immutable Git tree/object comparison to skip equal subtrees, analyzes only changed source regions, and checkpoints bounded upstream impact frontiers.
 - **Evidence-Grounded AI Reasoning**: Specialist agents operate only on verified machine evidence (AST nodes, line citations, and scanner findings). Claims lacking direct source citations are discarded by the finding verifier.
-- **Local-First, Cost-Aware AI**: Persistent fact/projection reuse, candidate deduplication, exact and semantic caching, targeted evidence-role retrieval, optional local embeddings, and opt-in loopback Ollama reduce model work without changing verifier authority.
+- **Local-First, Cost-Aware AI**: Persistent fact/projection reuse, candidate deduplication, exact and semantic caching, targeted evidence-role retrieval, deterministic lexical/graph retrieval, and legacy opt-in loopback Ollama reduce model work without changing verifier authority.
 - **Guarded Remediation & Safe Delivery**: Generates scoped candidate patches with 12-check AST verification. Remediation pauses at human approval boundaries; optional delivery to GitHub is restricted to isolated branch PRs by authenticated operators.
 
 ---
@@ -123,10 +123,6 @@ source .venv/bin/activate
 # Install dependencies in editable mode
 python -m pip install -e ".[dev]"
 
-# Optional: enable local Sentence Transformers retrieval support.
-# No model is downloaded by normal installation or CI.
-python -m pip install -e ".[local-ml]"
-
 # Local/development schema setup
 alembic upgrade head
 
@@ -200,7 +196,7 @@ Key configuration areas:
 - `AUTH_COOKIE_SECURE`: Must be `true` in production over HTTPS.
 - `CORS_ORIGINS` & `TRUSTED_HOSTS`: Explicit comma-separated allowed origins/hosts.
 - `GEMINI_API_KEY`, `GROQ_API_KEY`, `NVIDIA_API_KEY`, `HUGGINGFACE_API_KEY`: Optional provider keys for AI-assisted reasoning.
-- `LOCAL_EMBEDDING_*`: Optional lazy local embeddings; downloads are denied by default and failure preserves exact/lexical/graph retrieval.
+- `AI_EXECUTION_MODE`: Defaults to `DETERMINISTIC`. The pretrained local embedding package and loader have been removed; legacy embedding settings do not enable a bundled model.
 - `LOCAL_LLM_ENABLED` and `OLLAMA_*`: Opt-in loopback-only local generation for low-risk tasks; RepoLens never starts or pulls Ollama models.
 - `AI_EXACT_CACHE_*`, `AI_SEMANTIC_CACHE_*`, `AI_SINGLEFLIGHT_*`: Bounded, tenant/evidence-scoped AI reuse controls. Semantic reuse is never authoritative for verification, patches, authorization, or GitHub writes.
 - `GITHUB_DELIVERY_ENABLED` & `GITHUB_PR_REVIEW_WRITE_ENABLED`: Guarded write flags (default: `false`).
