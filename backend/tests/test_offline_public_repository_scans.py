@@ -1,0 +1,129 @@
+"""Opt-in authenticated scans of real, pre-provisioned Git snapshots.
+
+Only acquisition and dispatch are substituted by the local test harness.
+No inference, scanner result, finding, evidence, or analysis graph is mocked.
+This is a two-case known-regression observation, not a held-out benchmark.
+"""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from app.api.routes.scans import execute_background_scan
+from app.core.config import get_settings
+from app.ingestion.clone import safe_git_environment
+from app.models.finding import FindingModel
+from app.models.scan import ScanModel
+from app.services.finding_grounding import is_canonical_confirmed_finding
+from tests.conftest import TestingSessionLocal
+from tests.test_e2e_correctness_release_gate import e2e_client  # noqa: F401
+
+
+CASES = [
+    ("humanize", "python-humanize/humanize", "2ddb5903cdc1c7e6eb6b083f4f99f73db50aecd9"),
+    ("weaviate", "weaviate/weaviate-python-client", "3e548f8f9936fb907566f6e7e7eede40c5274b8b"),
+]
+
+
+@pytest.mark.skipif(not os.environ.get("REPOLENS_OFFLINE_CORPUS"), reason="requires provisioned public corpus")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,repository,revision", CASES)
+async def test_preprovisioned_public_scan(e2e_client, tmp_path, name, repository, revision):
+    settings = get_settings()
+    assert settings.AI_EXECUTION_MODE == "DETERMINISTIC"
+    assert not settings.LOCAL_LLM_ENABLED
+    assert not any(getattr(settings, key) for key in (
+        "GEMINI_API_KEY", "NVIDIA_API_KEY", "GROQ_API_KEY", "HUGGINGFACE_API_KEY",
+        "CLOUDFLARE_API_TOKEN", "MISTRAL_API_KEY", "OPENROUTER_API_KEY", "COHERE_API_KEY",
+    ))
+    source = Path(os.environ["REPOLENS_OFFLINE_CORPUS"]) / name
+    assert source.is_dir()
+    git_env = safe_git_environment()
+
+    def head(path):
+        return subprocess.check_output(
+            ["git", "-C", str(path), "rev-parse", "HEAD"], env=git_env,
+            text=True, timeout=15,
+        ).strip()
+
+    assert head(source) == revision
+    workspaces = []
+    repo_url = f"https://github.com/{repository}.git"
+
+    def acquire(repo_url, branch=None, **kwargs):
+        assert repo_url == f"https://github.com/{repository}.git"
+        dest = tempfile.mkdtemp(prefix="repolens-offline-scan-")
+        workspaces.append(dest)
+        subprocess.run(
+            ["git", "-c", "core.autocrlf=false", "clone", "--no-local", "--no-checkout",
+             "--", str(source), dest],
+            env=git_env, check=True, capture_output=True, timeout=60,
+        )
+        subprocess.run(
+            ["git", "-C", dest, "-c", "core.autocrlf=false", "checkout", "--detach", revision],
+            env=git_env, check=True, capture_output=True, timeout=30,
+        )
+        assert head(dest) == revision
+        return dest, revision
+
+    started = time.perf_counter()
+    try:
+        with patch("app.api.routes.scans.SessionLocal", side_effect=TestingSessionLocal), \
+             patch("app.api.routes.scans.clone_repository", side_effect=acquire), \
+             patch("app.services.scan_recovery.ScanDispatcher.dispatch_scan", return_value=MagicMock()):
+            created = e2e_client.post("/api/v1/scans", json={"repository_url": repo_url})
+            assert created.status_code == 202, created.text
+            scan_id = created.json()["id"]
+            await execute_background_scan(
+                scan_id=scan_id, repo_url=repo_url, branch=None,
+                checkpoint_db_path=str(tmp_path / "checkpoint.sqlite"),
+            )
+
+        db = TestingSessionLocal()
+        try:
+            scan = db.get(ScanModel, scan_id)
+            assert scan is not None
+            metadata = scan.model_metadata or {}
+            findings = db.query(FindingModel).filter_by(scan_id=scan_id).all()
+            report = {
+                "scope": "AUTHENTICATED_PREPROVISIONED_PUBLIC_REPOSITORY_SCAN",
+                "repository": repository, "expected_revision": revision,
+                "actual_revision": scan.commit_hash, "status": scan.status,
+                "elapsed_ms": (time.perf_counter() - started) * 1000,
+                "execution_mode": settings.AI_EXECUTION_MODE,
+                "workflow_completion_status": metadata.get("workflow_completion_status"),
+                "cloud_budget": metadata.get("ai_cloud_budget"),
+                "index_coverage": metadata.get("index_coverage"),
+                "analysis_scope": metadata.get("analysis_scope"),
+                "verification_summary": metadata.get("verification_summary"),
+                "findings": [
+                    {
+                        "title": f.title, "description": f.description,
+                        "category": f.category, "rule_id": f.rule_id,
+                        "detector": f.detector_id, "verdict": f.verification_verdict,
+                        "evidence": [
+                            {"path": e.file_path, "start": e.start_line, "end": e.end_line}
+                            for e in f.evidences
+                        ],
+                    } for f in findings
+                ],
+            }
+            output = Path(os.environ["REPOLENS_OFFLINE_REPORT_DIR"])
+            output.mkdir(parents=True, exist_ok=True)
+            (output / f"{name}.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+            assert scan.commit_hash == revision
+            assert scan.status == "COMPLETED", metadata.get("error")
+            assert (metadata.get("ai_cloud_budget") or {}).get("used_cloud_calls") == 0
+            assert all(is_canonical_confirmed_finding(f, expected_commit_sha=revision) for f in findings)
+        finally:
+            db.close()
+    finally:
+        for workspace in workspaces:
+            shutil.rmtree(workspace, ignore_errors=True)
