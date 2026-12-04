@@ -801,3 +801,34 @@ def test_duplicate_atomic_contract_is_not_confirmation_evidence():
     )
     assert verdict == "POSSIBLE"
     assert severity == "MEDIUM"
+
+
+@pytest.mark.asyncio
+async def test_model_free_verification_abstains_without_retrieval_or_generation(workspace_with_code, monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "AI_EXECUTION_MODE", "DETERMINISTIC")
+    finding = _finding_with_atomic_claims()
+    context = SimpleNamespace(build_context_bundle=AsyncMock(
+        side_effect=AssertionError("unneeded model-free verifier retrieval"),
+    ))
+    runtime = _verifier_runtime(workspace_with_code, context)
+    state = {
+        "scan_id": str(finding.scan_id),
+        "commit_hash": "test-snapshot",
+        "repo_dir": workspace_with_code,
+        "candidate_findings": [finding],
+    }
+    with patch("app.agents.verifier.get_llm_router") as router, \
+         patch("app.agents.verifier.resolve_analysis_llm_router") as resolver:
+        result = await run_verifier_agent(state, runtime=runtime)
+    assert result["verified_findings"] == []
+    assert len(result["rejected_findings"]) == 1
+    assert result["rejected_findings"][0]["finding_id"] == str(finding.id)
+    assert result["rejected_findings"][0]["verdict"] == VerificationVerdict.POSSIBLE.value
+    assert result["verification_decision"] == "uncertain"
+    assert result["revision_target_ids"] == []
+    assert result["model_executions"] == []
+    context.build_context_bundle.assert_not_awaited()
+    router.assert_not_called()
+    resolver.assert_not_called()
