@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 0e6b246c8624e19f8f76f235c82578ee2e838a7f
+      CANDIDATE_SHA: 38476bdaa76738d101398852c23d1beeea0a9d0d
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -51,7 +51,7 @@ jobs:
               export DATABASE_URL="sqlite:///$results/security-test.db"
               "$python" -m alembic upgrade head
               "$python" -m pytest -q tests/test_request_body_limit.py --junitxml="$results/request-boundary.xml"
-              "$python" -m pytest -q tests/test_agent_security_harness.py tests/test_ai_execution_mode.py tests/test_model_free_boundaries.py tests/test_ai_admission_economy.py tests/test_local_embeddings.py tests/test_offline_llm_path_qualification.py tests/test_ollama_adapter.py tests/test_verifier_attestation_bounds.py tests/test_phase4_security.py tests/test_phase5_security.py tests/test_phase6_security.py tests/test_phase7_security.py tests/test_phase8_security.py tests/test_scanner_process_isolation.py tests/test_scanner_adapters.py tests/test_scanner_completeness.py tests/test_chainbrain_supply_chain.py tests/test_chainbrain_ai_explanations.py --junitxml="$results/security-regressions.xml"
+              "$python" -m pytest -q tests/test_agent_security_harness.py tests/test_ai_execution_mode.py tests/test_model_free_boundaries.py tests/test_verifier_rigor.py tests/test_ai_admission_economy.py tests/test_local_embeddings.py tests/test_offline_llm_path_qualification.py tests/test_ollama_adapter.py tests/test_verifier_attestation_bounds.py tests/test_phase4_security.py tests/test_phase5_security.py tests/test_phase6_security.py tests/test_phase7_security.py tests/test_phase8_security.py tests/test_scanner_process_isolation.py tests/test_scanner_adapters.py tests/test_scanner_completeness.py tests/test_chainbrain_supply_chain.py tests/test_chainbrain_ai_explanations.py --junitxml="$results/security-regressions.xml"
               "$python" -m app.evaluation.security --mode scripted --output "$results/agent-security.json" > "$results/agent-security-summary.log"
             '"'"' bash "$3" "$4"
           ' bash "$USER" "$HOME" "$PWD/.venv/bin/python" "$RUNNER_TEMP/defensive-security"
@@ -72,14 +72,14 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: 0e6b246c8624e19f8f76f235c82578ee2e838a7f
+      candidate_sha: 38476bdaa76738d101398852c23d1beeea0a9d0d
 
   offline-public-scans:
     needs: isolated-security-regression
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 0e6b246c8624e19f8f76f235c82578ee2e838a7f
+      CANDIDATE_SHA: 38476bdaa76738d101398852c23d1beeea0a9d0d
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -153,7 +153,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      CANDIDATE_SHA: 0e6b246c8624e19f8f76f235c82578ee2e838a7f
+      CANDIDATE_SHA: 38476bdaa76738d101398852c23d1beeea0a9d0d
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
