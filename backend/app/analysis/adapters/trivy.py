@@ -34,7 +34,23 @@ class TrivyAdapter(BaseScannerAdapter):
     def _accepted_exit_codes(self) -> FrozenSet[int]:
         return frozenset({0})
 
+    def is_available(self) -> bool:
+        settings = get_settings()
+        if settings.SCANNER_OFFLINE:
+            cache = settings.TRIVY_CACHE_DIR
+            if not os.path.isabs(cache) or not os.path.isfile(os.path.join(cache, "db", "trivy.db")):
+                return False
+        return super().is_available()
+
     def _build_command(self, repo_dir: str) -> List[str]:
+        settings = get_settings()
+        if settings.SCANNER_OFFLINE:
+            return [
+                self.tool_path, "fs", "--cache-dir", settings.TRIVY_CACHE_DIR,
+                "--offline-scan", "--skip-db-update", "--skip-java-db-update",
+                "--skip-check-update", "--scanners", "vuln,secret,misconfig",
+                "--format", "json", "--quiet", repo_dir,
+            ]
         return [
             self.tool_path,
             "fs",

@@ -252,3 +252,40 @@ def test_chainbrain_large_javascript_inventory_does_not_trigger_metadata_limit(t
     result = analyze_supply_chain_repository(str(tmp_path), manifest)
     assert result.status.value == "COMPLETED"
     assert result.findings == []
+
+
+def test_chainbrain_truncated_manifest_uses_only_attested_complete_inventory(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+    from app.ingestion.schemas import AnalysisScope, FileEntry, RepositoryManifest
+    from app.analysis.chainbrain import analyze_supply_chain_repository
+    from app.analysis.schemas import ToolStatus
+
+    raw = b"demo>=1.0\n"
+    (tmp_path / "requirements.txt").write_bytes(raw)
+    sha = "a" * 40
+    manifest = RepositoryManifest(
+        repository_url="https://github.com/example/repo", commit_hash=sha,
+        analysis_scope=AnalysisScope(truncated=True, reason="bounded_active_manifest"),
+    )
+    entry = FileEntry(path="requirements.txt", size_bytes=len(raw),
+                      content_sha256=hashlib.sha256(raw).hexdigest())
+    snapshot = SimpleNamespace(status="SEALED", coverage={"inventory_complete": True})
+    index = SimpleNamespace(building=False, commit_sha=sha, tenant_id="test",
+                            repository_url=manifest.repository_url, repo_dir=str(tmp_path),
+                            snapshot=lambda: snapshot,
+                            iter_files=lambda: iter([SimpleNamespace(path=entry.path)]),
+                            close=lambda: None)
+    monkeypatch.setattr("app.indexing.evidence_authority.resolve_indexed_evidence_file",
+                        lambda *args, **kwargs: entry)
+    result = analyze_supply_chain_repository(str(tmp_path), manifest, persistent_index=index)
+    assert result.status == ToolStatus.COMPLETED
+    assert any(f.rule_id == "CB-PY-001" for f in result.findings)
+    snapshot.coverage["inventory_complete"] = False
+    assert analyze_supply_chain_repository(str(tmp_path), manifest, persistent_index=index).status == ToolStatus.INVALID_OUTPUT
+    snapshot.coverage["inventory_complete"] = True
+    (tmp_path / "requirements.txt").write_bytes(b"changed")
+    assert analyze_supply_chain_repository(str(tmp_path), manifest, persistent_index=index).status == ToolStatus.INVALID_OUTPUT
+    monkeypatch.setattr("app.indexing.evidence_authority.resolve_indexed_evidence_file",
+                        lambda *args, **kwargs: None)
+    assert analyze_supply_chain_repository(str(tmp_path), manifest, persistent_index=index).status == ToolStatus.INVALID_OUTPUT

@@ -34,7 +34,27 @@ class OSVScannerAdapter(BaseScannerAdapter):
     def _accepted_exit_codes(self) -> FrozenSet[int]:
         return frozenset({0, 1})
 
+    def is_available(self) -> bool:
+        settings = get_settings()
+        if settings.SCANNER_OFFLINE:
+            cache = settings.OSV_OFFLINE_CACHE_DIR
+            if not os.path.isabs(cache) or not os.path.isdir(cache) or not os.listdir(cache):
+                return False
+        return super().is_available()
+
+    def _process_environment(self) -> dict[str, str]:
+        env = super()._process_environment()
+        settings = get_settings()
+        if settings.SCANNER_OFFLINE:
+            env["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"] = settings.OSV_OFFLINE_CACHE_DIR
+        return env
+
     def _build_command(self, repo_dir: str) -> List[str]:
+        if get_settings().SCANNER_OFFLINE:
+            return [
+                self.tool_path, "scan", "source", "--offline", "--format", "json",
+                "--recursive", repo_dir,
+            ]
         return [
             self.tool_path,
             "--json",

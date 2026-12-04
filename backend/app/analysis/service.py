@@ -125,7 +125,9 @@ class RepositoryIntelligenceService:
         # Keep its status separate: incomplete metadata is INVALID_OUTPUT,
         # never silently counted as zero package risk.
         try:
-            supply_result = await asyncio.to_thread(analyze_supply_chain_repository, repo_dir, manifest)
+            supply_result = await asyncio.to_thread(
+                analyze_supply_chain_repository, repo_dir, manifest, persistent_index=persistent_index,
+            )
         except Exception:
             logger.error("ChainBrain package risk analyzer failed (details withheld).")
             supply_result = ScannerResult(
