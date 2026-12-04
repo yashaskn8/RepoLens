@@ -3,11 +3,11 @@
 The server operator provisions per-owner SQLite registries outside workspaces.
 No HTTP request controls database paths, reviewer keys or experiment identity.
 """
-import json
 from pathlib import Path
 import sqlite3
 
-from app.adaptive.core import LocalKnowledge, MAX_CAPTURE_BYTES, digest
+from app.adaptive.core import LocalKnowledge, digest
+from app.adaptive.reports import validate_report
 from app.adaptive.repository import analyze_manifest
 from app.ingestion.manifest import _is_link_or_reparse_point
 
@@ -42,11 +42,12 @@ def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
     if isinstance(previous, dict) and previous.get("status") == "completed":
         try:
             report = previous["report"]
-            payload = {k: v for k, v in report.items() if k != "report_digest"}
             if (previous["policy"] != POLICY or previous["owner"] != owner
-                    or report["repository"] != repository or report["revision"] != revision
-                    or digest(payload) != report["report_digest"]):
+                    or previous.get("classification") != "ADVISORY_ONLY"):
                 raise ValueError("historical report mismatch")
+            validate_report(report, repository=repository, revision=revision)
+            if report["version"] is None:
+                raise ValueError("historical report has no approved version")
             return previous
         except (KeyError, TypeError, ValueError):
             return _status("unavailable", "historical_report_invalid")
@@ -72,8 +73,7 @@ def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
             return _status("disabled", "no_approved_version")
         db.verify_scan_version(pinned["version"])
         report = analyze_manifest(db, workspace, manifest, version=pinned["version"])
-        if len(json.dumps(report, sort_keys=True, ensure_ascii=True)) > MAX_CAPTURE_BYTES:
-            return _status("unavailable", "report_budget")
+        validate_report(report, repository=repository, revision=revision)
         return {"policy": POLICY, "classification": "ADVISORY_ONLY", "status": "completed",
                 "owner": owner, "report": report}
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error):

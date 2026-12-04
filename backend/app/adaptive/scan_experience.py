@@ -7,7 +7,8 @@ from uuid import UUID
 
 from sqlalchemy import select
 
-from app.adaptive.core import Fact, MAX_CAPTURES, MAX_CAPTURE_BYTES, MAX_FACTS, canonical, digest
+from app.adaptive.core import MAX_CAPTURES, digest
+from app.adaptive.reports import validate_report
 from app.adaptive.scan_bridge import POLICY, scan_owner_scope
 from app.models.scan import ScanModel
 from app.schemas.enums import ScanStatus
@@ -34,22 +35,11 @@ def import_completed_scan(knowledge, session, *, owner_user_id: str, scan_id: st
             or envelope.get("owner") != owner):
         raise ValueError("scan advisory report unavailable")
     report = envelope.get("report")
-    if not isinstance(report, dict) or len(canonical(report)) > MAX_CAPTURE_BYTES:
-        raise ValueError("invalid scan report")
-    payload = {k: v for k, v in report.items() if k != "report_digest"}
-    if (digest(payload) != report.get("report_digest")
-            or report.get("repository") != digest(row.repository_url)
-            or report.get("revision") != row.commit_hash
-            or report.get("policy") != "manifest-advisory/1"
-            or report.get("classification") != "ADVISORY_ONLY"):
-        raise ValueError("scan report identity mismatch")
-    data = report.get("facts")
-    if not isinstance(data, list) or not 1 <= len(data) <= MAX_FACTS:
+    if not row.commit_hash:
+        raise ValueError("scan revision unavailable")
+    facts = validate_report(report, repository=digest(row.repository_url), revision=row.commit_hash)
+    if not facts:
         raise ValueError("scan fact budget or empty evidence")
-    facts = [Fact(**item) for item in data]
-    if (len({fact.identity for fact in facts}) != len(facts)
-            or any(f.repository != report["repository"] or f.revision != report["revision"] for f in facts)):
-        raise ValueError("scan fact identity mismatch")
     with knowledge.db:
         knowledge.db.execute("BEGIN IMMEDIATE")
         if knowledge._review_policy() is None:

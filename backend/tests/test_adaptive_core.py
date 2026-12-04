@@ -846,3 +846,35 @@ def test_legacy_full_registry_can_disable_once(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="activation budget"):
         db.disable(digest("another"))
     db.close()
+
+
+def test_report_validation_rejects_inconsistent_evidence(tmp_path):
+    from copy import deepcopy
+    from app.adaptive.repository import analyze_manifest
+    from app.adaptive.reports import validate_report
+    root, manifest = _git_fixture(tmp_path, {"a.py": "def f() -> int: return None\n"})
+    db = LocalKnowledge(tmp_path / "db", digest("owner"), digest("experiment"))
+    for e in corpus("development", "dev"):
+        db.record(e)
+    version = _qualify_and_activate(db, corpus("validation", "val"))
+    report = analyze_manifest(db, str(root), manifest, version=version)
+    assert len(validate_report(report)) == 1 and report["advisories"]
+
+    def changed(update):
+        altered = deepcopy(report)
+        update(altered)
+        altered["report_digest"] = digest({k: v for k, v in altered.items() if k != "report_digest"})
+        return altered
+
+    for mutate in (
+        lambda r: r["advisories"][0].update(line=999),
+        lambda r: r["advisories"].append(r["advisories"][0]),
+        lambda r: r["facts"].append(r["facts"][0]),
+        lambda r: r.update(version=True),
+        lambda r: r["coverage"].update(complete=True, unavailable=1),
+        lambda r: r.update(classification="CONFIRMED"),
+        lambda r: r["facts"][0].update(repository=digest("other")),
+    ):
+        with pytest.raises(ValueError):
+            validate_report(changed(mutate))
+    db.close()

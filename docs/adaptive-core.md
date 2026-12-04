@@ -58,3 +58,7 @@ Use `--vocabulary flow-return/1` for extract/capture/analyze under a disabled ve
 ### Governance hardening
 
 Signed rollback now verifies the selected earlier signed target and its bounded rollback chain. Legacy unsigned versions remain locally readable but cannot be signed rollback targets. The registry reserves its last version slot for disabling and permits a single additional disable if an older active registry was already full. SQLite connections limit row allocation, prohibit attachments and disable trusted schema. This does not establish protection from whole-database replacement or independent key custody.
+
+### Report validation hardening
+
+All stored captures, scan replay and completed-scan imports share one structural validator. It checks the canonical digest, pinned repository/revision, vocabulary, fact identities, advisory references, version and coverage counters against bounded schemas. A digest proves internal consistency, not authenticated source or writer authority. The application database and operator-owned registry remain trusted boundaries.

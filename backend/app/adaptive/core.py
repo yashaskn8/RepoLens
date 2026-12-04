@@ -563,9 +563,9 @@ class LocalKnowledge:
 
     def _store_capture(self, report):
         """Store a verified capture inside the caller's transaction."""
+        from app.adaptive.reports import validate_report
+        validate_report(report)
         payload = canonical(report)
-        if len(payload) > MAX_CAPTURE_BYTES:
-            raise ValueError("capture byte budget exceeded")
         identity = report["report_digest"]
         self._register_experiment()
         existing = self.db.execute(
@@ -593,16 +593,12 @@ class LocalKnowledge:
             raise ValueError("captured report unavailable")
         if len(row[0]) > MAX_CAPTURE_BYTES:
             raise ValueError("capture byte budget exceeded")
+        from app.adaptive.reports import validate_report
         report = json.loads(row[0])
-        if report.pop("report_digest") != report_id or digest(report) != report_id:
+        if not isinstance(report, dict) or report.get("report_digest") != report_id:
             raise ValueError("captured report identity mismatch")
-        if report["policy"] != "manifest-advisory/1" or len(report["facts"]) > MAX_FACTS:
-            raise ValueError("unsupported captured report")
-        for data in report["facts"]:
-            fact = Fact(**data)
+        for fact in validate_report(report):
             if fact.identity == fact_id:
-                if fact.repository != report["repository"] or fact.revision != report["revision"]:
-                    raise ValueError("captured fact identity mismatch")
                 return fact
         raise ValueError("fact absent from captured report")
 
