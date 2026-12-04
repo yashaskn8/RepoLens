@@ -66,6 +66,8 @@ class LocalEmbeddingAdapter(EmbeddingProvider):
         between ``embed_query`` (for ``"query"`` / ``"search_query"``)
         and ``embed_documents`` (for everything else).
         """
+        if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+            raise RuntimeError("Embedding inference is disabled by the execution mode.")
         if request.model != self.default_model:
             raise ValueError(
                 f"Local embedding model override '{request.model}' does not match loaded model "

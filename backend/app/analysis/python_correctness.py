@@ -30,10 +30,19 @@ def _body_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
         node = pending.pop()
         if not isinstance(node, _SCOPE_BOUNDARIES):
             yield node
-            if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
+            if isinstance(node, (ast.If, ast.While)) and isinstance(node.test, ast.Constant):
                 pending.extend(reversed(list(_reachable(node.body if node.test.value else node.orelse))))
             else:
-                pending.extend(reversed(list(ast.iter_child_nodes(node))))
+                children = []
+                for _, value in ast.iter_fields(node):
+                    if isinstance(value, list):
+                        # Statement suites have independent control flow. A
+                        # terminating statement cannot make later statements
+                        # in the same suite reachable.
+                        children.extend(_reachable(item for item in value if isinstance(item, ast.AST)))
+                    elif isinstance(value, ast.AST):
+                        children.append(value)
+                pending.extend(reversed(children))
 
 
 def _signature(args: ast.arguments) -> Signature:
