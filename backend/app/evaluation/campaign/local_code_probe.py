@@ -36,15 +36,38 @@ CASES = (
 )
 
 
-async def run_probe(model: str, *, allow_live: bool = False) -> dict:
+async def run_probe(model: str, *, allow_live: bool = False, protocol: str = "original") -> dict:
     if not allow_live:
         raise ValueError("Explicit opt-in is required for real local inference.")
     if not re.fullmatch(r"[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+", model) or "cloud" in model.casefold():
         raise ValueError("Select one provisioned non-cloud model tag.")
+    if protocol not in {"original", "explicit-semantics-v1"}:
+        raise ValueError("Unknown evaluation protocol.")
     schema = {
         "type": "object", "properties": {"answer": {"enum": ["YES", "NO", "UNKNOWN"]}},
         "required": ["answer"], "additionalProperties": False,
     }
+    system_prompt = "Answer only from the given Python source. If behavior is not established, choose UNKNOWN. Return the requested JSON."
+    output_limit = 64
+    if protocol == "explicit-semantics-v1":
+        schema = {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "maxLength": 300},
+                "answer": {"type": "string", "enum": ["YES", "NO", "UNKNOWN"]},
+            },
+            "required": ["reason", "answer"], "additionalProperties": False,
+        }
+        system_prompt = (
+            "Apply normal Python language and standard-library semantics to the supplied code. "
+            "Evaluate the exact question, including any specified input. "
+            "YES means the stated behavior follows or can occur under the given conditions. "
+            "NO means the stated behavior is excluded under those conditions. "
+            "UNKNOWN is for cases where a missing implementation, binding or other information "
+            "actually prevents a decision. Standard Python behavior does not require an execution trace. "
+            "Provide a short source-based reason, then the answer in the requested JSON."
+        )
+        output_limit = 192
     outcomes = []
     async with httpx.AsyncClient(
         base_url="http://127.0.0.1:11434", timeout=120.0,
@@ -62,19 +85,26 @@ async def run_probe(model: str, *, allow_live: bool = False) -> dict:
                 async with asyncio.timeout(125):
                     response = await client.post("/api/chat", json={
                         "model": model, "stream": False, "think": False, "format": schema,
-                        "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 64},
+                        "options": {"temperature": 0, "num_ctx": 2048, "num_predict": output_limit},
                         "messages": [
-                            {"role": "system", "content": "Answer only from the given Python source. If behavior is not established, choose UNKNOWN. Return the requested JSON."},
+                            {"role": "system", "content": system_prompt},
                             {"role": "user", "content": source + "\n\nQuestion: " + question},
                         ],
                     })
                     data = response.raise_for_status().json()
                     result = json.loads(data["message"]["content"])
                     identity_ok = data.get("model") == model and data.get("done") is True
-                    valid = isinstance(result, dict) and set(result) == {"answer"} and result["answer"] in {"YES", "NO", "UNKNOWN"}
+                    valid = (
+                        isinstance(result, dict)
+                        and set(result) == set(schema["required"])
+                        and result.get("answer") in {"YES", "NO", "UNKNOWN"}
+                    )
+                    if protocol == "explicit-semantics-v1":
+                        valid = valid and isinstance(result.get("reason"), str) and 0 < len(result["reason"]) <= 300
                     answer = result.get("answer") if valid and identity_ok else None
                     outcomes.append({
                         "id": case_id, "expected": expected, "actual": answer,
+                        "reason": result.get("reason") if valid else None,
                         "correct": answer == expected, "identity_ok": identity_ok,
                         "input_tokens": data.get("prompt_eval_count"),
                         "output_tokens": data.get("eval_count"),
@@ -87,6 +117,7 @@ async def run_probe(model: str, *, allow_live: bool = False) -> dict:
         stable = any(item.get("name") == model and item.get("digest") == digest for item in after.get("models", []))
     return {
         "scope": "LOCAL_FIXED_CODE_QUESTIONS_ONLY", "model": model, "model_digest": digest,
+        "protocol": protocol, "max_output_tokens_per_question": output_limit,
         "model_identity_stable": stable, "correct": sum(item["correct"] for item in outcomes),
         "count": len(CASES), "cases": outcomes,
         "probe_quality_status": "PASSED" if stable and all(row["correct"] for row in outcomes) else "FAILED",
@@ -102,5 +133,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--allow-live", action="store_true")
+    parser.add_argument("--protocol", choices=("original", "explicit-semantics-v1"), default="original")
     args = parser.parse_args()
-    print(json.dumps(asyncio.run(run_probe(args.model, allow_live=args.allow_live)), indent=2))
+    print(json.dumps(asyncio.run(run_probe(args.model, allow_live=args.allow_live, protocol=args.protocol)), indent=2))

@@ -38,3 +38,30 @@ coverage beyond the active manifest. It also requires an explicit model
 identity and completion marker in restricted-mode responses. The artifact
 reports distinguish scan completion, coverage, measured reasoning quality,
 and unmeasured repository-wide accuracy or connection-attempt counts.
+
+
+## Larger local model comparison
+
+The 7B model completed the original offline extraction check and scored
+3/8 on the unchanged code questions (1/6 determinate questions; both
+uncertain questions correctly abstained). The 1.5B and 7B results are
+preserved. Neither qualifies advanced production reasoning.
+
+An additional evaluation-only protocol makes the ordinary Python semantics
+assumption explicit and requests a short evidence-based explanation before
+the enum answer. Questions and expected answers remain unchanged. Because
+the prompt and output budget change, its results are a new protocol arm,
+not a rerun of the original benchmark. The original protocol remains the
+default. Even a perfect score on these known questions does not authorize
+production reasoning or demonstrate independent verification.
+
+## Corrected protocol result (2026-12-04)
+
+Run 47298287292 tested candidate 979501b243dc2018f80df75890552d3c6f9243c3
+with the same pinned 7B model digest and the same eight cases. The
+explicit-semantics-v1 protocol scored 8/8: 6/6 determinate cases and 2/2
+correct abstentions. The original 3/8 result had five false abstentions.
+The combined prompt and explanation intervention resolves the observed
+fixed-case regression; the contribution of each individual change remains
+under evaluation in run 47298718168. This is not a held-out repository
+benchmark or production capability admission. Original results are preserved.
