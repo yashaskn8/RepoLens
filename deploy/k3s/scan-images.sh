@@ -125,16 +125,15 @@ frontend_image=$(docker image inspect --format '{{.Id}}' repolens-frontend:local
 {
   printf 'image_id=%s\n' "$frontend_image"
   docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-    --entrypoint /nodejs/bin/node "$frontend_image" -e '
+    "$frontend_image" -e '
       const fs = require("node:fs");
       const path = require("node:path");
-      const metadata = "/var/lib/dpkg/status.d";
-      const packages = fs.readdirSync(metadata).filter(name =>
-        !name.endsWith(".md5sums") && /^(zlib1g|.*minizip.*)$/i.test(name));
-      console.log("installed_packages", packages.sort().map(name => {
-        const data = fs.readFileSync(path.join(metadata, name), "utf8");
-        return {name, version: /^Version: (.+)$/m.exec(data)?.[1]};
-      }));
+      const metadata = fs.readFileSync("/lib/apk/db/installed", "utf8");
+      const packages = metadata.split(/\n\n+/).map(record => ({
+        name: /^P:(.+)$/m.exec(record)?.[1],
+        version: /^V:(.+)$/m.exec(record)?.[1]
+      })).filter(pkg => /^(?:zlib(?:-ng)?(?:-compat)?|.*minizip.*)$/i.test(pkg.name ?? ""));
+      console.log("installed_packages", packages.sort((a, b) => a.name.localeCompare(b.name)));
       const names = ["/usr/lib", "/usr/local/lib", "/app"].filter(dir => fs.existsSync(dir))
         .flatMap(dir => fs.readdirSync(dir, {recursive: true}).filter(name => /minizip/i.test(path.basename(name)))
           .map(name => path.join(dir, name)));
