@@ -374,15 +374,24 @@ def publish_graph_artifacts(
 
 def _scanner_coverage(scanner_summary: Iterable[dict[str, Any]]) -> ArtifactCoverage:
     rows = list(scanner_summary)
-    completed = sum(1 for row in rows if str(row.get("status", "")).upper() == "COMPLETED")
-    unavailable = sum(1 for row in rows if str(row.get("status", "")).upper() == "UNAVAILABLE")
-    failed = len(rows) - completed - unavailable
+    outcomes = [_single_scanner_coverage(row).status for row in rows]
+    completed = outcomes.count(CoverageStatus.SUCCESSFULLY_ANALYZED)
+    skipped = outcomes.count(CoverageStatus.SKIPPED)
+    truncated = outcomes.count(CoverageStatus.TRUNCATED)
+    unavailable = outcomes.count(CoverageStatus.UNAVAILABLE)
+    failed = outcomes.count(CoverageStatus.FAILED)
     if not rows or failed:
         status = CoverageStatus.FAILED
         explanation = "One or more configured analyzers failed or produced invalid output."
     elif unavailable:
         status = CoverageStatus.UNAVAILABLE
         explanation = "One or more configured analyzers were unavailable; zero findings is not inferred."
+    elif truncated:
+        status = CoverageStatus.TRUNCATED
+        explanation = "One or more analyzers completed with partial coverage."
+    elif skipped:
+        status = CoverageStatus.SKIPPED
+        explanation = "One or more analyzers were disabled or skipped."
     else:
         status = CoverageStatus.SUCCESSFULLY_ANALYZED
         explanation = None
@@ -390,6 +399,8 @@ def _scanner_coverage(scanner_summary: Iterable[dict[str, Any]]) -> ArtifactCove
         status=status,
         discovered_count=len(rows),
         analyzed_count=completed,
+        skipped_count=skipped,
+        truncated_count=truncated,
         failed_count=failed + unavailable,
         explanation=explanation,
     )
@@ -403,18 +414,23 @@ def _single_scanner_coverage(scanner: dict[str, Any]) -> ArtifactCoverage:
         "TIMEOUT": CoverageStatus.FAILED,
         "INVALID_OUTPUT": CoverageStatus.FAILED,
         "SKIPPED": CoverageStatus.SKIPPED,
+        "DISABLED": CoverageStatus.SKIPPED,
     }
     status = mapping.get(status_value, CoverageStatus.FAILED)
+    if status == CoverageStatus.SUCCESSFULLY_ANALYZED and scanner.get("coverage_limitation"):
+        status = CoverageStatus.TRUNCATED
     return ArtifactCoverage(
         status=status,
         discovered_count=1,
         analyzed_count=1 if status == CoverageStatus.SUCCESSFULLY_ANALYZED else 0,
         skipped_count=1 if status == CoverageStatus.SKIPPED else 0,
-        failed_count=1 if status not in {CoverageStatus.SUCCESSFULLY_ANALYZED, CoverageStatus.SKIPPED} else 0,
+        truncated_count=1 if status == CoverageStatus.TRUNCATED else 0,
+        failed_count=1 if status in {CoverageStatus.FAILED, CoverageStatus.UNAVAILABLE} else 0,
         explanation=(
             None
             if status == CoverageStatus.SUCCESSFULLY_ANALYZED
-            else str(scanner.get("failure_reason") or f"Analyzer status: {status_value}")[:2048]
+            else str(scanner.get("failure_reason") or scanner.get("coverage_limitation")
+                     or f"Analyzer status: {status_value}")[:2048]
         ),
     )
 

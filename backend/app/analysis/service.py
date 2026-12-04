@@ -98,9 +98,17 @@ class RepositoryIntelligenceService:
 
             try:
                 omitted = await asyncio.to_thread(analyze_omitted_python, persistent_index, manifest)
+                coverage = persistent_index.stats["omitted_python_correctness"]
+                limitation = None
+                if not coverage["complete"]:
+                    limitation = coverage["stop_reason"]
+                    if limitation is None:
+                        limitation = ("Excluded, unsupported or unavailable source"
+                                      if persistent_index.stats.get("inventory_complete")
+                                      else "Repository inventory incomplete")
                 scanner_results["repolens-indexed-correctness"] = ScannerResult(
                     tool="repolens-indexed-correctness", status=ToolStatus.COMPLETED,
-                    findings=omitted,
+                    findings=omitted, coverage_limitation=limitation,
                 )
             except Exception:
                 logger.warning("Indexed correctness coverage unavailable")

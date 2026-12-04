@@ -28,6 +28,20 @@ def test_third_party_github_actions_are_immutably_pinned():
     assert offenders == [], "Mutable GitHub Action refs: " + ", ".join(offenders)
 
 
+def test_model_free_qualification_has_one_validated_event_bound_revision():
+    workflow = (_WORKFLOWS / "model-free-correctness-qualification.yml").read_text(encoding="utf-8")
+    assert "candidate_sha:" in workflow.partition("permissions:")[0]
+    assert not re.search(r"(?m)^\s+(?:CANDIDATE_SHA|candidate_sha): [a-f0-9]{40}\s*$", workflow)
+    verify = workflow.split("  validate-revision:", 1)[1].split("  isolated-security-regression:", 1)[0]
+    assert '[[ "$candidate" =~ ^[0-9a-f]{40}$ ]]' in verify
+    assert 'test "$candidate" = "$GITHUB_SHA"' in verify
+    assert 'refs/tags/qualification-${candidate:0:12}' in verify
+    validated = "${{ needs.validate-revision.outputs.candidate_sha }}"
+    assert f"CANDIDATE_SHA: {validated}" in workflow
+    assert f"candidate_sha: {validated}" in workflow
+    assert 'test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"' in workflow
+
+
 def test_required_ci_executes_real_repository_controlled_infrastructure_gates():
     ci = (_WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
     required_tokens = (

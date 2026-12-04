@@ -345,14 +345,14 @@ def download_scan_sarif(
     )
     if len(findings) > MAX_SARIF_FINDINGS:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail={"error_code": "SARIF_LIMIT_EXCEEDED", "message": "Too many candidate findings for a complete export."},
         )
     try:
         sarif = build_verified_sarif(scan=scan, findings=findings)
     except SarifExportLimitExceeded as exc:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail={"error_code": "SARIF_LIMIT_EXCEEDED", "message": str(exc)},
         ) from None
     except ValueError:
@@ -363,7 +363,7 @@ def download_scan_sarif(
     data = json.dumps(sarif, sort_keys=True, separators=(",", ":")).encode("utf-8")
     if len(data) > MAX_SARIF_BYTES:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail={"error_code": "SARIF_BYTE_LIMIT", "message": "SARIF export exceeds its maximum size."},
         )
     return Response(

@@ -2,6 +2,8 @@
 import hashlib
 from uuid import uuid4
 
+import pytest
+
 from app.models.finding import EvidenceModel, FindingModel
 from app.models.scan import ScanModel
 from app.services.finding_grounding import build_grounding_context_notes
@@ -597,6 +599,7 @@ def test_sarif_rejects_drive_and_uri_paths():
     assert sarif._safe_path("src/a.py") == "src/a.py"
 
 
+@pytest.mark.filterwarnings("error:.*HTTP_413_REQUEST_ENTITY_TOO_LARGE")
 def test_sarif_response_byte_limit(client, db_session, monkeypatch):
     from app.api.routes import reports
 

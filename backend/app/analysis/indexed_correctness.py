@@ -19,7 +19,8 @@ def analyze_omitted_python(
     findings: list[StaticFinding] = []
     coverage = {
         "examined": 0, "analyzed": 0, "source_bytes": 0,
-        "unavailable": 0, "stop_reason": None, "complete": False,
+        "excluded": 0, "unsupported": 0, "unavailable": 0,
+        "stop_reason": None, "complete": False,
     }
     index.stats["omitted_python_correctness"] = coverage
     if (
@@ -37,7 +38,10 @@ def analyze_omitted_python(
             if time.monotonic() >= deadline:
                 coverage["stop_reason"] = "time_limit"
                 break
-            if entry.path in admitted or not entry.projection_id or not entry.path.endswith(".py"):
+            if entry.path in admitted or not entry.path.endswith(".py"):
+                continue
+            if not entry.projection_id:
+                coverage["excluded"] += 1
                 continue
             if coverage["examined"] >= max_files:
                 coverage["stop_reason"] = "file_limit"
@@ -65,12 +69,14 @@ def analyze_omitted_python(
                 tree = ast.parse(raw.decode("utf-8"))
                 findings.extend(python_correctness_findings(file.path, tree))
                 coverage["analyzed"] += 1
-            except (OSError, ValueError, SyntaxError, UnicodeError, RecursionError):
+            except (SyntaxError, UnicodeError, RecursionError):
+                coverage["unsupported"] += 1
+            except (OSError, ValueError):
                 coverage["unavailable"] += 1
         else:
             coverage["complete"] = (
                 index.stats.get("inventory_complete") is True
-                and not coverage["unavailable"]
+                and not any(coverage[key] for key in ("excluded", "unsupported", "unavailable"))
             )
     except (OSError, RuntimeError, ValueError, KeyError):
         coverage["stop_reason"] = "index_unavailable"

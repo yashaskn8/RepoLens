@@ -109,7 +109,10 @@ def _coverage(meta: Dict[str, Any], scope: ReportScope) -> Tuple[ReportCoverage,
                 continue
             analyzer = _safe_text(item.get("tool") or item.get("scanner") or "unknown", 128)
             status = _safe_text(item.get("status") or "UNKNOWN", 32).upper()
-            limitation_value = item.get("failure_reason") or item.get("error_category")
+            coverage_limit = item.get("coverage_limitation")
+            if status == "COMPLETED" and coverage_limit:
+                status = "PARTIAL"
+            limitation_value = item.get("failure_reason") or coverage_limit or item.get("error_category")
             limitation = _safe_text(limitation_value, 512) if limitation_value else None
             analyzers.append(
                 AnalyzerCoverage(

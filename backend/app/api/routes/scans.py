@@ -288,9 +288,11 @@ async def execute_background_scan(
             if result.status == ToolStatus.COMPLETED:
                 evt_type = WorkflowEventType.TOOL_COMPLETED
                 msg = f"Deterministic scanner {tool_name} completed with {findings_count} findings"
-            elif result.status == ToolStatus.UNAVAILABLE:
+                if result.coverage_limitation:
+                    msg += " in partial coverage"
+            elif result.status in {ToolStatus.UNAVAILABLE, ToolStatus.DISABLED}:
                 evt_type = WorkflowEventType.TOOL_UNAVAILABLE
-                msg = f"Deterministic scanner {tool_name} is unavailable on host"
+                msg = f"Deterministic scanner {tool_name} is {result.status.value.lower()}"
             elif result.status == ToolStatus.TIMEOUT:
                 evt_type = WorkflowEventType.TOOL_FAILED
                 msg = f"Deterministic scanner {tool_name} timed out"
@@ -311,6 +313,8 @@ async def execute_background_scan(
             }
             if safe_reason:
                 safe_payload["reason"] = safe_reason
+            if result.coverage_limitation:
+                safe_payload["coverage_limitation"] = redact_secrets(result.coverage_limitation)[:512]
 
             tool_events_to_emit.append(
                 WorkflowEventCreate(
@@ -329,6 +333,8 @@ async def execute_background_scan(
                 "status": result.status.value,
                 "findings_count": findings_count,
                 "failure_reason": safe_reason,
+                **({"coverage_limitation": safe_payload["coverage_limitation"]}
+                   if "coverage_limitation" in safe_payload else {}),
             })
 
         # Update scan metadata with analysis scope and scanner coverage

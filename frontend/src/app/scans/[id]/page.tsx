@@ -209,11 +209,11 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
   const graphNodes = asCount(graphCoverage.total_nodes);
   const graphEdges = asCount(graphCoverage.total_edges);
   const unavailableScanners = scannerCoverage.filter(
-    (tool) => String(tool.status || '').toUpperCase() !== 'COMPLETED'
+    (tool) => String(tool.status || '').toUpperCase() !== 'COMPLETED' || Boolean(tool.coverage_limitation)
   );
   const analysisStatus = String(analysisCoverage.status || '').toUpperCase();
   const coverageLimited = Boolean(
-    analysisStatus && analysisStatus !== 'COMPLETE'
+    analysisStatus && !['COMPLETE', 'SUCCESSFULLY_ANALYZED'].includes(analysisStatus)
     || indexCoverage.manifest_truncated === true
     || graphCoverage.complete === false
   );

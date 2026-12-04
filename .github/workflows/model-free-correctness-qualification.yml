@@ -5,17 +5,53 @@ on:
     paths:
       - '.github/workflows/model-free-correctness-qualification.yml'
   workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Full commit SHA corresponding to the selected main ref or qualification tag
+        required: true
+        type: string
 permissions:
   contents: read
 concurrency:
   group: model-free-correctness-qualification
   cancel-in-progress: false
 jobs:
+  validate-revision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      candidate_sha: ${{ steps.revision.outputs.candidate_sha }}
+    steps:
+      - name: Bind qualification to the selected immutable revision
+        id: revision
+        shell: bash
+        env:
+          REQUESTED_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              test "$GITHUB_REF" = refs/heads/main
+              candidate="$GITHUB_SHA"
+              ;;
+            workflow_dispatch)
+              candidate="$REQUESTED_SHA"
+              ;;
+            *) exit 1 ;;
+          esac
+          [[ "$candidate" =~ ^[0-9a-f]{40}$ ]]
+          test "$candidate" = "$GITHUB_SHA"
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            test "$GITHUB_REF" = "refs/tags/qualification-${candidate:0:12}"
+          fi
+          printf 'candidate_sha=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
+
   isolated-security-regression:
+    needs: validate-revision
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 55357c265a3d9c3dcf42917ea7d418416b11763b
+      CANDIDATE_SHA: ${{ needs.validate-revision.outputs.candidate_sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -53,8 +89,58 @@ jobs:
               "$python" -m pytest -q tests/test_request_body_limit.py --junitxml="$results/request-boundary.xml"
               "$python" -m pytest -q tests/test_agent_security_harness.py tests/test_ai_execution_mode.py tests/test_model_free_boundaries.py tests/test_model_free_reachability.py tests/test_deterministic_core_contracts.py tests/test_python_numeric_witness.py tests/test_verifier_rigor.py tests/test_ai_admission_economy.py tests/test_local_embeddings.py tests/test_offline_llm_path_qualification.py tests/test_ollama_adapter.py tests/test_verifier_attestation_bounds.py tests/test_phase4_security.py tests/test_phase5_security.py tests/test_phase6_security.py tests/test_phase7_security.py tests/test_phase8_security.py tests/test_scanner_process_isolation.py tests/test_scanner_adapters.py tests/test_scanner_completeness.py tests/test_chainbrain_supply_chain.py tests/test_chainbrain_ai_explanations.py --junitxml="$results/security-regressions.xml"
               "$python" -m app.evaluation.security --mode scripted --output "$results/agent-security.json" > "$results/agent-security-summary.log"
+              AI_EXECUTION_MODE=DETERMINISTIC LOCAL_LLM_ENABLED=false LOCAL_EMBEDDING_ENABLED=false LOCAL_EMBEDDING_ALLOW_DOWNLOAD=false "$python" -m app.cli.run_benchmark --split ALL --output-dir "$results/frozen"
             '"'"' bash "$3" "$4"
           ' bash "$USER" "$HOME" "$PWD/.venv/bin/python" "$RUNNER_TEMP/defensive-security"
+      - name: Record exact qualification provenance
+        if: always()
+        working-directory: backend
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          .venv/bin/python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import subprocess
+          import sys
+          from xml.etree import ElementTree
+
+          result_dir = Path(os.environ["RUNNER_TEMP"]) / "defensive-security"
+          result_dir.mkdir(exist_ok=True)
+          application_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          assert application_sha == os.environ["CANDIDATE_SHA"]
+          counts = {}
+          for report in sorted(result_dir.glob("*.xml")):
+              suites = ElementTree.parse(report).findall("testsuite")
+              counts[report.name] = {
+                  key: sum(int(suite.get(key, "0")) for suite in suites)
+                  for key in ("tests", "errors", "failures", "skipped")
+              }
+          frozen_path = result_dir / "frozen" / "benchmark_report.json"
+          frozen = json.loads(frozen_path.read_text(encoding="utf-8")) if frozen_path.is_file() else {}
+          from app.core.config import get_settings
+          settings = get_settings()
+          provenance = {
+              "application_sha": application_sha,
+              "workflow_sha": os.environ["WORKFLOW_SHA"],
+              "dependency_lock_sha256": hashlib.sha256(Path("uv.lock").read_bytes()).hexdigest(),
+              "python_version": sys.version.split()[0],
+              "operating_system": platform.platform(),
+              "architecture": platform.machine(),
+              "frozen_execution_mode": frozen.get("mode"),
+              "dataset_version": frozen.get("dataset_version"),
+              "canonical_dataset_hash": frozen.get("canonical_dataset_hash"),
+              "test_counts": counts,
+              "resource_limits": {"repository_files": settings.MAX_REPO_FILES,
+                                  "scan_duration_seconds": settings.MAX_SCAN_DURATION_SECONDS},
+              "external_scanner_provenance": None,
+              "inference_attempts": None,
+          }
+          (result_dir / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -63,14 +149,15 @@ jobs:
             ${{ runner.temp }}/defensive-security/*.xml
             ${{ runner.temp }}/defensive-security/*.json
             ${{ runner.temp }}/defensive-security/*.log
+            ${{ runner.temp }}/defensive-security/frozen/
           retention-days: 14
           if-no-files-found: warn
 
   complete-security-candidate-ci:
-    needs: isolated-security-regression
+    needs: [validate-revision, isolated-security-regression]
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: 55357c265a3d9c3dcf42917ea7d418416b11763b
+      candidate_sha: ${{ needs.validate-revision.outputs.candidate_sha }}
 

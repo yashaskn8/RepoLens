@@ -54,6 +54,9 @@ class ScannerResult(BaseModel):
     status: ToolStatus = Field(..., description="Tool execution status")
     findings: List[StaticFinding] = Field(default_factory=list, description="Extracted and normalized static findings")
     error_message: Optional[str] = Field(default=None, description="Error explanation if execution failed")
+    coverage_limitation: Optional[str] = Field(
+        default=None, max_length=512, description="Bounded reason for incomplete coverage after successful execution",
+    )
     execution_time_ms: float = Field(default=0.0, ge=0.0, description="Scanner execution time in milliseconds")
     diagnostic_stderr: Optional[str] = Field(
         default=None,
