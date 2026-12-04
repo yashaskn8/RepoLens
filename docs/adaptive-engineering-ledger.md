@@ -1,0 +1,25 @@
+# Adaptive core engineering ledger
+
+## Cycle 001 — 2026-12-04 — candidate, not qualified
+
+Target: adaptive-deterministic-core. Parent: 461b9742adb9f1278b1cb4ca2b256391f3cf5ee7. Main observed at c13519059884c569764b55f13775429860f3d111; do not modify main.
+
+Baseline evidence: [focused CI](https://github.com/yashaskn8/RepoLens/actions/runs/47349494161) passed Ubuntu and Windows; Ubuntu log reports 7 tests in 0.25 s. [Main CI](https://github.com/yashaskn8/RepoLens/actions/runs/47327879508) succeeded, but does not qualify this branch. Historical engineering qualification records 90 deterministic cases (23 TP, 0 FP/FN) and 35 scripted full-analysis cases (6 TP, 3 FN, 0 FP); those are historical, not newly measured. Model-free handoff explicitly leaves final independent accuracy evaluation outstanding. Existing adaptive fixtures duplicate semantic cases across nominal repositories; do not call them sealed holdouts.
+
+Discover: existing validate() freezes an individual report after evaluation, not a candidate/corpus commitment before disclosure. record() permits validation before propose() and permits development changes after validation disclosure. Scope namespaces are not authentication. Rule grammar cannot express disjunction, shadowing or control flow. No claim of true learning or production integration.
+
+Research and decisions:
+- Solar-Lezama, Program Synthesis by Sketching (2008), https://www2.eecs.berkeley.edu/Pubs/TechRpts/2008/EECS-2008-176.html ; Alur et al., Syntax-Guided Synthesis (2013), https://dspace.mit.edu/entities/publication/bf74e326-5c4c-4a29-867a-fcb0bd67fcc9f . Retain finite enumeration; future counterexample refinement must use development only, not final holdouts.
+- Dwork et al., Generalization in Adaptive Data Analysis and Holdout Reuse (2015), https://proceedings.neurips.cc/paper/2015/hash/bad5f33780c42f2588878a9d07405083-Abstract.html . Select simple one-candidate commitment over reusable-holdout mechanisms; no statistical guarantees claimed.
+- Cousot & Cousot, Abstract Interpretation (1977), https://cs.nyu.edu/~pcousot/COUSOTpapers/POPL77.shtml . Future semantic facts need explicit conservative abstractions and unknown states; do not expand vocabulary in this batch.
+- Souffle typed Datalog and provenance, https://souffle-lang.org/docs/ and https://www.souffle-lang.com/provenance ; Z3 (2008), https://www.microsoft.com/en-us/research/publication/z3-an-efficient-smt-solver/ . Reject new solver or graph dependencies until finite grammar demonstrably insufficient.
+- McSherry et al., Differential Dataflow (2013), https://www.microsoft.com/en-us/research/publication/differential-dataflow/ ; Salsa incremental recomputation in rust-analyzer, https://rustc-dev-guide.rust-lang.org/queries/salsa.html . Profile existing index before adding incremental infrastructure.
+- Google Rules of ML, https://developers.google.com/machine-learning/guides/rules-of-ml/ . Instrument comparable enabled/disabled outcomes before optimizing.
+
+Acceptance fixed before implementation: reject validation disclosure without seal; bind exact candidate and canonical corpus digest; reject stale candidate, altered commitment, partial corpus, new development and post-qualification additions; preserve duplicate retries, scope isolation, restart persistence, positive/negative/ambiguous controls, advisory-only behavior and historical replay. Legacy disclosed scopes fail closed for new qualification or activation. Compare enabled metrics to no-advisory disabled metrics on the same corpus (not full-engine accuracy). Existing seven focused tests plus three new regression tests must pass on Linux and Windows. No benchmark ground truth, production verifier, dependencies or main changes.
+
+Implementation: one scoped SQLite commitment row; transaction guards; explicit CLI seal; paired disabled counts; tests and docs. Separate static review: transaction BEGIN IMMEDIATE serializes mutation; exact digest comparison avoids partial-corpus pass; legacy report replay remains available but new activation fails closed; operator-controlled database and cross-scope reuse remain outside the guarantee. No genuine independent evaluator was available without external service assumptions. These are development regressions, not an independently held evaluation.
+
+Local execution blocked by DNS to raw.githubusercontent.com. Hosted CI is the qualification path; no claim of passed candidate until actual logs are retrieved. Candidate SHA is the Git commit containing this ledger; record run IDs and results in a subsequent entry. Do not promote.
+
+Next: verify focused CI, full regression gate, benchmark provenance, independent custodian with fresh repository-family-disjoint holdout, baseline comparison on actual application scan, explicit disabled rollback/revocation, trusted knowledge provenance and authentication, semantic vocabulary improvement with separate development counterexamples. Repeated holdout tuning forbidden. Resume from branch head and latest run, not from assertions in chat.

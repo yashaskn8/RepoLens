@@ -27,6 +27,9 @@ def main():
     record = sub.add_parser("record")
     record.add_argument("example")
     sub.add_parser("propose")
+    seal = sub.add_parser("seal")
+    seal.add_argument("proposal")
+    seal.add_argument("validation_digest")
     qualify = sub.add_parser("qualify")
     qualify.add_argument("proposal")
     activate = sub.add_parser("activate")
@@ -54,6 +57,9 @@ def main():
                 result = {"recorded": True}
             elif args.command == "propose":
                 result = {"proposal": db.propose()}
+            elif args.command == "seal":
+                db.seal_validation(args.proposal, args.validation_digest)
+                result = {"sealed": True}
             elif args.command == "qualify":
                 result = db.validate(args.proposal)
             elif args.command == "activate":

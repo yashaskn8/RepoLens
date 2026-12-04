@@ -39,10 +39,12 @@ def test_end_to_end_advisory_learning_and_replay(tmp_path):
     assert proposal
     with pytest.raises(ValueError, match="qualification missing"):
         db.activate(proposal, digest("fake"), digest("approval"))
+    db.seal_validation(proposal, db.corpus_digest(val))
     for e in val:
         db.record(e)
     report = db.validate(proposal)
     assert report["passed"]
+    assert report["disabled_metrics"] == {"tp": 0, "fn": 2, "fp": 0, "tn": 2, "ambiguous_matches": 0}
     assert report["metrics"] == {"tp": 2, "fn": 0, "fp": 0, "tn": 2, "ambiguous_matches": 0}
     version = db.activate(proposal, report["qualification_digest"], digest("approval"))
     assert db.evaluate(target)["advisories"][0]["status"] == "ADVISORY_ONLY"
@@ -86,6 +88,7 @@ def test_validation_overlap_rejected(tmp_path):
     proposal = db.propose()
     val = corpus("validation", "val")
     val[0] = replace(val[0], fact=replace(val[0].fact, repository=dev[0].fact.repository))
+    db.seal_validation(proposal, db.corpus_digest(val))
     for e in val:
         db.record(e)
     with pytest.raises(ValueError, match="overlaps"):
@@ -100,6 +103,7 @@ def test_validation_counterexample_blocks_activation(tmp_path):
     proposal = db.propose()
     val = corpus("validation", "val")
     val[2] = replace(val[2], fact=replace(val[2].fact, returned="none"))
+    db.seal_validation(proposal, db.corpus_digest(val))
     for e in val:
         db.record(e)
     report = db.validate(proposal)
@@ -123,3 +127,84 @@ def test_only_structural_facts_no_literal_or_names():
     assert result[0].annotation == "str"
     assert result[0].returned == "str"
     assert "private" not in repr(result)
+
+
+def test_validation_commitment_freezes_candidate_and_corpus(tmp_path):
+    dev = corpus("development", "dev")
+    val = corpus("validation", "val")
+    db = LocalKnowledge(tmp_path / "db", digest("owner"))
+    for e in dev:
+        db.record(e)
+    old = db.propose()
+    extra = corpus("development", "extra")[0]
+    db.record(extra)
+    proposal = db.propose()
+    assert old != proposal
+    with pytest.raises(ValueError, match="seal required"):
+        db.record(val[0])
+    with pytest.raises(ValueError, match="development corpus changed"):
+        db.seal_validation(old, db.corpus_digest(val))
+    db.seal_validation(proposal, db.corpus_digest(val))
+    db.seal_validation(proposal, db.corpus_digest(list(reversed(val))))
+    assert db.propose() == proposal
+    with pytest.raises(ValueError, match="already frozen"):
+        db.seal_validation(proposal, digest("replacement"))
+    with pytest.raises(ValueError, match="development frozen"):
+        db.record(corpus("development", "late")[0])
+    db.record(dev[0])  # idempotent retry
+    for e in val[:-1]:
+        db.record(e)
+    with pytest.raises(ValueError, match="does not match seal"):
+        db.validate(proposal)
+    db.record(val[-1])
+    result = db.validate(proposal)
+    assert result["passed"]
+    assert db.validate(proposal) == result
+    db.record(val[0])  # idempotent retry after qualification
+    with pytest.raises(ValueError, match="already qualified"):
+        db.record(corpus("validation", "late")[0])
+    db.close()
+
+
+def test_legacy_disclosure_cannot_be_resealed(tmp_path):
+    db = LocalKnowledge(tmp_path / "db", digest("owner"))
+    for e in corpus("development", "dev"):
+        db.record(e)
+    proposal = db.propose()
+    val = corpus("validation", "val")
+    # Simulate data persisted by the previous schema, not a public API bypass.
+    from dataclasses import asdict
+    from app.adaptive.core import canonical
+    with db.db:
+        for e in val:
+            db.db.execute("INSERT INTO observations VALUES (?,?,?,?)",
+                          (db.scope, e.fact.identity, e.partition, canonical(asdict(e))))
+    with pytest.raises(ValueError, match="already disclosed"):
+        db.seal_validation(proposal, db.corpus_digest(val))
+    with pytest.raises(ValueError, match="no matching validation seal"):
+        db.validate(proposal)
+    with pytest.raises(ValueError, match="development frozen"):
+        db.record(corpus("development", "late")[0])
+    db.close()
+
+
+def test_validation_seal_persists_and_is_scope_local(tmp_path):
+    path = tmp_path / "db"
+    val = corpus("validation", "val")
+    a = LocalKnowledge(path, digest("a"))
+    b = LocalKnowledge(path, digest("b"))
+    for db in (a, b):
+        for e in corpus("development", "dev"):
+            db.record(e)
+    proposal = a.propose()
+    assert b.propose() == proposal
+    a.seal_validation(proposal, a.corpus_digest(val))
+    a.close()
+    a = LocalKnowledge(path, digest("a"))
+    with pytest.raises(ValueError, match="seal required"):
+        b.record(val[0])
+    for e in val:
+        a.record(e)
+    assert a.validate(proposal)["passed"]
+    a.close()
+    b.close()

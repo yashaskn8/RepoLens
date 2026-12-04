@@ -240,6 +240,9 @@ class LocalKnowledge:
             CREATE TABLE IF NOT EXISTS rules (
                 scope TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL,
                 development_digest TEXT NOT NULL, PRIMARY KEY(scope,id));
+            CREATE TABLE IF NOT EXISTS validation_seals (
+                scope TEXT PRIMARY KEY, proposal TEXT NOT NULL,
+                validation_digest TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS qualifications (
                 scope TEXT NOT NULL, rule_id TEXT NOT NULL, qualification_digest TEXT NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY(scope,rule_id));
@@ -271,6 +274,29 @@ class LocalKnowledge:
     def corpus_digest(examples):
         return digest(sorted(digest(asdict(e)) for e in examples))
 
+    def _seal(self):
+        return self.db.execute(
+            "SELECT proposal,validation_digest FROM validation_seals WHERE scope=?",
+            (self.scope,)).fetchone()
+
+    def seal_validation(self, identity, validation_digest):
+        """Commit to one candidate and exact validation corpus before disclosure."""
+        _check_hex(validation_digest)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            _, development_digest = self._proposal(identity)
+            if development_digest != self.corpus_digest(self.examples("development")):
+                raise ValueError("development corpus changed; create a new proposal")
+            existing = self._seal()
+            if existing:
+                if existing != (identity, validation_digest):
+                    raise ValueError("validation seal already frozen")
+                return
+            if self.examples("validation"):
+                raise ValueError("validation already disclosed; use a fresh scope")
+            self.db.execute("INSERT INTO validation_seals VALUES (?,?,?)",
+                            (self.scope, identity, validation_digest))
+
     def record(self, example):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -281,6 +307,14 @@ class LocalKnowledge:
                 if existing[0] != payload:
                     raise ValueError("contradictory or repartitioned observation")
                 return
+            seal = self._seal()
+            if example.partition == "development" and (seal or self.examples("validation")):
+                raise ValueError("development frozen after validation seal or disclosure")
+            if example.partition == "validation":
+                if seal is None:
+                    raise ValueError("validation seal required before disclosure")
+                if self._count("qualifications"):
+                    raise ValueError("validation corpus already qualified")
             count = self.db.execute("SELECT count(*) FROM observations WHERE scope=? AND partition=?",
                 (self.scope, example.partition)).fetchone()[0]
             if count >= MAX_EXAMPLES:
@@ -301,6 +335,8 @@ class LocalKnowledge:
             row = self.db.execute("SELECT payload FROM rules WHERE scope=? AND id=?",
                                   (self.scope, identity)).fetchone()
             if row is None:
+                if self._seal() or self.examples("validation"):
+                    raise ValueError("proposal frozen after validation seal or disclosure")
                 if self._count("rules") >= MAX_RULES:
                     raise ValueError("proposal budget exceeded")
                 self.db.execute("INSERT INTO rules VALUES (?,?,?,?)",
@@ -322,9 +358,20 @@ class LocalKnowledge:
             development, validation = self.examples("development"), self.examples("validation")
             if development_digest != self.corpus_digest(development):
                 raise ValueError("development corpus changed; create a new proposal")
+            seal = self._seal()
+            if seal is None or seal[0] != identity:
+                raise ValueError("proposal has no matching validation seal")
+            validation_digest = self.corpus_digest(validation)
+            if seal[1] != validation_digest:
+                raise ValueError("validation corpus does not match seal")
             report = {"proposal": identity, "development": development_digest,
-                      "validation": self.corpus_digest(validation),
-                      "metrics": qualify(rule, development, validation)}
+                      "validation": validation_digest,
+                      "metrics": qualify(rule, development, validation),
+                      "disabled_metrics": {
+                          "tp": 0, "fn": sum(e.label == "positive" for e in validation),
+                          "fp": 0, "tn": sum(e.label == "negative" for e in validation),
+                          "ambiguous_matches": 0,
+                      }}
             report["passed"] = passes(report["metrics"])
             qid = digest(report)
             existing = self.db.execute("SELECT qualification_digest FROM qualifications WHERE scope=? AND rule_id=?",
@@ -350,6 +397,8 @@ class LocalKnowledge:
             report = json.loads(row[0])
             if digest(report) != qualification_digest or not report["passed"]:
                 raise ValueError("qualification not passed")
+            if self._seal() != (identity, report["validation"]):
+                raise ValueError("qualification has no matching validation seal")
             if self._count("activations") >= MAX_ACTIVATIONS:
                 raise ValueError("activation budget exceeded")
             return self.db.execute("INSERT INTO activations(scope,rule_id,qualification_digest,approval_digest) VALUES (?,?,?,?)",
