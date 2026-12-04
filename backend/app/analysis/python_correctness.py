@@ -30,7 +30,22 @@ def _body_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
         node = pending.pop()
         if not isinstance(node, _SCOPE_BOUNDARIES):
             yield node
-            if isinstance(node, (ast.If, ast.While)) and isinstance(node.test, ast.Constant):
+            if isinstance(node, ast.BoolOp):
+                # Only literal short-circuit conditions are decided here.
+                # Unknown operands retain both possible evaluation paths.
+                operands = []
+                for operand in node.values:
+                    operands.append(operand)
+                    if isinstance(operand, ast.Constant):
+                        if ((isinstance(node.op, ast.And) and not operand.value)
+                            or (isinstance(node.op, ast.Or) and operand.value)):
+                            break
+                pending.extend(reversed(operands))
+            elif isinstance(node, ast.IfExp) and isinstance(node.test, ast.Constant):
+                pending.append(node.body if node.test.value else node.orelse)
+            elif isinstance(node, ast.Assert) and isinstance(node.test, ast.Constant) and node.test.value:
+                pass
+            elif isinstance(node, (ast.If, ast.While)) and isinstance(node.test, ast.Constant):
                 pending.extend(reversed(list(_reachable(node.body if node.test.value else node.orelse))))
             else:
                 children = []

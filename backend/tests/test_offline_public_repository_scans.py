@@ -6,6 +6,7 @@ This is a two-case known-regression observation, not a held-out benchmark.
 """
 
 import json
+from functools import wraps
 import os
 from pathlib import Path
 import shutil
@@ -47,7 +48,7 @@ if portfolio_target:
 @pytest.mark.skipif(not os.environ.get("REPOLENS_OFFLINE_CORPUS"), reason="requires provisioned public corpus")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name,repository,revision", CASES)
-async def test_preprovisioned_public_scan(e2e_client, tmp_path, name, repository, revision):
+async def test_preprovisioned_public_scan(e2e_client, tmp_path, monkeypatch, name, repository, revision):
     settings = get_settings()
     assert settings.AI_EXECUTION_MODE == "DETERMINISTIC"
     assert not settings.LOCAL_LLM_ENABLED
@@ -56,6 +57,39 @@ async def test_preprovisioned_public_scan(e2e_client, tmp_path, name, repository
         "GEMINI_API_KEY", "NVIDIA_API_KEY", "GROQ_API_KEY", "HUGGINGFACE_API_KEY",
         "CLOUDFLARE_API_TOKEN", "MISTRAL_API_KEY", "OPENROUTER_API_KEY", "COHERE_API_KEY",
     ))
+    # Observe real entrypoints without supplying synthetic inference responses.
+    from app.llm.router import LLMRouter
+    from app.llm.gateway import CapabilityAIGateway
+    from app.embeddings.service import LocalEmbeddingService
+    from app.embeddings.adapter import LocalEmbeddingAdapter
+    from app.indexing.embeddings import (
+        NvidiaEmbeddingAdapter, HuggingFaceEmbeddingAdapter, CohereEmbeddingAdapter,
+    )
+    attempts = {}
+
+    def observe(cls, name, *, asynchronous):
+        original = getattr(cls, name)
+        key = f"{cls.__name__}.{name}"
+        attempts[key] = 0
+        if asynchronous:
+            @wraps(original)
+            async def wrapped(*args, **kwargs):
+                attempts[key] += 1
+                return await original(*args, **kwargs)
+        else:
+            @wraps(original)
+            def wrapped(*args, **kwargs):
+                attempts[key] += 1
+                return original(*args, **kwargs)
+        monkeypatch.setattr(cls, name, wrapped)
+
+    observe(LLMRouter, "generate", asynchronous=True)
+    observe(CapabilityAIGateway, "generate", asynchronous=True)
+    observe(LocalEmbeddingService, "_ensure_loaded", asynchronous=False)
+    for adapter in (LocalEmbeddingAdapter, NvidiaEmbeddingAdapter,
+                    HuggingFaceEmbeddingAdapter, CohereEmbeddingAdapter):
+        observe(adapter, "embed", asynchronous=True)
+
     source = Path(os.environ["REPOLENS_OFFLINE_CORPUS"]) / name
     assert source.is_dir()
     git_env = safe_git_environment()
@@ -121,6 +155,8 @@ async def test_preprovisioned_public_scan(e2e_client, tmp_path, name, repository
                 "timing_scope": "API submission and in-process scan worker; excludes provisioning and server startup",
                 "external_network_policy": "loopback-only namespace in qualification workflow",
                 "external_connection_attempts_measured": False,
+                "observed_inference_entrypoints": dict(attempts),
+                "inference_entrypoint_attempts": sum(attempts.values()),
                 "repository_wide_precision_measured": False,
                 "index_coverage": metadata.get("index_coverage"),
                 "analysis_scope": metadata.get("analysis_scope"),
@@ -150,6 +186,7 @@ async def test_preprovisioned_public_scan(e2e_client, tmp_path, name, repository
             assert scan.commit_hash == revision
             assert scan.status == "COMPLETED", metadata.get("error")
             assert (metadata.get("ai_cloud_budget") or {}).get("used_cloud_calls") == 0
+            assert sum(attempts.values()) == 0, attempts
             assert all(is_canonical_confirmed_finding(f, expected_commit_sha=revision) for f in findings)
         finally:
             db.close()
