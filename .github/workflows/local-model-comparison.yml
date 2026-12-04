@@ -1,0 +1,96 @@
+name: Local coding model comparison
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/local-model-comparison.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: local-model-comparison
+  cancel-in-progress: false
+
+jobs:
+  local-semantic-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CANDIDATE_SHA: 264e162ba0e534e1bab280c2631c114d6dec94d5
+      LOCAL_MODEL: "qwen2.5-coder:7b-instruct"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate revision
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: 0.12.10
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Install locked dependencies
+        working-directory: backend
+        run: uv sync --locked --extra dev --extra observability
+      - name: Provision pinned Ollama release and local model
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ollama-runtime" "$RUNNER_TEMP/ollama-models" "$RUNNER_TEMP/repolens-local-results"
+          archive="$RUNNER_TEMP/ollama.tar.zst"
+          curl -fL --retry 2 --max-time 600 https://github.com/ollama/ollama/releases/download/v0.40.21/ollama-linux-amd64.tar.zst -o "$archive"
+          echo "cd138f8e33433ad7d5c227859e7dc04f6333e69fb1ad1729da5d972602064d7b  $archive" | sha256sum -c -
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP/ollama-runtime"
+          export OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NO_CLOUD=1 OLLAMA_MODELS="$RUNNER_TEMP/ollama-models"
+          ollama="$RUNNER_TEMP/ollama-runtime/bin/ollama"
+          "$ollama" serve > "$RUNNER_TEMP/repolens-local-results/provision.log" 2>&1 &
+          daemon=$!
+          trap 'kill "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then break; fi
+            sleep 1
+          done
+          timeout 600 "$ollama" pull "$LOCAL_MODEL"
+          curl -fsS http://127.0.0.1:11434/api/tags > "$RUNNER_TEMP/repolens-local-results/provisioned-model.json"
+          python -c 'import json,sys; items=json.load(open(sys.argv[1]))["models"]; assert any(m["name"]==sys.argv[2] and m["digest"].startswith("dae161e27b0e") for m in items)' "$RUNNER_TEMP/repolens-local-results/provisioned-model.json" "$LOCAL_MODEL"
+      - name: Run actual loopback inference with no external network
+        shell: bash
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -euc '
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            test -z "$(ip route show)"
+            exec runuser -u "$1" -- env -i HOME="$2" PATH="/usr/bin:/bin" OLLAMA_HOST=127.0.0.1:11434 \
+              OLLAMA_NO_CLOUD=1 OLLAMA_MODELS="$3" OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1 \
+              AI_EXECUTION_MODE=LOCAL_ONLY LOCAL_LLM_ENABLED=true OLLAMA_MODEL="$4" OLLAMA_TIMEOUT=120 \
+              TESTING=true ENVIRONMENT=development GITHUB_DELIVERY_ENABLED=false GITHUB_PR_REVIEW_WRITE_ENABLED=false \
+              bash -euc '"'"'
+                "$1" serve > "$3/offline-runtime.log" 2>&1 &
+                daemon=$!
+                trap "kill $daemon 2>/dev/null || true; wait $daemon 2>/dev/null || true" EXIT
+                for attempt in $(seq 1 45); do
+                  if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then break; fi
+                  sleep 1
+                done
+                "$2" -m app.evaluation.campaign local-smoke --model "$OLLAMA_MODEL" --allow-live > "$3/structured-smoke.json"
+                "$2" -m app.evaluation.campaign.local_code_probe --model "$OLLAMA_MODEL" --allow-live > "$3/code-probe.json"
+                "$2" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"model_identity_stable\"]; print(d[\"correct\"],d[\"count\"])" "$3/code-probe.json"
+                "$2" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"status\"] == \"PASSED\"" "$3/structured-smoke.json"
+              '"'"' bash "$5" "$6" "$7"
+          ' bash "$USER" "$HOME" "$RUNNER_TEMP/ollama-models" "$LOCAL_MODEL" "$RUNNER_TEMP/ollama-runtime/bin/ollama" "$PWD/.venv/bin/python" "$RUNNER_TEMP/repolens-local-results"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: offline-7b-comparison-evidence
+          path: ${{ runner.temp }}/repolens-local-results
+          retention-days: 14
+          if-no-files-found: warn
