@@ -6,6 +6,7 @@ import httpx
 
 from app.core.config import get_settings
 from app.llm.base import BaseLLMAdapter
+from app.llm.execution_mode import require_provider_allowed
 from app.llm.exceptions import LLMAuthenticationError, LLMResponseValidationError
 from app.llm.types import LLMProvider, LLMRequest, LLMResponse
 
@@ -24,6 +25,7 @@ class OpenRouterAdapter(BaseLLMAdapter):
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
         """Send chat completion request to OpenRouter API."""
+        require_provider_allowed(self.provider)
         settings = get_settings()
         model = request.model or settings.OPENROUTER_DEFAULT_MODEL
         timeout = request.timeout_seconds or settings.LLM_DEFAULT_TIMEOUT

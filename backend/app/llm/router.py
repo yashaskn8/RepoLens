@@ -26,6 +26,7 @@ from app.llm.exceptions import (
     ProviderFailureCode,
 )
 from app.llm.gateway import CapabilityAIGateway
+from app.llm.execution_mode import execution_mode, require_provider_allowed
 from app.llm.economy import current_workflow_cloud_budget
 from app.llm.health import ProviderHealthRegistry
 from app.llm.types import LLMProvider, LLMRequest, LLMResponse, ModelCapability, TaskPolicy
@@ -308,6 +309,23 @@ class LLMRouter:
 
     async def _generate_with_cache(self, request: LLMRequest) -> LLMResponse:
         """Run one evidence-scoped request through cache, single-flight, then routing."""
+        settings = get_settings()
+        if execution_mode() != "HYBRID":
+            # Reject forbidden overrides before cache access or execution.
+            require_provider_allowed(request.provider or LLMProvider.OLLAMA)
+            if not settings.LOCAL_LLM_ENABLED or not TaskClassifier.local_model_eligible(request):
+                raise LLMError("No qualified local capability for this request.")
+            capability = request.capability or (
+                ModelCapability.STRUCTURED_EXTRACTION if request.json_mode
+                else ModelCapability.CLASSIFICATION
+            )
+            request = request.model_copy(update={
+                "provider": LLMProvider.OLLAMA,
+                "capability": capability,
+            })
+            # Initially avoid historical cloud-derived cache results and
+            # cross-mode single-flight sharing. Local cache qualification is separate.
+            return await self._generate_uncached(request)
         # Explicit local-provider overrides must retain the same low-risk
         # boundary as capability/task-policy routing.  Keep this check before
         # cache lookup so a previously cached local response can never bypass
@@ -392,6 +410,7 @@ class LLMRouter:
         max_retries = 0 if workflow_budget is not None and workflow_budget.strict else max(0, settings.LLM_MAX_RETRIES)
 
         def reserve_cloud_attempt(provider: LLMProvider, model: str) -> None:
+            require_provider_allowed(provider)
             if workflow_budget is None or provider == LLMProvider.OLLAMA:
                 return
             input_tokens = max(1, sum(len(message.content) for message in request.messages) // 4)
