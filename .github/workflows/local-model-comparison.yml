@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CANDIDATE_SHA: 979501b243dc2018f80df75890552d3c6f9243c3
+      CANDIDATE_SHA: 3298e17e90855f11e1b5c725311d0c9e5cb618bf
       LOCAL_MODEL: "qwen2.5-coder:7b-instruct"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -39,6 +39,9 @@ jobs:
       - name: Install locked dependencies
         working-directory: backend
         run: uv sync --locked --extra dev --extra observability
+      - name: Validate evaluation candidate syntax
+        working-directory: backend
+        run: .venv/bin/python -m py_compile app/evaluation/campaign/local_code_probe.py
       - name: Provision pinned Ollama release and local model
         shell: bash
         run: |
@@ -82,15 +85,18 @@ jobs:
                   sleep 1
                 done
                 "$2" -m app.evaluation.campaign local-smoke --model "$OLLAMA_MODEL" --allow-live > "$3/structured-smoke.json"
-                "$2" -m app.evaluation.campaign.local_code_probe --model "$OLLAMA_MODEL" --allow-live --protocol explicit-semantics-v1 > "$3/code-probe.json"
-                "$2" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"model_identity_stable\"]; print(d[\"correct\"],d[\"count\"])" "$3/code-probe.json"
+                for protocol in original explicit-prompt-v1 explicit-semantics-v1; do
+                  "$2" -m app.evaluation.campaign.local_code_probe --model "$OLLAMA_MODEL" --allow-live --protocol "$protocol" > "$3/code-probe-$protocol.json"
+                  "$2" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"model_identity_stable\"]; print(json.dumps(d, indent=2))" "$3/code-probe-$protocol.json"
+                done
+                "$2" -c "import json,sys,pathlib; p=pathlib.Path(sys.argv[1]); rows=[json.loads((p / (\"code-probe-\"+n+\".json\")).read_text()) for n in (\"original\",\"explicit-prompt-v1\",\"explicit-semantics-v1\")]; assert len({r[\"model_digest\"] for r in rows})==1; assert all([(c[\"id\"],c[\"expected\"]) for c in r[\"cases\"]]==[(c[\"id\"],c[\"expected\"]) for c in rows[0][\"cases\"]] for r in rows); print(json.dumps([{k:r[k] for k in (\"protocol\",\"correct\",\"count\",\"unknown_answers\",\"answered_known_cases_correctly\",\"probe_quality_status\",\"production_capabilities_granted\")} for r in rows],indent=2))" "$3"
                 "$2" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"status\"] == \"PASSED\"" "$3/structured-smoke.json"
               '"'"' bash "$5" "$6" "$7"
           ' bash "$USER" "$HOME" "$RUNNER_TEMP/ollama-models" "$LOCAL_MODEL" "$RUNNER_TEMP/ollama-runtime/bin/ollama" "$PWD/.venv/bin/python" "$RUNNER_TEMP/repolens-local-results"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: offline-7b-explicit-semantics-evidence
+          name: offline-7b-semantic-prompt-ablation-evidence
           path: ${{ runner.temp }}/repolens-local-results
           retention-days: 14
           if-no-files-found: warn
