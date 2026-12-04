@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 from app.analysis.python_correctness import python_correctness_findings
-from app.analysis.python_coroutine_flow import cross_file_coroutine_findings
+from app.analysis.python_coroutine_flow import cross_file_blocking_findings, cross_file_coroutine_findings
 from app.analysis.schemas import ScannerResult, StaticFinding, ToolStatus
 from app.ingestion.schemas import RepositoryManifest
 from app.schemas.enums import Severity
@@ -509,9 +509,9 @@ def analyze_core_repository(repo_dir: str, manifest: RepositoryManifest) -> Scan
                             cross_file_bytes += size
         findings.extend(_hardcoded_credential_findings(path, text))
     if len(cross_file_trees) > 1:
-        findings.extend(cross_file_coroutine_findings(
-            cross_file_trees, {entry.path.replace("\\", "/") for entry in manifest.files},
-        ))
+        manifest_paths = {entry.path.replace("\\", "/") for entry in manifest.files}
+        findings.extend(cross_file_coroutine_findings(cross_file_trees, manifest_paths))
+        findings.extend(cross_file_blocking_findings(cross_file_trees, manifest_paths))
     deduplicated = {
         (finding.detector_id, finding.evidence.file_path, finding.evidence.start_line): finding
         for finding in findings

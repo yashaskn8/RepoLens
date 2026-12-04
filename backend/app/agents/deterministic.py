@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 from uuid import UUID
 
-from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR, PYTHON_CORRECTNESS_SOURCE
+from app.analysis.python_correctness import CROSS_FILE_PYTHON_DETECTORS, PYTHON_CORRECTNESS_SOURCE
 from app.graph.schemas import ContractMatchStatus, RouteContractMatch
 from app.schemas.enums import FindingStatus, Severity
 from app.schemas.evidence import Evidence
@@ -28,7 +28,7 @@ def scanner_candidates(
             if (finding.source_tool == PYTHON_CORRECTNESS_SOURCE) != python_correctness:
                 continue
             evidences = [finding.evidence.model_copy(deep=True)]
-            if python_correctness and finding.detector_id == CROSS_FILE_COROUTINE_DETECTOR:
+            if python_correctness and finding.detector_id in CROSS_FILE_PYTHON_DETECTORS:
                 anchors = finding.raw_details.get("supporting_evidence")
                 if not isinstance(anchors, list) or not 2 <= len(anchors) <= 6:
                     continue

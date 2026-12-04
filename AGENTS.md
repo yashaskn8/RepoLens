@@ -57,3 +57,10 @@ Also run `git diff --check`, inspect the staged diff, and verify local HEAD equa
 ## Definition of done
 
 Affected focused tests pass; one final backend regression and frontend typecheck/lint/build pass; migrations/config/contracts are synchronized; deterministic zero-key behavior remains truthful; failures degrade without fabricated output; no sensitive or generated artifacts are tracked; changes are committed and pushed without force.
+
+## Graphify navigation and development checkpoint
+
+- Consult the local Graphify graph before broad source searches. Use scoped symbol or relationship queries with `graphify query "<question>" --seed "<symbol>" --depth 2 --budget 450`, `graphify path`, or `graphify explain`. Read the relevant source and tests before treating a relationship as established. Use the existing CodeGraph guidance and targeted source searches when Graphify coverage is insufficient.
+- Run Graphify as an isolated uv tool. From the repository root set `GRAPHIFY_BACKEND=none` and `GRAPHIFY_QUERY_LOG_DISABLE=1` in the command's environment, then run `graphify extract . --code-only` for the first build and incremental refreshes after source changes. Keep its existing manifest and cache. Follow `.graphifyignore`, and keep `graphify-out/` local.
+- Use code-only local extraction and scoped queries in Codex. Leave semantic extraction, community labeling, external providers, model downloads, hosted indexing, and shared global graphs disabled. Never load the full graph into the conversation or substitute graph edges for source evidence.
+- Start by reading `DEVELOPMENT_STATE.md` when it exists. Update the local checkpoint after verified changes and before handing off. Record source SHA, objective, tests, known failures, artifact paths and the next actionable step. Coordinate changes to the checkpoint with concurrent tasks.

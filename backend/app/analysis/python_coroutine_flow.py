@@ -1,11 +1,13 @@
-"""Prove coroutine-producing calls through exact, bounded Python module bindings."""
+"""Prove coroutine returns and blocking effects through bounded Python module bindings."""
 
 import ast
 from collections.abc import Iterator
 from functools import cached_property
 
 from app.analysis.python_correctness import (
-    CROSS_FILE_COROUTINE_DETECTOR, _FUNCTIONS, _body_nodes, _call_binds, _finding, _function_scope, _signature,
+    CROSS_FILE_BLOCKING_DETECTOR, CROSS_FILE_COROUTINE_DETECTOR, _FUNCTIONS,
+    _body_nodes, _call_binds, _contains_own_yield, _finding, _function_scope,
+    _positive_sleep_argument, _reachable, _signature,
 )
 from app.graph.imports import resolve_exact_python_module
 from app.ingestion.parser import python_scope_bindings
@@ -70,12 +72,54 @@ def _locator(path: str, node: ast.stmt) -> dict:
     return {"file_path": path, "start_line": node.lineno, "end_line": node.end_lineno}
 
 
-class _CoroutineFlow:
+def _statement_call(statement: ast.stmt) -> ast.Call | None:
+    if isinstance(statement, (ast.Expr, ast.Return)) and isinstance(statement.value, ast.Call):
+        return statement.value
+    return None
+
+
+def _first_effect(statements: list[ast.stmt]) -> ast.Call | None:
+    """Follow a helper's first executable statement only when its effect is unambiguous."""
+    for statement in statements:
+        if isinstance(statement, ast.Pass) or (
+            isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)
+        ):
+            continue
+        if isinstance(statement, ast.If) and isinstance(statement.test, ast.Constant):
+            selected = statement.body if statement.test.value else statement.orelse
+            if not selected:
+                continue
+            return _first_effect(selected)
+        return _statement_call(statement)
+    return None
+
+
+def _blocking_call_sites(statements: list[ast.stmt], parameters: set[str]) -> Iterator[ast.Call]:
+    """Consider straight-line calls and simple branches that may execute."""
+    for statement in _reachable(statements):
+        if isinstance(statement, ast.If):
+            if isinstance(statement.test, ast.Constant):
+                chosen = statement.body if statement.test.value else statement.orelse
+                yield from _blocking_call_sites(chosen, parameters)
+            elif isinstance(statement.test, ast.Name) and statement.test.id in parameters:
+                yield from _blocking_call_sites(statement.body, parameters)
+                yield from _blocking_call_sites(statement.orelse, parameters)
+            continue
+        call = _statement_call(statement)
+        if call is not None:
+            yield call
+
+
+class _CallFlow:
     def __init__(self, trees: dict[str, ast.Module], manifest_paths: set[str]):
         self.modules = {path: _Module(tree) for path, tree in trees.items()}
         self.manifest_paths = manifest_paths
 
-    def resolve(self, path, call, function, local, visited=()):
+    @cached_property
+    def sleep_rebound(self) -> bool:
+        return any("sleep" in module.attribute_rebindings for module in self.modules.values())
+
+    def resolve(self, path, call, function, local, visited=(), *, blocking=False):
         callee = call.func
         member = None
         if isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
@@ -89,9 +133,9 @@ class _CoroutineFlow:
             return None
         if local[name]:
             return None
-        return self._follow(path, name, member, call, function.lineno, visited)
+        return self._follow(path, name, member, call, function.lineno, visited, blocking)
 
-    def _follow(self, path, name, member, call, before_line, visited):
+    def _follow(self, path, name, member, call, before_line, visited, blocking):
         key = (path, name, member)
         if len(visited) >= _MAX_BINDING_HOPS or key in visited:
             return None
@@ -106,10 +150,15 @@ class _CoroutineFlow:
         if imported_module:
             if (member is None) != bool(imported_symbol):
                 return None
+            if blocking and imported_module == "time":
+                if ((member or imported_symbol) == "sleep"
+                    and not self.sleep_rebound and _positive_sleep_argument(call)):
+                    return [anchor]
+                return None
             target = resolve_exact_python_module(imported_module, path, self.manifest_paths)
             if target not in self.modules:
                 return None
-            tail = self._follow(target, member or imported_symbol, None, call, None, visited)
+            tail = self._follow(target, member or imported_symbol, None, call, None, visited, blocking)
             return [anchor, *tail] if tail else None
 
         if member is not None or node.decorator_list:
@@ -120,6 +169,19 @@ class _CoroutineFlow:
             return None
         if not _call_binds(call, signature):
             return None
+        if blocking:
+            if not isinstance(node, ast.FunctionDef) or _contains_own_yield(node):
+                return None
+            effect = _first_effect(node.body)
+            if effect is None:
+                return None
+            # Arbitrary helper arguments can throw before the call starts.
+            if any(not isinstance(arg, ast.Constant) for arg in (
+                *effect.args, *(kw.value for kw in effect.keywords),
+            )):
+                return None
+            tail = self.resolve(path, effect, node, _function_scope(node), visited, blocking=True)
+            return [anchor, _locator(path, effect), *tail] if tail else None
         if isinstance(node, ast.AsyncFunctionDef):
             return [anchor] if not any(isinstance(child, ast.Yield) for child in ast.walk(node)) else None
 
@@ -136,7 +198,7 @@ class _CoroutineFlow:
 
 
 def cross_file_coroutine_findings(trees: dict[str, ast.Module], manifest_paths: set[str]) -> Iterator[StaticFinding]:
-    flow = _CoroutineFlow(trees, manifest_paths)
+    flow = _CallFlow(trees, manifest_paths)
     count = 0
     for path, tree in trees.items():
         for function in tree.body:
@@ -159,3 +221,31 @@ def cross_file_coroutine_findings(trees: dict[str, ast.Module], manifest_paths: 
                     count += 1
                     if count == _MAX_CROSS_FILE_FINDINGS:
                         return
+
+
+def cross_file_blocking_findings(trees: dict[str, ast.Module], manifest_paths: set[str]) -> Iterator[StaticFinding]:
+    flow = _CallFlow(trees, manifest_paths)
+    count = 0
+    for path, tree in trees.items():
+        for function in tree.body:
+            if not isinstance(function, ast.AsyncFunctionDef):
+                continue
+            local = _function_scope(function)
+            args = function.args
+            parameters = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)
+                          if local[arg.arg] == 1}
+            for call in _blocking_call_sites(function.body, parameters):
+                proof = flow.resolve(path, call, function, local, blocking=True)
+                if not proof or len(proof) > _MAX_BINDING_HOPS or all(anchor["file_path"] == path for anchor in proof):
+                    continue
+                finding = _finding(
+                    path, call, "ASYNC_BLOCKING_CALL", "Synchronous sleep in async code",
+                    "When reached, the resolved synchronous helper calls time.sleep on the async function's thread.",
+                    "Use an awaited asynchronous delay or explicitly run the synchronous helper on a worker thread.",
+                )
+                finding.detector_id = CROSS_FILE_BLOCKING_DETECTOR
+                finding.raw_details["supporting_evidence"] = proof
+                yield finding
+                count += 1
+                if count == _MAX_CROSS_FILE_FINDINGS:
+                    return

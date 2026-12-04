@@ -812,10 +812,15 @@ def test_offline_production_release_capability_gate_fails_closed_without_isolati
 
 
 @pytest.mark.asyncio
-async def test_production_readiness_logs_only_safe_diagnostics_for_missing_authority(monkeypatch, caplog) -> None:
+async def test_production_readiness_logs_only_safe_diagnostics_for_missing_authority(monkeypatch) -> None:
     import json
+    from unittest.mock import Mock
+
     from app.api.routes import health
 
+    logger = Mock()
+    monkeypatch.setattr(health, "logger", logger)
+    monkeypatch.setattr(health, "_last_production_readiness", None)
     monkeypatch.setattr(health, "get_settings", _production_settings)
     monkeypatch.setenv("REPOLENS_SOURCE_REVISION", "a" * 40)
 
@@ -828,10 +833,7 @@ async def test_production_readiness_logs_only_safe_diagnostics_for_missing_autho
         assert await health.readiness(response, UntouchedDatabase()) == {"status": "not_ready"}
         assert response.status_code == 503
 
-    records = [
-        json.loads(record.message) for record in caplog.records
-        if record.message.startswith('{"event": "repolens_production_readiness"')
-    ]
+    records = [json.loads(record.args[2]) for record in logger.log.call_args_list]
     assert records == [{
         "event": "repolens_production_readiness",
         "phase": "readiness",
@@ -849,12 +851,17 @@ async def test_production_readiness_logs_only_safe_diagnostics_for_missing_autho
     ("schema_incomplete", "DATABASE_SCHEMA_INCOMPLETE"),
     ("checkpoint", "CHECKPOINTER_UNAVAILABLE"),
 ])
-async def test_production_readiness_distinguishes_other_predicates(monkeypatch, caplog, failure, code) -> None:
+async def test_production_readiness_distinguishes_other_predicates(monkeypatch, failure, code) -> None:
     import json
+    from unittest.mock import Mock
+
     from app.api.routes import health
     from app.core import production_readiness
     from app.observability import operations
 
+    logger = Mock()
+    monkeypatch.setattr(health, "logger", logger)
+    monkeypatch.setattr(health, "_last_production_readiness", None)
     monkeypatch.setattr(health, "get_settings", _production_settings)
     monkeypatch.setattr(production_readiness, "production_isolation_blockers", lambda _: ())
     monkeypatch.setenv("REPOLENS_SOURCE_REVISION", "malformed-private-config")
@@ -879,10 +886,10 @@ async def test_production_readiness_distinguishes_other_predicates(monkeypatch, 
     response = Response()
     assert await health.readiness(response, Database()) == {"status": "not_ready"}
     assert response.status_code == 503
-    report = json.loads(next(record.message for record in caplog.records
-                              if record.message.startswith('{"event": "repolens_production_readiness"')))
+    logger.log.assert_called_once()
+    report = json.loads(logger.log.call_args.args[2])
     assert report["revision"] is None
     assert report["authority"] == "available"
     assert report["blockers"] == [code]
-    assert payload not in caplog.text
-    assert "malformed-private-config" not in caplog.text
+    assert payload not in logger.log.call_args.args[2]
+    assert "malformed-private-config" not in logger.log.call_args.args[2]

@@ -1,5 +1,6 @@
 """Evidence-grounded Verifier Agent validating candidate findings across all verification dimensions."""
 
+import ast
 import json
 import hashlib
 import hmac
@@ -9,7 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from app.agents.helpers import extract_json_block
-from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR, PYTHON_CORRECTNESS_SOURCE
+from app.analysis.python_correctness import (
+    CROSS_FILE_BLOCKING_DETECTOR, CROSS_FILE_PYTHON_DETECTORS, PYTHON_CORRECTNESS_SOURCE,
+)
 from app.agent_runtime.prompt_overlay import resolve_agent_prompt, resolve_agent_prompt_version
 from app.evaluation.context_tool.overlay import evidence_ids_from_payload, record_model_presentation
 from app.agents.state import AnalysisState
@@ -257,6 +260,7 @@ class _SourceAttestation:
     code_snippet: str
     content_sha256: str
     context_notes: str
+    source_bytes: bytes | None = None
 
 
 def _attest_repository_evidence(
@@ -269,6 +273,7 @@ def _attest_repository_evidence(
     *,
     persistent_index=None,
     tenant_id: str = "",
+    include_source: bool = False,
 ) -> Tuple[Optional[_SourceAttestation], str]:
     """Validate a locator and bind it to exact bytes from the checked repository."""
     if not repo_dir or not rel_path or manifest is None:
@@ -373,6 +378,7 @@ def _attest_repository_evidence(
         code_snippet=selected_bytes.decode("utf-8", errors="replace"),
         content_sha256=content_digest,
         context_notes=context_notes,
+        source_bytes=source_bytes if include_source else None,
     ), ""
 
 
@@ -393,30 +399,58 @@ def _rejection_record(
     }
 
 
-def _attest_coroutine_proof(candidate, repo_dir, commit_hash, manifest) -> str:
-    """Recheck every binding in a source-issued interprocedural proof."""
+def _attest_cross_file_python_proof(candidate, repo_dir, commit_hash, manifest, primary_source=None) -> str:
+    """Recheck every binding and replay the blocking proof on authorized source."""
     if (candidate.source_tool != PYTHON_CORRECTNESS_SOURCE or candidate.model_metadata is not None
         or not 3 <= len(candidate.evidences) <= 7):
-        return "Missing trusted cross-file coroutine proof."
+        return "Missing trusted cross-file Python proof."
     primary, *support = candidate.evidences
+    blocking = candidate.detector_id == CROSS_FILE_BLOCKING_DETECTOR
+    sources = {primary.file_path: primary_source} if blocking else {}
     attested = []
     for evidence in support:
         if evidence.start_line is None or evidence.end_line is None:
-            return "Cross-file coroutine proof has an unlocalized binding."
+            return "Cross-file Python proof has an unlocalized binding."
         locator, error = _attest_repository_evidence(
             repo_dir, evidence.file_path, evidence.start_line, evidence.end_line, commit_hash, manifest,
+            include_source=blocking and evidence.file_path not in sources,
         )
         if locator is None:
             return error
+        if locator.source_bytes is not None:
+            sources[locator.file_path] = locator.source_bytes
         attested.append(evidence.model_copy(update={
             "file_path": locator.file_path, "start_line": locator.start_line,
             "end_line": locator.end_line, "code_snippet": locator.code_snippet,
             "context_notes": locator.context_notes,
         }))
     if all(evidence.file_path == primary.file_path for evidence in attested):
-        return "Cross-file coroutine proof does not cite another file."
+        return "Cross-file Python proof does not cite another file."
+    if blocking and not _reproduce_blocking_proof(candidate, primary, attested, manifest, sources):
+        return "Cross-file blocking proof does not match the attested caller and helper sources."
     candidate.evidences = [primary, *attested]
     return ""
+
+
+def _reproduce_blocking_proof(candidate, primary, support, manifest, sources) -> bool:
+    from app.analysis.python_coroutine_flow import cross_file_blocking_findings
+
+    if (getattr(getattr(manifest, "analysis_scope", None), "truncated", False)
+        or any(payload is None for payload in sources.values())):
+        return False
+    try:
+        trees = {path: ast.parse(payload.decode("utf-8")) for path, payload in sources.items()}
+    except (SyntaxError, UnicodeError, ValueError, RecursionError):
+        return False
+    paths = {entry.path.replace("\\", "/") for entry in manifest.files}
+    expected = [{key: getattr(evidence, key) for key in ("file_path", "start_line", "end_line")}
+                for evidence in support]
+    for finding in cross_file_blocking_findings(trees, paths):
+        if (finding.rule_id == candidate.rule_id and finding.evidence.file_path == primary.file_path
+            and finding.evidence.start_line == primary.start_line and finding.evidence.end_line == primary.end_line
+            and finding.raw_details["supporting_evidence"] == expected):
+            return True
+    return False
 
 
 def _confirm_deterministic_detection(finding: Finding) -> bool:
@@ -623,6 +657,7 @@ async def run_verifier_agent(
             active_manifest,
             persistent_index=persistent_index,
             tenant_id=str(state.get("tenant_id") or ""),
+            include_source=candidate.detector_id == CROSS_FILE_BLOCKING_DETECTOR,
         )
         if attestation is None:
             rejected_findings.append(_rejection_record(
@@ -638,8 +673,10 @@ async def run_verifier_agent(
         evidence.code_snippet = attestation.code_snippet
         evidence.context_notes = attestation.context_notes
 
-        if candidate.detector_id == CROSS_FILE_COROUTINE_DETECTOR:
-            proof_error = _attest_coroutine_proof(candidate, repo_dir, str(commit_hash), active_manifest)
+        if candidate.detector_id in CROSS_FILE_PYTHON_DETECTORS:
+            proof_error = _attest_cross_file_python_proof(
+                candidate, repo_dir, str(commit_hash), active_manifest, primary_source=attestation.source_bytes,
+            )
             if proof_error:
                 rejected_findings.append(_rejection_record(
                     candidate, verdict=VerificationVerdict.REJECTED, reason=proof_error,

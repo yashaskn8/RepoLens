@@ -83,3 +83,7 @@ C*Usersprana.claudeplans*.md
 # Repomix
 repomix-output.*
 .repomix/
+
+# Local development graph and checkpoint
+/graphify-out/
+/DEVELOPMENT_STATE.md

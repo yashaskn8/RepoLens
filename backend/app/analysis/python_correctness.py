@@ -12,6 +12,8 @@ from app.schemas.static_finding import StaticFinding
 
 PYTHON_CORRECTNESS_SOURCE = "repolens-python-correctness"
 CROSS_FILE_COROUTINE_DETECTOR = "python.correctness.cross-file-discarded-coroutine"
+CROSS_FILE_BLOCKING_DETECTOR = "python.correctness.cross-file-blocking-call"
+CROSS_FILE_PYTHON_DETECTORS = frozenset({CROSS_FILE_COROUTINE_DETECTOR, CROSS_FILE_BLOCKING_DETECTOR})
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SCOPE_BOUNDARIES = (*_FUNCTIONS, ast.ClassDef, ast.Lambda, ast.GeneratorExp,
                      ast.ListComp, ast.SetComp, ast.DictComp)
@@ -32,7 +34,7 @@ def _suite_terminates(nodes: Iterable[ast.AST]) -> bool:
     return False
 
 
-def _contains_own_yield(function: ast.AsyncFunctionDef) -> bool:
+def _contains_own_yield(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     """Classify the lexical function, not nested function bodies.
 
     Unreachable yield still changes coroutine classification at compile time.
