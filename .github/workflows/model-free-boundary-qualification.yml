@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 38476bdaa76738d101398852c23d1beeea0a9d0d
+      CANDIDATE_SHA: b92c05f26999787919347cec94b58abb8ad8d28b
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -72,14 +72,14 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: 38476bdaa76738d101398852c23d1beeea0a9d0d
+      candidate_sha: b92c05f26999787919347cec94b58abb8ad8d28b
 
   offline-public-scans:
     needs: isolated-security-regression
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 38476bdaa76738d101398852c23d1beeea0a9d0d
+      CANDIDATE_SHA: b92c05f26999787919347cec94b58abb8ad8d28b
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -153,7 +153,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      CANDIDATE_SHA: 38476bdaa76738d101398852c23d1beeea0a9d0d
+      CANDIDATE_SHA: b92c05f26999787919347cec94b58abb8ad8d28b
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -253,6 +253,89 @@ jobs:
         if: always()
         with:
           name: offline-external-scan-evidence
+          path: ${{ runner.temp }}/repolens-offline-reports
+          retention-days: 14
+          if-no-files-found: warn
+
+
+  production-source-coverage:
+    needs: isolated-security-regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - name: django
+            repository: django/django
+            revision: 936ffb0bbeae533b8abbd8b8053b3c880e58f6a6
+          - name: fastapi
+            repository: fastapi/fastapi
+            revision: 8e36534d99c08c75ee1cbaa76c2e902235bfe402
+          - name: celery
+            repository: celery/celery
+            revision: 26ac5f57add029f77c4c667ebc944b78a53e04d8
+          - name: nest
+            repository: nestjs/nest
+            revision: 18326f418519b732805a8fbea0974fabf5189bf3
+    env:
+      CANDIDATE_SHA: b92c05f26999787919347cec94b58abb8ad8d28b
+      TARGET_NAME: ${{ matrix.name }}
+      TARGET_REPOSITORY: ${{ matrix.repository }}
+      TARGET_REVISION: ${{ matrix.revision }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate revision
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: 0.12.10
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Install locked dependencies
+        working-directory: backend
+        run: uv sync --locked --extra dev --extra observability
+      - name: Provision exact public Git snapshots without executing source
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          mkdir -p "$RUNNER_TEMP/repolens-corpus" "$RUNNER_TEMP/repolens-offline-reports"
+          provision() {
+            local name="$1" url="$2" revision="$3"
+            git init -q "$RUNNER_TEMP/repolens-corpus/$name"
+            git -C "$RUNNER_TEMP/repolens-corpus/$name" fetch --no-tags --depth=1 "$url" "$revision"
+            git -C "$RUNNER_TEMP/repolens-corpus/$name" -c core.autocrlf=false checkout --detach FETCH_HEAD
+            test "$(git -C "$RUNNER_TEMP/repolens-corpus/$name" rev-parse HEAD)" = "$revision"
+          }
+          provision "$TARGET_NAME" "https://github.com/$TARGET_REPOSITORY.git" "$TARGET_REVISION"
+      - name: Execute authenticated product scans with network isolated
+        working-directory: backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -euc '
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            test -z "$(ip route show)"
+            exec runuser -u "$1" -- env -i HOME="$2" PATH="/usr/bin:/bin" TESTING=true ENVIRONMENT=development \
+              AI_EXECUTION_MODE=DETERMINISTIC LOCAL_LLM_ENABLED=false LOCAL_EMBEDDING_ENABLED=false \
+              SEMGREP_ENABLED=false TRIVY_ENABLED=false OSV_SCANNER_ENABLED=false \
+              GITHUB_DELIVERY_ENABLED=false GITHUB_PR_REVIEW_WRITE_ENABLED=false AGENT_INVESTIGATOR_ENABLED=true \
+              REPOLENS_OFFLINE_PORTFOLIO="$6" REPOLENS_OFFLINE_CORPUS="$3" REPOLENS_OFFLINE_REPORT_DIR="$4" \
+              "$5" -m pytest -q tests/test_offline_public_repository_scans.py --junitxml="$4/results.xml"
+          ' bash "$USER" "$HOME" "$RUNNER_TEMP/repolens-corpus" "$RUNNER_TEMP/repolens-offline-reports" "$PWD/.venv/bin/python" "$TARGET_NAME"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: production-source-coverage-${{ matrix.name }}
           path: ${{ runner.temp }}/repolens-offline-reports
           retention-days: 14
           if-no-files-found: warn
