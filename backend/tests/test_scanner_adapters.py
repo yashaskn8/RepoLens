@@ -852,3 +852,17 @@ def test_scanner_json_error_sections_cannot_report_clean(adapter_type, payload, 
 )
 def test_scanner_empty_error_sections_allow_true_clean_result(adapter_type, payload, tmp_path):
     assert adapter_type().parse_output(json.dumps(payload), str(tmp_path)) == []
+
+
+def test_trivy_versioned_empty_report_can_omit_results(tmp_path):
+    report = {"SchemaVersion": 2, "Trivy": {"Version": "0.77.0"},
+              "ReportID": "test-report", "CreatedAt": "2026-12-04T00:00:00Z",
+              "ArtifactName": str(tmp_path), "ArtifactType": "filesystem"}
+    adapter = TrivyAdapter()
+    assert adapter.parse_output(json.dumps(report), str(tmp_path)) == []
+    for changes in ({"ArtifactName": str(tmp_path / "other")}, {"ArtifactType": "container_image"},
+                    {"SchemaVersion": True}, {"Results": None}, {"Results": {}},
+                    {"Trivy": {}}, {"ReportID": ""}, {"CreatedAt": ""},
+                    {"Errors": [{"message": "incomplete scan"}]}):
+        with pytest.raises(ScannerOutputError):
+            adapter.parse_output(json.dumps({**report, **changes}), str(tmp_path))

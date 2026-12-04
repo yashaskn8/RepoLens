@@ -251,6 +251,10 @@ class Settings(BaseSettings):
     SEMGREP_CONFIG_PATH: str = ""
     TRIVY_PATH: str = "trivy"
     OSV_SCANNER_PATH: str = "osv-scanner"
+    # Explicit operator-owned local caches; no implicit database refresh in offline qualification.
+    SCANNER_OFFLINE: bool = False
+    TRIVY_CACHE_DIR: str = ""
+    OSV_OFFLINE_CACHE_DIR: str = ""
     SCANNER_TIMEOUT_SECONDS: int = 60
     # Only the authenticated, user-initiated narrative path may invoke an LLM.
     # Deterministic ChainBrain risk detection is always model-independent.

@@ -216,3 +216,57 @@ def test_fastapi_auth_route_rejects_oversized_body_before_validation(client):
         headers={"Content-Type": "application/json"},
     )
     assert response.status_code == 413
+
+
+@pytest.mark.parametrize("payloads, declared", [
+    ([b"abc"], 2),
+    ([b"a"], 2),
+    ([b"a", b"bc"], 2),
+    ([b""], 1),
+])
+def test_body_length_consistency_fail_closed(payloads, declared):
+    called, body, response = asyncio.run(
+        _run_middleware(payloads, content_length=declared)
+    )
+    assert not called
+    assert body == b""
+    assert response[0]["status"] == 400
+
+
+def test_body_empty_chunks_preserve_valid_payload():
+    called, body, response = asyncio.run(
+        _run_middleware([b"", b"a", b"", b"b", b""], content_length=2)
+    )
+    assert called
+    assert body == b"ab"
+    assert response[0]["status"] == 200
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "unexpected"},
+    {"type": "http.request", "body": "not bytes", "more_body": False},
+])
+def test_body_invalid_asgi_event_fails_closed(event):
+    async def scenario():
+        responses = []
+        called = False
+
+        async def receive():
+            return event
+
+        async def send(message):
+            responses.append(message)
+
+        async def inner(scope, receive, send):
+            nonlocal called
+            called = True
+
+        middleware = RequestBodyLimitMiddleware(
+            inner, api_prefix="/api/v1", max_json_bytes=8,
+            webhook_path="/api/v1/github-app/webhook", webhook_max_bytes=32,
+        )
+        await middleware(_scope([]), receive, send)
+        assert not called
+        assert responses[0]["status"] == 400
+
+    asyncio.run(scenario())

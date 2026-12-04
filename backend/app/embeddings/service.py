@@ -14,6 +14,7 @@ import re
 import threading
 from typing import TYPE_CHECKING
 
+from app.core.config import get_settings
 from app.embeddings.constants import (
     DEFAULT_LOCAL_EMBEDDING_DEVICE,
     DEFAULT_LOCAL_EMBEDDING_MODEL,
@@ -159,6 +160,8 @@ class LocalEmbeddingService:
 
     def _ensure_loaded(self) -> None:
         """Load the model exactly once (thread-safe)."""
+        if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+            raise LocalEmbeddingError("Embedding inference is disabled by the execution mode.")
         if self._model is not None:
             return
         with self._lock:

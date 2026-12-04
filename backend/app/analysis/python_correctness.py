@@ -177,3 +177,20 @@ def python_correctness_findings(path: str, tree: ast.Module) -> Iterator[StaticF
                     yield _finding(path, node, "UNAWAITED_ASYNC_CALL", "Coroutine result is discarded",
                                    "The standalone call creates a coroutine and discards it without awaiting or scheduling it.",
                                    "Await the coroutine in async code or schedule it with a task owner.")
+
+    # This proof reports the observed representation condition, without claiming
+    # the application promised a normalized unit convention.
+    from app.analysis.python_numeric_witness import rounded_unit_witnesses
+    for line, value, rendered, unit, radix in rounded_unit_witnesses(tree):
+        yield StaticFinding(
+            tool=PYTHON_CORRECTNESS_SOURCE, source_tool=PYTHON_CORRECTNESS_SOURCE,
+            rule_id="ROUNDING_UNIT_BOUNDARY", detector_id="ROUNDING_UNIT_BOUNDARY",
+            detector_kind="static_scanner", title="Rounded quantity reaches its unit boundary",
+            description=(f"For input {value:g} with the declared defaults, the formatted quantity "
+                         f"{rendered} reaches base {radix} while retaining unit {unit!r}; "
+                         "a higher unit exists in the same source table."),
+            severity=Severity.LOW, category="correctness",
+            evidence=Evidence(file_path=path, start_line=line, end_line=line),
+            mitigation="If normalized output is required, carry the rounded quantity into the next unit.",
+            confidence="HIGH",
+        )

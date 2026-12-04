@@ -116,6 +116,8 @@ class NvidiaEmbeddingAdapter(EmbeddingProvider):
 
     async def embed(self, request: EmbeddingRequest) -> EmbeddingResponse:
         """Call NVIDIA NIM /embeddings endpoint."""
+        if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+            raise RuntimeError("Embedding inference is disabled by the execution mode.")
         model = request.model or self.default_model
         url = f"{self.base_url}/embeddings"
         headers = {
@@ -197,6 +199,8 @@ class HuggingFaceEmbeddingAdapter(EmbeddingProvider):
 
     async def embed(self, request: EmbeddingRequest) -> EmbeddingResponse:
         """Call Hugging Face Inference API /embeddings endpoint."""
+        if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+            raise RuntimeError("Embedding inference is disabled by the execution mode.")
         model = request.model or self.default_model
         url = f"{self.base_url}/embeddings"
         headers = {
@@ -278,6 +282,8 @@ class CohereEmbeddingAdapter(EmbeddingProvider):
 
     async def embed(self, request: EmbeddingRequest) -> EmbeddingResponse:
         """Call Cohere /embed endpoint."""
+        if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+            raise RuntimeError("Embedding inference is disabled by the execution mode.")
         settings = get_settings()
         model = request.model or self.default_model
         if not self.api_key:

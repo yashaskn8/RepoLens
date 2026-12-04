@@ -58,6 +58,7 @@ class RequestBodyLimitMiddleware:
         if len(content_lengths) > 1:
             await self._invalid_content_length(send)
             return
+        declared: int | None = None
         if content_lengths:
             content_length = content_lengths[0]
             max_digits = max(_MAX_CONTENT_LENGTH_DIGITS, len(str(limit)))
@@ -76,27 +77,34 @@ class RequestBodyLimitMiddleware:
                 await self._too_large(send)
                 return
 
-        chunks: list[bytes] = []
+        body_buffer = bytearray()
         size = 0
         while True:
             message = await receive()
             if message.get("type") == "http.disconnect":
                 return
             if message.get("type") != "http.request":
-                # Preserve non-body ASGI messages rather than treating them as
-                # request data. HTTP servers normally send only http.request here.
-                await self.app(scope, receive, send)
+                await self._invalid_content_length(send)
                 return
             chunk = message.get("body", b"")
+            if not isinstance(chunk, bytes):
+                await self._invalid_content_length(send)
+                return
             size += len(chunk)
             if size > limit:
                 await self._too_large(send)
                 return
-            chunks.append(chunk)
+            if declared is not None and size > declared:
+                await self._invalid_content_length(send)
+                return
+            body_buffer.extend(chunk)
             if not message.get("more_body", False):
                 break
 
-        body = b"".join(chunks)
+        if declared is not None and size != declared:
+            await self._invalid_content_length(send)
+            return
+        body = bytes(body_buffer)
         replayed = False
 
         async def replay_receive():

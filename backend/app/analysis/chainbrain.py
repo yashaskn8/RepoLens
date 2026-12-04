@@ -208,7 +208,7 @@ class _Collector:
 
 
 def _install_scripts(data: dict[str, Any], path: str, source: str,
-                     reader: Any, collector: _Collector) -> None:
+                     reader: Any, collector: _Collector, *, strict: bool = False) -> None:
     scripts = data.get("scripts") or {}
     if not isinstance(scripts, dict):
         raise ChainBrainInputError("Invalid package scripts object")
@@ -236,14 +236,18 @@ def _install_scripts(data: dict[str, Any], path: str, source: str,
                 continue
             try:
                 script = reader(rel)
-            except (KeyError, ChainBrainInputError):
+            except KeyError:
+                continue
+            except ChainBrainInputError:
+                if strict:
+                    raise
                 continue
             if _SHELL_PIPE.search(script) or _OBFUSCATION.search(script) or _ENV_EXFIL.search(script):
                 collector.add("CB-CODE-001", rel, name, script, ecosystem="npm", depth="root",
                               explanation_note=f"Referenced by {hook}")
 
 
-def _npm(root_reader: Any, files: dict[str, Any], collector: _Collector) -> None:
+def _npm(root_reader: Any, files: dict[str, Any], collector: _Collector, *, strict: bool = False) -> None:
     for path in sorted(files):
         if not (path == "package.json" or path.endswith("/package.json")):
             continue
@@ -263,7 +267,7 @@ def _npm(root_reader: Any, files: dict[str, Any], collector: _Collector) -> None
             if key not in files:
                 raise KeyError(key)
             return root_reader(key)
-        _install_scripts(data, path, source, read_script, collector)
+        _install_scripts(data, path, source, read_script, collector, strict=strict)
         for section in ("dependencies", "optionalDependencies"):
             deps = data.get(section) or {}
             if not isinstance(deps, dict):
@@ -413,13 +417,11 @@ def _python(read: Any, files: dict[str, Any], collector: _Collector) -> None:
                               depth="direct", line_hint=name)
 
 
-def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest) -> ScannerResult:
+def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest, *, persistent_index=None) -> ScannerResult:
     """Return bounded package-risk findings; never treat incomplete parsing as clean."""
     start = time.perf_counter()
     collector = _Collector()
     try:
-        if manifest.analysis_scope and manifest.analysis_scope.truncated:
-            raise ChainBrainInputError("Repository manifest is incomplete")
         def relevant_metadata(path: str) -> bool:
             filename = PurePosixPath(path).name
             return (
@@ -428,31 +430,80 @@ def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest)
                 or (filename.startswith("requirements") and filename.endswith(".txt"))
             )
 
-        # A skipped dependency declaration is not an assessment of that file.
-        # Ingestion may skip oversize, unsafe, binary or racing source entries.
-        if any(
-            relevant_metadata(item.path) and item.skipped_reason is not None
-            for item in manifest.files
-        ):
+        root = os.path.realpath(repo_dir)
+        truncated = bool(manifest.analysis_scope and manifest.analysis_scope.truncated)
+        if any(relevant_metadata(item.path) and item.skipped_reason is not None
+               for item in manifest.files):
             raise ChainBrainInputError("Dependency metadata was excluded from ingestion")
-        files = {
-            item.path: item
-            for item in manifest.files
-            if item.skipped_reason is None
-        }
-        candidates = {p for p in files if relevant_metadata(p)}
+        files = {item.path: item for item in manifest.files if item.skipped_reason is None}
+        if truncated:
+            # A limited active manifest is not a limited inventory if the sealed
+            # index is complete. Establish this independently before using it.
+            if persistent_index is None or manifest.analysis_scope.reason != "bounded_active_manifest":
+                raise ChainBrainInputError("Repository manifest is incomplete")
+            from app.indexing.evidence_authority import resolve_indexed_evidence_file
+
+            index = persistent_index
+            snapshot = index.snapshot()
+            if (index.building or snapshot.status != "SEALED"
+                or snapshot.coverage.get("inventory_complete") is not True
+                or str(manifest.commit_sha or manifest.commit_hash) != index.commit_sha
+                or manifest.repository_url != index.repository_url
+                or Path(index.repo_dir).resolve(strict=True) != Path(root).resolve(strict=True)
+                or not index.tenant_id):
+                raise ChainBrainInputError("Repository index is incomplete or mismatched")
+            # Preserve membership for lazy local script resolution, but never
+            # materialize the full active source graph into memory.
+            deadline = time.monotonic() + 15
+            inventory = {}
+            for entry in index.iter_files():
+                if len(inventory) >= 20_000 or time.monotonic() >= deadline:
+                    raise ChainBrainInputError("Metadata inventory budget exceeded")
+                if entry.path in inventory:
+                    raise ChainBrainInputError("Duplicate inventory entry")
+                inventory[entry.path] = files.get(entry.path)
+            files = inventory
+            metadata_paths = [path for path in files if relevant_metadata(path)]
+            if len(metadata_paths) > MAX_PACKAGES:
+                raise ChainBrainInputError("Metadata candidate budget exceeded")
+
+            def attest(path: str):
+                if time.monotonic() >= deadline:
+                    raise ChainBrainInputError("Metadata attestation budget exceeded")
+                resolved = resolve_indexed_evidence_file(
+                    index, manifest, path, repo_dir=root, commit_sha=index.commit_sha,
+                    tenant_id=index.tenant_id,
+                )
+                if resolved is None or not resolved.content_sha256:
+                    raise ChainBrainInputError("Dependency metadata or referenced source is unavailable")
+                return resolved
+
+            # Attest all relevant metadata, including entries already in the
+            # active manifest. An omitted or excluded metadata file fails closed.
+            for path in metadata_paths:
+                files[path] = attest(path)
+
+            def read(path: str) -> str:
+                if path not in files:
+                    raise ChainBrainInputError("Metadata is outside the sealed inventory")
+                entry = files[path]
+                if entry is None:
+                    entry = attest(path)
+                    files[path] = entry
+                return _safe_read(root, path, entry.content_sha256)
+        else:
+            def read(path: str) -> str:
+                entry = files.get(path)
+                if entry is None:
+                    raise ChainBrainInputError("Metadata is outside the ingested manifest")
+                return _safe_read(root, path, entry.content_sha256)
+
+        candidates = {path for path in files if relevant_metadata(path)}
         if len(candidates) > MAX_PACKAGES:
             raise ChainBrainInputError("Metadata candidate budget exceeded")
-        root = os.path.realpath(repo_dir)
-        def read(path: str) -> str:
-            entry = files.get(path)
-            if entry is None:
-                raise ChainBrainInputError("Metadata is outside the ingested manifest")
-            return _safe_read(root, path, entry.content_sha256)
-
         # Local install scripts are looked up lazily in the complete bounded
         # manifest. Counting every .js as metadata would reject ordinary repos.
-        _npm(read, files, collector)
+        _npm(read, files, collector, strict=truncated)
         metadata_files = {key: files[key] for key in candidates}
         _locks(read, metadata_files, collector)
         _python(read, metadata_files, collector)
@@ -464,7 +515,13 @@ def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest)
         # Do not propagate untrusted metadata or potentially credential-bearing paths.
         return ScannerResult(
             tool=TOOL, status=ToolStatus.INVALID_OUTPUT,
-            error_message=f"ChainBrain assessment incomplete ({type(exc).__name__}).",
+            error_message=(
+                "ChainBrain assessment incomplete: dependency metadata unavailable."
+                if str(exc) == "Dependency metadata or referenced source is unavailable"
+                else "ChainBrain assessment incomplete: repository inventory unavailable."
+                if str(exc) in {"Repository manifest is incomplete", "Repository index is incomplete or mismatched"}
+                else f"ChainBrain assessment incomplete ({type(exc).__name__})."
+            ),
             execution_time_ms=(time.perf_counter() - start) * 1000,
         )
     except Exception:
@@ -473,3 +530,6 @@ def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest)
             error_message="ChainBrain could not safely complete package analysis.",
             execution_time_ms=(time.perf_counter() - start) * 1000,
         )
+    finally:
+        if persistent_index is not None and manifest.analysis_scope and manifest.analysis_scope.truncated:
+            persistent_index.close()
