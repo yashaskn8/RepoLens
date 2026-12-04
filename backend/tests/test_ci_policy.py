@@ -142,6 +142,17 @@ def test_arm64_frontend_base_uses_digest_pinned_patched_debian_release():
     assert "node:22-bookworm-slim" not in workflow
 
 
+def test_frontend_separates_digest_pinned_build_and_minimal_runtime():
+    workflow = (_WORKFLOWS / "k3s-staging.yml").read_text(encoding="utf-8")
+    assert re.search(r"runtime='gcr[.]io/distroless/nodejs22-debian13@sha256:[0-9a-f]{64}'", workflow)
+    assert 'NODE_RUNTIME_BASE="$runtime"' in workflow
+    containerfile = (_REPO_ROOT / "frontend" / "Dockerfile").read_text(encoding="utf-8")
+    runtime = containerfile.split("FROM ${NODE_RUNTIME_BASE}", 1)[1]
+    assert 'USER 10001:10001' in runtime
+    assert 'ENTRYPOINT ["/nodejs/bin/node"]' in runtime
+    assert "apt-get" not in runtime
+
+
 def test_service_images_are_digest_pinned():
     ci = (_WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
     image_lines = [line.strip() for line in ci.splitlines() if line.strip().startswith("image:")]

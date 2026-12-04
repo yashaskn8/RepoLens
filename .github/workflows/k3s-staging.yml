@@ -61,11 +61,13 @@ jobs:
           docker pull python:3.12-slim
           # Trixie carries the patched zlib release reported by Debian for CVE-2023-45853.
           node='node:22.23.5-trixie-slim@sha256:f0960f8dc047f358e3fb428f36ccba21732194fa5f0cac849f401e63e62fb9e6'
+          runtime='gcr.io/distroless/nodejs22-debian13@sha256:c73ddeb03e1dc2d579aa111c83d6699c6b8b487e35c0c631d4a3a20229fc25ee'
           docker pull "$node"
+          docker pull "$runtime"
           py=$(docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}')
-          printf '%s\n%s\n' "$py" "$node" > k3s-evidence/base-images.txt
+          printf '%s\n%s\n%s\n' "$py" "$node" "$runtime" > k3s-evidence/base-images.txt
           docker build --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$source_sha" -t repolens-backend:local backend
-          docker build --build-arg NODE_BASE="$node" --build-arg SOURCE_COMMIT="$source_sha" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend
+          docker build --build-arg NODE_BASE="$node" --build-arg NODE_RUNTIME_BASE="$runtime" --build-arg SOURCE_COMMIT="$source_sha" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend
           docker image inspect --format '{{.Id}} {{.Architecture}}' repolens-backend:local repolens-frontend:local > k3s-evidence/application-images.txt
       - &verify_checkpoint
         name: Verify checkpoint entrypoint in exact read-only runtime image
