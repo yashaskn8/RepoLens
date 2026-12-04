@@ -240,7 +240,10 @@ class DurableExecutionEngine:
         try:
             try:
                 with self.db.begin_nested():
+                    # Foreign-key IDs alone do not establish ORM flush order.
+                    # Keep both inserts in this savepoint, but persist the parent first.
                     self.db.add(work)
+                    self.db.flush()
                     self.db.add(budget)
                     self.db.flush()
             except IntegrityError:
@@ -1358,7 +1361,10 @@ class DurableExecutionEngine:
                     heartbeat_at=now,
                     expires_at=expires_at,
                 )
+                # The lease references the attempt. Persist its parent before
+                # the lease, with the same savepoint and reservation authority.
                 self.db.add(attempt)
+                self.db.flush()
                 self.db.add(lease)
                 self.db.flush()
                 self._reserve_for_lease(candidate, attempt, lease, expires_at)

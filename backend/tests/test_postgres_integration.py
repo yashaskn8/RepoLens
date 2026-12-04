@@ -95,3 +95,25 @@ def test_postgres_migration_round_trip_on_explicit_disposable_database():
         assert expected.issubset(tables)
     finally:
         engine.dispose()
+
+
+def test_postgres_durable_execution_foreign_key_order_and_savepoint():
+    """Require real PostgreSQL FK enforcement for enqueue and lease admission."""
+    from app.models.user import UserModel
+    from tests.test_execution_platform_kernel import _assert_fk_ordered_execution
+
+    command.upgrade(_get_alembic_config(_driver_url()), "head")
+    engine = create_engine(_driver_url(), pool_pre_ping=True, pool_timeout=2)
+    session = sessionmaker(bind=engine, expire_on_commit=False)()
+    tenant_id = str(uuid4())
+    try:
+        assert session.get_bind().dialect.name == "postgresql"
+        session.add(UserModel(id=tenant_id, email=f"{tenant_id}@invalid.example",
+                              password_hash="fixture-only", role="USER"))
+        session.flush()
+        _assert_fk_ordered_execution(session, tenant_id)
+    finally:
+        # Keep the fixture's user, work, leases and capacity updates disposable.
+        session.rollback()
+        session.close()
+        engine.dispose()
