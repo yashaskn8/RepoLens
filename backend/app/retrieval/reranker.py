@@ -43,6 +43,9 @@ class QwenReranker:
         if not candidates:
             return []
 
+        if get_settings().AI_EXECUTION_MODE != "HYBRID":
+            return [(c.chunk_id, None) for c in candidates]
+
         if not self.api_key:
             logger.debug("Reranker API key is not configured; using initial RRF ranking.")
             return [(c.chunk_id, None) for c in candidates]
@@ -140,6 +143,9 @@ class CohereReranker:
         """
         if not candidates:
             return []
+
+        if get_settings().AI_EXECUTION_MODE != "HYBRID":
+            return [(c.chunk_id, None) for c in candidates]
 
         # Optimization: Do not rerank when there are too few retrieved results
         if len(candidates) < self.min_candidates:
