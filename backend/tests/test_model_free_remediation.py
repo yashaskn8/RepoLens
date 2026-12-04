@@ -70,3 +70,22 @@ async def test_research_explicitly_unavailable_without_model(monkeypatch):
         await ResearchAgent(router=router).research(ResearchQuery(
             target_framework="General", issue_summary="Check compatibility"))
     router.generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_model_free_planning_service_does_not_require_retrieval(monkeypatch):
+    from app.planning.service import FixPlanningService
+
+    monkeypatch.setattr(get_settings(), "AI_EXECUTION_MODE", "DETERMINISTIC")
+    context = AsyncMock()
+    agent = AsyncMock()
+    finding = _finding()
+    manifest = RepositoryManifest(repository_url="https://github.com/example/repo",
+        commit_hash="a" * 40, files=[FileEntry(path="main.py")])
+    plan = await FixPlanningService(agent=agent).create_fix_plan(
+        finding, context_engine=context, manifest=manifest,
+    )
+    assert plan.finding_id == finding.id
+    assert plan.validation_report.is_valid
+    context.build_context_bundle.assert_not_awaited()
+    agent.plan.assert_not_awaited()
