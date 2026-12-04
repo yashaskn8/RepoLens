@@ -58,16 +58,33 @@ jobs:
           source_sha=$(git rev-parse HEAD)
           printf '%s\n' "$source_sha" > k3s-evidence/source-revision.txt
           printf '%s\n' "$GITHUB_SHA" > k3s-evidence/workflow-revision.txt
-          docker pull python:3.12-slim
+          py='cgr.dev/chainguard/wolfi-base@sha256:37b0731176b66bf79b928f00b7f0c650d18c633a862ac6b131eef58d2072e709'
           # Trixie carries the patched zlib release reported by Debian for CVE-2023-45853.
           node='node:22.23.5-trixie-slim@sha256:f0960f8dc047f358e3fb428f36ccba21732194fa5f0cac849f401e63e62fb9e6'
           runtime='gcr.io/distroless/nodejs22-debian13@sha256:c73ddeb03e1dc2d579aa111c83d6699c6b8b487e35c0c631d4a3a20229fc25ee'
+          os_base='gcr.io/distroless/base-nossl-debian13@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5'
           docker pull "$node"
-          docker pull "$runtime"
-          py=$(docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}')
-          printf '%s\n%s\n%s\n' "$py" "$node" "$runtime" > k3s-evidence/base-images.txt
+          verifier=$(mktemp -d)
+          trap 'rm -rf "$verifier"' EXIT
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-arm64 -o "$verifier/cosign"
+          (cd "$verifier"; printf '%s  cosign\n' bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334 | sha256sum -c -)
+          chmod 0755 "$verifier/cosign"
+          "$verifier/cosign" verify --new-bundle-format=false --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main \
+            "$py" > k3s-evidence/backend-base-signature.json
+          "$verifier/cosign" verify --new-bundle-format=false --certificate-oidc-issuer https://accounts.google.com \
+            --certificate-identity keyless@distroless.iam.gserviceaccount.com \
+            "$runtime" > k3s-evidence/frontend-base-signature.json
+          "$verifier/cosign" verify --new-bundle-format=false --certificate-oidc-issuer https://accounts.google.com \
+            --certificate-identity keyless@distroless.iam.gserviceaccount.com \
+            "$os_base" > k3s-evidence/frontend-os-signature.json
+          printf '%s\n%s\n%s\n%s\n' "$py" "$node" "$runtime" "$os_base" > k3s-evidence/base-images.txt
           docker build --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$source_sha" -t repolens-backend:local backend
-          docker build --build-arg NODE_BASE="$node" --build-arg NODE_RUNTIME_BASE="$runtime" --build-arg SOURCE_COMMIT="$source_sha" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend
+          docker build --build-arg NODE_BASE="$node" --build-arg NODE_RUNTIME_BASE="$runtime" --build-arg NODE_OS_BASE="$os_base" --build-arg SOURCE_COMMIT="$source_sha" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            repolens-frontend:local -e 'require("node:tls").createSecureContext(); console.log(JSON.stringify(process.versions))' \
+            > k3s-evidence/frontend-node-runtime.json
           docker image inspect --format '{{.Id}} {{.Architecture}}' repolens-backend:local repolens-frontend:local > k3s-evidence/application-images.txt
       - &verify_checkpoint
         name: Verify checkpoint entrypoint in exact read-only runtime image

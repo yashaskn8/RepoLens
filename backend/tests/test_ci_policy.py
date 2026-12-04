@@ -147,10 +147,31 @@ def test_frontend_separates_digest_pinned_build_and_minimal_runtime():
     assert re.search(r"runtime='gcr[.]io/distroless/nodejs22-debian13@sha256:[0-9a-f]{64}'", workflow)
     assert 'NODE_RUNTIME_BASE="$runtime"' in workflow
     containerfile = (_REPO_ROOT / "frontend" / "Dockerfile").read_text(encoding="utf-8")
-    runtime = containerfile.split("FROM ${NODE_RUNTIME_BASE}", 1)[1]
+    assert re.search(r"os_base='gcr[.]io/distroless/base-nossl-debian13@sha256:[0-9a-f]{64}'", workflow)
+    assert 'NODE_OS_BASE="$os_base"' in workflow
+    assert '"$runtime" > k3s-evidence/frontend-base-signature.json' in workflow
+    assert '"$os_base" > k3s-evidence/frontend-os-signature.json' in workflow
+    runtime = containerfile.split("FROM ${NODE_OS_BASE}", 1)[1]
     assert 'USER 10001:10001' in runtime
     assert 'ENTRYPOINT ["/nodejs/bin/node"]' in runtime
     assert "apt-get" not in runtime
+    assert "COPY --from=node-runtime /nodejs/bin/node /nodejs/bin/node" in runtime
+    assert "/var/lib/dpkg/status.d/libgcc-s1*" in runtime
+    assert "/var/lib/dpkg/status.d/libstdc++6*" in runtime
+
+
+def test_arm64_backend_uses_a_verified_shared_python_base():
+    workflow = (_WORKFLOWS / "k3s-staging.yml").read_text(encoding="utf-8")
+    assert re.search(r"py='cgr[.]dev/chainguard/wolfi-base@sha256:[0-9a-f]{64}'", workflow)
+    assert '"$py" > k3s-evidence/backend-base-signature.json' in workflow
+    containerfile = (_REPO_ROOT / "backend" / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM ${PYTHON_BASE} AS python-base" in containerfile
+    assert "FROM python-base AS build" in containerfile
+    assert "FROM python-base AS runtime" in containerfile
+    assert "uv sync --python /usr/bin/python3.12 --locked" in containerfile
+    runtime = containerfile.split("FROM python-base AS runtime", 1)[1]
+    assert "py3.12-pip" not in runtime
+    assert "USER 10001:10001" in runtime
 
 
 def test_service_images_are_digest_pinned():
