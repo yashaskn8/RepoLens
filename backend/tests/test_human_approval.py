@@ -9,6 +9,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.agents.checkpointer import get_sqlite_checkpointer
+from app.core.config import get_settings
 from app.core.database import Base, get_db
 from app.main import app
 from app.models.finding import FindingModel
@@ -100,6 +101,16 @@ def test_patch_api_lifecycle_inspect_approve_reject_revise(client, db_session):
     from unittest.mock import AsyncMock, MagicMock, patch
     from contextlib import asynccontextmanager
 
+    with patch.object(get_settings(), "AI_EXECUTION_MODE", "DETERMINISTIC"), patch(
+        "app.patching.workflow.PatchWorkflowCoordinator.execute_patch_workflow", new_callable=AsyncMock,
+    ) as unavailable_workflow:
+        unavailable = client.post(
+            f"/api/v1/patches/{patch_id}/revise", json={"user_feedback": "Please revise"},
+        )
+    assert unavailable.status_code == 503
+    assert unavailable.json()["detail"]["error_code"] == "MODEL_FREE_CAPABILITY_UNAVAILABLE"
+    unavailable_workflow.assert_not_awaited()
+
     @asynccontextmanager
     async def _mock_open_snapshot(*args, **kwargs):
         with tempfile.TemporaryDirectory() as td:
@@ -137,7 +148,8 @@ def test_patch_api_lifecycle_inspect_approve_reject_revise(client, db_session):
     mock_wf_result.verification_result = None
     mock_wf_result.critic_report = None
 
-    with patch("app.ingestion.snapshot.RepositorySnapshotService.open_snapshot", _mock_open_snapshot), \
+    with patch.object(get_settings(), "AI_EXECUTION_MODE", "HYBRID"), \
+         patch("app.ingestion.snapshot.RepositorySnapshotService.open_snapshot", _mock_open_snapshot), \
          patch("app.analysis.service.RepositoryIntelligenceService.analyze_repository", AsyncMock()), \
          patch("app.context.runtime.ScanIntelligenceRuntime.build", AsyncMock()), \
          patch("app.planning.service.FixPlanningService.create_fix_plan", AsyncMock(return_value=mock_revised_plan)), \

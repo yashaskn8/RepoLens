@@ -132,27 +132,41 @@ class GitInventory:
 
     def path_entry(self, tree_oid: str, path: str) -> TreeEntry | None:
         """Exact immutable lookup; no wildcard expansion or working-tree reads."""
+        return self.path_entries(tree_oid, (path,)).get(path)
+
+    def path_entries(self, tree_oid: str, paths: tuple[str, ...]) -> dict[str, TreeEntry]:
+        """Batch a small set of exact paths from one immutable tree."""
         self.validate_oid(tree_oid)
-        if not path or path.startswith("/") or any(part in {"", ".", ".."} for part in path.split("/")) or "\\" in path or "\x00" in path:
-            raise InventoryBound("unsupported_path_identity")
-        process = self._open("--literal-pathspecs", "ls-tree", "-z", tree_oid, "--", path)
+        requested = set(paths)
+        if not 1 <= len(paths) <= 3 or len(requested) != len(paths):
+            raise InventoryBound("path_lookup_batch_limit")
+        for path in paths:
+            if (not path or "\\" in path or "\x00" in path
+                    or any(part in {"", ".", ".."} for part in path.split("/"))):
+                raise InventoryBound("unsupported_path_identity")
+        process = self._open("--literal-pathspecs", "ls-tree", "-z", tree_oid, "--", *paths)
         timer = threading.Timer(self.timeout, process.kill)
         timer.daemon = True
         timer.start()
         try:
-            result = process.stdout.read(self.max_record_bytes + 1)
-            if len(result) > self.max_record_bytes or process.wait(timeout=self.timeout) != 0:
+            limit = self.max_record_bytes * len(paths)
+            result = process.stdout.read(limit + 1)
+            if len(result) > limit or process.wait(timeout=self.timeout) != 0:
                 raise InventoryBound("path_lookup_incomplete")
-            if not result:
-                return None
             records = result.split(b"\0")
-            if len(records) != 2 or records[-1]:
+            if records[-1] or len(records) > len(paths) + 1:
                 raise InventoryBound("ambiguous_path_lookup")
-            header, name = records[0].split(b"\t", 1)
-            mode, kind, oid = header.decode("ascii").split(" ")
-            if name.decode("utf-8") != path:
-                raise InventoryBound("path_lookup_mismatch")
-            return TreeEntry(mode, kind, self.validate_oid(oid), path)
+            entries = {}
+            for record in records[:-1]:
+                if len(record) > self.max_record_bytes:
+                    raise InventoryBound("path_lookup_incomplete")
+                header, raw_name = record.split(b"\t", 1)
+                mode, kind, oid = header.decode("ascii").split(" ")
+                name = raw_name.decode("utf-8")
+                if name not in requested or name in entries:
+                    raise InventoryBound("path_lookup_mismatch")
+                entries[name] = TreeEntry(mode, kind, self.validate_oid(oid), name)
+            return entries
         finally:
             timer.cancel()
             if process.poll() is None:

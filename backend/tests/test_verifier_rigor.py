@@ -11,6 +11,7 @@ import pytest
 
 from app.agents.verifier import _apply_atomic_claim_constraints, _select_verifier_policy, run_verifier_agent
 from app.analysis.store import EvidenceStore
+from app.core.config import get_settings
 from app.ingestion.manifest import build_manifest
 from app.atomic_claims import AtomicClaimType, claims_from_model_item
 from app.llm.types import LLMProvider, LLMResponse, ModelExecutionMetadata, TaskPolicy
@@ -134,7 +135,10 @@ async def test_investigator_context_has_dedicated_budget_and_survives_large_retr
         },
     }
 
-    with patch("app.agents.verifier.get_llm_router", return_value=router):
+    with (
+        patch.object(get_settings(), "AI_EXECUTION_MODE", "HYBRID"),
+        patch("app.agents.verifier.get_llm_router", return_value=router),
+    ):
         await run_verifier_agent(state, runtime=_verifier_runtime(workspace_with_code, context_engine))
 
     item = _verifier_request_item(router.generate.await_args.args[0])
@@ -170,7 +174,10 @@ async def test_verifier_investigator_context_is_bounded_and_untrusted(workspace_
         },
     }
 
-    with patch("app.agents.verifier.get_llm_router", return_value=router):
+    with (
+        patch.object(get_settings(), "AI_EXECUTION_MODE", "HYBRID"),
+        patch("app.agents.verifier.get_llm_router", return_value=router),
+    ):
         await run_verifier_agent(state, runtime=_verifier_runtime(workspace_with_code, context_engine))
 
     request = router.generate.await_args.args[0]
@@ -192,7 +199,10 @@ async def test_verifier_without_investigator_evidence_preserves_compatibility(wo
         "candidate_findings": [finding],
     }
 
-    with patch("app.agents.verifier.get_llm_router", return_value=router):
+    with (
+        patch.object(get_settings(), "AI_EXECUTION_MODE", "HYBRID"),
+        patch("app.agents.verifier.get_llm_router", return_value=router),
+    ):
         await _run_verifier(state, workspace_with_code)
 
     item = _verifier_request_item(router.generate.await_args.args[0])
@@ -394,7 +404,10 @@ async def test_verifier_deduplicates_identical_findings(workspace_with_code):
     )
     mock_router.generate.return_value = mock_response
 
-    with patch("app.agents.verifier.get_llm_router", return_value=mock_router):
+    with (
+        patch.object(get_settings(), "AI_EXECUTION_MODE", "HYBRID"),
+        patch("app.agents.verifier.get_llm_router", return_value=mock_router),
+    ):
         result = await _run_verifier(state, workspace_with_code)
 
     # Exactly 1 verified finding
@@ -445,7 +458,10 @@ async def test_verifier_rejects_contradictory_claims(workspace_with_code):
     )
     mock_router.generate.return_value = mock_response
 
-    with patch("app.agents.verifier.get_llm_router", return_value=mock_router):
+    with (
+        patch.object(get_settings(), "AI_EXECUTION_MODE", "HYBRID"),
+        patch("app.agents.verifier.get_llm_router", return_value=mock_router),
+    ):
         result = await _run_verifier(state, workspace_with_code)
 
     assert len(result["verified_findings"]) == 0
@@ -500,7 +516,10 @@ async def test_verifier_adjusts_severity_and_confirms(workspace_with_code):
     )
     mock_router.generate.return_value = mock_response
 
-    with patch("app.agents.verifier.get_llm_router", return_value=mock_router):
+    with (
+        patch.object(get_settings(), "AI_EXECUTION_MODE", "HYBRID"),
+        patch("app.agents.verifier.get_llm_router", return_value=mock_router),
+    ):
         result = await _run_verifier(state, workspace_with_code)
 
     assert len(result["verified_findings"]) == 1
@@ -603,7 +622,10 @@ async def test_verifier_no_variable_leakage_across_candidates_multiverdict(works
     )
     mock_router.generate.return_value = mock_response
 
-    with patch("app.agents.verifier.get_llm_router", return_value=mock_router):
+    with (
+        patch.object(get_settings(), "AI_EXECUTION_MODE", "HYBRID"),
+        patch("app.agents.verifier.get_llm_router", return_value=mock_router),
+    ):
         result = await _run_verifier(state, workspace_with_code)
 
     # 1. Only independently CONFIRMED findings cross the publication boundary.
@@ -659,7 +681,10 @@ async def test_verifier_missing_evaluation_fails_closed(workspace_with_code):
         metadata=ModelExecutionMetadata(provider=LLMProvider.NVIDIA, model_name="nemotron"),
     )
 
-    with patch("app.agents.verifier.get_llm_router", return_value=mock_router):
+    with (
+        patch.object(get_settings(), "AI_EXECUTION_MODE", "HYBRID"),
+        patch("app.agents.verifier.get_llm_router", return_value=mock_router),
+    ):
         result = await _run_verifier({
             "scan_id": scan_id,
             "commit_hash": "deadbeef",
@@ -690,7 +715,10 @@ async def test_verifier_provider_failure_fails_closed(workspace_with_code):
     mock_router = AsyncMock()
     mock_router.generate.side_effect = RuntimeError("quota exhausted")
 
-    with patch("app.agents.verifier.get_llm_router", return_value=mock_router):
+    with (
+        patch.object(get_settings(), "AI_EXECUTION_MODE", "HYBRID"),
+        patch("app.agents.verifier.get_llm_router", return_value=mock_router),
+    ):
         result = await _run_verifier({
             "scan_id": scan_id,
             "repo_dir": workspace_with_code,
@@ -760,6 +788,41 @@ async def test_attested_deterministic_detectors_do_not_depend_on_an_llm(workspac
     assert "Catastrophic remote compromise" not in contract.title
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("literal,expected", [
+    ("change_me_database_password", False),
+    ("local-fixture-fixed-830dfa", True),
+])
+async def test_secret_verification_rechecks_the_attested_assignment(tmp_path, monkeypatch, literal, expected):
+    monkeypatch.setattr(get_settings(), "AI_EXECUTION_MODE", "DETERMINISTIC")
+    source = tmp_path / "configuration.example.yml"
+    source.write_text(f"DATABASE_PASSWORD: {literal}\n", encoding="utf-8")
+    candidate = Finding(
+        scan_id=uuid4(),
+        title="Hardcoded infrastructure credential",
+        description="Credential assignment",
+        severity=Severity.HIGH,
+        source_tool="repolens-secret",
+        detector_id="iac.security.hardcoded-database_password",
+        detector_kind="deterministic_secret",
+        evidences=[Evidence(file_path=source.name, start_line=1, end_line=1)],
+    )
+    with patch("app.agents.verifier.get_llm_router") as router:
+        result = await _run_verifier({
+            "scan_id": str(candidate.scan_id),
+            "repo_dir": str(tmp_path),
+            "candidate_findings": [candidate],
+        }, str(tmp_path))
+
+    router.assert_not_called()
+    if expected:
+        assert [item.id for item in result["verified_findings"]] == [candidate.id]
+    else:
+        assert not result["verified_findings"]
+        assert result["rejected_findings"][0]["verdict"] == "REJECTED"
+        assert literal not in str(result["rejected_findings"])
+
+
 def test_new_atomic_verification_cannot_reuse_previous_support():
     finding = _finding_with_atomic_claims()
     raw_claims = finding.model_metadata.extra_metadata["atomic_claims"]
@@ -805,8 +868,6 @@ def test_duplicate_atomic_contract_is_not_confirmation_evidence():
 
 @pytest.mark.asyncio
 async def test_model_free_verification_abstains_without_retrieval_or_generation(workspace_with_code, monkeypatch):
-    from app.core.config import get_settings
-
     monkeypatch.setattr(get_settings(), "AI_EXECUTION_MODE", "DETERMINISTIC")
     finding = _finding_with_atomic_claims()
     context = SimpleNamespace(build_context_bundle=AsyncMock(

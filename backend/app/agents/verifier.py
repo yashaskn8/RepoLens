@@ -638,6 +638,24 @@ async def run_verifier_agent(
         evidence.code_snippet = attestation.code_snippet
         evidence.context_notes = attestation.context_notes
 
+        if candidate.source_tool == "repolens-secret" or str(candidate.detector_id or "").startswith(
+            "iac.security.hardcoded-"
+        ):
+            from app.analysis.core import _hardcoded_credential_findings
+
+            observations = _hardcoded_credential_findings(attestation.file_path, attestation.code_snippet)
+            if (
+                str(candidate.detector_kind or "").strip().lower() != "deterministic_secret"
+                or candidate.source_tool != "repolens-secret"
+                or attestation.start_line != attestation.end_line
+                or not any(observation.detector_id == candidate.detector_id for observation in observations)
+            ):
+                rejected_findings.append(_rejection_record(
+                    candidate, verdict=VerificationVerdict.REJECTED,
+                    reason="The attested assignment does not establish the stated credential detector result.",
+                ))
+                continue
+
         if candidate.detector_id == CROSS_FILE_COROUTINE_DETECTOR:
             proof_error = _attest_coroutine_proof(candidate, repo_dir, str(commit_hash), active_manifest)
             if proof_error:

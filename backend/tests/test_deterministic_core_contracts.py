@@ -191,6 +191,35 @@ secret_id: aws_secretsmanager_secret.database.id
     assert "fixed-yaml-key-1234" not in serialized
 
 
+def test_field_specific_placeholder_directives_are_not_credentials(tmp_path: Path):
+    config = """SERVICE_API_KEY: 'change_me_service_api_key'
+REDIS_PASSWORD: change_me_redis_password_at_least_32_characters
+ADMIN_SIGNING_KEY: "change_me"
+BACKUP_PASSWORD: change_me_other_password
+SHARED_PASSWORD: change_me_shared_password_7fd0e8f62
+PRIVATE_KEY: fixed-synthetic-control-b38c55
+"""
+    path = tmp_path / "settings.example.yml"
+    path.write_text(config, encoding="utf-8")
+
+    result = analyze_core_repository(str(tmp_path), _manifest([_entry(path.name, None, config)]))
+
+    assert {finding.evidence.start_line for finding in result.findings} == {4, 5, 6}
+    assert all(finding.detector_kind == "deterministic_secret" for finding in result.findings)
+    assert "fixed-synthetic-control" not in result.model_dump_json()
+
+
+def test_active_configuration_with_placeholder_like_value_remains_a_finding(tmp_path: Path):
+    config = "SERVICE_API_KEY: change_me_service_api_key\n"
+    path = tmp_path / "settings.production.yml"
+    path.write_text(config, encoding="utf-8")
+
+    result = analyze_core_repository(str(tmp_path), _manifest([_entry(path.name, None, config)]))
+
+    assert len(result.findings) == 1
+    assert result.findings[0].detector_kind == "deterministic_secret"
+
+
 def test_ci_fixture_credentials_are_not_reported_as_production_secrets(tmp_path: Path):
     workflow = """env:
   POSTGRES_PASSWORD: postgres

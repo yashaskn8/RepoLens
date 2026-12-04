@@ -164,15 +164,17 @@ def test_component_probe_cache_reuses_exact_positive_and_negative_git_evidence(i
     commit = git("rev-parse", "HEAD")
     inventory = GitInventory(str(repo))
     resolver = ComponentResolver(inventory, commit)
-    with patch.object(inventory, "path_entry", wraps=inventory.path_entry) as lookup:
+    with patch.object(inventory, "path_entries", wraps=inventory.path_entries) as lookup:
         cached = [resolver.file_identity(path) for path in (
             "plain/one/a.py", "plain/two/b.py", "package/one/a.py", "package/two/b.py")]
     fresh = ComponentResolver(GitInventory(str(repo)), commit)
     expected = [fresh.file_identity(path) for path in (
         "plain/one/a.py", "plain/two/b.py", "package/one/a.py", "package/two/b.py")]
     assert cached == expected
-    assert len([call for call in lookup.call_args_list if call.args[1] == "package.json"]) == 1
-    assert len([call for call in lookup.call_args_list if call.args[1] == "package/package.json"]) == 1
+    assert len([call for call in lookup.call_args_list if "package.json" in call.args[1]]) == 1
+    assert len([call for call in lookup.call_args_list if "package/package.json" in call.args[1]]) == 1
+    assert cached[2]["boundary_certificate"][-1] == ("package/package.json", True)
+    assert cached[0]["boundary_certificate"][-1] == ("__init__.py", False)
 
 
 def test_behavior_certificate_ignores_comments_but_tracks_semantics(indexed_repository):
@@ -362,6 +364,139 @@ def indexed_repository(tmp_path):
             return PersistentIndex(db, tenant_id=tenant, repository_url="https://github.com/fixture/repo", repo_dir=str(repo), commit_sha=git("rev-parse", "HEAD"), limits=limits)
         yield repo, git, db, index
     engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_persistent_exact_path_uses_only_snapshot_bound_chunks(indexed_repository):
+    from app.retrieval.schemas import RetrievalChannel, RetrievalQuery
+    from app.retrieval.service import RetrievalService
+
+    _, _, _, factory = indexed_repository
+    index = factory()
+    index.build_manifest()
+    service = RetrievalService([], persistent_index=index)
+    with (
+        patch.object(service, "_search_lexical", side_effect=AssertionError("lexical fan-out")),
+        patch.object(service, "_search_graph", side_effect=AssertionError("graph fan-out")),
+        patch.object(service, "_search_dense", side_effect=AssertionError("dense fan-out")),
+    ):
+        results = await service.retrieve(RetrievalQuery(query="a.py", top_k=10))
+
+    assert results
+    assert all(result.source_channels == [RetrievalChannel.EXACT] for result in results)
+    for result in results:
+        assert result.chunk.file_path == "a.py"
+        assert result.provenance["ranking_method"] == "explicit_path"
+        assert index.load_chunk(result.chunk_id) == result.chunk
+
+
+@pytest.mark.asyncio
+async def test_persistent_retrieval_avoids_unscoped_import_search(indexed_repository):
+    from app.graph.persistent import PersistentRepositoryGraph
+    from app.retrieval.schemas import RetrievalQuery
+    from app.retrieval.service import RetrievalService
+
+    _, _, _, factory = indexed_repository
+    index = factory()
+    index.build_manifest()
+    graph = PersistentRepositoryGraph(index)
+    service = RetrievalService([], persistent_index=index, repository_graph=graph)
+    with patch.object(graph, "_facts", wraps=graph._facts) as facts:
+        results = await service.retrieve(RetrievalQuery(query="refresh", use_reranker=False))
+
+    assert results
+    assert results[0].chunk.file_path == "b.py"
+    assert not any(call.args[0] == "IMPORT_SPEC" for call in facts.call_args_list)
+    assert service.last_query_coverage["incoming_alias_frontier_searched"] is False
+    assert service.last_query_coverage["exhaustive"] is False
+
+
+@pytest.mark.asyncio
+async def test_persistent_graph_stops_at_expired_budget_and_keeps_lexical_evidence(indexed_repository):
+    from app.graph.persistent import PersistentRepositoryGraph
+    from app.retrieval.schemas import RetrievalQuery
+    from app.retrieval.service import RetrievalService
+
+    _, _, _, factory = indexed_repository
+    index = factory()
+    index.build_manifest()
+    graph = PersistentRepositoryGraph(index)
+    service = RetrievalService([], persistent_index=index, repository_graph=graph)
+    with (
+        patch.object(service, "GRAPH_EXPANSION_SECONDS", 0),
+        patch.object(graph, "get_outgoing_edges", side_effect=AssertionError("graph work after deadline")),
+    ):
+        results = await service.retrieve(RetrievalQuery(query="refresh", use_reranker=False))
+
+    assert results
+    assert service.last_query_coverage["graph_budget_exhausted"] is True
+    assert results[0].provenance["retrieval_coverage"]["exhaustive"] is False
+
+
+@pytest.mark.asyncio
+async def test_plain_persistent_text_query_uses_bounded_lexical_results(indexed_repository):
+    from app.graph.persistent import PersistentRepositoryGraph
+    from app.retrieval.schemas import RetrievalChannel, RetrievalQuery
+    from app.retrieval.service import RetrievalService
+
+    _, _, _, factory = indexed_repository
+    index = factory()
+    index.build_manifest()
+    service = RetrievalService([], persistent_index=index, repository_graph=PersistentRepositoryGraph(index))
+    with patch.object(service, "_search_graph", side_effect=AssertionError("unanchored graph expansion")):
+        results = await service.retrieve(RetrievalQuery(query="refresh value", top_k=1, use_reranker=False))
+
+    assert len(results) == 1
+    assert results[0].source_channels == [RetrievalChannel.LEXICAL]
+    assert service.last_query_coverage["graph_scope"] == "no_exact_or_dense_seed"
+    assert service.last_query_coverage["exhaustive"] is False
+
+
+def test_projection_insert_precedes_fact_and_entry_foreign_keys(indexed_repository):
+    _, _, db, factory = indexed_repository
+    connection = db.connection()
+    connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+    assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+    index = factory()
+
+    assert len(index.build_manifest().files) == 2
+    for path in ("a.py", "b.py"):
+        projection = index.file_projection(path)
+        assert projection is not None
+        assert projection.payload["facts_coverage"]["status"] == "FILE_LOCAL"
+        assert index.file_facts(path, "CHUNK")
+    index.close()
+
+
+@pytest.mark.parametrize("manifest_limit", [1, 64])
+def test_dependency_scanner_reads_immutable_lockfile_without_a_projection(indexed_repository, manifest_limit):
+    from app.analysis.chainbrain import analyze_supply_chain_repository
+    from app.analysis.schemas import ToolStatus
+
+    repo, git, _, factory = indexed_repository
+    lockfile = repo / "package-lock.json"
+    staged = {"lockfileVersion": 3, "packages": {"node_modules/exercise": {
+        "version": "1.0.0", "hasInstallScript": True,
+    }}}
+    lockfile.write_text(json.dumps(staged), encoding="utf-8")
+    git("add", lockfile.name)
+    git("commit", "-qm", "sealed lockfile")
+    index = factory(limits=replace(IndexLimits(), manifest_files=manifest_limit))
+    manifest = index.build_manifest()
+    assert manifest.analysis_scope.truncated is (manifest_limit == 1)
+    entry = index.file_entry(lockfile.name)
+    assert entry is not None and entry.projection_id is None and entry.reason == "dependency_scanner_only"
+    lockfile.write_text("worktree contents are outside sealed lockfile authority", encoding="utf-8")
+
+    report = analyze_supply_chain_repository(str(repo), manifest, persistent_index=index)
+    assert report.status == ToolStatus.COMPLETED
+    assert any(finding.rule_id == "CB-NPM-006" and finding.evidence.file_path == lockfile.name
+               for finding in report.findings)
+
+    with patch("app.analysis.chainbrain.MAX_METADATA_BYTES", 16):
+        bounded = analyze_supply_chain_repository(str(repo), manifest, persistent_index=index)
+    assert bounded.status == ToolStatus.INVALID_OUTPUT
+    assert not bounded.findings
 
 
 def test_warm_projection_reuse_does_not_parse_or_read_source(indexed_repository):

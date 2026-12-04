@@ -291,7 +291,7 @@ async def get_analysis_checkpointer(
         from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
     except ImportError:
         raise CheckpointerConfigurationError(
-            "PostgreSQL checkpointing requires the optional 'postgres' dependencies."
+            "PostgreSQL checkpointing requires the optional 'production' dependencies."
         ) from None
 
     dsn = _checkpoint_url(settings, database_url)

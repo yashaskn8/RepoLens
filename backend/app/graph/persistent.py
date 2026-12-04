@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 import posixpath
+import time
 
 from sqlalchemy import select
 
@@ -32,7 +33,15 @@ class PersistentRepositoryGraph(RepositoryGraph):
         if len(self.unresolved_frontier) < 64:
             self.unresolved_frontier.setdefault(path, reason)
 
-    def _facts(self, kind, *, lookup=None, target=None, limit=None):
+    def _deadline_reached(self, deadline):
+        if deadline is not None and time.monotonic() >= deadline:
+            self.query_truncated = True
+            return True
+        return False
+
+    def _facts(self, kind, *, lookup=None, target=None, limit=None, deadline=None):
+        if self._deadline_reached(deadline):
+            return []
         maximum = limit or self.edge_limit
         statement = select(IndexFactModel).where(
             IndexFactModel.tenant_id == self.index.tenant_id,
@@ -44,16 +53,18 @@ class PersistentRepositoryGraph(RepositoryGraph):
         if target is not None:
             statement = statement.where(IndexFactModel.target == target)
         paths = self.index.query_rows(statement.with_only_columns(IndexFactModel.path).distinct()
-            .order_by(IndexFactModel.path).limit(65), scalars=True)
+            .order_by(IndexFactModel.path).limit(65), scalars=True, deadline=deadline)
         self.query_truncated |= len(paths) > 64 or bool(self.index.query_coverage.get("query_budget_exhausted"))
         result = []
         for path in paths[:64]:
+            if self._deadline_reached(deadline):
+                break
             projection = self.index.file_projection(path)
             if projection is None:
                 continue
             remaining = maximum - len(result)
             rows = self.index.query_rows(statement.where(IndexFactModel.projection_id == projection.id)
-                .order_by(IndexFactModel.fact_id).limit(remaining + 1), scalars=True)
+                .order_by(IndexFactModel.fact_id).limit(remaining + 1), scalars=True, deadline=deadline)
             self.query_truncated |= len(rows) > remaining
             result.extend(row.payload for row in rows[:remaining])
             if len(result) >= maximum:
@@ -76,12 +87,14 @@ class PersistentRepositoryGraph(RepositoryGraph):
     def nodes_for_file(self, path):
         return [GraphNode.model_validate(row.payload) for row in self.index.file_facts(path, "NODE", limit=self.node_limit)]
 
-    def _cross_edges(self, path):
+    def _cross_edges(self, path, *, deadline=None):
         """Resolve explicit imports against this snapshot, not the producer commit.
 
         Both sides' digests form the certificate. Changing a dependency therefore
         invalidates its relationship even when the caller projection is reused.
         """
+        if self._deadline_reached(deadline):
+            return []
         cache_key = (self.index.snapshot_id, path)
         if cache_key in self._cross_cache:
             self._cross_cache.move_to_end(cache_key)
@@ -109,6 +122,8 @@ class PersistentRepositoryGraph(RepositoryGraph):
             if result.state != "PROVEN":
                 self._unresolved(path, f"{result.state}:{result.method}:{result.reason or 'UNKNOWN'}")
         for target in proven:
+            if self._deadline_reached(deadline):
+                return []
             projection = self.index.file_projection(target)
             if projection is None or target == path:
                 continue
@@ -146,6 +161,8 @@ class PersistentRepositoryGraph(RepositoryGraph):
                     details["source"] = relative if relative.startswith(".") else "./" + relative
                 rewritten.append(symbol.model_copy(update={"details": details}))
             files[0] = files[0].model_copy(update={"symbols": rewritten})
+        if self._deadline_reached(deadline):
+            return []
         graph = build_repository_graph(RepositoryManifest(repository_url=self.index.repository_url,
             commit_hash=self.index.commit_sha, files=files))
         edges = []
@@ -204,29 +221,36 @@ class PersistentRepositoryGraph(RepositoryGraph):
         unique = {(edge.source, edge.target, edge.kind): edge for edge in edges}
         return list(unique.values())[:self.edge_limit]
 
-    def get_incoming_edges(self, node_id):
-        edges = [GraphEdge.model_validate(row) for row in self._facts("EDGE", target=node_id)]
+    def get_incoming_edges(self, node_id, *, include_import_frontier=True, deadline=None):
+        edges = [GraphEdge.model_validate(row) for row in self._facts("EDGE", target=node_id, deadline=deadline)]
+        if self._deadline_reached(deadline):
+            return edges
         node = self.get_node(node_id)
         if node and node.file_path:
-            refs = self._facts("IMPORT_REF", target=node.file_path, limit=16)
-            # Alias/package imports cannot be keyed by their eventual target at
-            # file-extraction time. Resolve a bounded source-spec frontier now.
-            refs.extend(self._facts("IMPORT_SPEC", limit=64))
+            refs = self._facts("IMPORT_REF", target=node.file_path, limit=16, deadline=deadline)
+            # Repository-wide alias candidates are useful for explicit graph
+            # analysis. Retrieval expands known importers and outgoing aliases.
+            if include_import_frontier:
+                refs.extend(self._facts("IMPORT_SPEC", limit=64, deadline=deadline))
             seen = set()
             for ref in refs:
+                if self._deadline_reached(deadline):
+                    break
                 source_path = ref["source_path"]
                 if source_path in seen:
                     continue
                 seen.add(source_path)
-                edges.extend(edge for edge in self._cross_edges(source_path) if edge.target == node_id)
+                edges.extend(edge for edge in self._cross_edges(source_path, deadline=deadline) if edge.target == node_id)
         return edges[:self.edge_limit]
 
-    def get_outgoing_edges(self, node_id):
+    def get_outgoing_edges(self, node_id, *, deadline=None):
+        if self._deadline_reached(deadline):
+            return []
         node = self.get_node(node_id)
         if node and node.file_path:
             rows = self.index.file_facts(node.file_path, "EDGE", limit=self.edge_limit)
             edges = [GraphEdge.model_validate(row.payload) for row in rows if row.lookup == node_id]
-            edges.extend(edge for edge in self._cross_edges(node.file_path) if edge.source == node_id)
+            edges.extend(edge for edge in self._cross_edges(node.file_path, deadline=deadline) if edge.source == node_id)
             return edges[:self.edge_limit]
         return []
 

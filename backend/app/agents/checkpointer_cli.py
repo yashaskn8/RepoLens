@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import sys
 
 
 async def _run(command: str) -> None:
@@ -19,7 +20,10 @@ def main() -> int:
     parser.add_argument("command", choices=("setup",))
     args = parser.parse_args()
     try:
-        asyncio.run(_run(args.command))
+        # Psycopg async requires a selector loop on Windows. Scope it to this
+        # operator process so the application's subprocess support is unaffected.
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop if sys.platform == "win32" else None) as runner:
+            runner.run(_run(args.command))
     except Exception as exc:
         # The migration supervisor reports only this exit code. No database
         # connection string, server message or traceback is emitted.

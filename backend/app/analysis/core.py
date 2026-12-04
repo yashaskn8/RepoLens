@@ -145,10 +145,14 @@ def _authorization_header_findings(path: str, text: str, tree: ast.Module, *, ga
     return findings
 
 
-def _is_obvious_reference_or_placeholder(value: str) -> bool:
+def _is_obvious_reference_or_placeholder(key: str, value: str, *, template: bool) -> bool:
     normalized = value.strip().lower()
+    field = re.escape(key.lower().replace("-", "_"))
     return (
         not normalized
+        or (template and re.fullmatch(
+            rf"change_me(?:_{field}(?:_at_least_[0-9]{{1,3}}_characters)?)?", normalized,
+        ) is not None)
         or any(marker in normalized for marker in (
             "${", "{{", "var.", "local.", "module.", "secretkeyref",
             "valuefrom", "getenv", "secret_string", ".result",
@@ -189,8 +193,10 @@ def _literal_assignment_value(raw_value: str) -> str | None:
 
 
 def _hardcoded_credential_findings(path: str, text: str) -> list[StaticFinding]:
-    if Path(path).suffix.lower() not in _CONFIG_SUFFIXES:
+    config = Path(path)
+    if config.suffix.lower() not in _CONFIG_SUFFIXES:
         return []
+    template = config.stem.lower().rsplit(".", 1)[-1] in {"example", "sample", "template"}
     findings: list[StaticFinding] = []
     for line_number, line in enumerate(text.splitlines(), 1):
         match = _SENSITIVE_ASSIGNMENT.match(line)
@@ -198,7 +204,8 @@ def _hardcoded_credential_findings(path: str, text: str) -> list[StaticFinding]:
             continue
         key = match.group("key")
         value = _literal_assignment_value(match.group("value"))
-        if not _is_sensitive_assignment_key(key) or value is None or _is_obvious_reference_or_placeholder(value):
+        if (not _is_sensitive_assignment_key(key) or value is None
+                or _is_obvious_reference_or_placeholder(key, value, template=template)):
             continue
         normalized_path = path.lower().replace("\\", "/")
         normalized_value = value.lower()

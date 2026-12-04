@@ -3,6 +3,7 @@
 from functools import lru_cache
 import math
 import re
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.core.config import get_settings
@@ -31,6 +32,8 @@ class RetrievalService:
     MAX_GRAPH_NODES_PER_SEED = 8
     MAX_GRAPH_EDGES_PER_NODE = 40
     MAX_GRAPH_RESULTS = 100
+    GRAPH_EXPANSION_SECONDS = 0.35
+    LEXICAL_SEARCH_SECONDS = 1.0
     MAX_RESULT_SOURCE_BYTES = 4_194_304
 
     _GRAPH_EDGE_WEIGHTS: Dict[str, Dict[EdgeKind, float]] = {
@@ -108,7 +111,9 @@ class RetrievalService:
         self._token_postings = {token: tuple(sorted(ids)) for token, ids in self._token_postings.items()}
 
         if embedding_provider is None:
-            if getattr(settings, "LOCAL_EMBEDDING_ENABLED", False):
+            if settings.AI_EXECUTION_MODE == "DETERMINISTIC":
+                self.embedding_provider = None
+            elif getattr(settings, "LOCAL_EMBEDDING_ENABLED", False):
                 from app.embeddings.adapter import LocalEmbeddingAdapter
                 self.embedding_provider = LocalEmbeddingAdapter()
             elif settings.COHERE_API_KEY:
@@ -132,7 +137,9 @@ class RetrievalService:
                 ).append(node.id)
 
         if reranker is None:
-            if settings.COHERE_API_KEY:
+            if settings.AI_EXECUTION_MODE == "DETERMINISTIC":
+                self.reranker = None
+            elif settings.COHERE_API_KEY:
                 self.reranker = CohereReranker()
             else:
                 self.reranker = QwenReranker()
@@ -195,7 +202,9 @@ class RetrievalService:
         """Compute lexical similarity score based on term matching and frequency."""
         if self.persistent_index is not None:
             from app.indexing.facts import search_postings
-            results = search_postings(self.persistent_index, query)
+            results = search_postings(
+                self.persistent_index, query, deadline=time.monotonic() + self.LEXICAL_SEARCH_SECONDS,
+            )
             self.last_query_coverage = dict(self.persistent_index.query_coverage)
             return results
         q_tokens = list(lexical_tokens(query))[:12]
@@ -302,7 +311,21 @@ class RetrievalService:
         if not self.repository_graph or not seeds:
             return [], {}
 
+        from app.graph.persistent import PersistentRepositoryGraph
+
         index = self.persistent_index
+        persistent_graph = isinstance(self.repository_graph, PersistentRepositoryGraph)
+        deadline = time.monotonic() + self.GRAPH_EXPANSION_SECONDS if persistent_graph else None
+
+        def expired() -> bool:
+            if deadline is not None and time.monotonic() >= deadline:
+                self.last_query_coverage["graph_budget_exhausted"] = True
+                return True
+            return False
+
+        if persistent_graph:
+            self.last_query_coverage["incoming_alias_frontier_searched"] = False
+            self.last_query_coverage["exhaustive"] = False
         if index is not None:
             from app.indexing.facts import chunk_id as persistent_chunk_id
 
@@ -319,6 +342,8 @@ class RetrievalService:
         graph_provenance: Dict[str, Dict[str, Any]] = {}
         neighbor_locations: Dict[str, Tuple[str, str]] = {}
         for chunk_id, channel in seeds:
+            if expired():
+                break
             chunk = self.chunks_by_id[chunk_id]
             symbol_nodes = self._graph_nodes_by_file_symbol.get((chunk.file_path, chunk.symbol), [])
             seed_node_ids = (symbol_nodes or self._graph_nodes_by_file.get(chunk.file_path, []))[
@@ -330,17 +355,24 @@ class RetrievalService:
                 matching = [node for node in nodes if node.label == chunk.symbol]
                 seed_node_ids = [node.id for node in (matching or nodes)[:self.MAX_GRAPH_NODES_PER_SEED]]
             for seed_node_id in seed_node_ids:
-                adjacent = [
-                    (edge, edge.target, "outgoing")
-                    for edge in self.repository_graph.get_outgoing_edges(seed_node_id)
-                ] + [
-                    (edge, edge.source, "incoming")
-                    for edge in self.repository_graph.get_incoming_edges(seed_node_id)
-                ]
+                if expired():
+                    break
+                if persistent_graph:
+                    outgoing = self.repository_graph.get_outgoing_edges(seed_node_id, deadline=deadline)
+                    incoming = self.repository_graph.get_incoming_edges(
+                        seed_node_id, include_import_frontier=False, deadline=deadline,
+                    )
+                else:
+                    outgoing = self.repository_graph.get_outgoing_edges(seed_node_id)
+                    incoming = self.repository_graph.get_incoming_edges(seed_node_id)
+                adjacent = [(edge, edge.target, "outgoing") for edge in outgoing]
+                adjacent.extend((edge, edge.source, "incoming") for edge in incoming)
                 for edge, neighbor_id, direction in sorted(
                     adjacent,
                     key=lambda item: (item[0].kind.value, item[1], item[2]),
                 )[: self.MAX_GRAPH_EDGES_PER_NODE]:
+                    if expired():
+                        break
                     location = neighbor_locations.get(neighbor_id)
                     if location is None:
                         neighbor = self.repository_graph.get_node(neighbor_id)
@@ -377,6 +409,7 @@ class RetrievalService:
                             neighbor_chunks[candidate_id] = score
                             graph_provenance[candidate_id] = candidate_provenance
 
+        expired()
         scored = sorted(neighbor_chunks.items(), key=lambda item: (-item[1], item[0]))[
             : self.MAX_GRAPH_RESULTS
         ]
@@ -407,43 +440,73 @@ class RetrievalService:
             results = await self._retrieve(query)
             retrieval_span.set_attribute("repolens.retrieval.result_count", len(results))
             retrieval_span.set_attribute("repolens.retrieval.source_bytes", int(self.last_query_coverage.get("source_bytes_loaded", 0)))
-            retrieval_span.set_attribute("repolens.retrieval.truncated", bool(self.last_query_coverage.get("source_byte_budget_reached", False)))
+            retrieval_span.set_attribute("repolens.retrieval.truncated", any(
+                self.last_query_coverage.get(field, False) for field in (
+                    "source_byte_budget_reached", "query_budget_exhausted", "graph_budget_exhausted",
+                )
+            ))
             return results
 
     async def _retrieve(self, query: RetrievalQuery) -> List[RetrievalResult]:
         """Execute multi-channel retrieval, RRF fusion, and optional neural reranking."""
         channel_rankings: Dict[RetrievalChannel, List[Tuple[str, float]]] = {}
+        self.last_query_coverage = {}
+        requested_path = query.query.strip()
+        index = self.persistent_index
+        direct_path = False
+        if index is not None:
+            index.query_coverage.clear()
+            if (
+                query.analysis_intent.lower() == "general"
+                and not query.symbol_kind_filter
+                and (not query.file_path_filter or query.file_path_filter in requested_path)
+            ):
+                entry = index.file_entry(requested_path)
+                direct_path = entry is not None and bool(entry.projection_id)
 
         # 1. Exact match channel
         exact_results = self._search_exact(query.query)
         if exact_results:
             channel_rankings[RetrievalChannel.EXACT] = exact_results
 
-        # 2. Lexical search channel
-        lexical_results = self._search_lexical(query.query)
-        if lexical_results:
-            channel_rankings[RetrievalChannel.LEXICAL] = lexical_results
+        graph_provenance = {}
+        direct_path = direct_path and bool(exact_results)
+        if direct_path:
+            self.last_query_coverage = {
+                "scope": "exact_file",
+                "exhaustive": False,
+            }
+        else:
+            # 2. Lexical search channel
+            lexical_results = self._search_lexical(query.query)
+            if lexical_results:
+                channel_rankings[RetrievalChannel.LEXICAL] = lexical_results
 
-        # 3. Dense semantic retrieval channel
-        dense_results = await self._search_dense(
-            query.query,
-            top_k=min(self.MAX_RERANK_CANDIDATES, query.top_k * 2),
-        )
-        if dense_results:
-            channel_rankings[RetrievalChannel.DENSE] = dense_results
+            # 3. Dense semantic retrieval channel
+            dense_results = await self._search_dense(
+                query.query,
+                top_k=min(self.MAX_RERANK_CANDIDATES, query.top_k * 2),
+            )
+            if dense_results:
+                channel_rankings[RetrievalChannel.DENSE] = dense_results
 
-        # 4. Graph neighborhood channel
-        graph_seeds = self._graph_seeds([
-            (RetrievalChannel.EXACT, exact_results),
-            (RetrievalChannel.LEXICAL, lexical_results),
-            (RetrievalChannel.DENSE, dense_results),
-        ])
-        graph_results, graph_provenance = self._search_graph(
-            graph_seeds,
-            analysis_intent=query.analysis_intent,
-        )
-        if graph_results:
-            channel_rankings[RetrievalChannel.GRAPH] = graph_results
+            # Ordinary indexed text search has no reliable neighborhood anchor
+            # without an exact or semantic hit. Explicit analysis still expands
+            # from lexical seeds when structural context is part of the request.
+            if (index is not None and query.analysis_intent.lower() == "general"
+                    and not exact_results and not dense_results):
+                self.last_query_coverage["graph_scope"] = "no_exact_or_dense_seed"
+            else:
+                graph_seeds = self._graph_seeds([
+                    (RetrievalChannel.EXACT, exact_results),
+                    (RetrievalChannel.LEXICAL, lexical_results),
+                    (RetrievalChannel.DENSE, dense_results),
+                ])
+                graph_results, graph_provenance = self._search_graph(
+                    graph_seeds, analysis_intent=query.analysis_intent,
+                )
+                if graph_results:
+                    channel_rankings[RetrievalChannel.GRAPH] = graph_results
 
         # Reciprocal Rank Fusion
         fused = reciprocal_rank_fusion(channel_rankings, k=60)
@@ -451,6 +514,7 @@ class RetrievalService:
         # Apply optional filters
         filtered_fused = []
         source_bytes = 0
+        may_rerank = query.use_reranker and self.reranker is not None and not direct_path
         for chunk_id, rrf_score, channels in fused:
             chunk = self.chunks_by_id.get(chunk_id)
             if not chunk:
@@ -468,9 +532,14 @@ class RetrievalService:
             source_bytes += size
 
             filtered_fused.append((chunk, rrf_score, channels))
+            if not may_rerank and len(filtered_fused) >= query.top_k and (
+                direct_path or index is not None and not exact_results
+            ):
+                break
         self.last_query_coverage["source_bytes_loaded"] = source_bytes
+        if index is not None and index.query_coverage.get("query_budget_exhausted"):
+            self.last_query_coverage["query_budget_exhausted"] = True
 
-        requested_path = query.query.strip()
         direct_file = any(
             chunk.file_path == requested_path and RetrievalChannel.EXACT in channels
             for chunk, _, channels in filtered_fused

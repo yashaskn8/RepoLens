@@ -76,13 +76,16 @@ class ProjectionRedactionMemo:
 def redact_projection(value, redactor: ProjectionRedactionMemo | None = None):
     """Keep structured authority fields while redacting literal repository data."""
     redact = redactor.redact_text if redactor is not None else redact_secrets
-    if isinstance(value, str):
-        return redact(value)
-    if isinstance(value, dict):
-        return {redact(str(key)): redact_projection(item, redactor) for key, item in value.items()}
-    if isinstance(value, list):
-        return [redact_projection(item, redactor) for item in value]
-    return value
+    def visit(item):
+        if isinstance(item, str):
+            return redact(item)
+        if isinstance(item, dict):
+            return {redact(str(key)): visit(child) for key, child in item.items()}
+        if isinstance(item, list):
+            return [visit(child) for child in item]
+        return item
+
+    return visit(value)
 
 
 @dataclass(frozen=True)
@@ -328,17 +331,21 @@ class PersistentIndex:
         if used + reservation > self.limits.max_database_bytes:
             raise InventoryBound("index_database_byte_budget")
 
-    def query_rows(self, statement, *, scalars: bool = False):
+    def query_rows(self, statement, *, scalars: bool = False, deadline: float | None = None):
         """Bound database work as well as returned rows; interruptions are unknown."""
         dialect = self.db.get_bind().dialect.name
         connection = None
         started = time.monotonic()
+        budget = self.limits.query_seconds if deadline is None else min(self.limits.query_seconds, deadline - started)
+        if budget <= 0:
+            self.query_coverage["query_budget_exhausted"] = True
+            return []
         steps = 0
 
         def stop():
             nonlocal steps
             steps += 1000
-            return int(steps >= self.limits.query_vm_steps or time.monotonic() - started >= self.limits.query_seconds)
+            return int(steps >= self.limits.query_vm_steps or time.monotonic() - started >= budget)
 
         try:
             if dialect == "sqlite":
@@ -350,7 +357,7 @@ class PersistentIndex:
                 with self.db.begin_nested():
                     prior = self.db.scalar(text("SHOW statement_timeout"))
                     self.db.execute(text("SELECT set_config('statement_timeout', :budget, true)"),
-                        {"budget": str(max(1, int(self.limits.query_seconds * 1000))) + "ms"})
+                        {"budget": str(max(1, int(budget * 1000))) + "ms"})
                     result = self.db.execute(statement)
                     rows = result.scalars().all() if scalars else result.all()
                     self.db.execute(text("SELECT set_config('statement_timeout', :prior, true)"), {"prior": prior})
@@ -439,13 +446,18 @@ class PersistentIndex:
             if str(exc) != "projection_fact_byte_limit":
                 raise
             return None, disposition.classification.value, "projection_fact_byte_limit", len(source)
-        projection.payload = {**payload, "facts_coverage": facts_coverage}
-        self.db.add(projection)
-        # The dependent fact/posting rows and the tree entry do not expose ORM
-        # relationships, so PostgreSQL cannot rely on unit-of-work insertion
-        # order. Publish the completed projection authority first; pending
-        # dependants remain batched for the normal page commit.
-        self.db.flush([projection])
+        # Publish the completed parent on the current transaction before the
+        # ORM flushes dependent facts and entries. The page commit still owns
+        # durability and rollback of both parent and dependents.
+        self.db.connection().execute(IndexProjectionModel.__table__.insert(), {
+            "id": projection_id,
+            "tenant_id": self.tenant_id,
+            "repository_id": self.repository_id,
+            "content_hash": digest,
+            "producer_digest": self.producer,
+            "payload": {**payload, "facts_coverage": facts_coverage},
+            "payload_bytes": payload_size,
+        })
         self.stats["parsed_files"] += 1
         return projection_id, disposition.classification.value, "indexed_partial" if facts_coverage["status"] == "PARTIAL" else "indexed", len(source)
 

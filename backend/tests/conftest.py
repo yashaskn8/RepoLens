@@ -1,6 +1,8 @@
 """Pytest fixtures for backend test suite."""
 
+import asyncio
 import os
+import sys
 
 # Legacy provider tests explicitly opt into the historical mode; isolated
 # product qualification supplies DETERMINISTIC and is never overridden.
@@ -21,6 +23,16 @@ from app.models.change_analysis import ChangeAnalysisModel
 from app.models.scan import ScanModel
 from app.models.user import UserModel
 from app.services.auth_service import AuthService
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_asyncio_loop_factories(item):
+    if sys.platform == "win32" and os.environ.get("TEST_POSTGRES_URL") and item.name in {
+        "test_optional_postgres_checkpoint_round_trip",
+        "test_postgres_pending_parallel_write_survives_real_saver_reopen",
+    }:
+        return {"selector": asyncio.SelectorEventLoop}
+    return {"default": asyncio.new_event_loop}
+
 
 # In-memory SQLite engine for fast and isolated testing
 SQLALCHEMY_DATABASE_URL = "sqlite:///:memory:"

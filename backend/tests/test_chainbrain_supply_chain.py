@@ -120,6 +120,20 @@ def test_chainbrain_python_exact_pin_is_quiet_range_is_not(tmp_path):
     }
 
 
+@pytest.mark.parametrize(("valid", "expected_count"), [(True, 1), (False, 0)])
+def test_pip_hash_continuations_preserve_version_and_reject_invalid_options(tmp_path, valid, expected_count):
+    requirement = "inventory==1.4 " + chr(92)
+    option = "--hash=sha256:" + "a" * (64 if valid else 6)
+    contents = requirement + "\n    " + option + "\nadditional>=2.0\n"
+    result = _scan(tmp_path, {"requirements.txt": contents})
+
+    assert result.status.value == ("COMPLETED" if valid else "INVALID_OUTPUT")
+    assert len(result.findings) == expected_count
+    if valid:
+        assert result.findings[0].rule_id == "CB-PY-001"
+        assert result.findings[0].evidence.start_line == 3
+
+
 def test_chainbrain_missing_metadata_is_not_interpreted_as_clean(tmp_path):
     for value in ("{not-json", json.dumps({"lockfileVersion": 1, "dependencies": {}})):
         result = _scan(tmp_path, {"package-lock.json": value})

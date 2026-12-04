@@ -13,16 +13,19 @@ class ComponentResolver:
         self.cache = OrderedDict()
         self.probe_cache = OrderedDict()
 
-    def _probe(self, path):
-        key = (self.root, path)
-        if key in self.probe_cache:
-            self.probe_cache.move_to_end(key)
-            return self.probe_cache[key]
-        entry = self.inventory.path_entry(self.root, path)
-        self.probe_cache[key] = entry
-        if len(self.probe_cache) > 4096:
+    def _probe_directory(self, directory):
+        if directory in self.probe_cache:
+            self.probe_cache.move_to_end(directory)
+            return self.probe_cache[directory]
+        paths = tuple(posixpath.join(directory, name) for name in (
+            "package.json", "pyproject.toml", "__init__.py",
+        ))
+        entries = self.inventory.path_entries(self.root, paths)
+        result = [(path, entries.get(path)) for path in paths]
+        self.probe_cache[directory] = result
+        if len(self.probe_cache) > 1024:
             self.probe_cache.popitem(last=False)
-        return entry
+        return result
 
     def boundary(self, path):
         directory = posixpath.dirname(path)
@@ -31,9 +34,7 @@ class ComponentResolver:
             return self.cache[directory]
         current, inspected, result = directory, [], None
         for _ in range(32):
-            for name in ("package.json", "pyproject.toml", "__init__.py"):
-                candidate = posixpath.join(current, name)
-                entry = self._probe(candidate)
+            for candidate, entry in self._probe_directory(current):
                 inspected.append((candidate, entry.object_id if entry else None))
                 if entry and entry.kind == "blob" and entry.mode in {"100644", "100755"}:
                     result = {"root": current or ".", "boundary": candidate, "kind": "PACKAGE"}

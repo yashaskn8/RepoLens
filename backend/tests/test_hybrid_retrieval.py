@@ -172,8 +172,9 @@ async def test_qwen_reranker_clean_fallback_on_network_error():
 
 
 @pytest.mark.asyncio
-async def test_qwen_reranker_successful_reranking():
-    """When reranker succeeds, results are sorted by neural cross-encoder score."""
+async def test_qwen_reranker_successful_reranking(monkeypatch):
+    """Legacy response handling with an isolated, mocked HTTP client."""
+    monkeypatch.setattr("app.retrieval.reranker.execution_mode", lambda: "HYBRID")
     reranker = QwenReranker(api_key="valid-key", base_url="https://api.hf.co/v1")
     candidates = [
         RerankCandidate(chunk_id="c1", content="def foo(): pass", initial_score=0.02),

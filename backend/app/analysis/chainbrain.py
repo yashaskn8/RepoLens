@@ -6,6 +6,7 @@ The optional external registry/AI enrichment is deliberately not simulated.
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
 import hashlib
 import json
 import os
@@ -32,6 +33,8 @@ MAX_NAME_LENGTH = 214
 _NPM_NAME = re.compile(r"^(?:@[a-z0-9_.-]+/)?[a-z0-9_.-]+$", re.I)
 _PY_NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,199}[A-Za-z0-9])?$")
 _REQ = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,199})\s*(===|==|~=|>=|<=|!=|>|<)?\s*([^;#\s]*)")
+_HASH_OPTION = re.compile(r"(?<!\S)--hash(?=[=\s]|$)")
+_HASH_VALUE = re.compile(r"sha(256|384|512):([0-9a-fA-F]+)")
 _LIFECYCLE = ("preinstall", "install", "postinstall", "prepublish", "prepare")
 _SHELL_PIPE = re.compile(r"(?:\bcurl\b|\bwget\b)[^\r\n]{0,240}\|\s*(?:sh|bash|zsh)\b", re.I)
 _OBFUSCATION = re.compile(
@@ -352,6 +355,32 @@ def _locks(read: Any, files: dict[str, Any], collector: _Collector) -> None:
                               depth=scope, line_hint=f'"{locator}"')
 
 
+def _python_requirement_rows(source: str) -> Iterator[str]:
+    """Read logical pip rows and validate per-requirement hash options."""
+    fragments = []
+    for row in source.splitlines():
+        stripped = row.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        trailing_slashes = len(stripped) - len(stripped.rstrip("\\"))
+        if trailing_slashes % 2:
+            fragments.append(stripped[:-1])
+            continue
+        fragments.append(stripped)
+        logical = re.split(r"\s+#", " ".join(fragments), maxsplit=1)[0].strip()
+        fragments.clear()
+        requirement, *hashes = _HASH_OPTION.split(logical)
+        if hashes and not requirement.strip():
+            raise ChainBrainInputError("Hash option without a Python requirement")
+        for option in hashes:
+            value = _HASH_VALUE.fullmatch(option.strip().removeprefix("=").strip())
+            if value is None or len(value[2]) != int(value[1]) // 4:
+                raise ChainBrainInputError("Unsupported Python requirement hash")
+        yield requirement.strip()
+    if fragments:
+        raise ChainBrainInputError("Unterminated Python requirement continuation")
+
+
 def _python(read: Any, files: dict[str, Any], collector: _Collector) -> None:
     for path in sorted(files):
         if not (PurePosixPath(path).name.startswith("requirements") and path.endswith(".txt")):
@@ -359,10 +388,7 @@ def _python(read: Any, files: dict[str, Any], collector: _Collector) -> None:
         source = read(path)
         if len(source.splitlines()) > 5_000:
             raise ChainBrainInputError("Python requirements file exceeds rule budget")
-        for row in source.splitlines():
-            stripped = row.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
+        for stripped in _python_requirement_rows(source):
             if stripped.startswith(("--extra-index-url", "--index-url", "--find-links", "-e ", "-r ", "--requirement")):
                 collector.add("CB-PY-002", path, "python-index", source, ecosystem="pypi", depth="root",
                               line_hint=stripped[:min(12, len(stripped))])
@@ -422,11 +448,12 @@ def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest,
     start = time.perf_counter()
     collector = _Collector()
     try:
+        npm_lockfiles = {"package-lock.json", "npm-shrinkwrap.json"}
+
         def relevant_metadata(path: str) -> bool:
             filename = PurePosixPath(path).name
             return (
-                filename in {"package.json", "package-lock.json",
-                             "npm-shrinkwrap.json", "pyproject.toml"}
+                filename in npm_lockfiles | {"package.json", "pyproject.toml"}
                 or (filename.startswith("requirements") and filename.endswith(".txt"))
             )
 
@@ -436,12 +463,13 @@ def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest,
                for item in manifest.files):
             raise ChainBrainInputError("Dependency metadata was excluded from ingestion")
         files = {item.path: item for item in manifest.files if item.skipped_reason is None}
-        if truncated:
-            # A limited active manifest is not a limited inventory if the sealed
-            # index is complete. Establish this independently before using it.
-            if persistent_index is None or manifest.analysis_scope.reason != "bounded_active_manifest":
-                raise ChainBrainInputError("Repository manifest is incomplete")
+        if truncated and (persistent_index is None or manifest.analysis_scope.reason != "bounded_active_manifest"):
+            raise ChainBrainInputError("Repository manifest is incomplete")
+        if persistent_index is not None:
+            # Active manifests omit scanner-only lockfiles even when complete.
+            # Check the sealed inventory before using their immutable objects.
             from app.indexing.evidence_authority import resolve_indexed_evidence_file
+            from app.ingestion.git_inventory import InventoryBound
 
             index = persistent_index
             snapshot = index.snapshot()
@@ -456,12 +484,16 @@ def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest,
             # materialize the full active source graph into memory.
             deadline = time.monotonic() + 15
             inventory = {}
+            lockfile_objects = {}
             for entry in index.iter_files():
                 if len(inventory) >= 20_000 or time.monotonic() >= deadline:
                     raise ChainBrainInputError("Metadata inventory budget exceeded")
                 if entry.path in inventory:
                     raise ChainBrainInputError("Duplicate inventory entry")
                 inventory[entry.path] = files.get(entry.path)
+                if (PurePosixPath(entry.path).name in npm_lockfiles and entry.reason == "dependency_scanner_only"
+                        and entry.mode in {"100644", "100755"} and not entry.projection_id):
+                    lockfile_objects[entry.path] = entry.object_id
             files = inventory
             metadata_paths = [path for path in files if relevant_metadata(path)]
             if len(metadata_paths) > MAX_PACKAGES:
@@ -478,14 +510,24 @@ def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest,
                     raise ChainBrainInputError("Dependency metadata or referenced source is unavailable")
                 return resolved
 
-            # Attest all relevant metadata, including entries already in the
-            # active manifest. An omitted or excluded metadata file fails closed.
+            # Lockfiles intentionally have inventory entries without source
+            # projections. The sealed tree's blob is their dependency authority.
             for path in metadata_paths:
-                files[path] = attest(path)
+                if path not in lockfile_objects:
+                    files[path] = attest(path)
 
             def read(path: str) -> str:
                 if path not in files:
                     raise ChainBrainInputError("Metadata is outside the sealed inventory")
+                if path in lockfile_objects:
+                    if time.monotonic() >= deadline:
+                        raise ChainBrainInputError("Metadata attestation budget exceeded")
+                    try:
+                        return index.inventory.read_object(
+                            lockfile_objects[path], kind="blob", max_bytes=MAX_METADATA_BYTES,
+                        ).decode("utf-8")
+                    except (InventoryBound, OSError, UnicodeError) as exc:
+                        raise ChainBrainInputError("Dependency metadata or referenced source is unavailable") from exc
                 entry = files[path]
                 if entry is None:
                     entry = attest(path)
@@ -503,7 +545,7 @@ def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest,
             raise ChainBrainInputError("Metadata candidate budget exceeded")
         # Local install scripts are looked up lazily in the complete bounded
         # manifest. Counting every .js as metadata would reject ordinary repos.
-        _npm(read, files, collector, strict=truncated)
+        _npm(read, files, collector, strict=persistent_index is not None)
         metadata_files = {key: files[key] for key in candidates}
         _locks(read, metadata_files, collector)
         _python(read, metadata_files, collector)
@@ -531,5 +573,5 @@ def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest,
             execution_time_ms=(time.perf_counter() - start) * 1000,
         )
     finally:
-        if persistent_index is not None and manifest.analysis_scope and manifest.analysis_scope.truncated:
+        if persistent_index is not None:
             persistent_index.close()

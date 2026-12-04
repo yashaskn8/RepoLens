@@ -4,8 +4,9 @@ from collections import defaultdict
 import hashlib
 import json
 import re
+import time
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 
 from app.analysis.store import EvidenceStore
 from app.graph.builder import build_repository_graph
@@ -267,11 +268,15 @@ def select_candidates(index, intent: str, *, limit: int = 12, examined_limit: in
     return selected
 
 
-def search_postings(index, query: str, *, limit: int = 64, examined_limit: int = 512):
+def search_postings(index, query: str, *, limit: int = 64, examined_limit: int = 512, deadline: float | None = None):
     tokens = list(lexical_tokens(query))[:12]
     scores = defaultdict(float)
     examined = 0
+    projections = {}
     for token in tokens:
+        if deadline is not None and time.monotonic() >= deadline:
+            index.query_coverage["query_budget_exhausted"] = True
+            break
         allowance = min(64, examined_limit - examined)
         if allowance <= 0:
             break
@@ -279,13 +284,35 @@ def search_postings(index, query: str, *, limit: int = 64, examined_limit: int =
             IndexPostingModel.tenant_id == index.tenant_id,
             IndexPostingModel.repository_id == index.repository_id,
             IndexPostingModel.token == token,
-        ).distinct().order_by(IndexPostingModel.component, IndexPostingModel.path, IndexPostingModel.chunk_key).limit(allowance))
+        ).distinct().order_by(IndexPostingModel.component, IndexPostingModel.path, IndexPostingModel.chunk_key)
+            .limit(allowance), deadline=deadline)
         examined += len(rows)
+        current_keys = []
         for logical in rows:
-            projection = index.file_projection(logical.path)
-            row = index.db.get(IndexPostingModel, (projection.id, token, logical.chunk_key)) if projection else None
-            if row is not None:
-                scores[chunk_id(index, row.projection_id, row.chunk_key)] += row.frequency / (row.frequency + 1.2)
+            if deadline is not None and time.monotonic() >= deadline:
+                index.query_coverage["query_budget_exhausted"] = True
+                break
+            if logical.path not in projections:
+                projection = index.file_projection(logical.path)
+                projections[logical.path] = projection.id if projection else None
+            projection_id = projections[logical.path]
+            if projection_id:
+                current_keys.append((projection_id, logical.chunk_key))
+        if not current_keys:
+            continue
+        current = index.query_rows(select(
+            IndexPostingModel.projection_id, IndexPostingModel.chunk_key, IndexPostingModel.frequency,
+        ).where(
+            IndexPostingModel.tenant_id == index.tenant_id,
+            IndexPostingModel.repository_id == index.repository_id,
+            IndexPostingModel.token == token,
+            tuple_(IndexPostingModel.projection_id, IndexPostingModel.chunk_key).in_(current_keys),
+        ), deadline=deadline)
+        frequencies = {(row.projection_id, row.chunk_key): row.frequency for row in current}
+        for projection_id, chunk_key in current_keys:
+            frequency = frequencies.get((projection_id, chunk_key))
+            if frequency is not None:
+                scores[chunk_id(index, projection_id, chunk_key)] += frequency / (frequency + 1.2)
     index.query_coverage = {"postings_examined": examined, "exhaustive": False,
                             "query_budget_exhausted": bool(index.query_coverage.get("query_budget_exhausted")),
                             "postings_budget": examined_limit}
