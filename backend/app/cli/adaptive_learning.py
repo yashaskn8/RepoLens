@@ -1,0 +1,75 @@
+"""Local operator-only interface for the experimental adaptive core."""
+import argparse
+import json
+from dataclasses import asdict
+from pathlib import Path
+
+from app.adaptive.core import Example, Fact, LocalKnowledge, extract_facts
+
+
+def _read(path, limit):
+    with Path(path).open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("input budget exceeded")
+    return data
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--db", required=True, type=Path)
+    p.add_argument("--scope", required=True, help="Operator-selected SHA-256 scope identity")
+    sub = p.add_subparsers(dest="command", required=True)
+    extract = sub.add_parser("extract")
+    extract.add_argument("source")
+    for name in ("repository", "revision", "path-digest", "expected-digest"):
+        extract.add_argument("--" + name, required=True)
+    record = sub.add_parser("record")
+    record.add_argument("example")
+    sub.add_parser("propose")
+    qualify = sub.add_parser("qualify")
+    qualify.add_argument("proposal")
+    activate = sub.add_parser("activate")
+    activate.add_argument("proposal")
+    activate.add_argument("qualification_digest")
+    activate.add_argument("approval_digest")
+    evaluate = sub.add_parser("evaluate")
+    evaluate.add_argument("facts")
+    evaluate.add_argument("--version", type=int)
+    rollback = sub.add_parser("rollback")
+    rollback.add_argument("version", type=int)
+    rollback.add_argument("approval_digest")
+    args = p.parse_args()
+    if args.command == "extract":
+        result = [asdict(f) for f in extract_facts(
+            _read(args.source, 131072), repository=args.repository,
+            revision=args.revision, path_digest=args.path_digest,
+            expected_digest=args.expected_digest)]
+    else:
+        db = LocalKnowledge(args.db, args.scope)
+        try:
+            if args.command == "record":
+                data = json.loads(_read(args.example, 4096))
+                db.record(Example(Fact(**data["fact"]), data["label"], data["review_digest"], data["partition"]))
+                result = {"recorded": True}
+            elif args.command == "propose":
+                result = {"proposal": db.propose()}
+            elif args.command == "qualify":
+                result = db.validate(args.proposal)
+            elif args.command == "activate":
+                result = {"version": db.activate(args.proposal, args.qualification_digest, args.approval_digest)}
+            elif args.command == "rollback":
+                result = {"version": db.rollback(args.version, args.approval_digest)}
+            else:
+                data = json.loads(_read(args.facts, 131072))
+                if not isinstance(data, list) or len(data) > 128:
+                    raise ValueError("fact budget exceeded")
+                result = db.evaluate([Fact(**f) for f in data], args.version)
+        finally:
+            db.close()
+    print(json.dumps(result, sort_keys=True, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,381 @@
+"""Experimental operator-local, bounded adaptive analysis.
+
+Learned rules produce advisory observations only. They cannot publish findings,
+change verification authority, execute source, or activate themselves.
+"""
+from __future__ import annotations
+
+import ast
+import hashlib
+import itertools
+import json
+import re
+import sqlite3
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+FEATURES = {
+    "annotation": frozenset({"int", "float", "str", "bool", "none", "unknown"}),
+    "returned": frozenset({"int", "float", "str", "bool", "none", "unknown"}),
+    "function": frozenset({"sync", "async"}),
+}
+MAX_SOURCE = 128 * 1024
+MAX_FACTS = 128
+MAX_EXAMPLES = 256
+MAX_RULES = 128
+MAX_ACTIVATIONS = 256
+VOCABULARY = "literal-return/1"
+HEX = re.compile(r"[0-9a-f]{64}")
+REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode("ascii")).hexdigest()
+
+
+def _check_hex(value):
+    if not isinstance(value, str) or HEX.fullmatch(value) is None:
+        raise ValueError("expected SHA-256 identity")
+
+
+@dataclass(frozen=True)
+class Fact:
+    repository: str
+    revision: str
+    source_digest: str
+    path_digest: str
+    line: int
+    annotation: str
+    returned: str
+    function: str
+    vocabulary: str = VOCABULARY
+
+    def __post_init__(self):
+        for value in (self.repository, self.source_digest, self.path_digest):
+            _check_hex(value)
+        if not isinstance(self.revision, str) or not REVISION.fullmatch(self.revision):
+            raise ValueError("expected pinned revision")
+        if type(self.line) is not int or not 1 <= self.line <= MAX_SOURCE:
+            raise ValueError("invalid evidence line")
+        if self.vocabulary != VOCABULARY:
+            raise ValueError("unsupported fact vocabulary")
+        for name, allowed in FEATURES.items():
+            if getattr(self, name) not in allowed:
+                raise ValueError("invalid feature")
+
+    @property
+    def identity(self):
+        return digest(asdict(self))
+
+
+def _literal(node):
+    if isinstance(node, ast.Constant):
+        if node.value is None:
+            return "none"
+        kind = type(node.value).__name__
+        if kind in FEATURES["returned"]:
+            return kind
+    return "unknown"
+
+
+def extract_facts(source: bytes, *, repository: str, revision: str,
+                  path_digest: str, expected_digest: str) -> tuple[Fact, ...]:
+    """Read-only facts for direct literal returns; not a semantic proof.
+
+    Caller supplies an authorized immutable source snapshot. Verify its bytes;
+    never execute code or preserve literal values, paths or source text.
+    """
+    if len(source) > MAX_SOURCE:
+        raise ValueError("source budget exceeded")
+    _check_hex(expected_digest)
+    if hashlib.sha256(source).hexdigest() != expected_digest:
+        raise ValueError("source digest mismatch")
+    tree = ast.parse(source.decode("utf-8"))
+    facts = []
+    for fn in tree.body:
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or fn.decorator_list:
+            continue
+        annotation = fn.returns
+        declared = annotation.id if isinstance(annotation, ast.Name) else _literal(annotation)
+        if declared not in FEATURES["annotation"]:
+            declared = "unknown"
+        for statement in fn.body:
+            if not isinstance(statement, ast.Return):
+                continue
+            facts.append(Fact(repository, revision, expected_digest, path_digest,
+                statement.lineno, declared, _literal(statement.value),
+                "async" if isinstance(fn, ast.AsyncFunctionDef) else "sync"))
+            if len(facts) > MAX_FACTS:
+                raise ValueError("fact budget exceeded")
+            # Statements following an unconditional return are unreachable.
+            break
+    return tuple(facts)
+
+
+@dataclass(frozen=True)
+class Example:
+    fact: Fact
+    label: str
+    review_digest: str
+    partition: str
+
+    def __post_init__(self):
+        if self.label not in {"positive", "negative", "ambiguous"}:
+            raise ValueError("invalid reviewed label")
+        if self.partition not in {"development", "validation"}:
+            raise ValueError("invalid partition")
+        _check_hex(self.review_digest)
+
+
+@dataclass(frozen=True)
+class Rule:
+    predicates: tuple[tuple[str, str], ...]
+    vocabulary: str = VOCABULARY
+
+    def __post_init__(self):
+        if self.vocabulary != VOCABULARY or not 1 <= len(self.predicates) <= len(FEATURES):
+            raise ValueError("invalid rule")
+        if tuple(sorted(self.predicates)) != self.predicates:
+            raise ValueError("noncanonical rule")
+        if len({key for key, _ in self.predicates}) != len(self.predicates):
+            raise ValueError("duplicate predicate")
+        for key, value in self.predicates:
+            if key not in FEATURES or value not in FEATURES[key] or value == "unknown":
+                raise ValueError("unsupported rule predicate")
+
+    @property
+    def identity(self):
+        return digest(asdict(self))
+
+    def matches(self, fact):
+        return fact.vocabulary == self.vocabulary and all(
+            getattr(fact, key) == value for key, value in self.predicates)
+
+
+def _checked(examples, partition):
+    if not 1 <= len(examples) <= MAX_EXAMPLES:
+        raise ValueError("example budget exceeded")
+    if any(e.partition != partition for e in examples):
+        raise ValueError("wrong evaluation partition")
+    if len({e.fact.identity for e in examples}) != len(examples):
+        raise ValueError("duplicate observations")
+    counts = {label: sum(e.label == label for e in examples)
+              for label in ("positive", "negative", "ambiguous")}
+    if counts["positive"] < 2 or counts["negative"] < 2 or counts["ambiguous"] < 1:
+        raise ValueError("insufficient reviewed examples")
+    if len({e.fact.repository for e in examples}) < 2:
+        raise ValueError("at least two reviewed repositories required")
+
+
+def assess(rule, examples):
+    return {
+        "tp": sum(e.label == "positive" and rule.matches(e.fact) for e in examples),
+        "fn": sum(e.label == "positive" and not rule.matches(e.fact) for e in examples),
+        "fp": sum(e.label == "negative" and rule.matches(e.fact) for e in examples),
+        "tn": sum(e.label == "negative" and not rule.matches(e.fact) for e in examples),
+        "ambiguous_matches": sum(e.label == "ambiguous" and rule.matches(e.fact) for e in examples),
+    }
+
+
+def passes(metrics):
+    return metrics["tp"] >= 2 and not any(metrics[k] for k in ("fn", "fp", "ambiguous_matches"))
+
+
+def synthesize(development):
+    """Enumerate at most seven conjunctions shared by reviewed positives."""
+    _checked(development, "development")
+    positives = [e.fact for e in development if e.label == "positive"]
+    shared = [(key, getattr(positives[0], key)) for key in sorted(FEATURES)
+              if getattr(positives[0], key) != "unknown"
+              and all(getattr(f, key) == getattr(positives[0], key) for f in positives)]
+    for width in range(1, len(shared) + 1):
+        for predicates in itertools.combinations(shared, width):
+            rule = Rule(predicates)
+            if passes(assess(rule, development)):
+                return rule
+    return None
+
+
+def qualify(rule, development, validation):
+    _checked(development, "development")
+    _checked(validation, "validation")
+    for field in ("repository", "source_digest"):
+        if {getattr(e.fact, field) for e in development} & {getattr(e.fact, field) for e in validation}:
+            raise ValueError("validation overlaps development")
+    if {e.review_digest for e in development} & {e.review_digest for e in validation}:
+        raise ValueError("review evidence overlaps development")
+    if not passes(assess(rule, development)):
+        raise ValueError("development no longer supports rule")
+    return assess(rule, validation)
+
+
+def _example(payload):
+    data = json.loads(payload)
+    return Example(Fact(**data["fact"]), data["label"], data["review_digest"], data["partition"])
+
+
+def _rule(payload):
+    data = json.loads(payload)
+    return Rule(tuple(tuple(p) for p in data["predicates"]), data["vocabulary"])
+
+
+class LocalKnowledge:
+    """Single-operator local prototype; scope keys are not authentication.
+
+    Store only sanitized facts. Not exposed through the production HTTP API.
+    """
+    def __init__(self, path: Path, scope: str):
+        _check_hex(scope)
+        self.scope = scope
+        self.db = sqlite3.connect(path, timeout=5)
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS observations (
+                scope TEXT NOT NULL, id TEXT NOT NULL, partition TEXT NOT NULL,
+                payload TEXT NOT NULL, PRIMARY KEY(scope,id));
+            CREATE TABLE IF NOT EXISTS rules (
+                scope TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL,
+                development_digest TEXT NOT NULL, PRIMARY KEY(scope,id));
+            CREATE TABLE IF NOT EXISTS qualifications (
+                scope TEXT NOT NULL, rule_id TEXT NOT NULL, qualification_digest TEXT NOT NULL,
+                payload TEXT NOT NULL, PRIMARY KEY(scope,rule_id));
+            CREATE TABLE IF NOT EXISTS activations (
+                version INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
+                rule_id TEXT NOT NULL, qualification_digest TEXT NOT NULL,
+                approval_digest TEXT NOT NULL);
+        """)
+
+    def close(self):
+        self.db.close()
+
+    def _count(self, table):
+        # Table identifiers are internal constants, never supplied by callers.
+        return self.db.execute(f"SELECT count(*) FROM {table} WHERE scope=?",
+                               (self.scope,)).fetchone()[0]
+
+    def examples(self, partition):
+        if partition not in {"development", "validation"}:
+            raise ValueError("invalid partition")
+        rows = self.db.execute(
+            "SELECT payload FROM observations WHERE scope=? AND partition=? ORDER BY id LIMIT ?",
+            (self.scope, partition, MAX_EXAMPLES + 1)).fetchall()
+        if len(rows) > MAX_EXAMPLES:
+            raise ValueError("example budget exceeded")
+        return [_example(row[0]) for row in rows]
+
+    @staticmethod
+    def corpus_digest(examples):
+        return digest(sorted(digest(asdict(e)) for e in examples))
+
+    def record(self, example):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            existing = self.db.execute("SELECT payload FROM observations WHERE scope=? AND id=?",
+                (self.scope, example.fact.identity)).fetchone()
+            payload = canonical(asdict(example))
+            if existing:
+                if existing[0] != payload:
+                    raise ValueError("contradictory or repartitioned observation")
+                return
+            count = self.db.execute("SELECT count(*) FROM observations WHERE scope=? AND partition=?",
+                (self.scope, example.partition)).fetchone()[0]
+            if count >= MAX_EXAMPLES:
+                raise ValueError("example budget exceeded")
+            self.db.execute("INSERT INTO observations VALUES (?,?,?,?)",
+                (self.scope, example.fact.identity, example.partition, payload))
+
+    def propose(self):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            examples = self.examples("development")
+            rule = synthesize(examples)
+            if rule is None:
+                return None
+            data = self.corpus_digest(examples)
+            # A proposal is bound to the reviewed corpus, not just its rule.
+            identity = digest([rule.identity, data])
+            row = self.db.execute("SELECT payload FROM rules WHERE scope=? AND id=?",
+                                  (self.scope, identity)).fetchone()
+            if row is None:
+                if self._count("rules") >= MAX_RULES:
+                    raise ValueError("proposal budget exceeded")
+                self.db.execute("INSERT INTO rules VALUES (?,?,?,?)",
+                    (self.scope, identity, canonical(asdict(rule)), data))
+            return identity
+
+    def _proposal(self, identity):
+        _check_hex(identity)
+        row = self.db.execute("SELECT payload,development_digest FROM rules WHERE scope=? AND id=?",
+                              (self.scope, identity)).fetchone()
+        if row is None:
+            raise ValueError("unknown proposal")
+        return _rule(row[0]), row[1]
+
+    def validate(self, identity):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            rule, development_digest = self._proposal(identity)
+            development, validation = self.examples("development"), self.examples("validation")
+            if development_digest != self.corpus_digest(development):
+                raise ValueError("development corpus changed; create a new proposal")
+            report = {"proposal": identity, "development": development_digest,
+                      "validation": self.corpus_digest(validation),
+                      "metrics": qualify(rule, development, validation)}
+            report["passed"] = passes(report["metrics"])
+            qid = digest(report)
+            existing = self.db.execute("SELECT qualification_digest FROM qualifications WHERE scope=? AND rule_id=?",
+                                       (self.scope, identity)).fetchone()
+            if existing and existing[0] != qid:
+                raise ValueError("qualification already frozen")
+            if not existing:
+                self.db.execute("INSERT INTO qualifications VALUES (?,?,?,?)",
+                                (self.scope, identity, qid, canonical(report)))
+            return {**report, "qualification_digest": qid}
+
+    def activate(self, identity, qualification_digest, approval_digest):
+        _check_hex(approval_digest)
+        _check_hex(qualification_digest)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._proposal(identity)
+            row = self.db.execute(
+                "SELECT payload FROM qualifications WHERE scope=? AND rule_id=? AND qualification_digest=?",
+                (self.scope, identity, qualification_digest)).fetchone()
+            if row is None:
+                raise ValueError("qualification missing")
+            report = json.loads(row[0])
+            if digest(report) != qualification_digest or not report["passed"]:
+                raise ValueError("qualification not passed")
+            if self._count("activations") >= MAX_ACTIVATIONS:
+                raise ValueError("activation budget exceeded")
+            return self.db.execute("INSERT INTO activations(scope,rule_id,qualification_digest,approval_digest) VALUES (?,?,?,?)",
+                (self.scope, identity, qualification_digest, approval_digest)).lastrowid
+
+    def evaluate(self, facts, version=None):
+        if len(facts) > MAX_FACTS:
+            raise ValueError("fact budget exceeded")
+        if version is None:
+            row = self.db.execute("SELECT version,rule_id FROM activations WHERE scope=? ORDER BY version DESC LIMIT 1",
+                                  (self.scope,)).fetchone()
+        else:
+            row = self.db.execute("SELECT version,rule_id FROM activations WHERE scope=? AND version=?",
+                                  (self.scope, version)).fetchone()
+            if row is None:
+                raise ValueError("unknown version")
+        if row is None:
+            return {"version": None, "advisories": []}
+        rule, _ = self._proposal(row[1])
+        return {"version": row[0], "proposal": row[1],
+                "advisories": [{"fact": f.identity, "line": f.line, "status": "ADVISORY_ONLY"}
+                               for f in facts if rule.matches(f)]}
+
+    def rollback(self, version, approval_digest):
+        row = self.db.execute("SELECT rule_id,qualification_digest FROM activations WHERE scope=? AND version=?",
+                              (self.scope, version)).fetchone()
+        if row is None:
+            raise ValueError("unknown version")
+        return self.activate(row[0], row[1], approval_digest)
