@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CANDIDATE_SHA: bae33737ace55f76ed32d1cffc15256d4271181d
+      CANDIDATE_SHA: 87a57d831925f1aa4d1dc3e7d6a787c70281ab3f
       LOCAL_MODEL: "qwen2.5-coder:7b-instruct"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -105,7 +105,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      CANDIDATE_SHA: bae33737ace55f76ed32d1cffc15256d4271181d
+      CANDIDATE_SHA: 87a57d831925f1aa4d1dc3e7d6a787c70281ab3f
       LOCAL_MODEL: "qwen3:8b"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

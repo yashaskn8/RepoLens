@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      CANDIDATE_SHA: bae33737ace55f76ed32d1cffc15256d4271181d
+      CANDIDATE_SHA: 87a57d831925f1aa4d1dc3e7d6a787c70281ab3f
       TESTING: "true"
       ENVIRONMENT: "development"
       GITHUB_DELIVERY_ENABLED: "false"
@@ -64,14 +64,14 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: bae33737ace55f76ed32d1cffc15256d4271181d
+      candidate_sha: 87a57d831925f1aa4d1dc3e7d6a787c70281ab3f
 
   offline-public-scans:
     needs: focused-regressions
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: bae33737ace55f76ed32d1cffc15256d4271181d
+      CANDIDATE_SHA: 87a57d831925f1aa4d1dc3e7d6a787c70281ab3f
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -145,7 +145,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      CANDIDATE_SHA: bae33737ace55f76ed32d1cffc15256d4271181d
+      CANDIDATE_SHA: 87a57d831925f1aa4d1dc3e7d6a787c70281ab3f
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -254,7 +254,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      CANDIDATE_SHA: bae33737ace55f76ed32d1cffc15256d4271181d
+      CANDIDATE_SHA: 87a57d831925f1aa4d1dc3e7d6a787c70281ab3f
       LOCAL_MODEL: "qwen2.5-coder:1.5b-instruct"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
