@@ -7,6 +7,7 @@ from uuid import UUID
 
 from app.agents.helpers import extract_json_block
 from app.context.schemas import ContextBundle
+from app.core.config import get_settings
 from app.llm.router import get_llm_router
 from app.llm.types import LLMMessage, LLMRequest, ModelCapability, TaskPolicy
 from app.llm.workflow_contracts import OBJECT_OUTPUT_SCHEMA, lineage_for_finding
@@ -150,6 +151,8 @@ class PatchCriticAgent:
         escalation_reasons: List[str],
     ) -> PatchCriticReport:
         """Critique candidate patch and return structured PatchCriticReport."""
+        if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+            raise RuntimeError("Automated patch criticism has no qualified deterministic implementation.")
         system_prompt = self._build_system_prompt()
         user_prompt = self._build_user_prompt(
             finding=finding,

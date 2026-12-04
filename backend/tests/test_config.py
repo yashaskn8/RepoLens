@@ -61,3 +61,12 @@ def test_example_configuration_tracks_operational_defaults():
         "REPORT_ARTIFACT_DIR",
     ):
         assert example[name] == str(Settings.model_fields[name].default)
+
+
+def test_model_free_is_the_unconfigured_runtime_default(monkeypatch):
+    for name in ("AI_EXECUTION_MODE", "LOCAL_LLM_ENABLED", "LOCAL_EMBEDDING_ENABLED"):
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.AI_EXECUTION_MODE == "DETERMINISTIC"
+    assert not settings.LOCAL_LLM_ENABLED
+    assert not settings.LOCAL_EMBEDDING_ENABLED

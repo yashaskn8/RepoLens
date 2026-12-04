@@ -37,6 +37,7 @@ from app.models.scan import ScanModel
 from app.patching.schemas import PatchWorkflowResult
 from app.patching.workflow import PatchWorkflowCoordinator
 from app.planning.schemas import FixPlan
+from app.planning.model_free import supports_model_free_plan
 from app.planning.service import FixPlanningService
 from app.research.service import ResearchService
 from app.schemas.enums import PatchStatus, ScanStatus, VerificationVerdict
@@ -93,6 +94,10 @@ class RemediationExecutionService:
             if finding_model.verification_verdict != VerificationVerdict.CONFIRMED.value:
                 raise RemediationInvariantError("Only confirmed findings may enter remediation.")
             finding = finding_model_to_schema(finding_model)
+            if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC" and (
+                work.work_kind != WorkKind.FIX_PLAN.value or not supports_model_free_plan(finding)
+            ):
+                raise RemediationInvariantError("No qualified deterministic implementation is available for this request.")
 
             async with get_snapshot_service().open_snapshot(scan_id=scan.id, db=db) as workspace_dir:
                 evidence_store = await get_intelligence_service().analyze_repository(

@@ -161,7 +161,7 @@ class Settings(BaseSettings):
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
 
     # Optional operator-managed, loopback-only local generation
-    AI_EXECUTION_MODE: Literal["HYBRID", "LOCAL_ONLY", "DETERMINISTIC"] = "HYBRID"
+    AI_EXECUTION_MODE: Literal["HYBRID", "LOCAL_ONLY", "DETERMINISTIC"] = "DETERMINISTIC"
     LOCAL_LLM_ENABLED: bool = False
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
     OLLAMA_MODEL: str = "qwen2.5:3b"
@@ -271,7 +271,7 @@ class Settings(BaseSettings):
     EMBEDDING_DIMENSIONS_FALLBACK: int = 1024
 
     # Local Embedding Settings (Sentence Transformers)
-    LOCAL_EMBEDDING_ENABLED: bool = True
+    LOCAL_EMBEDDING_ENABLED: bool = False
     LOCAL_EMBEDDING_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"
     LOCAL_EMBEDDING_DEVICE: str = "cpu"
     LOCAL_EMBEDDING_ALLOW_DOWNLOAD: bool = False

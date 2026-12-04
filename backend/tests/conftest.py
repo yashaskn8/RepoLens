@@ -1,5 +1,12 @@
 """Pytest fixtures for backend test suite."""
 
+import os
+
+# Legacy provider tests explicitly opt into the historical mode; isolated
+# product qualification supplies DETERMINISTIC and is never overridden.
+os.environ.setdefault("AI_EXECUTION_MODE", "HYBRID")
+os.environ.setdefault("LOCAL_EMBEDDING_ENABLED", "true")
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
