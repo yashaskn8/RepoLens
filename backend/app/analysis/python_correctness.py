@@ -17,10 +17,45 @@ _SCOPE_BOUNDARIES = (*_FUNCTIONS, ast.ClassDef, ast.Lambda, ast.GeneratorExp,
                      ast.ListComp, ast.SetComp, ast.DictComp)
 
 
+def _suite_terminates(nodes: Iterable[ast.AST]) -> bool:
+    # Restrict this proof to simple, structured branches. In particular,
+    # try/finally and loop exits require separate control-flow reasoning.
+    for node in nodes:
+        if isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            return True
+        if isinstance(node, ast.If):
+            if isinstance(node.test, ast.Constant):
+                if _suite_terminates(node.body if node.test.value else node.orelse):
+                    return True
+            elif node.orelse and _suite_terminates(node.body) and _suite_terminates(node.orelse):
+                return True
+    return False
+
+
+def _contains_own_yield(function: ast.AsyncFunctionDef) -> bool:
+    """Classify the lexical function, not nested function bodies.
+
+    Unreachable yield still changes coroutine classification at compile time.
+    Definition-time defaults and decorators belong to the containing scope.
+    """
+    pending = list(function.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.Yield, ast.YieldFrom)):
+            return True
+        if isinstance(node, (*_FUNCTIONS, ast.ClassDef)):
+            pending.extend(child for child in ast.iter_child_nodes(node) if not isinstance(child, ast.stmt))
+        elif isinstance(node, ast.Lambda):
+            pending.append(node.args)
+        else:
+            pending.extend(ast.iter_child_nodes(node))
+    return False
+
+
 def _reachable(nodes: Iterable[ast.AST]) -> Iterator[ast.AST]:
     for node in nodes:
         yield node
-        if isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+        if _suite_terminates((node,)):
             break
 
 
@@ -147,7 +182,7 @@ def python_correctness_findings(path: str, tree: ast.Module) -> Iterator[StaticF
                     sleep_imports[(name, "")] = statement.end_lineno
         elif (isinstance(statement, ast.AsyncFunctionDef) and stable(statement.name, 1)
               and not statement.decorator_list
-              and not any(isinstance(node, ast.Yield) for node in ast.walk(statement))):
+              and not _contains_own_yield(statement)):
             try:
                 coroutines[statement.name] = (statement.lineno, _signature(statement.args))
             except ValueError:
