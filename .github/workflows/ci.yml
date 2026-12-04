@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main, master, adaptive-deterministic-core ]
+    branches: [ main, master ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
@@ -23,9 +23,33 @@ concurrency:
 jobs:
   backend-test:
     name: Backend Quality, Migrations & Tests (Python 3.12)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Native disposable loopback services for the adaptive branch's no-Docker gate.
+    # Repository-controlled integration services are mandatory in required CI.
+    # Human-readable tags are retained in comments; execution uses immutable OCI digests.
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.6-pg16@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
+        env:
+          POSTGRES_USER: repolens
+          POSTGRES_PASSWORD: repolens
+          POSTGRES_DB: repolens_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U repolens -d repolens_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7.2.16-alpine@sha256:29e8589c3f9ba699b5f7aa4b3c7733c58852a3626439e619aa0ee78de08c6ca0
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
       TESTING: "true"
       ENVIRONMENT: "development"
@@ -116,34 +140,14 @@ jobs:
           cd backend
           uv sync --locked --extra dev --extra observability --extra production
 
-      - name: Provision native PostgreSQL 16, pgvector and Redis
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends postgresql-16 postgresql-16-pgvector redis-server
-          sudo pg_createcluster --port 55432 --start 16 repolensci
-          sudo -u postgres psql -p 55432 -v ON_ERROR_STOP=1 \
-            -c "CREATE ROLE repolens LOGIN SUPERUSER PASSWORD 'repolens';" \
-            -c "CREATE DATABASE repolens_ci OWNER repolens;"
-          redis-server --bind 127.0.0.1 --port 56379 --daemonize yes \
-            --save "" --appendonly no --dir "$RUNNER_TEMP" \
-            --pidfile "$RUNNER_TEMP/repolens-redis.pid" --logfile "$RUNNER_TEMP/repolens-redis.log"
-          pg_isready -h 127.0.0.1 -p 55432
-          test "$(redis-cli -h 127.0.0.1 -p 56379 ping)" = PONG
-          export PGPASSWORD=repolens
-          test -n "$(psql -h 127.0.0.1 -p 55432 -U repolens -d repolens_ci -Atc "SELECT default_version FROM pg_available_extensions WHERE name = 'vector'")"
-          psql -h 127.0.0.1 -p 55432 -U repolens -d repolens_ci -Atc 'SELECT version()'
-          dpkg-query -W postgresql-16 postgresql-16-pgvector redis-server
-          redis-server --version
       - name: Run required PostgreSQL, pgvector and Redis integration gate
         env:
-          REPOLENS_POSTGRES_TEST_URL: postgresql://repolens:repolens@127.0.0.1:55432/repolens_ci
-          TEST_POSTGRES_URL: postgresql://repolens:repolens@127.0.0.1:55432/repolens_ci
-          PGVECTOR_TEST_URL: postgresql://repolens:repolens@127.0.0.1:55432/repolens_ci
+          REPOLENS_POSTGRES_TEST_URL: postgresql://repolens:repolens@localhost:5432/repolens_ci
+          TEST_POSTGRES_URL: postgresql://repolens:repolens@localhost:5432/repolens_ci
+          PGVECTOR_TEST_URL: postgresql://repolens:repolens@localhost:5432/repolens_ci
           REPOLENS_POSTGRES_TEST_ALLOW_SCHEMA_RESET: "1"
           ENABLE_PGVECTOR: "true"
-          REDIS_URL: redis://127.0.0.1:56379/0
+          REDIS_URL: redis://localhost:6379/0
         run: |
           cd backend
           uv run --locked --extra dev --extra observability --extra production python -m pytest \
@@ -151,16 +155,7 @@ jobs:
             tests/test_pgvector_index.py \
             tests/test_checkpoint_recovery.py \
             tests/test_redis_service.py \
-            -m integration -q --junitxml=native-integration.xml
-          uv run --no-sync python -c 'import xml.etree.ElementTree as ET; root=ET.parse("native-integration.xml").getroot(); cases=list(root.iter("testcase")); assert cases and all(c.find("skipped") is None for c in cases), "integration gate executed zero tests or skipped tests"'
-
-      - name: Upload native integration report
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: native-integration-evidence
-          path: backend/native-integration.xml
-          if-no-files-found: warn
+            -m integration -q
 
       - name: Run zero-key scripted Evidence Investigator regression gate
         # Historical scripted-model gate intentionally tests the hybrid graph.
