@@ -6,6 +6,7 @@ from typing import List, Optional, Tuple
 import httpx
 
 from app.core.config import get_settings
+from app.llm.execution_mode import execution_mode
 from app.retrieval.schemas import RerankCandidate
 
 logger = logging.getLogger(__name__)
@@ -43,7 +44,7 @@ class QwenReranker:
         if not candidates:
             return []
 
-        if get_settings().AI_EXECUTION_MODE != "HYBRID":
+        if execution_mode() != "HYBRID":
             return [(c.chunk_id, None) for c in candidates]
 
         if not self.api_key:
@@ -144,7 +145,7 @@ class CohereReranker:
         if not candidates:
             return []
 
-        if get_settings().AI_EXECUTION_MODE != "HYBRID":
+        if execution_mode() != "HYBRID":
             return [(c.chunk_id, None) for c in candidates]
 
         # Optimization: Do not rerank when there are too few retrieved results

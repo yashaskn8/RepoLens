@@ -5,8 +5,12 @@ from app.llm.exceptions import LLMError, ProviderFailureCode
 from app.llm.types import LLMProvider
 
 
+def execution_mode() -> str:
+    return get_settings().AI_EXECUTION_MODE
+
+
 def provider_allowed(provider: LLMProvider) -> bool:
-    mode = get_settings().AI_EXECUTION_MODE
+    mode = execution_mode()
     return mode == "HYBRID" or (
         mode == "LOCAL_ONLY" and provider == LLMProvider.OLLAMA
     )

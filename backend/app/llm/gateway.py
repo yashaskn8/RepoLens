@@ -28,7 +28,7 @@ from app.llm.exceptions import (
 from app.llm.economy import current_workflow_cloud_budget
 from app.core.config import get_settings
 from app.llm.classifier import TaskClassifier
-from app.llm.execution_mode import provider_allowed, require_provider_allowed
+from app.llm.execution_mode import execution_mode, provider_allowed, require_provider_allowed
 from app.llm.execution import (
     AIExecutionRecorder,
     ExecutionProvenanceStage,
@@ -117,7 +117,7 @@ class CapabilityAIGateway:
         if not provider_allowed(response.provider):
             return False
         if request.capability is None:
-            return get_settings().AI_EXECUTION_MODE == "HYBRID"
+            return execution_mode() == "HYBRID"
         estimate = self.validate_request_context(request)
         runtime_limits = await self._resolve_routing_limits(request)
         return any(
@@ -154,7 +154,7 @@ class CapabilityAIGateway:
             item
             for item in candidates
             if provider_allowed(item.provider)
-            and (get_settings().AI_EXECUTION_MODE == "HYBRID" or (
+            and (execution_mode() == "HYBRID" or (
                 get_settings().LOCAL_LLM_ENABLED
                 and item.model == get_settings().OLLAMA_MODEL
                 and TaskClassifier.local_model_eligible(request)
@@ -352,6 +352,13 @@ class CapabilityAIGateway:
                         started = time.monotonic()
                         require_provider_allowed(candidate.provider)
                         response = await adapter.generate(attempt_request)
+                    if execution_mode() == "LOCAL_ONLY" and (
+                        response.provider != candidate.provider or response.model != candidate.model
+                    ):
+                        raise LLMResponseValidationError(
+                            "Local response identity does not match the admitted route.",
+                            provider=candidate.provider, model=candidate.model,
+                        )
                     latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
                     observe_execution_stage(
                         ExecutionProvenanceStage.PROVIDER_ATTEMPT_RETURNED,

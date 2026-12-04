@@ -26,7 +26,7 @@ from app.llm.exceptions import (
     ProviderFailureCode,
 )
 from app.llm.gateway import CapabilityAIGateway
-from app.llm.execution_mode import require_provider_allowed
+from app.llm.execution_mode import execution_mode, require_provider_allowed
 from app.llm.economy import current_workflow_cloud_budget
 from app.llm.health import ProviderHealthRegistry
 from app.llm.types import LLMProvider, LLMRequest, LLMResponse, ModelCapability, TaskPolicy
@@ -310,7 +310,7 @@ class LLMRouter:
     async def _generate_with_cache(self, request: LLMRequest) -> LLMResponse:
         """Run one evidence-scoped request through cache, single-flight, then routing."""
         settings = get_settings()
-        if settings.AI_EXECUTION_MODE != "HYBRID":
+        if execution_mode() != "HYBRID":
             # Reject forbidden overrides before cache access or execution.
             require_provider_allowed(request.provider or LLMProvider.OLLAMA)
             if not settings.LOCAL_LLM_ENABLED or not TaskClassifier.local_model_eligible(request):

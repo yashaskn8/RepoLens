@@ -123,3 +123,20 @@ async def test_remote_reranking_preserves_original_order(monkeypatch, mode):
     assert await QwenReranker(api_key="test-only").rerank("query", candidates) == expected
     assert await CohereReranker(api_key="test-only").rerank("query", candidates) == expected
     post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kwargs", [
+    {"capability": ModelCapability.CODE_REASONING},
+    {"model": "unqualified-model"},
+    {"excluded_providers": [LLMProvider.OLLAMA]},
+])
+async def test_direct_local_adapter_keeps_capability_and_identity_limits(monkeypatch, kwargs):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "AI_EXECUTION_MODE", "LOCAL_ONLY")
+    monkeypatch.setattr(settings, "LOCAL_LLM_ENABLED", True)
+    post = AsyncMock()
+    monkeypatch.setattr("httpx.AsyncClient.post", post)
+    with pytest.raises(LLMError, match="not admitted"):
+        await OllamaAdapter(enabled=True).generate(request(**kwargs))
+    post.assert_not_awaited()
