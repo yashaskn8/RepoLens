@@ -4,6 +4,7 @@ import os
 import re
 import signal
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -13,7 +14,7 @@ from urllib.parse import urlparse
 from app.core.config import get_settings
 from app.ingestion.acquisition_boundary import (
     AcquisitionEnforcementUnavailable,
-    require_acquisition_boundary,
+    require_local_acquisition,
 )
 
 
@@ -84,17 +85,20 @@ def safe_git_environment() -> dict[str, str]:
             "GIT_ALLOW_PROTOCOL": "https",
             "GIT_PROTOCOL_FROM_USER": "0",
             "GIT_NO_REPLACE_OBJECTS": "1",
-            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_COUNT": "2",
             "GIT_CONFIG_KEY_0": "http.followRedirects",
             "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_KEY_1": "http.sslVerify",
+            "GIT_CONFIG_VALUE_1": "true",
         })
         # Production Git transport must not inherit ambient proxy credentials
-        # or host-user Git credentials. The isolated worker's network policy,
-        # not application-process environment, must enforce egress.
+        # or host-user Git credentials and trust roots. Use the worker image
+        # trust store and enforce destination policy at its network boundary.
         for key in tuple(env):
             if key.upper() in {
                 "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                 "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+                "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
             }:
                 env.pop(key, None)
         if staging_worker:
@@ -397,32 +401,50 @@ class _GitProcessTreeGuard:
             self.process = None
 
 
-def _git_object_store_bytes(repository_dir: str) -> int:
+class _GitTemporaryPackDisappeared(Exception):
+    """A live Git temporary pack disappeared during a metadata read."""
+
+
+def _git_object_store_bytes(repository_dir: str, *, git_running: bool = False) -> int:
     """Return bounded local Git object-store size without following links."""
     object_dir = os.path.join(repository_dir, ".git", "objects")
+    pack_dir = os.path.join(object_dir, "pack")
     if os.path.islink(object_dir):
         raise RepositoryResourceLimitError("Git object store must not be a symbolic link")
     if not os.path.isdir(object_dir):
         return 0
 
-    total = 0
-    pending = [object_dir]
-    while pending:
-        current = pending.pop()
+    for retry_pack_rename in (True, False) if git_running else (False,):
+        total = 0
+        pending = [object_dir]
         try:
-            entries = os.scandir(current)
+            while pending:
+                current = pending.pop()
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if current == pack_dir and entry.name.startswith("tmp_pack_"):
+                            try:
+                                info = entry.stat(follow_symlinks=False)
+                            except FileNotFoundError as exc:
+                                if retry_pack_rename:
+                                    raise _GitTemporaryPackDisappeared from exc
+                                raise
+                            if stat.S_ISREG(info.st_mode):
+                                total += info.st_size
+                            elif stat.S_ISDIR(info.st_mode):
+                                pending.append(entry.path)
+                        elif entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+        except _GitTemporaryPackDisappeared:
+            # Git may have installed the pack under its final name. Recount the
+            # entire store once so the installed pack still counts toward the limit.
+            continue
         except OSError as exc:
             raise RepositoryResourceLimitError("Git object-store metadata could not be inspected safely") from exc
-        with entries:
-            for entry in entries:
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        pending.append(entry.path)
-                    elif entry.is_file(follow_symlinks=False):
-                        total += entry.stat(follow_symlinks=False).st_size
-                except OSError as exc:
-                    raise RepositoryResourceLimitError("Git object-store metadata could not be inspected safely") from exc
-    return total
+        return total
+    raise AssertionError("The final Git object-store sample must return or fail closed.")
 
 
 def _run_clone_with_object_budget(
@@ -440,6 +462,9 @@ def _run_clone_with_object_budget(
     exceed the configured threshold between polls. Callers must not describe
     this monitor as a hard disk or network quota.
     """
+    # Git's automatic maintenance can rewrite packs or unlink its locks while
+    # the object-store guard inspects this short-lived, dedicated workspace.
+    command = [command[0], "-c", "maintenance.auto=false", "-c", "gc.auto=0", *command[1:]]
     process_tree = _GitProcessTreeGuard()
     process = process_tree.start(
         command,
@@ -474,7 +499,7 @@ def _run_clone_with_object_budget(
         reader.start()
         reader_started = True
         while process.poll() is None:
-            if _git_object_store_bytes(repository_dir) > max_git_object_bytes:
+            if _git_object_store_bytes(repository_dir, git_running=True) > max_git_object_bytes:
                 process_tree.terminate()
                 raise RepositoryResourceLimitError(
                     "Git acquisition exceeded the configured object-store byte limit"
@@ -741,7 +766,7 @@ def clone_repository(
     normalized_url = validate_github_url(repo_url)
     # The local object-store monitor is reactive, not a hard disk/network
     # quota. Never silently use it for production repository acquisition.
-    require_acquisition_boundary(settings)
+    require_local_acquisition(settings)
 
     # A bad branch must fail before workspace allocation, otherwise the
     # exception escapes the clone cleanup block and leaks a temp directory.

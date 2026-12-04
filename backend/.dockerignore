@@ -6,6 +6,8 @@
 !alembic.ini
 !pyproject.toml
 !uv.lock
+!semgrep-arm64-requirements.txt
+!patch_semgrep_wheel.py
 !README.md
 **/__pycache__/
 **/*.pyc

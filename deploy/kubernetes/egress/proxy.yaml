@@ -29,6 +29,8 @@ data:
     http_access allow github_host connect_method tls_port
     http_access deny all
     cache deny all
+    cache_mem 8 MB
+    pinger_enable off
     access_log none
     cache_log /dev/stderr
     logfile_rotate 0

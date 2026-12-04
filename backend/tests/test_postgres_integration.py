@@ -117,3 +117,46 @@ def test_postgres_durable_execution_foreign_key_order_and_savepoint():
         session.rollback()
         session.close()
         engine.dispose()
+
+
+
+def test_postgres_durable_execution_concurrent_enqueue_is_idempotent():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from app.execution.engine import DurableExecutionEngine
+    from app.models.execution import RequestBudgetModel, WorkItemModel
+    from app.models.user import UserModel
+    from tests.test_execution_platform_kernel import _request
+
+    command.upgrade(_get_alembic_config(_driver_url()), "head")
+    engine = create_engine(_driver_url(), pool_pre_ping=True, pool_timeout=2,
+                           connect_args={"options": "-c statement_timeout=5000"})
+    sessions = sessionmaker(bind=engine)
+    tenant = str(uuid4())
+    request = replace(_request(f"concurrent-{tenant}", resource_id=str(uuid4())),
+                      tenant_id=tenant, requested_by=f"user:{tenant}")
+    start = Barrier(2, timeout=10)
+
+    def submit():
+        with sessions() as db:
+            start.wait()
+            return DurableExecutionEngine(db).enqueue(request)
+
+    try:
+        with sessions.begin() as db:
+            db.add(UserModel(id=tenant, email=f"{tenant}@invalid.example",
+                             password_hash="fixture-only", role="USER"))
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(submit) for _ in range(2)]
+            results = [future.result(timeout=15) for future in futures]
+        assert results[0].work_item_id == results[1].work_item_id
+        assert sorted(result.reused for result in results) == [False, True]
+        with sessions() as db:
+            assert db.query(WorkItemModel).filter_by(tenant_id=tenant).count() == 1
+            assert db.query(RequestBudgetModel).filter_by(work_item_id=results[0].work_item_id).count() == 1
+    finally:
+        with sessions.begin() as db:
+            db.query(WorkItemModel).filter_by(tenant_id=tenant).delete()
+            db.query(UserModel).filter_by(id=tenant).delete()
+        engine.dispose()

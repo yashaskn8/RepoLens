@@ -343,6 +343,24 @@ def _assert_fk_ordered_execution(session, tenant_id):
         tenant_id=tenant_id, idempotency_key=failing.idempotency_key).count() == 0
     assert session.query(RequestBudgetModel).filter_by(work_item_id=enqueued.work_item_id).count() == 1
 
+    reserved_before = {pool.id: pool.reserved_units for pool in session.query(ResourcePoolModel)}
+
+    def reject_reservation(mapper, connection, target):
+        raise RuntimeError("fixture reservation insert failure")
+
+    event.listen(ResourceReservationModel, "before_insert", reject_reservation)
+    try:
+        with pytest.raises(RuntimeError, match="fixture reservation insert failure"):
+            service.claim_specific(enqueued.work_item_id, "fk-regression-worker")
+    finally:
+        event.remove(ResourceReservationModel, "before_insert", reject_reservation)
+    session.expire_all()
+    assert not session.query(WorkAttemptModel).filter_by(work_item_id=enqueued.work_item_id).count()
+    assert not session.query(WorkLeaseModel).filter_by(work_item_id=enqueued.work_item_id).count()
+    assert not session.query(ResourceReservationModel).filter_by(work_item_id=enqueued.work_item_id).count()
+    assert all(pool.reserved_units == reserved_before.get(pool.id, 0)
+               for pool in session.query(ResourcePoolModel))
+
     claim = service.claim_specific(enqueued.work_item_id, "fk-regression-worker")
     assert claim is not None and claim.work_item_id == enqueued.work_item_id
     attempt = session.get(WorkAttemptModel, claim.attempt_id)

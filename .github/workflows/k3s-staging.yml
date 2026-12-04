@@ -7,6 +7,8 @@ on:
       - 'backend/Dockerfile'
       - 'backend/pyproject.toml'
       - 'backend/uv.lock'
+      - 'backend/semgrep-arm64-requirements.txt'
+      - 'backend/patch_semgrep_wheel.py'
       - 'backend/alembic/**'
       - 'backend/alembic.ini'
       - 'frontend/Dockerfile'
@@ -31,6 +33,34 @@ on:
         description: Compare default and gVisor runtime cost using synthetic worker operations
         type: boolean
         default: false
+      verify_acquisition_proxy:
+        description: Exercise restricted real Git acquisition on the disposable qualification node
+        type: boolean
+        default: false
+      verify_worker_compute:
+        description: Exercise hard CPU and process ceilings on the disposable worker node
+        type: boolean
+        default: false
+      verify_offline_trivy:
+        description: Exercise an approved fixture with the pinned offline Trivy binary and database
+        type: boolean
+        default: false
+      verify_api_worker_scan:
+        description: Exercise the authenticated scan with Git, Semgrep, Trivy, OSV and cleanup
+        type: boolean
+        default: false
+      scanner_fixture_only:
+        description: Verify the exact offline ARM64 scanner image before cluster qualification
+        type: boolean
+        default: false
+      verify_guest_pid_limit:
+        description: Verify whether gVisor enforces a bounded per-worker guest process limit
+        type: boolean
+        default: false
+      compare_python_bookworm:
+        description: Compare an ARM64 Python Bookworm candidate using the same image scan database
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -52,20 +82,74 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - &build_images
         name: Build actual ARM64 application images
+        env:
+          BUILD_ACQUISITION_WORKER: ${{ inputs.verify_acquisition_proxy || inputs.verify_offline_trivy }}
         run: |
           set -euo pipefail
           mkdir -p k3s-evidence
           source_sha=$(git rev-parse HEAD)
           printf '%s\n' "$source_sha" > k3s-evidence/source-revision.txt
           printf '%s\n' "$GITHUB_SHA" > k3s-evidence/workflow-revision.txt
-          docker pull python:3.12-slim
-          docker pull node:22-bookworm-slim
-          py=$(docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}')
-          node=$(docker image inspect node:22-bookworm-slim --format '{{index .RepoDigests 0}}')
-          printf '%s\n%s\n' "$py" "$node" > k3s-evidence/base-images.txt
+          py='cgr.dev/chainguard/wolfi-base@sha256:37b0731176b66bf79b928f00b7f0c650d18c633a862ac6b131eef58d2072e709'
+          # Both Node stages use the same vendor build and dynamically linked OpenSSL.
+          node='cgr.dev/chainguard/node@sha256:93392e072927d7aa481d63dea2c8cafb33363806b5f4eee119d589483250b1f6'
+          runtime='cgr.dev/chainguard/node@sha256:e928b3bf38b886c2e9db6e31e592372f26b29a15558c259dc57d94b8fce06d0b'
+          issuer='https://token.actions.githubusercontent.com'
+          signer='https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main'
+          verifier=$(mktemp -d)
+          trap 'rm -rf "$verifier"' EXIT
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-arm64 -o "$verifier/cosign"
+          (cd "$verifier"; printf '%s  cosign\n' bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334 | sha256sum -c -)
+          chmod 0755 "$verifier/cosign"
+          verify_base() {
+            "$verifier/cosign" verify --new-bundle-format=false --certificate-oidc-issuer "$issuer" \
+              --certificate-identity "$signer" "$1"
+          }
+          verify_base "$py" > k3s-evidence/backend-base-signature.json
+          verify_base "$node" > k3s-evidence/frontend-build-signature.json
+          verify_base "$runtime" > k3s-evidence/frontend-base-signature.json
+          runtime_arm=$(docker buildx imagetools inspect --raw "$runtime" |
+            jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest')
+          test "$runtime_arm" = sha256:4ec39f4acc321e5f7c9322916071e22075608c6cf516c7aebc5c5bf31d1ff162
+          "$verifier/cosign" verify-attestation --new-bundle-format=false --type spdxjson \
+            --certificate-oidc-issuer "$issuer" --certificate-identity "$signer" \
+            "cgr.dev/chainguard/node@$runtime_arm" > k3s-evidence/frontend-base-arm64-attestation.jsonl
+          jq -es --arg digest "${runtime_arm#sha256:}" '
+            any(.[]; .payload | @base64d | fromjson |
+              any(.subject[]; .digest.sha256 == $digest) and
+              any(.predicate.packages[]; .name == "nodejs-26" and .versionInfo == "26.14.0-r0") and
+              any(.predicate.packages[]; .name == "openssl-4.0-libssl" and .versionInfo == "4.0.4-r0") and
+              any(.predicate.packages[]; .name == "openssl-4.0-libcrypto" and .versionInfo == "4.0.4-r0"))
+          ' k3s-evidence/frontend-base-arm64-attestation.jsonl > /dev/null
+          printf '%s\n%s\n%s\n' "$py" "$node" "$runtime" > k3s-evidence/base-images.txt
           docker build --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$source_sha" -t repolens-backend:local backend
-          docker build --build-arg NODE_BASE="$node" --build-arg SOURCE_COMMIT="$source_sha" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend
+          docker build --build-arg NODE_BASE="$node" --build-arg NODE_RUNTIME_BASE="$runtime" --build-arg SOURCE_COMMIT="$source_sha" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            repolens-frontend:local -e '
+              const assert = require("node:assert/strict");
+              const crypto = require("node:crypto");
+              const fs = require("node:fs");
+              require("node:tls").createSecureContext();
+              assert.equal(process.arch, "arm64");
+              assert.equal(process.versions.node, "26.14.0");
+              assert.equal(process.versions.openssl, "4.0.4");
+              const shared = process.report.getReport().sharedObjects;
+              const libraries = shared.filter(path => /\/lib(?:ssl|crypto)\.so\.4$/.test(path));
+              assert.equal(libraries.length, 2);
+              const digest = path => crypto.createHash("sha256").update(fs.readFileSync(path)).digest("hex");
+              console.log(JSON.stringify({arch: process.arch, node: process.versions.node,
+                openssl: process.versions.openssl, node_sha256: digest(process.execPath),
+                libraries: Object.fromEntries(libraries.map(path => [path, digest(path)]))}));
+            ' \
+            > k3s-evidence/frontend-node-runtime.json
           docker image inspect --format '{{.Id}} {{.Architecture}}' repolens-backend:local repolens-frontend:local > k3s-evidence/application-images.txt
+          if [[ "$BUILD_ACQUISITION_WORKER" == true ]]; then
+            docker build --target acquisition --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$source_sha" -t repolens-acquisition:local backend
+            docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --entrypoint git repolens-acquisition:local --version > k3s-evidence/acquisition-git-version.txt
+            docker image inspect --format '{{.Id}} {{.Architecture}}' repolens-acquisition:local > k3s-evidence/acquisition-image.txt
+          fi
       - &verify_checkpoint
         name: Verify checkpoint entrypoint in exact read-only runtime image
         run: |
@@ -81,7 +165,7 @@ jobs:
             -e ARTIFACT_DEPLOYMENT_MODE=single_persistent_local \
             -e ARTIFACT_STORAGE_BACKEND=local \
             -e CHECKPOINT_BACKEND=POSTGRES \
-            repolens-backend:local python -c 'from app.agents.checkpointer import _strict_serializer, CheckpointBackend, resolve_checkpoint_backend; from app.core.config import get_settings; assert resolve_checkpoint_backend(get_settings()) == CheckpointBackend.POSTGRES; _strict_serializer("plain")'
+            repolens-backend:local python -c 'import os, ssl, sys, sqlite3, psycopg, redis, cryptography, argon2, tree_sitter, tree_sitter_python, tree_sitter_javascript, tree_sitter_typescript, reportlab, pypdf, opentelemetry.sdk; assert sys.version_info[:2] == (3, 12); assert os.geteuid() == 10001; assert ssl.create_default_context().get_ca_certs(); import app.main; from app.agents.checkpointer import _strict_serializer, CheckpointBackend, resolve_checkpoint_backend; from app.core.config import get_settings; assert resolve_checkpoint_backend(get_settings()) == CheckpointBackend.POSTGRES; _strict_serializer("plain")'
       - &start_k3s
         name: Start actual ephemeral K3s
         run: bash deploy/k3s/ci-install.sh
@@ -90,6 +174,9 @@ jobs:
         run: |
           set -euo pipefail
           docker save repolens-backend:local repolens-frontend:local | sudo k3s ctr images import -
+          if [[ -s k3s-evidence/acquisition-image.txt ]]; then
+            docker save repolens-acquisition:local | sudo k3s ctr images import -
+          fi
       - &bootstrap_private_database
         name: Deploy private database and bootstrap schema
         run: |
@@ -116,6 +203,11 @@ jobs:
           bash deploy/k3s/private/verify-admission.sh k3s-evidence
       - &scan_images
         name: Scan exact application images and create SBOMs
+        id: scan_images
+        env:
+          VERIFY_OFFLINE_TRIVY: ${{ inputs.verify_offline_trivy }}
+          VERIFY_API_WORKER_SCAN: ${{ inputs.verify_api_worker_scan }}
+          COMPARE_PYTHON_BOOKWORM: ${{ startsWith(github.ref, 'refs/tags/qualification-') && inputs.compare_python_bookworm }}
         run: bash deploy/k3s/scan-images.sh k3s-evidence
       - &verify_worker_boundaries
         name: Verify worker quotas, read-only input, egress and cleanup
@@ -156,7 +248,7 @@ jobs:
           path: k3s-evidence
           retention-days: 7
   qualify-k3s:
-    if: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/qualification-') && !github.event.repository.private && inputs.qualify_revision != '' && inputs.publish_images != true }}
+    if: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/qualification-') && !github.event.repository.private && inputs.qualify_revision != '' && inputs.publish_images != true && !inputs.scanner_fixture_only }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     permissions:
@@ -181,6 +273,12 @@ jobs:
             git checkout --detach "$QUALIFY_REVISION"
           fi
           test "$(git rev-parse HEAD)" = "$QUALIFY_REVISION"
+      - name: Verify broker socket identity under the restricted service account
+        if: ${{ inputs.verify_api_worker_scan }}
+        run: |
+          set -euo pipefail
+          mkdir -p k3s-evidence
+          python3 deploy/k3s/private/verify-broker-socket.py | tee k3s-evidence/broker-socket.json
       - *build_images
       - *verify_checkpoint
       - *start_k3s
@@ -189,8 +287,79 @@ jobs:
       - *verify_private_application
       - *scan_images
       - *verify_worker_boundaries
+      - name: Verify real Git acquisition and rehydration through Squid
+        if: ${{ !cancelled() && steps.scan_images.outcome == 'success' && inputs.verify_acquisition_proxy }}
+        run: python3 deploy/k3s/private/verify-worker-egress.py k3s-evidence --acquisition-proxy
       - name: Profile paired disposable worker runtimes
         if: ${{ inputs.profile_worker_runtime }}
         run: python3 deploy/k3s/private/profile-worker-runtime.py k3s-evidence/worker-runtime-profile.json
+      - name: Verify real offline Trivy against a digest-bound source snapshot
+        if: ${{ !cancelled() && steps.scan_images.outcome == 'success' && inputs.verify_offline_trivy }}
+        run: python3 deploy/k3s/private/verify-offline-trivy.py k3s-evidence
+      - name: Verify a hard guest process limit inside gVisor
+        if: ${{ !cancelled() && steps.scan_images.outcome == 'success' && inputs.verify_guest_pid_limit }}
+        run: python3 deploy/k3s/private/verify-worker-compute.py k3s-evidence --guest-pids
+      - name: Verify host CPU and process limits for matched worker Pods
+        if: ${{ !cancelled() && steps.scan_images.outcome == 'success' && inputs.verify_worker_compute }}
+        run: python3 deploy/k3s/private/verify-worker-compute.py k3s-evidence
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        if: ${{ inputs.verify_api_worker_scan }}
+        with:
+          version: 0.12.10
+      - name: Verify the authenticated API-to-worker execution path
+        if: ${{ inputs.verify_api_worker_scan }}
+        run: |
+          set -euo pipefail
+          test "${{ inputs.verify_acquisition_proxy && inputs.verify_offline_trivy && inputs.verify_worker_compute && inputs.verify_guest_pid_limit }}" = true
+          runtime=$(mktemp -d /tmp/repolens-api-runtime.XXXXXXXX)
+          trap 'rm -rf "$runtime"' EXIT
+          chmod 0755 "$runtime"
+          export UV_PROJECT_ENVIRONMENT="$runtime/venv"
+          uv sync --locked --project backend --python /usr/bin/python3 --no-editable --no-dev --extra production --extra observability
+          # Mirror the production image's Alembic layout beside the installed app.
+          app_root=$("$runtime/venv/bin/python" -I -c 'from app.core import schema_readiness as s; from pathlib import Path; print(Path(s.__file__).resolve().parents[2])')
+          cp -R backend/alembic backend/alembic.ini "$app_root/"
+          "$runtime/venv/bin/python" -I -c 'from app.core.schema_readiness import expected_alembic_heads; expected_alembic_heads()'
+          "$runtime/venv/bin/python" deploy/k3s/private/verify-api-worker-scan.py k3s-evidence
       - *collect_diagnostics
+      - *upload_evidence
+  qualify-offline-scanner:
+    if: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/qualification-') && !github.event.repository.private && inputs.scanner_fixture_only && inputs.publish_images != true }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build and exercise the exact scanner image
+        env:
+          QUALIFY_REVISION: ${{ inputs.qualify_revision }}
+          VERIFY_OFFLINE_TRIVY: 'true'
+          VERIFY_API_WORKER_SCAN: 'true'
+          SCANNER_FIXTURE_ONLY: 'true'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$QUALIFY_REVISION" = "$GITHUB_SHA"
+          test "$GITHUB_REF" = "refs/tags/qualification-${GITHUB_SHA:0:12}"
+          mkdir k3s-evidence
+          printf '%s\n' "$GITHUB_SHA" > k3s-evidence/source-revision.txt
+          py='cgr.dev/chainguard/wolfi-base@sha256:37b0731176b66bf79b928f00b7f0c650d18c633a862ac6b131eef58d2072e709'
+          issuer='https://token.actions.githubusercontent.com'
+          signer='https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main'
+          verifier=$(mktemp -d)
+          trap 'rm -rf "$verifier"' EXIT
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-arm64 -o "$verifier/cosign"
+          (cd "$verifier"; printf '%s  cosign\n' bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334 | sha256sum -c -)
+          chmod 0755 "$verifier/cosign"
+          verify_base() {
+            "$verifier/cosign" verify --new-bundle-format=false --certificate-oidc-issuer "$issuer" \
+              --certificate-identity "$signer" "$1"
+          }
+          verify_base "$py" > k3s-evidence/backend-base-signature.json
+          printf '%s\n' "$py" > k3s-evidence/base-images.txt
+          bash deploy/k3s/scan-images.sh k3s-evidence
       - *upload_evidence

@@ -9,15 +9,12 @@ from __future__ import annotations
 import argparse
 from ipaddress import IPv4Address
 import json
-import re
 from uuid import UUID
 
 from app.execution.kubernetes_isolation import _uuid, probe_job
+from app.execution.worker_contracts import DIGEST
 from app.execution.snapshot_handoff import identity
 from app.ingestion.clone import validate_github_url, validate_git_branch_name
-
-DIGEST = re.compile(r"[0-9a-f]{64}\Z")
-
 
 def _claim(prefix, value):
     return prefix + UUID(_uuid(value)).hex
@@ -32,7 +29,9 @@ def private_proxy_ip(value: str) -> str:
 
 
 def worker_job(*, profile, run_id, image, tenant, job, repository,
-               commit=None, branch=None, scanner=None, digest=None, proxy_ip=None):
+               commit=None, branch=None, scanner=None, digest=None, proxy_ip=None,
+               binary_sha256=None, config_sha256=None, database_sha256=None, retain_snapshot=True,
+               require_live_controls=False):
     manifest = probe_job(profile, run_id, image)
     _uuid(tenant)
     _uuid(job)
@@ -40,16 +39,23 @@ def worker_job(*, profile, run_id, image, tenant, job, repository,
     if commit is not None:
         identity(tenant, job, repository, commit)
     if profile == "acquisition":
-        if scanner is not None or digest is not None or proxy_ip is None:
+        if (any(value is not None for value in (scanner, digest, binary_sha256, config_sha256, database_sha256))
+                or proxy_ip is None):
             raise ValueError("Invalid acquisition request")
         proxy_ip = private_proxy_ip(proxy_ip)
         if branch is not None:
             branch = validate_git_branch_name(branch)
     else:
-        if (branch is not None or proxy_ip is not None or commit is None
-                or scanner not in {"semgrep", "trivy", "osv"} or not isinstance(digest, str)
-                or not DIGEST.fullmatch(digest)):
+        if (branch is not None or proxy_ip is not None or commit is None or not retain_snapshot
+                or scanner not in {"semgrep", "trivy", "osv"}
+                or not all(isinstance(value, str) and DIGEST.fullmatch(value)
+                           for value in (digest, binary_sha256, config_sha256))):
             raise ValueError("Invalid scanner request")
+        if scanner in {"trivy", "osv"}:
+            if not isinstance(database_sha256, str) or not DIGEST.fullmatch(database_sha256):
+                raise ValueError("Approved scanner database digest is required")
+        elif database_sha256 is not None:
+            raise ValueError("Database digest does not apply to this scanner")
     labels = {"app.kubernetes.io/name": "repolens-isolation-worker",
               "repolens.io/workload": profile}
     manifest["metadata"]["labels"].update(labels)
@@ -84,7 +90,8 @@ def worker_job(*, profile, run_id, image, tenant, job, repository,
         {"name": "scratch", "persistentVolumeClaim": {
             "claimName": _claim("rl-work-", run_id)}},
         {"name": "snapshot", "persistentVolumeClaim": {
-            "claimName": _claim("rl-snapshot-", job), "readOnly": profile == "scanner"}},
+            "claimName": _claim("rl-snapshot-", job if retain_snapshot else run_id),
+            "readOnly": profile == "scanner"}},
     ]
     worker["volumeMounts"] = [
         {"name": "scratch", "mountPath": "/scratch"},
@@ -99,6 +106,7 @@ def worker_job(*, profile, run_id, image, tenant, job, repository,
             {"name": "REPOLENS_STAGING_GIT_PROXY", "value": proxy_ip},
         ]
     else:
+        binding += ["--run-id", run_id]
         pod["initContainers"] = [{
             **worker,
             "name": "prepare-source",
@@ -111,7 +119,11 @@ def worker_job(*, profile, run_id, image, tenant, job, repository,
                 {"name": "input", "mountPath": "/scan-input"},
             ],
         }]
-        cmd += ["--digest", digest, "--scanner", scanner, "--output", "/result/result.json"]
+        cmd += ["--run-id", run_id, "--digest", digest, "--scanner", scanner, "--binary-sha256", binary_sha256,
+                "--config-sha256", config_sha256]
+        if database_sha256 is not None:
+            cmd += ["--database-sha256", database_sha256]
+        cmd += ["--output", "/result/result.json"]
         pod["volumes"].append({"name": "input", "persistentVolumeClaim": {
             "claimName": _claim("rl-input-", run_id)}})
         pod["volumes"].append({"name": "result", "persistentVolumeClaim": {
@@ -121,6 +133,13 @@ def worker_job(*, profile, run_id, image, tenant, job, repository,
             {"name": "result", "mountPath": "/result"},
         ]
     worker["command"] = cmd
+    if require_live_controls:
+        gate = {"name": "REPOLENS_WORKER_REQUIRE_HOST_GRANT", "value": "1"}
+        worker["env"].append(gate)
+        if profile == "scanner":
+            prepare = pod["initContainers"][0]
+            prepare["env"].append(gate)
+            prepare["volumeMounts"].append({"name": "scratch", "mountPath": "/scratch", "readOnly": True})
     return manifest
 
 
@@ -129,7 +148,7 @@ def main():
     parser.add_argument("--profile", required=True, choices=("acquisition", "scanner"))
     for name in ("run-id", "image", "tenant", "job", "repository"):
         parser.add_argument("--" + name, required=True)
-    for name in ("commit", "branch", "scanner", "digest", "proxy-ip"):
+    for name in ("commit", "branch", "scanner", "digest", "proxy-ip", "binary-sha256", "config-sha256", "database-sha256"):
         parser.add_argument("--" + name)
     args = parser.parse_args()
     try:

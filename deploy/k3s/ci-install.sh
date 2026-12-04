@@ -30,15 +30,27 @@ curl --fail --silent --show-error --location --retry 3 \
 # This release's runtime helpers must remain next to runsc.
 sudo tar -xjf "$work/$archive" --no-same-owner -C /usr/local/bin runsc containerd-shim-runsc-v1 gvisor-bin
 sudo install -d -m 0755 /var/lib/rancher/k3s/agent/etc/containerd
+sudo tee /var/lib/rancher/k3s/agent/etc/containerd/runsc.toml > /dev/null <<'TOML'
+[runsc_config]
+  systemd-cgroup = "true"
+TOML
 sudo tee /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl > /dev/null <<'TOML'
 {{ template "base" . }}
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.'runsc']
   runtime_type = "io.containerd.runsc.v1"
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.'runsc'.options]
+    TypeUrl = "io.containerd.runsc.v1.options"
+    ConfigPath = "/var/lib/rancher/k3s/agent/etc/containerd/runsc.toml"
 TOML
 
+# The runsc sandbox may use host swap even when Kubernetes requests NoSwap.
+# Enforce this on the disposable node before starting any worker.
+sudo swapoff --all
+[[ "$(wc -l < /proc/swaps)" -eq 1 ]]
 sudo systemd-run --unit=repolens-ci-k3s /usr/local/bin/k3s server \
   --disable traefik --disable servicelb --secrets-encryption \
-  --kubelet-arg=pod-max-pids=256 --kubelet-arg=seccomp-default=true --write-kubeconfig-mode=0600
+  --kubelet-arg=fail-swap-on=true --kubelet-arg=pod-max-pids=256 \
+  --kubelet-arg=seccomp-default=true --write-kubeconfig-mode=0600
 for attempt in $(seq 1 90); do
   if sudo k3s kubectl get --raw=/readyz >/dev/null 2>&1; then
     break

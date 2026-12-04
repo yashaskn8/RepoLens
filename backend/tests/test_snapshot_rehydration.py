@@ -93,11 +93,16 @@ def test_materialize_snapshot_rejects_missing_or_malformed_sha():
         )
 
 
-def test_production_snapshot_fails_closed_before_workspace_or_git(monkeypatch):
+@pytest.mark.parametrize("admission_available", [False, True])
+def test_production_snapshot_fails_closed_before_workspace_or_git(monkeypatch, admission_available):
     from types import SimpleNamespace
 
     from app.ingestion.acquisition_boundary import AcquisitionEnforcementUnavailable
 
+    monkeypatch.setattr(
+        "app.ingestion.acquisition_boundary.acquisition_boundary_available",
+        lambda _settings: admission_available,
+    )
     service = RepositorySnapshotService(settings=SimpleNamespace(is_production=True))
     monkeypatch.setattr(
         "app.ingestion.snapshot.tempfile.mkdtemp",

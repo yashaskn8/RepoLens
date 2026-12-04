@@ -1,7 +1,7 @@
 """Tests for the backend health check endpoints."""
 
 from fastapi.testclient import TestClient
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 def test_root_endpoint(client: TestClient):
@@ -33,6 +33,24 @@ def test_health_endpoint_api_v1(client: TestClient):
     assert data["status"] == "healthy"
     assert data["service"] == "RepoLens"
     assert data["database"] == "connected"
+
+
+def test_health_probes_degraded_redis_then_reuses_current_state(client, monkeypatch):
+    from app.core.redis import RedisManager
+    from app.services import redis_service
+
+    manager = RedisManager()
+    connection = AsyncMock()
+    connection.ping.side_effect = [TimeoutError, True]
+    manager.set_client(connection, available=False)
+    monkeypatch.setattr(RedisManager, "is_configured", property(lambda self: True))
+    monkeypatch.setattr("app.core.redis.get_redis_manager", lambda: manager)
+    monkeypatch.setattr(redis_service.get_redis_service(), "_manager", manager)
+
+    assert client.get("/health").json()["redis"] == "degraded"
+    assert client.get("/api/v1/health").json()["redis"] == "connected"
+    assert client.get("/health").json()["redis"] == "connected"
+    assert connection.ping.await_count == 2
 
 
 def test_health_reports_connected_but_unmigrated_database_as_degraded(client: TestClient):

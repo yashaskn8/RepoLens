@@ -55,6 +55,43 @@ def test_exact_revision_and_no_git_metadata(bundle, tmp_path):
         publish_snapshot(str(root), binding, artifact)
 
 
+def test_worker_archive_restores_original_git_identity_without_checkout(bundle, tmp_path):
+    from app.ingestion.git_inventory import GitInventory
+
+    source, binding, _, _ = bundle
+    artifact = tmp_path / "canonical.zip"
+    expected = publish_snapshot(str(source), binding, artifact, include_git=True)
+    ready = tmp_path / "workspace"
+    ready.mkdir()
+    result = materialize_snapshot(artifact, expected["sha256"], binding, ready, restore_git=True)
+    assert result["identity"] == binding
+    assert git(ready, "rev-parse", "HEAD") == binding["commit"]
+    assert not (ready / ".git" / "config").exists()
+    assert not (ready / ".git" / "objects" / "info" / "alternates").exists()
+    inventory = GitInventory(str(ready))
+    try:
+        tree = inventory.root_tree(binding["commit"])
+        entry = inventory.path_entry(tree, "tracked.py")
+        assert inventory.read_object(entry.object_id, kind="blob", max_bytes=30) == b"value = 1\n"
+    finally:
+        inventory.close()
+    assert (ready / "tracked.py").read_bytes() == b"value = 1\n"
+
+    scanner = tmp_path / "scan"
+    scanner.mkdir()
+    materialize_snapshot(artifact, expected["sha256"], binding, scanner)
+    assert not (scanner / ".git").exists()
+
+
+def test_source_only_handoff_cannot_feed_canonical_git_index(bundle, tmp_path):
+    _, binding, artifact, receipt = bundle
+    destination = tmp_path / "index-workspace"
+    destination.mkdir()
+    with pytest.raises(HandoffError, match="Git provenance"):
+        materialize_snapshot(artifact, receipt["sha256"], binding, destination, restore_git=True)
+    assert not list(destination.iterdir())
+
+
 def test_wrong_digest_and_wrong_tenant_fail_before_extraction(bundle, tmp_path):
     _, binding, artifact, receipt = bundle
     dst = tmp_path / "dst"

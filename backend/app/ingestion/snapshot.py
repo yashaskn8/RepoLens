@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.ingestion.acquisition_boundary import require_acquisition_boundary
+from app.ingestion.acquisition_boundary import require_local_acquisition
 from app.ingestion.clone import (
     CloneTimeoutError,
     IngestionError,
@@ -170,7 +170,7 @@ class RepositorySnapshotService:
 
         # Snapshot rehydration is also remote Git acquisition. Do not allow it
         # to bypass the production gate used by initial scans.
-        require_acquisition_boundary(self.settings)
+        require_local_acquisition(self.settings)
 
         # 2. Create isolated temporary workspace directory
         workspace_path = tempfile.mkdtemp(prefix="repolens_snapshot_")

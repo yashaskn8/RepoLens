@@ -3,8 +3,11 @@
 import subprocess
 import os
 import io
+import json
 import sys
 import time
+from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 import pytest
 
@@ -13,7 +16,10 @@ from app.ingestion.clone import (
     CloneTimeoutError,
     IngestionError,
     RepositoryResourceLimitError,
+    _git_object_store_bytes,
+    _run_clone_with_object_budget,
     clone_repository,
+    safe_git_environment,
     validate_repository_tree_budget,
 )
 
@@ -83,7 +89,7 @@ def test_clone_repository_invokes_git_safely():
         tree.process = mock_popen(cmd, **kwargs)
         return tree.process
 
-    with patch.dict(os.environ, monkeypatch_env), patch(
+    with patch.object(os, "environ", {**os.environ, **monkeypatch_env}), patch(
         "app.ingestion.clone._GitProcessTreeGuard.start", autospec=True, side_effect=start_guarded_process
     ), patch(
         "subprocess.run", side_effect=mock_subprocess_run
@@ -102,11 +108,16 @@ def test_clone_repository_invokes_git_safely():
     assert command_order == ["clone", "preflight", "checkout", "rev-parse"]
 
 
-def test_production_clone_fails_closed_before_workspace_or_git(monkeypatch):
+@pytest.mark.parametrize("admission_available", [False, True])
+def test_production_clone_fails_closed_before_workspace_or_git(monkeypatch, admission_available):
     from types import SimpleNamespace
 
     from app.ingestion.acquisition_boundary import AcquisitionEnforcementUnavailable
 
+    monkeypatch.setattr(
+        "app.ingestion.acquisition_boundary.acquisition_boundary_available",
+        lambda _settings: admission_available,
+    )
     monkeypatch.setattr(
         "app.ingestion.clone.get_settings",
         lambda: SimpleNamespace(is_production=True, CLONE_TIMEOUT_SECONDS=120),
@@ -175,6 +186,61 @@ def test_git_tree_budget_rejects_object_store_over_limit_before_listing(tmp_path
             max_total_bytes=4096,
             max_git_object_bytes=1,
         )
+
+
+@pytest.mark.parametrize(
+    ("filename", "git_running", "error", "rename", "pack_reads"),
+    [
+        ("tmp_pack_fixture", True, FileNotFoundError, True, 2),
+        ("tmp_pack_fixture", False, FileNotFoundError, True, 1),
+        ("tmp_pack_fixture", True, FileNotFoundError, False, 2),
+        ("tmp_pack_fixture", True, PermissionError, False, 1),
+        ("pack-other.pack", True, FileNotFoundError, False, 1),
+    ],
+)
+def test_object_store_resamples_only_live_temporary_pack_rename(
+    tmp_path, monkeypatch, filename, git_running, error, rename, pack_reads,
+):
+    pack_dir = tmp_path / ".git" / "objects" / "pack"
+    pack_dir.mkdir(parents=True)
+    (pack_dir / filename).write_bytes(b"x" * 56)
+    (pack_dir / "pack-existing.pack").write_bytes(b"x" * 7)
+    real_scandir = os.scandir
+    sampled = 0
+
+    class RacingEntry:
+        def __init__(self, entry):
+            self.entry = entry
+
+        def __getattr__(self, key):
+            return getattr(self.entry, key)
+
+        def stat(self, *, follow_symlinks):
+            if rename:
+                (pack_dir / filename).replace(pack_dir / "pack-installed.pack")
+                # A fresh lstat reproduces Linux behavior on Windows, where
+                # DirEntry.stat can return cached enumeration metadata.
+                return os.stat(self.entry.path, follow_symlinks=follow_symlinks)
+            raise error(filename)
+
+    @contextmanager
+    def scandir(path):
+        nonlocal sampled
+        with real_scandir(path) as entries:
+            if Path(path) == pack_dir:
+                sampled += 1
+                yield (RacingEntry(entry) if entry.name == filename else entry for entry in entries)
+            else:
+                yield entries
+
+    monkeypatch.setattr("app.ingestion.clone.os.scandir", scandir)
+    if rename and git_running:
+        assert _git_object_store_bytes(str(tmp_path), git_running=True) == 63
+    else:
+        with pytest.raises(RepositoryResourceLimitError, match="object-store metadata") as raised:
+            _git_object_store_bytes(str(tmp_path), git_running=git_running)
+        assert isinstance(raised.value.__cause__, error)
+    assert sampled == pack_reads
 
 
 def test_clone_process_is_killed_when_object_store_budget_is_exceeded(tmp_path):
@@ -250,6 +316,35 @@ def test_completed_clone_is_checked_against_object_budget():
                 timeout_seconds=10,
                 max_git_object_bytes=4,
             )
+
+
+def test_bounded_git_fetch_does_not_start_automatic_maintenance(tmp_path):
+    source = tmp_path / "source"
+    checkout = tmp_path / "checkout"
+    trace = tmp_path / "fetch-events.jsonl"
+    environment = safe_git_environment()
+    for repo in (source, checkout):
+        subprocess.run(["git", "init", "-q", str(repo)], env=environment, check=True)
+    subprocess.run(
+        ["git", "-C", str(source), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+         "commit", "-qm", "Fixture", "--allow-empty"],
+        env=environment, check=True,
+    )
+
+    result = _run_clone_with_object_budget(
+        ["git", "fetch", "--quiet", "--no-tags", "--", source.as_uri(), "HEAD"],
+        cwd=str(checkout), repository_dir=str(checkout),
+        environment={**environment, "GIT_ALLOW_PROTOCOL": "file", "GIT_TRACE2_EVENT": str(trace)},
+        timeout_seconds=15, max_git_object_bytes=1024 * 1024,
+    )
+    assert result.returncode == 0
+    assert (checkout / ".git" / "FETCH_HEAD").is_file()
+    events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert any(event.get("name") == "fetch" for event in events if event["event"] == "cmd_name")
+    assert not any(
+        set(event.get("argv", ())) & {"maintenance", "gc"}
+        for event in events if event["event"] == "child_start"
+    )
 
 
 def test_checkout_uses_object_budget_runner_and_cleans_rejected_clone(tmp_path):
@@ -477,8 +572,14 @@ def test_clone_repository_non_zero_exit_handling():
 def test_safe_git_environment_blocks_redirects_and_external_protocols(monkeypatch):
     from types import SimpleNamespace
     from app.ingestion.clone import safe_git_environment
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "5")
-    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file:ssh:ext")
+    monkeypatch.setattr(os, "environ", {
+        **os.environ,
+        "GIT_CONFIG_COUNT": "5",
+        "GIT_ALLOW_PROTOCOL": "file:ssh:ext",
+        "GIT_SSL_NO_VERIFY": "true",
+        "SSL_CERT_DIR": "/unapproved",
+        "CURL_CA_BUNDLE": "/unapproved/roots",
+    })
     monkeypatch.setattr(
         "app.ingestion.clone.get_settings",
         lambda: SimpleNamespace(is_production=True),
@@ -488,7 +589,10 @@ def test_safe_git_environment_blocks_redirects_and_external_protocols(monkeypatc
     assert env["GIT_PROTOCOL_FROM_USER"] == "0"
     assert env["GIT_CONFIG_KEY_0"] == "http.followRedirects"
     assert env["GIT_CONFIG_VALUE_0"] == "false"
-    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_CONFIG_KEY_1"] == "http.sslVerify"
+    assert env["GIT_CONFIG_VALUE_1"] == "true"
+    assert env["GIT_CONFIG_COUNT"] == "2"
+    assert not {"GIT_SSL_NO_VERIFY", "SSL_CERT_DIR", "CURL_CA_BUNDLE"} & env.keys()
 
 
 def test_production_git_environment_does_not_inherit_proxy_credentials(monkeypatch):

@@ -70,8 +70,10 @@ def safe_scanner_environment() -> dict[str, str]:
 
 
 def external_scanner_execution_allowed(settings=None) -> bool:
-    """External scanners lack hard resource isolation, so production must not run them."""
+    """Return whether this application can execute its external scanner path."""
     active_settings = settings or get_settings()
+    # Configured profiles alone do not supply bound scanner results to the
+    # application. Its adapters still support only local execution.
     return not bool(getattr(active_settings, "is_production", False))
 
 
@@ -201,6 +203,11 @@ class BaseScannerAdapter(ABC):
         Raises subprocess.TimeoutExpired on timeout (NOT asyncio.TimeoutError).
         """
         settings = get_settings()
+        if bool(getattr(settings, "is_production", False)):
+            raise RuntimeError(
+                "Direct local scanner subprocesses are forbidden in production; "
+                "dispatch via the isolated worker admission broker."
+            )
         if not external_scanner_execution_allowed(settings):
             raise RuntimeError(
                 "External scanner execution is unavailable without a quota-enforced worker boundary."
@@ -372,7 +379,7 @@ class BaseScannerAdapter(ABC):
             )
 
         settings = get_settings()
-        if not external_scanner_execution_allowed(settings):
+        if bool(getattr(settings, "is_production", False)) or not external_scanner_execution_allowed(settings):
             return ScannerResult(
                 tool=self.tool_name,
                 status=ToolStatus.UNAVAILABLE,

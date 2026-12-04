@@ -42,6 +42,34 @@ port. A Job fills a dedicated memory-backed scratch mount to its byte limit
 and verifies that another write fails with ENOSPC. The same Job checks
 deadline termination and removal of its Job and Pod. A subsequent Job checks
 that its own scratch mount is empty and writable.
+Matched gVisor and default-runtime Pods write and verify each page of
+bounded workloads below, near and above the declared memory ceiling.
+The qualification requires the above-ceiling Pod to be reported OOMKilled
+and the kernel to report a memory-controller kill in its exact cgroup. It
+records host current and peak memory, shared memory and swap usage for the
+sandbox and workload. The disposable runner disables host swap before K3s
+starts and checks that swap stays off. An earlier ARM64 run measured 10.1 MiB
+of swap charged to a runsc Pod during a 48 MiB readback with a 64 MiB Pod
+limit. The three near-ceiling trials per runtime hold the same 64 MiB
+ceiling and sample the exact Pod's initial host charge before writing.
+Each trial reserves 8 MiB for subsequent runtime allocations, writes at
+least 16 MiB, and requires measured readback usage within 12 MiB of the
+ceiling. The fixed 16/64, 96/192 and 96/64 MiB controls also run for each
+runtime. Only the above-limit control can pass with a kernel-attributed
+OOM kill.
+Staging scanner jobs require operator-pinned SHA-256 digests for the selected
+executable and configuration and verify their read-only files before
+execution. The hosted fixture exercises the admission checks with a mock
+scanner. Image evidence includes the exact frontend package and file
+inventory for independent review of the MiniZip finding.
+The frontend build uses Node 22 on Bookworm for dependency installation. The
+runtime combines the signed Distroless Node executable and required GCC runtime
+libraries with the signed Distroless Debian 13 base without system OpenSSL.
+It retains the Debian metadata for copied packages. The hosted build verifies
+both input signatures with Cosign, then checks Node TLS and a real Sharp PNG
+conversion in the exact read-only ARM64 image. The scanner signs the exact
+image IDs and scan/SBOM digests with a disposable runner key. This signature
+provides a reproducible qualification record and carries no release authority.
 Persistent runsc nodes, quota-enforcing CSI, approved acquisition egress and
 independently bound production receipts each require qualification.
 
@@ -50,6 +78,22 @@ dispatch to run paired default-runtime and gVisor synthetic workloads with
 the same application image and resource bounds. The artifact records each
 startup time, operation duration, process CPU time and reported peak RSS.
 The paired run uses the isolated worker namespace and removes each probe Pod.
+An independent `verify_worker_compute` dispatch checks 200 mCPU throttling
+and a 256-task host cgroup ceiling in matched runc and gVisor Pods. For
+runc the worker itself reaches the host ceiling. For gVisor the runner
+places a bounded native fixture in the actual idle workload's cgroup
+and requires exact kernel saturation, EAGAIN, complete reaping and
+recovery with zero memory kills. The fixture changes no cgroup limits.
+Large guest process counts previously exhausted memory before reaching
+the shared host PID controller, so guest saturation is exercised separately.
+The optional `verify_guest_pid_limit` exercise verifies below-limit operation,
+guest rejection, cleanup and subsequent worker health under a smaller hard
+process limit. It preserves the separate 256-PID host check.
+The optional `verify_offline_trivy` dispatch reuses the pinned Trivy release
+and downloaded vulnerability database to build a separate qualification-only
+scanner image. An unprivileged init container exports and verifies a local
+synthetic Git snapshot. An offline gVisor container then scans the read-only
+source and reports its executable, rules, database and snapshot digests.
 
 A manual workflow input can publish tested ARM64 staging images to GHCR
 after successful checks. Confirm package visibility and applicable quotas
@@ -77,7 +121,8 @@ No automatic Terraform apply or credentials workflow is installed.
 After the operator creates and verifies the VM, the reviewed
 host/install.sh provisions the pinned K3s binary on a fresh dedicated
 ARM64 node, with encrypted Kubernetes Secrets, private administration, and
-a configured PID ceiling. It refuses an existing cluster. The OCI firewall
+a configured PID ceiling. It refuses an existing cluster or active host
+swap, and the kubelet also rejects swap. The OCI firewall
 does not permit external Kubernetes access. Independently verify the
 host firewall and cloud security policy. Verify actual cgroup PID limits;
 configuration alone is not proof.

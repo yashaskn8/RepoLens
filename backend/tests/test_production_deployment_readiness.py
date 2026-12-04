@@ -768,23 +768,15 @@ async def test_production_readiness_fails_closed_without_acquisition_and_scanner
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unavailable", ["acquisition", "scanner"])
 async def test_release_gate_and_readiness_block_independent_isolation_outages(monkeypatch, unavailable):
-    from app.analysis import base as scanner
     from app.api.routes import health
-    from app.ingestion import acquisition_boundary
+    from app.execution import isolated_scan
 
-    settings = _production_settings()
+    settings = _production_settings(SEMGREP_ENABLED=True, TRIVY_ENABLED=True, OSV_SCANNER_ENABLED=True)
     monkeypatch.setattr(health, "get_settings", lambda: settings)
-
-    def unavailable_authority(_settings):
-        raise OSError("private provider detail")
-
     monkeypatch.setattr(
-        acquisition_boundary, "acquisition_boundary_available",
-        unavailable_authority if unavailable == "acquisition" else lambda _settings: True,
-    )
-    monkeypatch.setattr(
-        scanner, "external_scanner_execution_allowed",
-        unavailable_authority if unavailable == "scanner" else lambda _settings: True,
+        isolated_scan, "production_worker_profiles",
+        lambda _settings: frozenset(profile for profile in isolated_scan._REQUIRED_PRODUCTION_PROFILES
+                                    if profile[0] != unavailable),
     )
     response = Response()
     result = await health.readiness(response, db=None)
@@ -795,6 +787,22 @@ async def test_release_gate_and_readiness_block_independent_isolation_outages(mo
         "scanner": "EXTERNAL_SCANNER_ISOLATION_UNAVAILABLE",
     }[unavailable]
     assert check_production_release_capabilities(settings).blocked_codes == (code,)
+
+
+def test_worker_authority_does_not_authorize_local_git_or_scanners(monkeypatch):
+    from app.analysis.base import external_scanner_execution_allowed
+    from app.execution import isolated_scan
+    from app.ingestion.acquisition_boundary import (
+        AcquisitionEnforcementUnavailable, require_acquisition_boundary, require_local_acquisition,
+    )
+
+    settings = _production_settings(SEMGREP_ENABLED=True, TRIVY_ENABLED=True, OSV_SCANNER_ENABLED=True)
+    monkeypatch.setattr(isolated_scan, "production_worker_profiles",
+                        lambda _settings: isolated_scan._REQUIRED_PRODUCTION_PROFILES)
+    require_acquisition_boundary(settings)
+    assert not external_scanner_execution_allowed(settings)
+    with pytest.raises(AcquisitionEnforcementUnavailable):
+        require_local_acquisition(settings)
 
 
 def test_offline_production_release_capability_gate_fails_closed_without_isolation() -> None:

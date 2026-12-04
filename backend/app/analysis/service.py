@@ -1,6 +1,7 @@
 """RepositoryIntelligenceService orchestrating deterministic ingestion, parsing, and static analysis."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import logging
 from typing import Dict, List, Optional
 from app.analysis.adapters import OSVScannerAdapter, SemgrepAdapter, TrivyAdapter
@@ -35,6 +36,7 @@ class RepositoryIntelligenceService:
         requested_branch: Optional[str] = None,
         resolved_branch_or_ref: Optional[str] = None,
         persistent_index=None,
+        external_scanner_run: Callable[[], Awaitable[dict[str, ScannerResult]]] | None = None,
     ) -> EvidenceStore:
         """Run structural ingestion parsing and all deterministic scanner adapters in parallel.
 
@@ -59,25 +61,22 @@ class RepositoryIntelligenceService:
 
         # 2. Run deterministic scanners concurrently — use return_exceptions=True
         #    so one scanner failure does not cancel the others.
-        scanner_tasks = [adapter.scan(repo_dir) for adapter in self.scanner_adapters]
-        raw_results = await asyncio.gather(*scanner_tasks, return_exceptions=True)
-
         scanner_results: Dict[str, ScannerResult] = {}
-        for adapter, result_or_exc in zip(self.scanner_adapters, raw_results):
-            if isinstance(result_or_exc, BaseException):
-                # Unhandled exception from a scanner — record as FAILED, not clean.
-                logger.error(
-                    "Scanner %s raised unhandled exception: %s",
-                    adapter.tool_name,
-                    type(result_or_exc).__name__,
-                )
-                scanner_results[adapter.tool_name] = ScannerResult(
-                    tool=adapter.tool_name,
-                    status=ToolStatus.FAILED,
-                    error_message=f"Unhandled scanner exception ({type(result_or_exc).__name__}).",
-                )
-            else:
-                scanner_results[result_or_exc.tool] = result_or_exc
+        if external_scanner_run is not None:
+            scanner_results = await external_scanner_run()
+        else:
+            scanner_tasks = [adapter.scan(repo_dir) for adapter in self.scanner_adapters]
+            raw_results = await asyncio.gather(*scanner_tasks, return_exceptions=True)
+            for adapter, result_or_exc in zip(self.scanner_adapters, raw_results):
+                if isinstance(result_or_exc, BaseException):
+                    logger.error("Scanner %s raised unhandled exception: %s",
+                                 adapter.tool_name, type(result_or_exc).__name__)
+                    scanner_results[adapter.tool_name] = ScannerResult(
+                        tool=adapter.tool_name, status=ToolStatus.FAILED,
+                        error_message=f"Unhandled scanner exception ({type(result_or_exc).__name__}).",
+                    )
+                else:
+                    scanner_results[result_or_exc.tool] = result_or_exc
 
         # RepoLens-owned checks are always available and do not depend on an
         # external scanner executable or model provider.
