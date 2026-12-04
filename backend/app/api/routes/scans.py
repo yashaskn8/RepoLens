@@ -17,6 +17,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.agents.checkpointer import get_analysis_checkpointer
 from app.agents.graph import run_analysis_workflow
 from app.analysis.service import get_intelligence_service
+from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR
 from app.analysis.chainbrain_explanations import explain_with_ai
 from app.analysis.authority import compatibility_digest, runtime_authorities
 from app.analysis.reuse import exact_reuse_key
@@ -628,6 +629,12 @@ async def execute_background_scan(
             # explicit CONFIRMED verdict with source re-read from the exact
             # repository snapshot can enter canonical persistence.
             if str(verdict or "").upper() != VerificationVerdict.CONFIRMED.value or not canonical_evidences:
+                excluded_candidate_keys.add(str(f.id))
+                continue
+            if f.detector_id == CROSS_FILE_COROUTINE_DETECTOR and (
+                len(canonical_evidences) != len(f.evidences)
+                or len({ev.file_path for ev in canonical_evidences}) < 2
+            ):
                 excluded_candidate_keys.add(str(f.id))
                 continue
             f.evidences = canonical_evidences
