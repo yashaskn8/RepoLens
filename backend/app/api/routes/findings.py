@@ -22,6 +22,7 @@ from app.models.scan import ScanModel
 from app.patching.schemas import PatchWorkflowResult
 from app.planning.schemas import FixPlan
 from app.planning.model_free import supports_model_free_plan
+from app.patching.model_free import supports_model_free_patch
 from app.research.schemas import ResearchResult
 from app.remediation.service import RemediationExecutionService
 from app.schemas.auth import CurrentUser
@@ -63,7 +64,10 @@ async def _submit_remediation(
 ) -> dict[str, Any] | RemediationAccepted:
     finding, scan = _get_verified_finding_and_scan(finding_id, current_user, db)
     model_free = get_settings().AI_EXECUTION_MODE == "DETERMINISTIC"
-    if model_free and (kind != WorkKind.FIX_PLAN or not supports_model_free_plan(finding)):
+    if model_free and not (
+        kind in {WorkKind.FIX_PLAN, WorkKind.RESEARCH} and supports_model_free_plan(finding)
+        or kind == WorkKind.PATCH_GENERATION and supports_model_free_patch(finding)
+    ):
         raise HTTPException(status_code=503, detail={
             "error_code": "MODEL_FREE_CAPABILITY_UNAVAILABLE",
             "message": "No qualified deterministic implementation is available for this request.",
@@ -76,7 +80,7 @@ async def _submit_remediation(
         maximum=get_settings().IDEMPOTENCY_KEY_MAX_LENGTH,
     )
     semantic_identity = client_identity or f"{scope}:{finding_id}:{scan.commit_hash}"
-    profile = (ResourceProfile.CHANGE_ANALYSIS if model_free else
+    profile = (ResourceProfile.CHANGE_ANALYSIS if model_free and kind != WorkKind.PATCH_GENERATION else
                ResourceProfile.PATCH_GENERATION if kind == WorkKind.PATCH_GENERATION else ResourceProfile.LLM_REASONING)
     budget = RequestBudget(
         max_wall_clock_seconds=get_settings().MAX_SCAN_DURATION_SECONDS,

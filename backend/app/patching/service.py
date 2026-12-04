@@ -10,6 +10,7 @@ from app.core.config import get_settings
 from app.ingestion.schemas import RepositoryManifest
 from app.patching.agent import PatchGeneratorAgent
 from app.patching.schemas import PatchProposal
+from app.patching.model_free import build_model_free_patch
 from app.planning.schemas import FixPlan
 from app.schemas.enums import VerificationVerdict
 from app.schemas.finding import Finding
@@ -111,6 +112,9 @@ class PatchService:
                     raise ValueError(
                         "Patch generation rejected: source differs from the approved repository snapshot."
                     )
+
+        if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+            return build_model_free_patch(finding, fix_plan, source_files, manifest)
 
         # 2. Retrieve targeted ContextBundle
         query = f"Patch remediation for {finding.title} in {', '.join(fix_plan.files_expected_to_change)}"

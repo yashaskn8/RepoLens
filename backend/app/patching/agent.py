@@ -11,6 +11,7 @@ from app.llm.router import get_llm_router
 from app.llm.types import LLMMessage, LLMRequest, ModelCapability, TaskPolicy
 from app.llm.workflow_contracts import OBJECT_OUTPUT_SCHEMA, lineage_for_finding
 from app.patching.schemas import PatchProposal
+from app.patching.model_free import build_model_free_patch
 from app.patching.validator import parse_diff_files, validate_patch_proposal
 from app.planning.schemas import FixPlan
 from app.schemas.finding import Finding
@@ -101,7 +102,7 @@ class PatchGeneratorAgent:
         if set(source_files) != {path.replace("\\", "/") for path in fix_plan.files_expected_to_change}:
             raise ValueError("Patch generation rejected: approved source evidence is incomplete.")
         if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
-            raise RuntimeError("Automated patch generation has no qualified deterministic implementation.")
+            return build_model_free_patch(finding, fix_plan, source_files, manifest)
         system_prompt = self._build_system_prompt()
         user_prompt = self._build_user_prompt(finding, fix_plan, context_bundle, source_files)
 

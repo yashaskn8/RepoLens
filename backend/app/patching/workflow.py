@@ -4,6 +4,7 @@ import logging
 from typing import Optional
 
 from app.context.engine import ContextEngine
+from app.core.config import get_settings
 from app.ingestion.schemas import RepositoryManifest
 from app.patching.agent import PatchGeneratorAgent
 from app.patching.critic import PatchCriticAgent, should_escalate_to_critic
@@ -86,6 +87,15 @@ class PatchWorkflowCoordinator:
                 revision_count=0,
                 machine_verdict="REJECTED",
                 final_verdict="REJECTED",
+            )
+
+        if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+            # Static checks cannot prove scheduling/cancellation equivalence.
+            # Never promote this bounded proposal to machine-approved status.
+            return PatchWorkflowResult(
+                finding_id=finding.id, proposal=proposal,
+                verification_result=verification_result, critic_escalated=False,
+                revision_count=0, machine_verdict="NEEDS_REVIEW", final_verdict="NEEDS_REVIEW",
             )
 
         # 3. Check conditional escalation criteria

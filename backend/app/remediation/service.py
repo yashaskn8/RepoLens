@@ -38,6 +38,7 @@ from app.patching.schemas import PatchWorkflowResult
 from app.patching.workflow import PatchWorkflowCoordinator
 from app.planning.schemas import FixPlan
 from app.planning.model_free import supports_model_free_plan
+from app.patching.model_free import supports_model_free_patch
 from app.planning.service import FixPlanningService
 from app.research.service import ResearchService
 from app.schemas.enums import PatchStatus, ScanStatus, VerificationVerdict
@@ -95,7 +96,11 @@ class RemediationExecutionService:
                 raise RemediationInvariantError("Only confirmed findings may enter remediation.")
             finding = finding_model_to_schema(finding_model)
             if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC" and (
-                work.work_kind != WorkKind.FIX_PLAN.value or not supports_model_free_plan(finding)
+                parent_patch is not None or not (
+                    work.work_kind in {WorkKind.FIX_PLAN.value, WorkKind.RESEARCH.value}
+                    and supports_model_free_plan(finding)
+                    or work.work_kind == WorkKind.PATCH_GENERATION.value and supports_model_free_patch(finding)
+                )
             ):
                 raise RemediationInvariantError("No qualified deterministic implementation is available for this request.")
 

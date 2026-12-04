@@ -5,6 +5,8 @@ from typing import List, Optional
 from uuid import UUID
 
 from app.ingestion.schemas import RepositoryManifest
+from app.core.config import get_settings
+from app.research.model_free import documented_reference
 from app.research.agent import ResearchAgent
 from app.research.schemas import ResearchQuery, ResearchResult
 from app.schemas.enums import VerificationVerdict
@@ -44,6 +46,9 @@ class ResearchService:
                 f"Remediation research rejected: finding '{finding.id}' is not eligible. "
                 f"Only findings with verification_verdict == 'CONFIRMED' can enter remediation research (current verdict: '{verdict_str}')."
             )
+
+        if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+            return documented_reference(finding, manifest)
 
         evidence = finding.evidences[0] if finding.evidences else None
         snippet = code_snippet or (evidence.code_snippet if evidence else None)
