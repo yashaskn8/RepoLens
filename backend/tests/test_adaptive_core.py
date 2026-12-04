@@ -302,3 +302,97 @@ def test_two_clause_unrepresented_validation_branch_rejects_activation(tmp_path)
     with pytest.raises(ValueError, match="not passed"):
         db.activate(proposal, report["qualification_digest"], digest("approval"))
     db.close()
+
+
+def _qualify_and_activate(db, validation):
+    proposal = db.propose()
+    assert proposal
+    db.seal_validation(proposal, db.corpus_digest(validation))
+    for e in validation:
+        db.record(e)
+    report = db.validate(proposal)
+    assert report["passed"]
+    return db.activate(proposal, report["qualification_digest"], digest("approval"))
+
+
+def test_registry_refinement_across_experiments_and_disabled_rollback(tmp_path):
+    path = tmp_path / "registry.db"
+    owner = digest("operator")
+    first, second = digest("first"), digest("second")
+    old = LocalKnowledge(path, owner, first)
+    for e in corpus("development", "base"):
+        old.record(e)
+    old_validation = corpus("validation", "old-val")
+    v1 = _qualify_and_activate(old, old_validation)
+    target = facts("target", "def f() -> str:\n    return None\n", "target")
+    assert old.evaluate(target)["advisories"] == []
+    new = LocalKnowledge(path, owner, second)
+    assert new.inherit_development(first) == 5
+    assert new.examples("validation") == []
+    # Reviewed development feedback broadens the representable defect family.
+    for e in union_corpus("development", "new-dev"):
+        new.record(e)
+    v2 = _qualify_and_activate(new, union_corpus("validation", "new-val"))
+    assert v2 > v1 and len(old.evaluate(target)["advisories"]) == 1
+    assert new.evaluate(target, v1)["advisories"] == []
+    v3 = new.disable(digest("disable"))
+    assert new.evaluate(target) == {"version": v3, "advisories": []}
+    assert len(new.evaluate(target, v2)["advisories"]) == 1
+    v4 = new.rollback(v2, digest("rollback"))
+    assert v4 > v3 and len(new.evaluate(target)["advisories"]) == 1
+    v5 = new.rollback(v3, digest("rollback-disabled"))
+    assert new.evaluate(target) == {"version": v5, "advisories": []}
+    old.close()
+    new.close()
+    reopened = LocalKnowledge(path, owner, second)
+    assert reopened.evaluate(target)["version"] == v5
+    assert len(reopened.evaluate(target, v2)["advisories"]) == 1
+    reopened.close()
+
+
+def test_registry_rejects_reused_holdout_and_cross_owner_versions(tmp_path):
+    path = tmp_path / "registry.db"
+    owner = digest("owner")
+    a = LocalKnowledge(path, owner, digest("a"))
+    b = LocalKnowledge(path, owner, digest("b"))
+    foreign = LocalKnowledge(path, digest("foreign"), digest("a"))
+    for e in corpus("development", "base"):
+        a.record(e)
+    val = corpus("validation", "val")
+    version = _qualify_and_activate(a, val)
+    assert b.inherit_development(digest("a")) == 5
+    with pytest.raises(ValueError, match="overlaps"):
+        b.record(replace(val[0], partition="development"))
+    assert len(b.examples("development")) == 5
+    p = b.propose()
+    with pytest.raises(ValueError, match="already committed"):
+        b.seal_validation(p, b.corpus_digest(val))
+    changed = [replace(e, review_digest=digest(["changed", i])) for i, e in enumerate(val)]
+    b.seal_validation(p, b.corpus_digest(changed))
+    with pytest.raises(ValueError, match="overlaps"):
+        b.record(changed[0])
+    assert b.examples("validation") == []
+    with pytest.raises(ValueError, match="unknown version"):
+        foreign.evaluate([], version)
+    with pytest.raises(ValueError, match="unknown version"):
+        foreign.rollback(version, digest("approval"))
+    with pytest.raises(ValueError, match="unknown previous"):
+        foreign.inherit_development(digest("a"))
+    assert foreign.evaluate([]) == {"version": None, "advisories": []}
+    for db in (a, b, foreign):
+        db.close()
+
+
+def test_registry_proposal_corruption_fails_closed(tmp_path):
+    db = LocalKnowledge(tmp_path / "db", digest("owner"), digest("experiment"))
+    for e in corpus("development", "base"):
+        db.record(e)
+    version = _qualify_and_activate(db, corpus("validation", "val"))
+    with db.db:
+        db.db.execute("UPDATE rules SET development_digest=? WHERE scope=?",
+                      (digest("wrong"), db.scope))
+    with pytest.raises(ValueError, match="identity mismatch"):
+        db.evaluate([], version)
+    with pytest.raises(ValueError, match="identity mismatch"):
+        db.rollback(version, digest("approval"))
+    db.close()

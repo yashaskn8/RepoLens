@@ -19,11 +19,21 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--db", required=True, type=Path)
     p.add_argument("--scope", required=True, help="Operator-selected SHA-256 scope identity")
+    p.add_argument("--experiment", help="SHA-256 experiment identity in a persistent operator registry")
     sub = p.add_subparsers(dest="command", required=True)
     extract = sub.add_parser("extract")
     extract.add_argument("source")
     for name in ("repository", "revision", "path-digest", "expected-digest"):
         extract.add_argument("--" + name, required=True)
+    analyze = sub.add_parser("analyze-source")
+    analyze.add_argument("source")
+    for name in ("repository", "revision", "path-digest", "expected-digest"):
+        analyze.add_argument("--" + name, required=True)
+    analyze.add_argument("--version", type=int)
+    inherit = sub.add_parser("inherit")
+    inherit.add_argument("previous_experiment")
+    disable = sub.add_parser("disable")
+    disable.add_argument("approval_digest")
     record = sub.add_parser("record")
     record.add_argument("example")
     sub.add_parser("propose")
@@ -49,9 +59,19 @@ def main():
             revision=args.revision, path_digest=args.path_digest,
             expected_digest=args.expected_digest)]
     else:
-        db = LocalKnowledge(args.db, args.scope)
+        db = LocalKnowledge(args.db, args.scope, args.experiment)
         try:
-            if args.command == "record":
+            if args.command == "analyze-source":
+                facts = extract_facts(_read(args.source, 131072), repository=args.repository,
+                    revision=args.revision, path_digest=args.path_digest, expected_digest=args.expected_digest)
+                result = {**db.evaluate(facts, args.version), "source_digest": args.expected_digest,
+                          "repository": args.repository, "revision": args.revision,
+                          "path_digest": args.path_digest, "fact_count": len(facts)}
+            elif args.command == "inherit":
+                result = {"inherited": db.inherit_development(args.previous_experiment)}
+            elif args.command == "disable":
+                result = {"version": db.disable(args.approval_digest)}
+            elif args.command == "record":
                 data = json.loads(_read(args.example, 4096))
                 db.record(Example(Fact(**data["fact"]), data["label"], data["review_digest"], data["partition"]))
                 result = {"recorded": True}

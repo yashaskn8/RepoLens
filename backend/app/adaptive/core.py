@@ -311,9 +311,13 @@ class LocalKnowledge:
 
     Store only sanitized facts. Not exposed through the production HTTP API.
     """
-    def __init__(self, path: Path, scope: str):
+    def __init__(self, path: Path, scope: str, experiment: str | None = None):
         _check_hex(scope)
-        self.scope = scope
+        if experiment is not None:
+            _check_hex(experiment)
+        self.owner = scope
+        self.experiment = experiment
+        self.scope = scope if experiment is None else digest(["experiment/1", scope, experiment])
         self.db = sqlite3.connect(path, timeout=5)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript("""
@@ -329,11 +333,63 @@ class LocalKnowledge:
             CREATE TABLE IF NOT EXISTS qualifications (
                 scope TEXT NOT NULL, rule_id TEXT NOT NULL, qualification_digest TEXT NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY(scope,rule_id));
+            CREATE TABLE IF NOT EXISTS registry_experiments (
+                owner TEXT NOT NULL, experiment TEXT NOT NULL, scope TEXT NOT NULL,
+                PRIMARY KEY(owner,experiment), UNIQUE(scope));
+            CREATE TABLE IF NOT EXISTS registry_evidence (
+                owner TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
+                partition TEXT NOT NULL, scope TEXT NOT NULL,
+                PRIMARY KEY(owner,kind,value));
+            CREATE TABLE IF NOT EXISTS registry_seals (
+                owner TEXT NOT NULL, validation_digest TEXT NOT NULL, scope TEXT NOT NULL,
+                PRIMARY KEY(owner,validation_digest));
+            CREATE TABLE IF NOT EXISTS registry_versions (
+                version INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL,
+                scope TEXT NOT NULL, rule_id TEXT, qualification_digest TEXT,
+                approval_digest TEXT NOT NULL,
+                CHECK ((rule_id IS NULL) = (qualification_digest IS NULL)));
+            CREATE INDEX IF NOT EXISTS registry_versions_owner
+                ON registry_versions(owner,version);
             CREATE TABLE IF NOT EXISTS activations (
                 version INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
                 rule_id TEXT NOT NULL, qualification_digest TEXT NOT NULL,
                 approval_digest TEXT NOT NULL);
         """)
+
+    def _register_experiment(self):
+        if self.experiment is None:
+            raise ValueError("experiment required")
+        existing = self.db.execute(
+            "SELECT scope FROM registry_experiments WHERE owner=? AND experiment=?",
+            (self.owner, self.experiment)).fetchone()
+        if existing is None:
+            count = self.db.execute(
+                "SELECT count(*) FROM registry_experiments WHERE owner=?",
+                (self.owner,)).fetchone()[0]
+            if count >= MAX_RULES:
+                raise ValueError("experiment budget exceeded")
+            self.db.execute("INSERT INTO registry_experiments VALUES (?,?,?)",
+                            (self.owner, self.experiment, self.scope))
+        elif existing[0] != self.scope:
+            raise ValueError("experiment identity mismatch")
+
+    def _reserve_evidence(self, example):
+        if self.experiment is None:
+            return
+        self._register_experiment()
+        keys = [("repository", example.fact.repository),
+                ("source", example.fact.source_digest),
+                ("review", example.review_digest)]
+        for kind, value in keys:
+            row = self.db.execute(
+                "SELECT partition,scope FROM registry_evidence WHERE owner=? AND kind=? AND value=?",
+                (self.owner, kind, value)).fetchone()
+            if row is not None:
+                if row[0] != example.partition or (row[0] == "validation" and row[1] != self.scope):
+                    raise ValueError("evidence overlaps an existing experiment holdout")
+            else:
+                self.db.execute("INSERT INTO registry_evidence VALUES (?,?,?,?,?)",
+                                (self.owner, kind, value, example.partition, self.scope))
 
     def close(self):
         self.db.close()
@@ -377,33 +433,68 @@ class LocalKnowledge:
                 return
             if self.examples("validation"):
                 raise ValueError("validation already disclosed; use a fresh scope")
+            if self.experiment is not None:
+                self._register_experiment()
+                row = self.db.execute(
+                    "SELECT scope FROM registry_seals WHERE owner=? AND validation_digest=?",
+                    (self.owner, validation_digest)).fetchone()
+                if row is not None and row[0] != self.scope:
+                    raise ValueError("validation corpus already committed to another experiment")
+                if row is None:
+                    self.db.execute("INSERT INTO registry_seals VALUES (?,?,?)",
+                                    (self.owner, validation_digest, self.scope))
             self.db.execute("INSERT INTO validation_seals VALUES (?,?,?)",
                             (self.scope, identity, validation_digest))
 
     def record(self, example):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            existing = self.db.execute("SELECT payload FROM observations WHERE scope=? AND id=?",
-                (self.scope, example.fact.identity)).fetchone()
-            payload = canonical(asdict(example))
-            if existing:
-                if existing[0] != payload:
-                    raise ValueError("contradictory or repartitioned observation")
-                return
-            seal = self._seal()
-            if example.partition == "development" and (seal or self.examples("validation")):
-                raise ValueError("development frozen after validation seal or disclosure")
-            if example.partition == "validation":
-                if seal is None:
-                    raise ValueError("validation seal required before disclosure")
-                if self._count("qualifications"):
-                    raise ValueError("validation corpus already qualified")
-            count = self.db.execute("SELECT count(*) FROM observations WHERE scope=? AND partition=?",
-                (self.scope, example.partition)).fetchone()[0]
-            if count >= MAX_EXAMPLES:
-                raise ValueError("example budget exceeded")
-            self.db.execute("INSERT INTO observations VALUES (?,?,?,?)",
-                (self.scope, example.fact.identity, example.partition, payload))
+            self._record(example)
+
+    def _record(self, example):
+        existing = self.db.execute("SELECT payload FROM observations WHERE scope=? AND id=?",
+            (self.scope, example.fact.identity)).fetchone()
+        payload = canonical(asdict(example))
+        if existing:
+            if existing[0] != payload:
+                raise ValueError("contradictory or repartitioned observation")
+            return
+        seal = self._seal()
+        if example.partition == "development" and (seal or self.examples("validation")):
+            raise ValueError("development frozen after validation seal or disclosure")
+        if example.partition == "validation":
+            if seal is None:
+                raise ValueError("validation seal required before disclosure")
+            if self._count("qualifications"):
+                raise ValueError("validation corpus already qualified")
+        count = self.db.execute("SELECT count(*) FROM observations WHERE scope=? AND partition=?",
+            (self.scope, example.partition)).fetchone()[0]
+        if count >= MAX_EXAMPLES:
+            raise ValueError("example budget exceeded")
+        self._reserve_evidence(example)
+        self.db.execute("INSERT INTO observations VALUES (?,?,?,?)",
+            (self.scope, example.fact.identity, example.partition, payload))
+
+    def inherit_development(self, previous_experiment):
+        """Copy reviewed development observations only; never validation labels."""
+        _check_hex(previous_experiment)
+        if self.experiment is None or previous_experiment == self.experiment:
+            raise ValueError("distinct registered experiment required")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT scope FROM registry_experiments WHERE owner=? AND experiment=?",
+                (self.owner, previous_experiment)).fetchone()
+            if row is None:
+                raise ValueError("unknown previous experiment")
+            rows = self.db.execute(
+                "SELECT payload FROM observations WHERE scope=? AND partition='development' ORDER BY id LIMIT ?",
+                (row[0], MAX_EXAMPLES + 1)).fetchall()
+            if not rows or len(rows) > MAX_EXAMPLES:
+                raise ValueError("invalid previous development corpus")
+            for (payload,) in rows:
+                self._record(_example(payload))
+            return len(rows)
 
     def propose(self):
         with self.db:
@@ -426,13 +517,17 @@ class LocalKnowledge:
                     (self.scope, identity, canonical(asdict(rule)), data))
             return identity
 
-    def _proposal(self, identity):
+    def _proposal(self, identity, scope=None):
         _check_hex(identity)
+        scope = self.scope if scope is None else scope
         row = self.db.execute("SELECT payload,development_digest FROM rules WHERE scope=? AND id=?",
-                              (self.scope, identity)).fetchone()
+                              (scope, identity)).fetchone()
         if row is None:
             raise ValueError("unknown proposal")
-        return _rule(row[0]), row[1]
+        rule = _rule(row[0])
+        if digest([rule.identity, row[1]]) != identity:
+            raise ValueError("proposal identity mismatch")
+        return rule, row[1]
 
     def validate(self, identity):
         with self.db:
@@ -466,30 +561,80 @@ class LocalKnowledge:
                                 (self.scope, identity, qid, canonical(report)))
             return {**report, "qualification_digest": qid}
 
+    def _qualified_rule(self, identity, qualification_digest, scope):
+        _check_hex(qualification_digest)
+        rule, development_digest = self._proposal(identity, scope)
+        row = self.db.execute(
+            "SELECT payload FROM qualifications WHERE scope=? AND rule_id=? AND qualification_digest=?",
+            (scope, identity, qualification_digest)).fetchone()
+        if row is None:
+            raise ValueError("qualification missing")
+        report = json.loads(row[0])
+        if (digest(report) != qualification_digest or not report["passed"]
+                or report["proposal"] != identity or report["development"] != development_digest
+                or not passes(report["metrics"])):
+            raise ValueError("qualification not passed")
+        seal = self.db.execute(
+            "SELECT proposal,validation_digest FROM validation_seals WHERE scope=?",
+            (scope,)).fetchone()
+        if seal != (identity, report["validation"]):
+            raise ValueError("qualification has no matching validation seal")
+        return rule
+
+    def _append_registry_version(self, scope, identity, qualification_digest, approval_digest):
+        count = self.db.execute("SELECT count(*) FROM registry_versions WHERE owner=?",
+                                (self.owner,)).fetchone()[0]
+        if count >= MAX_ACTIVATIONS:
+            raise ValueError("activation budget exceeded")
+        return self.db.execute(
+            "INSERT INTO registry_versions(owner,scope,rule_id,qualification_digest,approval_digest) VALUES (?,?,?,?,?)",
+            (self.owner, scope, identity, qualification_digest, approval_digest)).lastrowid
+
     def activate(self, identity, qualification_digest, approval_digest):
         _check_hex(approval_digest)
-        _check_hex(qualification_digest)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            self._proposal(identity)
-            row = self.db.execute(
-                "SELECT payload FROM qualifications WHERE scope=? AND rule_id=? AND qualification_digest=?",
-                (self.scope, identity, qualification_digest)).fetchone()
-            if row is None:
-                raise ValueError("qualification missing")
-            report = json.loads(row[0])
-            if digest(report) != qualification_digest or not report["passed"]:
-                raise ValueError("qualification not passed")
-            if self._seal() != (identity, report["validation"]):
-                raise ValueError("qualification has no matching validation seal")
+            self._qualified_rule(identity, qualification_digest, self.scope)
+            if self.experiment is not None:
+                self._register_experiment()
+                return self._append_registry_version(self.scope, identity, qualification_digest, approval_digest)
             if self._count("activations") >= MAX_ACTIVATIONS:
                 raise ValueError("activation budget exceeded")
             return self.db.execute("INSERT INTO activations(scope,rule_id,qualification_digest,approval_digest) VALUES (?,?,?,?)",
                 (self.scope, identity, qualification_digest, approval_digest)).lastrowid
 
+    def disable(self, approval_digest):
+        _check_hex(approval_digest)
+        if self.experiment is None:
+            raise ValueError("experiment required")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._register_experiment()
+            return self._append_registry_version(self.scope, None, None, approval_digest)
+
+    def _registry_version(self, version):
+        if version is None:
+            return self.db.execute(
+                "SELECT version,scope,rule_id,qualification_digest FROM registry_versions WHERE owner=? ORDER BY version DESC LIMIT 1",
+                (self.owner,)).fetchone()
+        row = self.db.execute(
+            "SELECT version,scope,rule_id,qualification_digest FROM registry_versions WHERE owner=? AND version=?",
+            (self.owner, version)).fetchone()
+        if row is None:
+            raise ValueError("unknown version")
+        return row
+
     def evaluate(self, facts, version=None):
         if len(facts) > MAX_FACTS:
             raise ValueError("fact budget exceeded")
+        if self.experiment is not None:
+            row = self._registry_version(version)
+            if row is None or row[2] is None:
+                return {"version": row[0] if row else None, "advisories": []}
+            rule = self._qualified_rule(row[2], row[3], row[1])
+            return {"version": row[0], "proposal": row[2],
+                    "advisories": [{"fact": f.identity, "line": f.line, "status": "ADVISORY_ONLY"}
+                                   for f in facts if rule.matches(f)]}
         if version is None:
             row = self.db.execute("SELECT version,rule_id FROM activations WHERE scope=? ORDER BY version DESC LIMIT 1",
                                   (self.scope,)).fetchone()
@@ -506,6 +651,16 @@ class LocalKnowledge:
                                for f in facts if rule.matches(f)]}
 
     def rollback(self, version, approval_digest):
+        if self.experiment is not None:
+            _check_hex(approval_digest)
+            if type(version) is not int or version < 1:
+                raise ValueError("unknown version")
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                row = self._registry_version(version)
+                if row[2] is not None:
+                    self._qualified_rule(row[2], row[3], row[1])
+                return self._append_registry_version(row[1], row[2], row[3], approval_digest)
         row = self.db.execute("SELECT rule_id,qualification_digest FROM activations WHERE scope=? AND version=?",
                               (self.scope, version)).fetchone()
         if row is None:
