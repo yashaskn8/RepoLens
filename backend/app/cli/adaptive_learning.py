@@ -4,7 +4,7 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from app.adaptive.core import Example, Fact, LocalKnowledge, extract_facts
+from app.adaptive.core import Example, Fact, LocalKnowledge, VOCABULARIES, VOCABULARY, extract_facts
 
 
 def _read(path, limit):
@@ -25,19 +25,23 @@ def main():
     extract.add_argument("source")
     for name in ("repository", "revision", "path-digest", "expected-digest"):
         extract.add_argument("--" + name, required=True)
+    extract.add_argument("--vocabulary", choices=sorted(VOCABULARIES), default=VOCABULARY)
     analyze = sub.add_parser("analyze-source")
     analyze.add_argument("source")
     for name in ("repository", "revision", "path-digest", "expected-digest"):
         analyze.add_argument("--" + name, required=True)
     analyze.add_argument("--version", type=int)
+    analyze.add_argument("--vocabulary", choices=sorted(VOCABULARIES))
     manifest_scan = sub.add_parser("analyze-manifest")
     manifest_scan.add_argument("workspace")
     manifest_scan.add_argument("manifest")
     manifest_scan.add_argument("--version", type=int)
+    manifest_scan.add_argument("--vocabulary", choices=sorted(VOCABULARIES))
     capture = sub.add_parser("capture-manifest")
     capture.add_argument("workspace")
     capture.add_argument("manifest")
     capture.add_argument("--version", type=int)
+    capture.add_argument("--vocabulary", choices=sorted(VOCABULARIES))
     enroll = sub.add_parser("enroll-reviewers")
     enroll.add_argument("development_key")
     enroll.add_argument("validation_key")
@@ -77,7 +81,7 @@ def main():
         result = [asdict(f) for f in extract_facts(
             _read(args.source, 131072), repository=args.repository,
             revision=args.revision, path_digest=args.path_digest,
-            expected_digest=args.expected_digest)]
+            expected_digest=args.expected_digest, vocabulary=args.vocabulary)]
     else:
         db = LocalKnowledge(args.db, args.scope, args.experiment)
         try:
@@ -86,9 +90,9 @@ def main():
                 from app.ingestion.schemas import RepositoryManifest
                 manifest = RepositoryManifest.model_validate_json(_read(args.manifest, 8 * 1024 * 1024))
                 if args.command == "capture-manifest":
-                    result = db.capture_manifest(args.workspace, manifest, version=args.version)
+                    result = db.capture_manifest(args.workspace, manifest, version=args.version, vocabulary=args.vocabulary)
                 else:
-                    result = analyze_manifest(db, args.workspace, manifest, version=args.version)
+                    result = analyze_manifest(db, args.workspace, manifest, version=args.version, vocabulary=args.vocabulary)
             elif args.command == "enroll-reviewers":
                 db.enroll_reviewers(args.development_key, args.validation_key)
                 result = {"enrolled": True}
@@ -109,9 +113,15 @@ def main():
                     raise ValueError("invalid review attestation fields")
                 result = {"review_digest": db.record_review(**attestation)}
             elif args.command == "analyze-source":
+                pinned = db.evaluate([], args.version)
+                active_vocabulary = db.version_vocabulary(pinned["version"])
+                vocabulary = args.vocabulary or active_vocabulary or VOCABULARY
+                if active_vocabulary is not None and active_vocabulary != vocabulary:
+                    raise ValueError("active rule vocabulary mismatch")
                 facts = extract_facts(_read(args.source, 131072), repository=args.repository,
-                    revision=args.revision, path_digest=args.path_digest, expected_digest=args.expected_digest)
-                result = {**db.evaluate(facts, args.version), "source_digest": args.expected_digest,
+                    revision=args.revision, path_digest=args.path_digest, expected_digest=args.expected_digest,
+                    vocabulary=vocabulary)
+                result = {**(db.evaluate(facts, pinned["version"]) if pinned["version"] is not None else pinned), "source_digest": args.expected_digest,
                           "repository": args.repository, "revision": args.revision,
                           "path_digest": args.path_digest, "fact_count": len(facts)}
             elif args.command == "import-scan":

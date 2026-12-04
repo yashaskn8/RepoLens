@@ -726,3 +726,78 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
         db.apply_approval(**signed("rollback", restored, target_version=version))
     assert db.evaluate(target)["version"] == restored
     db.close()
+
+
+def _flow_facts(source, repo="flow", serial="one", diagnostics=None):
+    from app.adaptive.core import FLOW_VOCABULARY
+    raw = (f"# {serial}\n" + source).encode()
+    return extract_facts(raw, repository=digest(repo), revision="a"*40,
+                         path_digest=digest("module.py"), expected_digest=hashlib.sha256(raw).hexdigest(),
+                         vocabulary=FLOW_VOCABULARY, diagnostics=diagnostics)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("def f() -> int:\n    x = None\n    y = x\n    return y\n", ["none"]),
+    ("def f(flag) -> int:\n    if flag:\n        x = None\n    else:\n        x = None\n    return x\n", ["none"]),
+    ("def f(flag) -> int:\n    if flag:\n        x = None\n    else:\n        x = 1\n    return x\n", ["unknown"]),
+    ("def f(flag) -> int:\n    if flag:\n        x = None\n    return x\n", ["unknown"]),
+    ("def f(flag) -> int:\n    if flag:\n        return None\n    return 1\n", ["none", "int"]),
+    ("def f() -> int:\n    if False:\n        return None\n    return 1\n", ["int"]),
+    ("def f() -> int:\n    return\n    return 1\n", ["none"]),
+    ("def f() -> int:\n    x = None\n    x = 1\n    return x\n", ["int"]),
+    ("def f() -> int:\n    x = None\n    x = unknown()\n    return x\n", []),
+    ("def f() -> int:\n    return None\n    yield 1\n", []),
+    ("def f(flag) -> int:\n    if flag:\n        return None\n    else:\n        return 1\n    return 'unreachable'\n", ["none", "int"]),
+])
+def test_flow_return_abstraction(body, expected):
+    assert [fact.returned for fact in _flow_facts(body)] == expected
+
+
+def test_flow_vocabulary_lifecycle_and_historical_replay(tmp_path):
+    from app.adaptive.core import FLOW_VOCABULARY, Rule, qualify
+    from app.adaptive.repository import analyze_manifest
+    cases = [
+        ("def f() -> int:\n    x = None\n    return x\n", "positive"),
+        ("def f(flag) -> int:\n    if flag:\n        x = None\n    else:\n        x = None\n    return x\n", "positive"),
+        ("def f() -> int:\n    x = 2\n    return x\n", "negative"),
+        ("def f() -> None:\n    x = None\n    return x\n", "negative"),
+        ("def f(flag) -> int:\n    if flag:\n        x = None\n    return x\n", "ambiguous"),
+    ]
+    def reviewed(partition):
+        return [Example(_flow_facts(body, f"{partition}-{i%2}", f"{partition}-{i}")[0],
+                        label, digest([partition, i]), partition) for i, (body, label) in enumerate(cases)]
+    dev, val = reviewed("development"), reviewed("validation")
+    rule = synthesize(dev)
+    assert rule.vocabulary == FLOW_VOCABULARY
+    assert not rule.matches(val[-1].fact)
+    assert not Rule((("annotation", "int"),), FLOW_VOCABULARY).matches(val[-1].fact)
+    with pytest.raises(ValueError, match="mixed fact vocabularies"):
+        synthesize(dev[:-1] + [corpus("development", "legacy")[4]])
+    with pytest.raises(ValueError, match="qualification vocabulary mismatch"):
+        qualify(rule, dev, corpus("validation", "legacy"))
+    root, manifest = _git_fixture(tmp_path, {
+        "flow.py": cases[1][0], "uncertain.py": cases[4][0],
+        "unsupported.py": "def f():\n    while True: pass\n",
+    })
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("legacy"))
+    for e in corpus("development", "legacy-dev"):
+        db.record(e)
+    old = _qualify_and_activate(db, corpus("validation", "legacy-val"))
+    old_report = analyze_manifest(db, str(root), manifest, version=old)
+    new = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("flow"))
+    disabled = new.disable(digest("disabled"))
+    disabled_report = analyze_manifest(new, str(root), manifest, version=disabled, vocabulary=FLOW_VOCABULARY)
+    for e in dev:
+        new.record(e)
+    active = _qualify_and_activate(new, val)
+    report = analyze_manifest(new, str(root), manifest)
+    assert report["version"] == active and report["vocabulary"] == FLOW_VOCABULARY
+    assert report["coverage"]["unsupported_functions"] == 1
+    assert report["coverage"]["unknown_facts"] == 1
+    assert len(report["advisories"]) == 1 and disabled_report["advisories"] == []
+    assert report["facts"] == disabled_report["facts"]
+    assert analyze_manifest(new, str(root), manifest, version=old) == old_report
+    with pytest.raises(ValueError, match="active rule vocabulary mismatch"):
+        analyze_manifest(new, str(root), manifest, version=old, vocabulary=FLOW_VOCABULARY)
+    db.close()
+    new.close()

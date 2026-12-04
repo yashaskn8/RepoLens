@@ -8,7 +8,8 @@ import hashlib
 import subprocess
 import time
 
-from app.adaptive.core import MAX_FACTS, MAX_SOURCE, REVISION, digest, extract_facts
+from app.adaptive.core import (MAX_FACTS, MAX_SOURCE, REVISION, VOCABULARY,
+                               FLOW_VOCABULARY, VOCABULARIES, digest, extract_facts)
 from app.ingestion.git_inventory import GitInventory, InventoryBound
 from app.ingestion.schemas import RepositoryManifest
 
@@ -18,7 +19,7 @@ MAX_MANIFEST_FILES = 4096
 DEADLINE_SECONDS = 10.0
 
 
-def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, version=None):
+def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, version=None, vocabulary=None):
     """Analyze authorized snapshot facts under one frozen advisory version.
 
     Completeness is limited to admitted Python files, not semantic or repository
@@ -36,11 +37,19 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
     repository = digest(manifest.repository_url)
     pinned = knowledge.evaluate([], version)
     pinned_version = pinned["version"]
+    active_vocabulary = knowledge.version_vocabulary(pinned_version)
+    vocabulary = vocabulary or active_vocabulary or VOCABULARY
+    if vocabulary not in VOCABULARIES:
+        raise ValueError("unsupported fact vocabulary")
+    if active_vocabulary is not None and active_vocabulary != vocabulary:
+        raise ValueError("active rule vocabulary mismatch; use a disabled version for new vocabulary")
     facts = []
     coverage = {
         "python_files": 0, "examined": 0, "analyzed": 0, "unavailable": 0,
         "source_bytes": 0, "stop_reason": None, "complete": False,
     }
+    if vocabulary == FLOW_VOCABULARY:
+        coverage.update(unsupported_functions=0, unknown_facts=0)
     candidates = sorted((entry for entry in manifest.files
                          if entry.path.lower().endswith(".py")), key=lambda entry: entry.path)
     coverage["python_files"] = len(candidates)
@@ -79,12 +88,16 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
                 if (len(raw) != entry.size_bytes
                         or hashlib.sha256(raw).hexdigest() != entry.content_sha256):
                     raise ValueError("manifest source mismatch")
+                diagnostics = {}
                 extracted = extract_facts(raw, repository=repository, revision=revision,
-                                          path_digest=digest(entry.path), expected_digest=entry.content_sha256)
+                                          path_digest=digest(entry.path), expected_digest=entry.content_sha256,
+                                          vocabulary=vocabulary, diagnostics=diagnostics)
                 if len(facts) + len(extracted) > MAX_FACTS:
                     coverage["stop_reason"] = "fact_limit"
                     break
                 facts.extend(extracted)
+                for key, value in diagnostics.items():
+                    coverage[key] += value
                 coverage["analyzed"] += 1
             except (InventoryBound, OSError, ValueError, SyntaxError, UnicodeError,
                     RecursionError, subprocess.TimeoutExpired):
@@ -110,4 +123,6 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
         "coverage": coverage, "classification": "ADVISORY_ONLY",
         "policy": "manifest-advisory/1",
     }
+    if vocabulary == FLOW_VOCABULARY:
+        payload["vocabulary"] = vocabulary
     return {**payload, "report_digest": digest(payload)}

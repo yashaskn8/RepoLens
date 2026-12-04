@@ -27,6 +27,8 @@ MAX_ACTIVATIONS = 256
 MAX_CAPTURES = 128
 MAX_CAPTURE_BYTES = 256 * 1024
 VOCABULARY = "literal-return/1"
+FLOW_VOCABULARY = "flow-return/1"
+VOCABULARIES = frozenset({VOCABULARY, FLOW_VOCABULARY})
 HEX = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -63,7 +65,7 @@ class Fact:
             raise ValueError("expected pinned revision")
         if type(self.line) is not int or not 1 <= self.line <= MAX_SOURCE:
             raise ValueError("invalid evidence line")
-        if self.vocabulary != VOCABULARY:
+        if self.vocabulary not in VOCABULARIES:
             raise ValueError("unsupported fact vocabulary")
         for name, allowed in FEATURES.items():
             if getattr(self, name) not in allowed:
@@ -85,7 +87,8 @@ def _literal(node):
 
 
 def extract_facts(source: bytes, *, repository: str, revision: str,
-                  path_digest: str, expected_digest: str) -> tuple[Fact, ...]:
+                  path_digest: str, expected_digest: str, vocabulary=VOCABULARY,
+                  diagnostics=None) -> tuple[Fact, ...]:
     """Read-only facts for direct literal returns; not a semantic proof.
 
     Caller supplies an authorized immutable source snapshot. Verify its bytes;
@@ -96,7 +99,11 @@ def extract_facts(source: bytes, *, repository: str, revision: str,
     _check_hex(expected_digest)
     if hashlib.sha256(source).hexdigest() != expected_digest:
         raise ValueError("source digest mismatch")
+    if vocabulary not in VOCABULARIES:
+        raise ValueError("unsupported fact vocabulary")
     tree = ast.parse(source.decode("utf-8"))
+    if vocabulary == FLOW_VOCABULARY:
+        return _extract_flow(tree, repository, revision, path_digest, expected_digest, diagnostics)
     facts = []
     for fn in tree.body:
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or fn.decorator_list:
@@ -115,6 +122,37 @@ def extract_facts(source: bytes, *, repository: str, revision: str,
                 raise ValueError("fact budget exceeded")
             # Statements following an unconditional return are unreachable.
             break
+    return tuple(facts)
+
+
+def _extract_flow(tree, repository, revision, path_digest, expected_digest, diagnostics):
+    from app.adaptive.flow import infer_returns, UnsupportedFlow
+    facts = []
+    unsupported = 0
+    for fn in tree.body:
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if fn.decorator_list:
+            unsupported += 1
+            continue
+        annotation = fn.returns
+        declared = annotation.id if isinstance(annotation, ast.Name) else _literal(annotation)
+        if declared not in FEATURES["annotation"]:
+            declared = "unknown"
+        try:
+            returns = infer_returns(fn, _literal)
+        except UnsupportedFlow:
+            unsupported += 1
+            continue
+        for line, returned in returns:
+            facts.append(Fact(repository, revision, expected_digest, path_digest, line,
+                declared, returned, "async" if isinstance(fn, ast.AsyncFunctionDef) else "sync",
+                FLOW_VOCABULARY))
+            if len(facts) > MAX_FACTS:
+                raise ValueError("fact budget exceeded")
+    if diagnostics is not None:
+        diagnostics["unsupported_functions"] = unsupported
+        diagnostics["unknown_facts"] = sum(f.annotation == "unknown" or f.returned == "unknown" for f in facts)
     return tuple(facts)
 
 
@@ -139,7 +177,7 @@ class Rule:
     vocabulary: str = VOCABULARY
 
     def __post_init__(self):
-        if self.vocabulary != VOCABULARY or not 1 <= len(self.predicates) <= len(FEATURES):
+        if self.vocabulary not in VOCABULARIES or not 1 <= len(self.predicates) <= len(FEATURES):
             raise ValueError("invalid rule")
         if tuple(sorted(self.predicates)) != self.predicates:
             raise ValueError("noncanonical rule")
@@ -154,8 +192,9 @@ class Rule:
         return digest(asdict(self))
 
     def matches(self, fact):
-        return fact.vocabulary == self.vocabulary and all(
-            getattr(fact, key) == value for key, value in self.predicates)
+        return (fact.vocabulary == self.vocabulary
+                and (self.vocabulary != FLOW_VOCABULARY or "unknown" not in (fact.annotation, fact.returned))
+                and all(getattr(fact, key) == value for key, value in self.predicates))
 
 
 @dataclass(frozen=True)
@@ -166,7 +205,7 @@ class RuleUnion:
     grammar: str = "two-clause/1"
 
     def __post_init__(self):
-        if self.grammar != "two-clause/1" or self.vocabulary != VOCABULARY:
+        if self.grammar != "two-clause/1" or self.vocabulary not in VOCABULARIES:
             raise ValueError("unsupported union grammar")
         if len(self.clauses) != 2 or tuple(sorted(self.clauses)) != self.clauses:
             raise ValueError("noncanonical union")
@@ -179,9 +218,10 @@ class RuleUnion:
         return digest(asdict(self))
 
     def matches(self, fact):
-        return fact.vocabulary == self.vocabulary and any(
-            all(getattr(fact, key) == value for key, value in clause)
-            for clause in self.clauses)
+        return (fact.vocabulary == self.vocabulary
+                and (self.vocabulary != FLOW_VOCABULARY or "unknown" not in (fact.annotation, fact.returned))
+                and any(all(getattr(fact, key) == value for key, value in clause)
+                        for clause in self.clauses))
 
 
 def _supported(positive_facts):
@@ -190,7 +230,7 @@ def _supported(positive_facts):
 
 def _unsupported_clauses(rule, examples):
     positives = [e.fact for e in examples if e.label == "positive"]
-    clauses = [Rule(predicates) for predicates in rule.clauses]
+    clauses = [Rule(predicates, rule.vocabulary) for predicates in rule.clauses]
     # Each branch needs independently supported distinguishing observations,
     # not just positives already covered by the other branch.
     return sum(not _supported([f for f in positives if clause.matches(f)
@@ -201,6 +241,8 @@ def _unsupported_clauses(rule, examples):
 def _checked(examples, partition):
     if not 1 <= len(examples) <= MAX_EXAMPLES:
         raise ValueError("example budget exceeded")
+    if len({e.fact.vocabulary for e in examples}) != 1:
+        raise ValueError("mixed fact vocabularies")
     if any(e.partition != partition for e in examples):
         raise ValueError("wrong evaluation partition")
     if len({e.fact.identity for e in examples}) != len(examples):
@@ -236,12 +278,16 @@ def synthesize(development):
     """Prefer legacy conjunctions, then a bounded two-clause exact cover."""
     _checked(development, "development")
     positives = [e.fact for e in development if e.label == "positive"]
+    vocabulary = positives[0].vocabulary
+    if vocabulary == FLOW_VOCABULARY and (not _supported(positives) or any(
+            "unknown" in (f.annotation, f.returned) for f in positives)):
+        return None
     shared = [(key, getattr(positives[0], key)) for key in sorted(FEATURES)
               if getattr(positives[0], key) != "unknown"
               and all(getattr(f, key) == getattr(positives[0], key) for f in positives)]
     for width in range(1, len(shared) + 1):
         for predicates in itertools.combinations(shared, width):
-            rule = Rule(predicates)
+            rule = Rule(predicates, vocabulary)
             if passes(assess(rule, development)):
                 return rule
     return _synthesize_union(development, positives)
@@ -259,7 +305,7 @@ def _synthesize_union(development, positives):
             candidates.update(itertools.combinations(predicates, width))
     eligible = []
     for predicates in sorted(candidates):
-        clause = Rule(predicates)
+        clause = Rule(predicates, positives[0].vocabulary)
         if any(clause.matches(f) for f in blockers):
             continue
         mask = sum(1 << i for i, fact in enumerate(positives) if clause.matches(fact))
@@ -275,7 +321,7 @@ def _synthesize_union(development, positives):
         key = (len(left) + len(right), clauses)
         if best is not None and key >= best[0]:
             continue
-        rule = RuleUnion(clauses)
+        rule = RuleUnion(clauses, positives[0].vocabulary)
         if _unsupported_clauses(rule, development) == 0:
             best = (key, rule)
     return None if best is None else best[1]
@@ -284,6 +330,10 @@ def _synthesize_union(development, positives):
 def qualify(rule, development, validation):
     _checked(development, "development")
     _checked(validation, "validation")
+    if any(e.fact.vocabulary != rule.vocabulary for e in development + validation):
+        raise ValueError("qualification vocabulary mismatch")
+    if rule.vocabulary == FLOW_VOCABULARY and not _supported([e.fact for e in validation if e.label == "positive"]):
+        raise ValueError("insufficient cross-repository positive support")
     for field in ("repository", "source_digest"):
         if {getattr(e.fact, field) for e in development} & {getattr(e.fact, field) for e in validation}:
             raise ValueError("validation overlaps development")
@@ -494,12 +544,12 @@ class LocalKnowledge:
         if self._review_policy() is not None:
             raise ValueError("signed approval required")
 
-    def capture_manifest(self, repo_dir, manifest, *, version=None):
+    def capture_manifest(self, repo_dir, manifest, *, version=None, vocabulary=None):
         """Capture actual immutable-source analysis, never a caller-authored report."""
         from app.adaptive.repository import analyze_manifest
         if self.experiment is None:
             raise ValueError("managed experiment required")
-        report = analyze_manifest(self, repo_dir, manifest, version=version)
+        report = analyze_manifest(self, repo_dir, manifest, version=version, vocabulary=vocabulary)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self._store_capture(report)
@@ -934,6 +984,19 @@ class LocalKnowledge:
         if row[2] is not None:
             self._qualified_rule(row[2], row[3], row[1])
         return row[0]
+
+    def version_vocabulary(self, version):
+        """Return the exact vocabulary of an active historical version."""
+        if version is None:
+            return None
+        if self.experiment is not None:
+            row = self._registry_version(version)
+            return None if row[2] is None else self._proposal(row[2], row[1])[0].vocabulary
+        row = self.db.execute("SELECT rule_id FROM activations WHERE scope=? AND version=?",
+                              (self.scope, version)).fetchone()
+        if row is None:
+            raise ValueError("unknown version")
+        return self._proposal(row[0])[0].vocabulary
 
     def evaluate(self, facts, version=None):
         if len(facts) > MAX_FACTS:
