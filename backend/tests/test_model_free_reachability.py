@@ -71,3 +71,33 @@ def test_possible_expression_evaluation_is_not_dropped(body):
     source = "import time\nasync def f(flag):\n    " + body + "\n"
     assert any(f.rule_id == "ASYNC_BLOCKING_CALL"
                for f in python_correctness_findings("module.py", ast.parse(source)))
+
+
+@pytest.mark.parametrize("body", [
+    "if flag:\n        return\n    else:\n        raise ValueError()\n    time.sleep(1)",
+    "if True:\n        return\n    time.sleep(1)",
+    "if False:\n        pass\n    else:\n        return\n    time.sleep(1)",
+    "for item in values:\n        if flag:\n            break\n        else:\n            continue\n        time.sleep(1)",
+])
+def test_terminating_branches_prune_following_statements(body):
+    source = "import time\nasync def f(flag, values):\n    " + body + "\n"
+    assert not any(f.rule_id == "ASYNC_BLOCKING_CALL"
+                   for f in python_correctness_findings("module.py", ast.parse(source)))
+
+
+def test_nonterminating_branch_remains_possible():
+    source = "import time\nasync def f(flag):\n    if flag:\n        return\n    time.sleep(1)\n"
+    assert any(f.rule_id == "ASYNC_BLOCKING_CALL"
+               for f in python_correctness_findings("module.py", ast.parse(source)))
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("def nested():\n        yield 1\n    return 2", True),
+    ("nested = lambda: (yield 1)\n    return 2", True),
+    ("yield 1", False),
+    ("if False:\n        yield 1", False),
+])
+def test_coroutine_classification_uses_lexical_yield_scope(body, expected):
+    source = "async def work():\n    " + body + "\n\nasync def caller():\n    work()\n"
+    findings = list(python_correctness_findings("module.py", ast.parse(source)))
+    assert any(f.rule_id == "UNAWAITED_ASYNC_CALL" for f in findings) is expected

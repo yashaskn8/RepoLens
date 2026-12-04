@@ -1,9 +1,7 @@
-"""Local Embedding Service using Sentence Transformers.
+"""Retired local embedding compatibility boundary; no pretrained loader.
 
-Provides thread-safe, lazy-loaded local embedding inference on CPU.
-The model is loaded exactly once on first use and reused for all
-subsequent calls. All methods perform strict input validation and
-output verification (finite values, correct dimensions, normalization).
+The vector validation interface is retained for historical offline tests.
+Runtime retrieval uses deterministic lexical and graph evidence.
 """
 
 from __future__ import annotations
@@ -12,7 +10,7 @@ import logging
 import math
 import re
 import threading
-from typing import TYPE_CHECKING
+from typing import Any
 
 from app.core.config import get_settings
 from app.embeddings.constants import (
@@ -21,9 +19,6 @@ from app.embeddings.constants import (
     MAX_LOCAL_EMBEDDING_BATCH_SIZE,
     MAX_LOCAL_EMBEDDING_TEXT_CHARS,
 )
-
-if TYPE_CHECKING:
-    from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
 
@@ -36,14 +31,8 @@ class LocalEmbeddingError(Exception):
 
 
 def _load_sentence_transformer(model_name: str, device: str, allow_download: bool):
-    """Import and construct the optional local-ML dependency lazily."""
-    from sentence_transformers import SentenceTransformer
-
-    return SentenceTransformer(
-        model_name,
-        device=device,
-        local_files_only=not allow_download,
-    )
+    """Retired compatibility seam for historical offline test doubles."""
+    raise LocalEmbeddingError("Pretrained local embedding support has been removed.")
 
 
 class LocalEmbeddingService:
@@ -64,7 +53,7 @@ class LocalEmbeddingService:
         self.model_name = model_name
         self.device = device
         self.allow_download = allow_download
-        self._model: SentenceTransformer | None = None
+        self._model: Any | None = None
         self._lock = threading.Lock()
         self._dimensions: int | None = None
         self._max_seq_length: int | None = None

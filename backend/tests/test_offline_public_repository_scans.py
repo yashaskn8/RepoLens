@@ -6,6 +6,8 @@ This is a two-case known-regression observation, not a held-out benchmark.
 """
 
 import json
+import hashlib
+import platform
 from functools import wraps
 import os
 from pathlib import Path
@@ -101,6 +103,9 @@ async def test_preprovisioned_public_scan(e2e_client, tmp_path, monkeypatch, nam
         ).strip()
 
     assert head(source) == revision
+    backend = Path(__file__).resolve().parents[1]
+    application_revision = head(backend)
+    lock_digest = hashlib.sha256((backend / "uv.lock").read_bytes()).hexdigest()
     workspaces = []
     repo_url = f"https://github.com/{repository}.git"
 
@@ -145,6 +150,11 @@ async def test_preprovisioned_public_scan(e2e_client, tmp_path, monkeypatch, nam
                 "actual_revision": scan.commit_hash, "status": scan.status,
                 "elapsed_ms": (time.perf_counter() - started) * 1000,
                 "execution_mode": settings.AI_EXECUTION_MODE,
+                "application_revision": application_revision,
+                "dependency_lock_sha256": lock_digest,
+                "python_version": platform.python_version(),
+                "platform": platform.system(),
+                "measurement_kind": "SOURCE_COVERAGE_NOT_ACCURACY",
                 "workflow_completion_status": metadata.get("workflow_completion_status"),
                 "cloud_budget": metadata.get("ai_cloud_budget"),
                 "scanner_coverage": metadata.get("scanner_coverage"),
