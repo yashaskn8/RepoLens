@@ -122,11 +122,15 @@ done
 # Inventory the exact frontend image for independent review of the MiniZip
 # finding. This evidence is separate from the publication gate below.
 frontend_image=$(docker image inspect --format '{{.Id}}' repolens-frontend:local)
+verified_frontend_runtime=$(cat "$out/frontend-node-runtime.json")
 {
   printf 'image_id=%s\n' "$frontend_image"
   docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-    "$frontend_image" -e '
+    -e "REPOLENS_VERIFIED_FRONTEND_RUNTIME=$verified_frontend_runtime" "$frontend_image" -e '
+      const assert = require("node:assert/strict");
+      const crypto = require("node:crypto");
       const fs = require("node:fs");
+      const approved = JSON.parse(process.env.REPOLENS_VERIFIED_FRONTEND_RUNTIME);
       const path = require("node:path");
       const metadata = fs.readFileSync("/lib/apk/db/installed", "utf8");
       const packages = metadata.split(/\n\n+/).map(record => ({
@@ -145,8 +149,15 @@ frontend_image=$(docker image inspect --format '{{.Id}}' repolens-frontend:local
       require("sharp")({create:{width:1,height:1,channels:3,background:"white"}}).png().toBuffer()
         .then(buffer => {
           if (!buffer.length) throw Error("Sharp produced no data");
-          const libraries = process.report.getReport().sharedObjects;
-          if (libraries.some(file => /\/lib(ssl|crypto)\.so/.test(file))) throw Error("Unexpected system OpenSSL dependency");
+          const digest = file => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+          const libraries = process.report.getReport().sharedObjects
+            .filter(file => /\/lib(?:ssl|crypto)\.so(?:\.|$)/.test(file));
+          assert.equal(process.arch, approved.arch);
+          assert.equal(process.versions.node, approved.node);
+          assert.equal(process.versions.openssl, approved.openssl);
+          assert.equal(digest(process.execPath), approved.node_sha256);
+          assert.deepEqual(Object.fromEntries(libraries.map(file => [file, digest(file)])), approved.libraries);
+          console.log("verified_openssl_libraries", libraries.sort());
           console.log("sharp_png_bytes", buffer.length);
           console.log("node_quic_build", process.config.variables.node_quic ?? null);
         })
