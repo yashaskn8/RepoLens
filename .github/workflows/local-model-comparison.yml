@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CANDIDATE_SHA: 24c228cc32988ac2465e1f2d438db0d070e68d47
+      CANDIDATE_SHA: fd42787d3481b3b21f220c611620874ec509ce18
       LOCAL_MODEL: "qwen2.5-coder:7b-instruct"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -86,7 +86,7 @@ jobs:
                 done
                 "$2" -m app.evaluation.campaign local-smoke --model "$OLLAMA_MODEL" --allow-live > "$3/structured-smoke.json"
                 for suite in original-v1 generalization-v1; do
-                  "$2" -m app.evaluation.campaign.local_code_probe --model "$OLLAMA_MODEL" --allow-live --protocol conclusion-check-v1 --suite "$suite" > "$3/code-probe-$suite.json"
+                  "$2" -m app.evaluation.campaign.local_code_probe --model "$OLLAMA_MODEL" --allow-live --protocol source-facts-v1 --suite "$suite" > "$3/code-probe-$suite.json"
                   "$2" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"model_identity_stable\"]; print(json.dumps(d, indent=2))" "$3/code-probe-$suite.json"
                 done
                 "$2" -c "import json,sys,pathlib; p=pathlib.Path(sys.argv[1]); rows=[json.loads((p / (\"code-probe-\"+n+\".json\")).read_text()) for n in (\"original-v1\",\"generalization-v1\")]; assert len({r[\"model_digest\"] for r in rows})==1; assert [r[\"count\"] for r in rows]==[8,12]; assert all(r[\"production_capabilities_granted\"] is False for r in rows); assert all(r[\"probe_quality_status\"]==\"PASSED\" for r in rows), \"Local semantic reasoning qualification failed\"" "$3"
@@ -96,7 +96,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: offline-7b-conclusion-consistency-qualification-evidence
+          name: offline-7b-source-facts-qualification-evidence
           path: ${{ runner.temp }}/repolens-local-results
           retention-days: 14
           if-no-files-found: warn
