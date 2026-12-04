@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CANDIDATE_SHA: 264e162ba0e534e1bab280c2631c114d6dec94d5
+      CANDIDATE_SHA: 979501b243dc2018f80df75890552d3c6f9243c3
       LOCAL_MODEL: "qwen2.5-coder:7b-instruct"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -59,7 +59,7 @@ jobs:
           done
           timeout 600 "$ollama" pull "$LOCAL_MODEL"
           curl -fsS http://127.0.0.1:11434/api/tags > "$RUNNER_TEMP/repolens-local-results/provisioned-model.json"
-          python -c 'import json,sys; items=json.load(open(sys.argv[1]))["models"]; assert any(m["name"]==sys.argv[2] and m["digest"].startswith("dae161e27b0e") for m in items)' "$RUNNER_TEMP/repolens-local-results/provisioned-model.json" "$LOCAL_MODEL"
+          python -c 'import json,sys; items=json.load(open(sys.argv[1]))["models"]; assert any(m["name"]==sys.argv[2] and m["digest"]=="dae161e27b0e90dd1856c8bb3209201fd6736d8eb66298e75ed87571486f4364" for m in items)' "$RUNNER_TEMP/repolens-local-results/provisioned-model.json" "$LOCAL_MODEL"
       - name: Run actual loopback inference with no external network
         shell: bash
         working-directory: backend
@@ -82,7 +82,7 @@ jobs:
                   sleep 1
                 done
                 "$2" -m app.evaluation.campaign local-smoke --model "$OLLAMA_MODEL" --allow-live > "$3/structured-smoke.json"
-                "$2" -m app.evaluation.campaign.local_code_probe --model "$OLLAMA_MODEL" --allow-live > "$3/code-probe.json"
+                "$2" -m app.evaluation.campaign.local_code_probe --model "$OLLAMA_MODEL" --allow-live --protocol explicit-semantics-v1 > "$3/code-probe.json"
                 "$2" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"model_identity_stable\"]; print(d[\"correct\"],d[\"count\"])" "$3/code-probe.json"
                 "$2" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"status\"] == \"PASSED\"" "$3/structured-smoke.json"
               '"'"' bash "$5" "$6" "$7"
@@ -90,7 +90,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: offline-7b-comparison-evidence
+          name: offline-7b-explicit-semantics-evidence
           path: ${{ runner.temp }}/repolens-local-results
           retention-days: 14
           if-no-files-found: warn
