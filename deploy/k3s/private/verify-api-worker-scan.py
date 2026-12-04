@@ -6,7 +6,6 @@ from base64 import b64decode
 from hashlib import sha256
 from pathlib import Path
 from runpy import run_path
-import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -17,6 +16,8 @@ from urllib.parse import urlsplit, urlunsplit
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import httpx
 import psycopg
+
+from broker_socket import broker_socket_identity
 
 from app.execution.isolated_scan import _bounded_file, _READINESS_DOMAIN, delivery_payload
 from app.execution.kubernetes_isolation import NAMESPACE, job_name, probe_job
@@ -207,11 +208,10 @@ class Provisioner:
                 stage = "host_swap"
                 assert len(Path("/proc/swaps").read_text().splitlines()) == 1
                 stage = "broker_socket"
-                endpoint = socket.lstat()
-                assert stat.S_ISSOCK(endpoint.st_mode) and endpoint.st_uid == BROKER_UID
+                endpoint = broker_socket_identity(socket, API_UID, BROKER_UID)
                 now = int(time())
                 payload = _READINESS_DOMAIN + _canonical({
-                    "broker": [endpoint.st_dev, endpoint.st_ino, endpoint.st_uid],
+                    "broker": endpoint,
                     "issued_at": now, "expires_at": now + 15, "profiles": profiles,
                 })
                 stage = "publish_signed_proof"
