@@ -62,3 +62,7 @@ Signed rollback now verifies the selected earlier signed target and its bounded 
 ### Report validation hardening
 
 All stored captures, scan replay and completed-scan imports share one structural validator. It checks the canonical digest, pinned repository/revision, vocabulary, fact identities, advisory references, version and coverage counters against bounded schemas. A digest proves internal consistency, not authenticated source or writer authority. The application database and operator-owned registry remain trusted boundaries.
+
+### Hardened flow vocabulary
+
+The new `flow-return/2` opt-in vocabulary treats quoted and non-type literal annotations as unresolved rather than confusing their value type with a declared type. Existing flow-return/1 and literal-return/1 facts, rule identities and replay semantics are preserved. The new vocabulary still models lexical type names rather than resolved Python bindings and is not a general type proof. Fresh homogeneous corpora and qualification are required. Both flow vocabularies retain the unknown-abstention gate and cross-repository support requirement.

@@ -1,6 +1,6 @@
 """Validate sanitized adaptive reports at every persistence/replay boundary."""
 from app.adaptive.core import (Fact, MAX_CAPTURE_BYTES, MAX_FACTS, REVISION,
-                               VOCABULARY, FLOW_VOCABULARY, VOCABULARIES,
+                               VOCABULARY, FLOW_VOCABULARIES, VOCABULARIES,
                                _check_hex, canonical, digest)
 
 _REQUIRED = {"repository", "revision", "version", "proposal", "advisories", "facts",
@@ -37,7 +37,7 @@ def validate_report(report, *, repository=None, revision=None):
     vocabulary = report.get("vocabulary", VOCABULARY)
     if not isinstance(vocabulary, str) or vocabulary not in VOCABULARIES:
         raise ValueError("invalid adaptive report vocabulary")
-    flow = vocabulary == FLOW_VOCABULARY
+    flow = vocabulary in FLOW_VOCABULARIES
     if ("vocabulary" in report) != flow:
         raise ValueError("noncanonical adaptive report vocabulary")
     data = report["facts"]

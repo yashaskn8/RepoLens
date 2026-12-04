@@ -132,3 +132,7 @@ Parent cdc1c058222776ab105ba970b3b61be090647508. Research: SQLite per-connection
 ## Cycle 012B — shared report consistency checks — candidate
 
 Parent 997d205dc83e27865f555eb47accacabbc91718f. Acceptance: preserve generated report shape; verify canonical digest, snapshot identity, vocabulary, fact and advisory references, coverage and limits uniformly at capture persistence/read, historical scan replay and scan import. Reject internally inconsistent reports even with a recomputed digest. Test malformed references, duplicates, version type, coverage, classification and mismatched fact repository. No confirmation authority or source-writer authentication claim. No new dependency, CI, main or benchmark change. Pending execution.
+
+## Cycle 012C — conservative annotation semantics — candidate
+
+Parent e56d25b9873b41de4da98cb58b226c768b4ff861. Python AST parsing is syntactic and cannot establish binding semantics (https://docs.python.org/3/library/ast.html). Acceptance: do not confuse quoted/non-type literal annotations with primitive declared types; keep prior vocabulary semantics for historical replay; use separate flow-return/2 identity with the same unknown abstention and qualification gates; verify both flow vocabularies through existing lifecycle and new annotation controls. No dynamic execution or broad claim of Python type soundness. No new dependency, CI, main or benchmark change. Combined qualification required because earlier candidate's focused workflow was superseded. Pending test execution.

@@ -28,7 +28,9 @@ MAX_CAPTURES = 128
 MAX_CAPTURE_BYTES = 256 * 1024
 VOCABULARY = "literal-return/1"
 FLOW_VOCABULARY = "flow-return/1"
-VOCABULARIES = frozenset({VOCABULARY, FLOW_VOCABULARY})
+HARDENED_FLOW_VOCABULARY = "flow-return/2"
+FLOW_VOCABULARIES = frozenset({FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY})
+VOCABULARIES = frozenset({VOCABULARY, *FLOW_VOCABULARIES})
 HEX = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -65,10 +67,10 @@ class Fact:
             raise ValueError("expected pinned revision")
         if type(self.line) is not int or not 1 <= self.line <= MAX_SOURCE:
             raise ValueError("invalid evidence line")
-        if self.vocabulary not in VOCABULARIES:
+        if not isinstance(self.vocabulary, str) or self.vocabulary not in VOCABULARIES:
             raise ValueError("unsupported fact vocabulary")
         for name, allowed in FEATURES.items():
-            if getattr(self, name) not in allowed:
+            if not isinstance(getattr(self, name), str) or getattr(self, name) not in allowed:
                 raise ValueError("invalid feature")
 
     @property
@@ -102,8 +104,8 @@ def extract_facts(source: bytes, *, repository: str, revision: str,
     if vocabulary not in VOCABULARIES:
         raise ValueError("unsupported fact vocabulary")
     tree = ast.parse(source.decode("utf-8"))
-    if vocabulary == FLOW_VOCABULARY:
-        return _extract_flow(tree, repository, revision, path_digest, expected_digest, diagnostics)
+    if vocabulary in FLOW_VOCABULARIES:
+        return _extract_flow(tree, repository, revision, path_digest, expected_digest, diagnostics, vocabulary)
     facts = []
     for fn in tree.body:
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or fn.decorator_list:
@@ -125,7 +127,7 @@ def extract_facts(source: bytes, *, repository: str, revision: str,
     return tuple(facts)
 
 
-def _extract_flow(tree, repository, revision, path_digest, expected_digest, diagnostics):
+def _extract_flow(tree, repository, revision, path_digest, expected_digest, diagnostics, vocabulary):
     from app.adaptive.flow import infer_returns, UnsupportedFlow
     facts = []
     unsupported = 0
@@ -136,9 +138,19 @@ def _extract_flow(tree, repository, revision, path_digest, expected_digest, diag
             unsupported += 1
             continue
         annotation = fn.returns
-        declared = annotation.id if isinstance(annotation, ast.Name) else _literal(annotation)
-        if declared not in FEATURES["annotation"]:
-            declared = "unknown"
+        if vocabulary == HARDENED_FLOW_VOCABULARY:
+            # Quoted annotations and non-type constants are unresolved, not
+            # the primitive type of the literal spelling.
+            if isinstance(annotation, ast.Name) and annotation.id in {"int", "float", "str", "bool"}:
+                declared = annotation.id
+            elif isinstance(annotation, ast.Constant) and annotation.value is None:
+                declared = "none"
+            else:
+                declared = "unknown"
+        else:
+            declared = annotation.id if isinstance(annotation, ast.Name) else _literal(annotation)
+            if declared not in FEATURES["annotation"]:
+                declared = "unknown"
         try:
             returns = infer_returns(fn, _literal)
         except UnsupportedFlow:
@@ -147,7 +159,7 @@ def _extract_flow(tree, repository, revision, path_digest, expected_digest, diag
         for line, returned in returns:
             facts.append(Fact(repository, revision, expected_digest, path_digest, line,
                 declared, returned, "async" if isinstance(fn, ast.AsyncFunctionDef) else "sync",
-                FLOW_VOCABULARY))
+                vocabulary))
             if len(facts) > MAX_FACTS:
                 raise ValueError("fact budget exceeded")
     if diagnostics is not None:
@@ -193,7 +205,7 @@ class Rule:
 
     def matches(self, fact):
         return (fact.vocabulary == self.vocabulary
-                and (self.vocabulary != FLOW_VOCABULARY or "unknown" not in (fact.annotation, fact.returned))
+                and (self.vocabulary not in FLOW_VOCABULARIES or "unknown" not in (fact.annotation, fact.returned))
                 and all(getattr(fact, key) == value for key, value in self.predicates))
 
 
@@ -219,7 +231,7 @@ class RuleUnion:
 
     def matches(self, fact):
         return (fact.vocabulary == self.vocabulary
-                and (self.vocabulary != FLOW_VOCABULARY or "unknown" not in (fact.annotation, fact.returned))
+                and (self.vocabulary not in FLOW_VOCABULARIES or "unknown" not in (fact.annotation, fact.returned))
                 and any(all(getattr(fact, key) == value for key, value in clause)
                         for clause in self.clauses))
 
@@ -279,7 +291,7 @@ def synthesize(development):
     _checked(development, "development")
     positives = [e.fact for e in development if e.label == "positive"]
     vocabulary = positives[0].vocabulary
-    if vocabulary == FLOW_VOCABULARY and (not _supported(positives) or any(
+    if vocabulary in FLOW_VOCABULARIES and (not _supported(positives) or any(
             "unknown" in (f.annotation, f.returned) for f in positives)):
         return None
     shared = [(key, getattr(positives[0], key)) for key in sorted(FEATURES)
@@ -332,7 +344,7 @@ def qualify(rule, development, validation):
     _checked(validation, "validation")
     if any(e.fact.vocabulary != rule.vocabulary for e in development + validation):
         raise ValueError("qualification vocabulary mismatch")
-    if rule.vocabulary == FLOW_VOCABULARY and not _supported([e.fact for e in validation if e.label == "positive"]):
+    if rule.vocabulary in FLOW_VOCABULARIES and not _supported([e.fact for e in validation if e.label == "positive"]):
         raise ValueError("insufficient cross-repository positive support")
     for field in ("repository", "source_digest"):
         if {getattr(e.fact, field) for e in development} & {getattr(e.fact, field) for e in validation}:

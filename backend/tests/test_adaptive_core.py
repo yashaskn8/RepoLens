@@ -738,12 +738,12 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     db.close()
 
 
-def _flow_facts(source, repo="flow", serial="one", diagnostics=None):
+def _flow_facts(source, repo="flow", serial="one", diagnostics=None, vocabulary=None):
     from app.adaptive.core import FLOW_VOCABULARY
     raw = (f"# {serial}\n" + source).encode()
     return extract_facts(raw, repository=digest(repo), revision="a"*40,
                          path_digest=digest("module.py"), expected_digest=hashlib.sha256(raw).hexdigest(),
-                         vocabulary=FLOW_VOCABULARY, diagnostics=diagnostics)
+                         vocabulary=vocabulary or FLOW_VOCABULARY, diagnostics=diagnostics)
 
 
 @pytest.mark.parametrize("body,expected", [
@@ -763,8 +763,10 @@ def test_flow_return_abstraction(body, expected):
     assert [fact.returned for fact in _flow_facts(body)] == expected
 
 
-def test_flow_vocabulary_lifecycle_and_historical_replay(tmp_path):
-    from app.adaptive.core import FLOW_VOCABULARY, Rule, qualify
+@pytest.mark.parametrize("flow_vocabulary", ["flow-return/1", "flow-return/2"])
+def test_flow_vocabulary_lifecycle_and_historical_replay(tmp_path, flow_vocabulary):
+    from app.adaptive.core import Rule, qualify
+    FLOW_VOCABULARY = flow_vocabulary
     from app.adaptive.repository import analyze_manifest
     cases = [
         ("def f() -> int:\n    x = None\n    return x\n", "positive"),
@@ -774,7 +776,7 @@ def test_flow_vocabulary_lifecycle_and_historical_replay(tmp_path):
         ("def f(flag) -> int:\n    if flag:\n        x = None\n    return x\n", "ambiguous"),
     ]
     def reviewed(partition):
-        return [Example(_flow_facts(body, f"{partition}-{i%2}", f"{partition}-{i}")[0],
+        return [Example(_flow_facts(body, f"{partition}-{i%2}", f"{partition}-{i}", vocabulary=flow_vocabulary)[0],
                         label, digest([partition, i]), partition) for i, (body, label) in enumerate(cases)]
     dev, val = reviewed("development"), reviewed("validation")
     rule = synthesize(dev)
@@ -878,3 +880,17 @@ def test_report_validation_rejects_inconsistent_evidence(tmp_path):
         with pytest.raises(ValueError):
             validate_report(changed(mutate))
     db.close()
+
+
+def test_hardened_annotation_vocabulary_preserves_legacy_facts():
+    from app.adaptive.core import FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY, Rule
+    source = b'def a() -> "int": return None\ndef b() -> 7: return None\ndef c() -> int: return None\ndef d() -> None: return None\n'
+    args = dict(repository=digest("r"), revision="a"*40, path_digest=digest("f"),
+                expected_digest=hashlib.sha256(source).hexdigest())
+    old = extract_facts(source, vocabulary=FLOW_VOCABULARY, **args)
+    hardened = extract_facts(source, vocabulary=HARDENED_FLOW_VOCABULARY, **args)
+    assert [f.annotation for f in old] == ["str", "int", "int", "none"]
+    assert [f.annotation for f in hardened] == ["unknown", "unknown", "int", "none"]
+    rule = Rule((("returned", "none"),), HARDENED_FLOW_VOCABULARY)
+    assert [rule.matches(f) for f in hardened] == [False, False, True, True]
+    assert not any(rule.matches(f) for f in old)
