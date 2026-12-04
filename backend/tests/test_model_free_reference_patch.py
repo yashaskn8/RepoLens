@@ -21,7 +21,7 @@ def fixture(source=SOURCE):
         source_tool="repolens-python-correctness", detector_kind="static_scanner",
         detector_id="ASYNC_BLOCKING_CALL", evidences=[Evidence(file_path="main.py", start_line=5, end_line=5)])
     manifest = RepositoryManifest(repository_url="https://github.com/example/project", commit_hash="a"*40,
-        files=[FileEntry(path="main.py", language="python", size_bytes=len(source.encode()),
+        files=[FileEntry(path="main.py", language="python", lines_count=len(source.splitlines()), size_bytes=len(source.encode()),
         content_sha256=hashlib.sha256(source.encode()).hexdigest())])
     return finding, manifest, build_model_free_plan(finding, manifest=manifest)
 

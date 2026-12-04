@@ -161,3 +161,18 @@ async def test_local_mode_requires_explicit_response_identity_and_completion(mon
         await OllamaAdapter(enabled=True, model="local-test").generate(
             request(capability=ModelCapability.CLASSIFICATION, max_tokens=32)
         )
+
+
+def test_model_free_router_never_constructs_default_adapters(monkeypatch):
+    from app.llm import router as router_module
+
+    monkeypatch.setattr(get_settings(), "AI_EXECUTION_MODE", "DETERMINISTIC")
+    for name in ("GeminiAdapter", "GroqAdapter", "NvidiaAdapter", "HuggingFaceAdapter",
+                 "CloudflareAdapter", "MistralAdapter", "OpenRouterAdapter", "OllamaAdapter"):
+        monkeypatch.setattr(router_module, name, MagicMock(side_effect=AssertionError("unexpected provider initialization")))
+    assert LLMRouter()._adapters == {}
+
+
+def test_explicit_empty_adapter_map_is_respected(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AI_EXECUTION_MODE", "HYBRID")
+    assert LLMRouter(adapters={})._adapters == {}

@@ -32,7 +32,7 @@ async def test_supported_plan_without_generation(monkeypatch):
     router = AsyncMock()
     finding = _finding()
     manifest = RepositoryManifest(repository_url="https://github.com/example/repo",
-        commit_hash="a" * 40, files=[FileEntry(path="main.py")])
+        commit_hash="a" * 40, files=[FileEntry(path="main.py", language="python", lines_count=3)])
     plan = await FixPlannerAgent(router=router).plan(finding, None, manifest=manifest)
     assert plan.finding_id == finding.id
     assert plan.files_expected_to_change == ["main.py"]
@@ -81,7 +81,7 @@ async def test_model_free_planning_service_does_not_require_retrieval(monkeypatc
     agent = AsyncMock()
     finding = _finding()
     manifest = RepositoryManifest(repository_url="https://github.com/example/repo",
-        commit_hash="a" * 40, files=[FileEntry(path="main.py")])
+        commit_hash="a" * 40, files=[FileEntry(path="main.py", language="python", lines_count=3)])
     plan = await FixPlanningService(agent=agent).create_fix_plan(
         finding, context_engine=context, manifest=manifest,
     )
@@ -89,3 +89,15 @@ async def test_model_free_planning_service_does_not_require_retrieval(monkeypatc
     assert plan.validation_report.is_valid
     context.build_context_bundle.assert_not_awaited()
     agent.plan.assert_not_awaited()
+
+
+@pytest.mark.parametrize("metadata", [
+    {"is_binary": True}, {"skipped_reason": "excluded"},
+    {"language": "text"}, {"lines_count": 1},
+])
+def test_plan_requires_analyzed_source_and_valid_location(metadata):
+    entry = FileEntry(**({"path": "main.py", "language": "python", "lines_count": 3} | metadata))
+    manifest = RepositoryManifest(repository_url="https://github.com/example/repo",
+        commit_hash="a" * 40, files=[entry])
+    with pytest.raises(ValueError, match="authorized source"):
+        build_model_free_plan(_finding(), manifest=manifest)

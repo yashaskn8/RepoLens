@@ -33,7 +33,15 @@ def supports_model_free_plan(finding: Finding) -> bool:
 def build_model_free_plan(finding: Finding, *, manifest=None, context_bundle=None, repository_graph=None) -> FixPlan:
     if not supports_model_free_plan(finding):
         raise ValueError("No qualified deterministic fix plan is available for this finding.")
-    path = finding.evidences[0].file_path
+    evidence = finding.evidences[0]
+    path = evidence.file_path
+    if manifest is None or not any(
+        entry.path == path and not entry.is_binary and entry.skipped_reason is None
+        and entry.language == "python" and entry.lines_count >= evidence.start_line
+        and (evidence.end_line is None or evidence.start_line <= evidence.end_line <= entry.lines_count)
+        for entry in manifest.files
+    ):
+        raise ValueError("Deterministic plan lacks authorized source evidence.")
     root, objective, check = _RULES[finding.detector_id]
     plan = FixPlan(
         finding_id=finding.id,
