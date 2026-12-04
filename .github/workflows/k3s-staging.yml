@@ -59,9 +59,10 @@ jobs:
           printf '%s\n' "$source_sha" > k3s-evidence/source-revision.txt
           printf '%s\n' "$GITHUB_SHA" > k3s-evidence/workflow-revision.txt
           docker pull python:3.12-slim
-          docker pull node:22-bookworm-slim
+          # Trixie carries the patched zlib release reported by Debian for CVE-2023-45853.
+          node='node:22.23.5-trixie-slim@sha256:f0960f8dc047f358e3fb428f36ccba21732194fa5f0cac849f401e63e62fb9e6'
+          docker pull "$node"
           py=$(docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}')
-          node=$(docker image inspect node:22-bookworm-slim --format '{{index .RepoDigests 0}}')
           printf '%s\n%s\n' "$py" "$node" > k3s-evidence/base-images.txt
           docker build --build-arg PYTHON_BASE="$py" --build-arg SOURCE_COMMIT="$source_sha" -t repolens-backend:local backend
           docker build --build-arg NODE_BASE="$node" --build-arg SOURCE_COMMIT="$source_sha" --build-arg NEXT_PUBLIC_API_BASE_URL=https://repolens.invalid -t repolens-frontend:local frontend

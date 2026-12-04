@@ -134,6 +134,14 @@ def test_locked_python_policy_exempts_issue_only_workflows_but_rejects_floating_
         )
 
 
+def test_arm64_frontend_base_uses_digest_pinned_patched_debian_release():
+    workflow = (_WORKFLOWS / "k3s-staging.yml").read_text(encoding="utf-8")
+    assert re.search(r"node='node:22[.][0-9]+[.][0-9]+-trixie-slim@sha256:[0-9a-f]{64}'", workflow)
+    assert 'docker pull "$node"' in workflow
+    assert 'NODE_BASE="$node"' in workflow
+    assert "node:22-bookworm-slim" not in workflow
+
+
 def test_service_images_are_digest_pinned():
     ci = (_WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
     image_lines = [line.strip() for line in ci.splitlines() if line.strip().startswith("image:")]
