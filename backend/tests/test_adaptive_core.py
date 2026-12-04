@@ -355,7 +355,7 @@ def test_registry_rejects_reused_holdout_and_cross_owner_versions(tmp_path):
     owner = digest("owner")
     a = LocalKnowledge(path, owner, digest("a"))
     b = LocalKnowledge(path, owner, digest("b"))
-    foreign = LocalKnowledge(path, digest("foreign"), digest("a"))
+    foreign = LocalKnowledge(path, digest("foreign"), digest("foreign-experiment"))
     for e in corpus("development", "base"):
         a.record(e)
     val = corpus("validation", "val")
@@ -376,6 +376,8 @@ def test_registry_rejects_reused_holdout_and_cross_owner_versions(tmp_path):
         foreign.evaluate([], version)
     with pytest.raises(ValueError, match="unknown version"):
         foreign.rollback(version, digest("approval"))
+    with pytest.raises(ValueError, match="distinct registered experiment"):
+        foreign.inherit_development(digest("foreign-experiment"))
     with pytest.raises(ValueError, match="unknown previous"):
         foreign.inherit_development(digest("a"))
     assert foreign.evaluate([]) == {"version": None, "advisories": []}
