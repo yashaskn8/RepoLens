@@ -12,6 +12,8 @@ from app.agents.helpers import extract_json_block
 from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR, PYTHON_CORRECTNESS_SOURCE
 from app.agent_runtime.prompt_overlay import resolve_agent_prompt, resolve_agent_prompt_version
 from app.evaluation.context_tool.overlay import evidence_ids_from_payload, record_model_presentation
+from app.ingestion.git_inventory import InventoryBound
+from app.ingestion.schemas import FileEntry
 from app.agents.state import AnalysisState
 from app.context.runtime import AnalysisRuntimeContext, get_scan_context_engine, get_scan_runtime, resolve_analysis_llm_router
 from app.llm.budgets import REPOSITORY_VERIFICATION_BUDGET
@@ -38,6 +40,7 @@ _DETERMINISTIC_DETECTOR_KINDS = frozenset({
 })
 MAX_VERIFIER_EVIDENCE_LINES = 120
 MAX_VERIFIER_EVIDENCE_BYTES = 12_000
+MAX_INDEXED_ATTESTATION_FILES = 24
 
 
 def _normalize_title_key(title: str) -> str:
@@ -259,6 +262,58 @@ class _SourceAttestation:
     context_notes: str
 
 
+def _active_attestation_index(state: AnalysisState, store, repo_dir: str, commit_hash: str):
+    from app.indexing.persistent import identity
+
+    index = getattr(store, "persistent_index", None)
+    summary = state.get("manifest_summary") or {}
+    authority = summary.get("index_authority")
+    tenant_id = state.get("tenant_id")
+    repository_url = state.get("repository_url")
+    if (index is None or not authority or not tenant_id or not repository_url
+            or repository_url != store.manifest.repository_url):
+        return None
+    try:
+        snapshot = index.snapshot()
+        if (index.building or snapshot.status != "SEALED" or snapshot.commit_sha != commit_hash
+                or index.commit_sha != commit_hash or snapshot.tenant_id != tenant_id
+                or snapshot.repository_id != identity(repository_url)
+                or snapshot.policy_digest != index.producer
+                or authority != {"snapshot_id": snapshot.id, "tenant_id": tenant_id,
+                                 "repository_id": snapshot.repository_id, "commit_sha": commit_hash,
+                                 "producer_digest": snapshot.policy_digest}
+                or Path(index.repo_dir).resolve() != Path(repo_dir).resolve()):
+            return None
+    except (InventoryBound, OSError, RuntimeError, ValueError):
+        return None
+    return index
+
+
+def _read_indexed_attestation_file(index, path: str, max_file_bytes: int) -> tuple[FileEntry, bytes] | None:
+    """Read an indexed regular Git blob and validate it against its source projection."""
+    try:
+        limit = min(max_file_bytes, index.limits.max_file_bytes)
+        entry = index.file_entry(path)
+        if (entry is None or entry.path != path or entry.mode not in {"100644", "100755"}
+                or entry.classification != "SOURCE" or not 0 < entry.size_bytes <= limit):
+            return None
+        projection = index.file_projection(path)
+        if projection is None:
+            return None
+        file_payload = dict(projection.payload["file"])
+        file_payload.setdefault("content_sha256", projection.payload.get("source_sha256"))
+        file = FileEntry.model_validate(file_payload)
+        if (file.path != path or file.size_bytes != entry.size_bytes or file.is_binary
+                or file.skipped_reason or file.content_sha256 != projection.content_hash):
+            return None
+        raw = index.inventory.read_object(entry.object_id, kind="blob", max_bytes=limit)
+        if len(raw) == file.size_bytes:
+            return file, raw
+    except (InventoryBound, KeyError, OSError, TypeError, ValueError):
+        pass
+    return None
+
+
 def _attest_repository_evidence(
     repo_dir: str,
     rel_path: str,
@@ -266,21 +321,21 @@ def _attest_repository_evidence(
     end_line: Optional[int],
     commit_hash: str,
     manifest: Any,
+    *,
+    persistent_index=None,
+    indexed_files: dict[str, tuple[FileEntry, bytes] | None] | None = None,
 ) -> Tuple[Optional[_SourceAttestation], str]:
     """Validate a locator and bind it to exact bytes from the checked repository."""
     if not repo_dir or not rel_path or manifest is None:
         return None, "Missing required repository workspace, manifest, or file path."
 
-    from app.core.path_confinement import PathTraversalError, resolve_safe_path
+    from app.core.path_confinement import resolve_safe_path
 
     try:
         abs_path_obj = resolve_safe_path(repo_dir, rel_path)
         abs_path = str(abs_path_obj)
-    except PathTraversalError:
-        return None, f"Invalid evidence path: '{rel_path}' escapes the repository workspace."
-
-    if not os.path.exists(abs_path) or not os.path.isfile(abs_path):
-        return None, f"Fabricated file: '{rel_path}' does not exist in repository workspace."
+    except (OSError, RuntimeError, ValueError):
+        return None, f"Invalid evidence path: '{rel_path}' cannot be confined to the repository workspace."
 
     root = Path(repo_dir).resolve()
     canonical_path = abs_path_obj.relative_to(root).as_posix()
@@ -294,8 +349,20 @@ def _attest_repository_evidence(
         ),
         None,
     )
+    max_file_bytes = int(get_settings().MAX_FILE_SIZE_BYTES)
+    source_bytes = None
+    if file_entry is None and persistent_index is not None and indexed_files is not None and rel_path == canonical_path:
+        if canonical_path not in indexed_files:
+            if len(indexed_files) >= MAX_INDEXED_ATTESTATION_FILES:
+                return None, "Indexed evidence file attestation budget exhausted."
+            indexed_files[canonical_path] = _read_indexed_attestation_file(persistent_index, canonical_path, max_file_bytes)
+        indexed = indexed_files[canonical_path]
+        if indexed is not None:
+            file_entry, source_bytes = indexed
     if file_entry is None:
-        return None, f"Unauthorized evidence file: '{canonical_path}' is not present in the repository manifest."
+        if not os.path.isfile(abs_path) and persistent_index is None:
+            return None, f"Fabricated file: '{rel_path}' does not exist in repository workspace."
+        return None, f"Unauthorized evidence file: '{canonical_path}' is not present in the repository manifest or authorized index."
     if getattr(file_entry, "is_binary", False) or getattr(file_entry, "skipped_reason", None):
         return None, f"Unsupported evidence file: '{canonical_path}' is binary or was skipped during ingestion."
 
@@ -303,14 +370,16 @@ def _attest_repository_evidence(
     if not isinstance(expected_file_digest, str) or len(expected_file_digest) != 64:
         return None, f"Repository evidence file '{canonical_path}' has no immutable content digest."
 
-    max_file_bytes = int(get_settings().MAX_FILE_SIZE_BYTES)
-    try:
-        if file_entry.size_bytes > max_file_bytes or os.path.getsize(abs_path) > max_file_bytes:
-            return None, f"Evidence file exceeds the configured {max_file_bytes}-byte attestation limit."
-        with open(abs_path, "rb") as source_file:
-            source_bytes = source_file.read(max_file_bytes + 1)
-    except OSError as exc:
-        return None, f"Unreadable evidence file: '{rel_path}' ({exc.__class__.__name__})."
+    if source_bytes is None:
+        if not os.path.isfile(abs_path):
+            return None, f"Fabricated file: '{rel_path}' does not exist in repository workspace."
+        try:
+            if file_entry.size_bytes > max_file_bytes or os.path.getsize(abs_path) > max_file_bytes:
+                return None, f"Evidence file exceeds the configured {max_file_bytes}-byte attestation limit."
+            with open(abs_path, "rb") as source_file:
+                source_bytes = source_file.read(max_file_bytes + 1)
+        except OSError as exc:
+            return None, f"Unreadable evidence file: '{rel_path}' ({exc.__class__.__name__})."
     if len(source_bytes) > max_file_bytes:
         return None, f"Evidence file exceeds the configured {max_file_bytes}-byte attestation limit."
     if len(source_bytes) != file_entry.size_bytes:
@@ -326,8 +395,8 @@ def _attest_repository_evidence(
     if start_line is None and end_line is not None:
         return None, "Invalid line range: end_line cannot be supplied without start_line."
 
-    canonical_start = start_line or 1
-    canonical_end = end_line or (canonical_start if start_line is not None else min(50, total_lines))
+    canonical_start = 1 if start_line is None else start_line
+    canonical_end = end_line if end_line is not None else (canonical_start if start_line is not None else min(50, total_lines))
     if canonical_start < 1 or canonical_start > total_lines:
         return None, (
             f"Invalid line range: start_line {canonical_start} exceeds total file lines ({total_lines})."
@@ -381,7 +450,7 @@ def _rejection_record(
     }
 
 
-def _attest_coroutine_proof(candidate, repo_dir, commit_hash, manifest) -> str:
+def _attest_coroutine_proof(candidate, attest) -> str:
     """Recheck every binding in a source-issued interprocedural proof."""
     if (candidate.source_tool != PYTHON_CORRECTNESS_SOURCE or candidate.model_metadata is not None
         or not 3 <= len(candidate.evidences) <= 7):
@@ -391,14 +460,12 @@ def _attest_coroutine_proof(candidate, repo_dir, commit_hash, manifest) -> str:
     for evidence in support:
         if evidence.start_line is None or evidence.end_line is None:
             return "Cross-file coroutine proof has an unlocalized binding."
-        locator, error = _attest_repository_evidence(
-            repo_dir, evidence.file_path, evidence.start_line, evidence.end_line, commit_hash, manifest,
-        )
+        locator, error = attest(evidence.file_path, evidence.start_line, evidence.end_line)
         if locator is None:
             return error
         attested.append(evidence.model_copy(update={
             "file_path": locator.file_path, "start_line": locator.start_line,
-            "end_line": locator.end_line, "code_snippet": locator.code_snippet,
+            "end_line": locator.end_line, "code_snippet": redact_secrets(locator.code_snippet),
             "context_notes": locator.context_notes,
         }))
     if all(evidence.file_path == primary.file_path for evidence in attested):
@@ -523,7 +590,7 @@ async def run_verifier_agent(
 ) -> Dict[str, Any]:
     """Rigorously verify candidate findings against 7 independent criteria:
     
-    1. File exists in workspace
+    1. File bytes match the active manifest or sealed source projection
     2. Symbol / line evidence exists within file bounds
     3. Evidence actually supports the claim (with independent ContextEngine retrieval)
     4. Contradictory evidence is absent
@@ -550,7 +617,8 @@ async def run_verifier_agent(
     if active_runtime is None:
         active_runtime = get_scan_runtime(str(scan_id))
 
-    active_manifest = getattr(getattr(active_runtime, "evidence_store", None), "manifest", None)
+    evidence_store = getattr(active_runtime, "evidence_store", None)
+    active_manifest = getattr(evidence_store, "manifest", None)
     commit_hash = str(
         state.get("commit_hash")
         or getattr(active_manifest, "commit_sha", None)
@@ -576,6 +644,15 @@ async def run_verifier_agent(
             "revision_target_ids": [],
         }
 
+    persistent_index = _active_attestation_index(state, evidence_store, repo_dir, commit_hash)
+    indexed_files: dict[str, tuple[FileEntry, bytes] | None] = {}
+
+    def attest(path, start_line, end_line):
+        return _attest_repository_evidence(
+            repo_dir, path, start_line, end_line, commit_hash, active_manifest,
+            persistent_index=persistent_index, indexed_files=indexed_files,
+        )
+
     seen_signatures: Set[Tuple[str, Optional[str], Optional[int]]] = set()
     attested_candidate_ids: Set[str] = set()
     candidates_for_llm: List[Tuple[Finding, str, TaskPolicy, str, str]] = []
@@ -598,14 +675,7 @@ async def run_verifier_agent(
 
         # 1. Validate the locator and replace all model-supplied evidence content
         # with exact bytes from the checked repository before any model sees it.
-        attestation, attestation_error = _attest_repository_evidence(
-            repo_dir,
-            file_path,
-            evidence.start_line,
-            evidence.end_line,
-            str(commit_hash),
-            active_manifest,
-        )
+        attestation, attestation_error = attest(file_path, evidence.start_line, evidence.end_line)
         if attestation is None:
             rejected_findings.append(_rejection_record(
                 candidate,
@@ -617,11 +687,11 @@ async def run_verifier_agent(
         evidence.file_path = attestation.file_path
         evidence.start_line = attestation.start_line
         evidence.end_line = attestation.end_line
-        evidence.code_snippet = attestation.code_snippet
+        evidence.code_snippet = redact_secrets(attestation.code_snippet)
         evidence.context_notes = attestation.context_notes
 
         if candidate.detector_id == CROSS_FILE_COROUTINE_DETECTOR:
-            proof_error = _attest_coroutine_proof(candidate, repo_dir, str(commit_hash), active_manifest)
+            proof_error = _attest_coroutine_proof(candidate, attest)
             if proof_error:
                 rejected_findings.append(_rejection_record(
                     candidate, verdict=VerificationVerdict.REJECTED, reason=proof_error,
@@ -648,7 +718,7 @@ async def run_verifier_agent(
             verified_findings.append(candidate)
             continue
 
-        code_slice = _bounded_text(attestation.code_snippet, 5_000)
+        code_slice = _bounded_text(evidence.code_snippet, 5_000)
 
         # 4. Independent Supporting Evidence Retrieval
         independent_context = ""
@@ -663,7 +733,8 @@ async def run_verifier_agent(
                 )
                 if ind_bundle.relevant_chunks:
                     independent_context = "\n".join(
-                        f"Independent retrieved evidence ({c.chunk.file_path}:{c.chunk.start_line}):\n{c.chunk.content[:500]}"
+                        f"Independent retrieved evidence ({c.chunk.file_path}:{c.chunk.start_line}):\n"
+                        f"{redact_secrets(c.chunk.content)[:500]}"
                         for c in ind_bundle.relevant_chunks
                     )
             except Exception:

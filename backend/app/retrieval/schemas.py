@@ -28,6 +28,7 @@ class RetrievalQuery(BaseModel):
         return value
 
     top_k: int = Field(default=10, ge=1, le=100, description="Maximum number of fused results to return")
+    use_dense: bool = Field(default=True, description="Allow semantic retrieval using query embeddings")
     use_reranker: bool = Field(default=True, description="Apply available neural reranking to non-file queries")
     analysis_intent: str = Field(
         default="general",

@@ -461,7 +461,7 @@ class RetrievalService:
             exact_symbol |= chunk.symbol.casefold() == requested_path.casefold()
         single_symbol = query.top_k == 1 and len(exact_results) == 1 and requested_path.isidentifier() and exact_symbol
         dense_results = []
-        if not exact_file and not single_symbol:
+        if query.use_dense and not exact_file and not single_symbol:
             dense_results = await self._search_dense(
                 query.query,
                 top_k=min(self.MAX_RERANK_CANDIDATES, query.top_k * 2),

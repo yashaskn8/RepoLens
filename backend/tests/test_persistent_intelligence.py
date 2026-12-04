@@ -364,6 +364,71 @@ def indexed_repository(tmp_path):
     engine.dispose()
 
 
+def test_verifier_attests_sealed_source_outside_manifest_without_trusting_the_worktree(indexed_repository):
+    from app.agents import verifier
+    from app.analysis.store import EvidenceStore
+    from app.ingestion.schemas import FileEntry
+
+    repo, _, _, factory = indexed_repository
+    index = factory(limits=replace(IndexLimits(), manifest_files=1))
+    try:
+        manifest = index.build_manifest()
+        assert [file.path for file in manifest.files] == ["a.py"]
+        store = EvidenceStore(manifest)
+        store.persistent_index = index
+        authority = {
+            "snapshot_id": index.snapshot_id, "tenant_id": index.tenant_id,
+            "repository_id": index.repository_id, "commit_sha": index.commit_sha,
+            "producer_digest": index.producer,
+        }
+        state = {
+            "tenant_id": index.tenant_id, "repository_url": index.repository_url,
+            "manifest_summary": {"index_authority": authority},
+        }
+        assert verifier._active_attestation_index(state, store, str(repo), index.commit_sha) is index
+        for field in authority:
+            other_authority = {**authority, field: "foreign"}
+            other_state = {**state, "manifest_summary": {"index_authority": other_authority}}
+            assert verifier._active_attestation_index(other_state, store, str(repo), index.commit_sha) is None
+        assert verifier._active_attestation_index({**state, "tenant_id": "other"}, store, str(repo), index.commit_sha) is None
+        assert verifier._active_attestation_index(state, store, str(repo), "b" * 40) is None
+
+        (repo / "b.py").unlink()
+        files = {}
+
+        def attest(path, start=1, end=2, manifest=manifest):
+            return verifier._attest_repository_evidence(
+                str(repo), path, start, end, index.commit_sha, manifest,
+                persistent_index=index, indexed_files=files,
+            )
+
+        with patch.object(index.inventory, "read_object", wraps=index.inventory.read_object) as read:
+            accepted, reason = attest("b.py")
+            assert accepted and not reason and accepted.code_snippet == "async def refresh():\n    time.sleep(1)\n"
+            assert attest("b.py", 2, 2)[0].code_snippet == "    time.sleep(1)\n"
+            assert attest("b.py", 0, 1)[0] is None
+            assert attest("b.py", 1, 3)[0] is None
+            assert read.call_count == 1
+        assert attest("vendor/unsafe.py")[0] is None
+        assert attest("../b.py")[0] is None
+        assert attest(".git/config")[0] is None
+        with patch.object(verifier, "MAX_INDEXED_ATTESTATION_FILES", len(files)):
+            assert "budget exhausted" in attest("unlisted.py")[1]
+
+        files.clear()
+        raw = b"async def refresh():\n    time.sleep(9)\n"
+        with patch.object(index.inventory, "read_object", return_value=raw):
+            assert attest("b.py")[0] is None
+        files.clear()
+        excluded = manifest.model_copy(update={"files": [
+            FileEntry(path="b.py", skipped_reason="excluded_by_manifest"),
+        ]})
+        with patch.object(index, "file_projection", side_effect=AssertionError("explicit skip must win")):
+            assert attest("b.py", manifest=excluded)[0] is None
+    finally:
+        index.close()
+
+
 @pytest.mark.asyncio
 async def test_persistent_retrieval_prioritizes_a_query_identifier_over_prose(indexed_repository):
     from app.graph.persistent import PersistentRepositoryGraph
