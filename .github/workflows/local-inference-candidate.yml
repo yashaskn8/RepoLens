@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      CANDIDATE_SHA: cdc118154e903b8286eeaebda530ac5c1273d340
+      CANDIDATE_SHA: 7e439ae8f3fad5ebf7275afb77cb1a25c718896c
       TESTING: "true"
       ENVIRONMENT: "development"
       GITHUB_DELIVERY_ENABLED: "false"
@@ -49,7 +49,7 @@ jobs:
         working-directory: backend
         run: |
           uv run --locked --extra dev --extra observability python -m compileall -q app
-          uv run --locked --extra dev --extra observability python -m pytest -q tests/test_ai_execution_mode.py tests/test_llm_router.py tests/test_multi_provider_router.py tests/test_capability_ai_gateway.py tests/test_ollama_adapter.py tests/test_ai_admission_economy.py tests/test_local_embeddings.py tests/test_hybrid_retrieval.py tests/test_full_analysis_evaluation.py tests/test_verifier_rigor.py tests/test_verifier_attestation_bounds.py tests/test_deterministic_core_contracts.py tests/test_candidate_first_analysis.py tests/test_evidence_investigator.py tests/test_local_investigator_planner.py --junitxml=../local-inference.xml
+          uv run --locked --extra dev --extra observability python -m pytest -q tests/test_ai_execution_mode.py tests/test_llm_router.py tests/test_multi_provider_router.py tests/test_capability_ai_gateway.py tests/test_ollama_adapter.py tests/test_ai_admission_economy.py tests/test_local_embeddings.py tests/test_hybrid_retrieval.py tests/test_full_analysis_evaluation.py tests/test_verifier_rigor.py tests/test_verifier_attestation_bounds.py tests/test_deterministic_core_contracts.py tests/test_candidate_first_analysis.py tests/test_evidence_investigator.py tests/test_local_investigator_planner.py tests/test_persistent_intelligence.py --junitxml=../local-inference.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -64,14 +64,14 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: cdc118154e903b8286eeaebda530ac5c1273d340
+      candidate_sha: 7e439ae8f3fad5ebf7275afb77cb1a25c718896c
 
   offline-public-scans:
     needs: focused-regressions
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: cdc118154e903b8286eeaebda530ac5c1273d340
+      CANDIDATE_SHA: 7e439ae8f3fad5ebf7275afb77cb1a25c718896c
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -134,7 +134,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      CANDIDATE_SHA: cdc118154e903b8286eeaebda530ac5c1273d340
+      CANDIDATE_SHA: 7e439ae8f3fad5ebf7275afb77cb1a25c718896c
       LOCAL_MODEL: "qwen2.5-coder:1.5b-instruct"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -199,6 +199,7 @@ jobs:
                 "$2" -m app.evaluation.campaign local-smoke --model "$OLLAMA_MODEL" --allow-live > "$3/structured-smoke.json"
                 "$2" -m app.evaluation.campaign.local_code_probe --model "$OLLAMA_MODEL" --allow-live > "$3/code-probe.json"
                 "$2" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"model_identity_stable\"]; print(d[\"correct\"],d[\"count\"])" "$3/code-probe.json"
+                "$2" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"status\"] == \"PASSED\"" "$3/structured-smoke.json"
               '"'"' bash "$5" "$6" "$7"
           ' bash "$USER" "$HOME" "$RUNNER_TEMP/ollama-models" "$LOCAL_MODEL" "$RUNNER_TEMP/ollama-runtime/bin/ollama" "$PWD/.venv/bin/python" "$RUNNER_TEMP/repolens-local-results"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
