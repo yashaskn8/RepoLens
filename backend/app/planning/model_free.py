@@ -10,6 +10,16 @@ _RULES = {
         "Review the delay and replace it with an awaited asynchronous equivalent where behavior permits.",
         "Verify the delay semantics, cancellation behavior, and asynchronous responsiveness in trusted tests.",
     ),
+    "UNAWAITED_ASYNC_CALL": (
+        "A source-issued detector identifies a coroutine result discarded without awaiting or scheduling.",
+        "Establish the intended execution and task ownership; await the coroutine or use an appropriate owned task where the contract permits.",
+        "Verify ordering, exception propagation, cancellation, and caller behavior in trusted tests.",
+    ),
+    "ROUNDING_UNIT_BOUNDARY": (
+        "A source-issued numeric witness shows a rounded quantity reaching its current unit boundary.",
+        "Establish the intended output normalization contract before deciding whether to carry into the next unit.",
+        "Check values just below, at, and above the boundary, including the declared rounding precision, in trusted tests.",
+    ),
     "BROAD_EXCEPTION_SWALLOW": (
         "A source-issued detector identifies a broad handler that discards caught errors.",
         "Review the intended exception contract and handle expected failures explicitly.",
