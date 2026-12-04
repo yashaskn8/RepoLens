@@ -616,6 +616,8 @@ async def execute_background_scan(
                     commit_sha=commit_sha,
                     manifest=evidence_store.manifest,
                     evidences=f.evidences,
+                    persistent_index=persistent_index,
+                    tenant_id=tenant_id,
                 )
             except (TypeError, ValueError, OSError):
                 candidate_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)

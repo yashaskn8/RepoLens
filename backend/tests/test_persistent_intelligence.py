@@ -1181,3 +1181,36 @@ def test_projection_facts_reject_invalid_utf8_instead_of_indexing_changed_text()
     entry = FileEntry(path="src/main.py", language="python", size_bytes=1, lines_count=1)
     with pytest.raises(InventoryBound, match="projection_source_encoding_invalid"):
         persist_facts(indexed, projection, entry, bytes([255]))
+
+
+def test_omitted_index_evidence_requires_sealed_authority_and_unchanged_bytes(indexed_repository):
+    from app.agents.verifier import _attest_repository_evidence
+    from app.services.finding_grounding import canonicalize_repository_evidences
+
+    repo, _, _, factory = indexed_repository
+    index = factory(limits=replace(IndexLimits(), manifest_bytes=1))
+    manifest = index.build_manifest()
+    assert not manifest.files
+    path = "a.py"
+    commit = index.commit_sha
+
+    def attest(tenant):
+        return _attest_repository_evidence(
+            str(repo), path, 1, 2, commit, manifest,
+            persistent_index=index, tenant_id=tenant,
+        )[0]
+
+    def publish(tenant):
+        return canonicalize_repository_evidences(
+            repo_dir=str(repo), commit_sha=commit, manifest=manifest,
+            evidences=[{"file_path": path, "start_line": 1, "end_line": 2}],
+            persistent_index=index, tenant_id=tenant,
+        )
+
+    assert attest("tenant-a") is not None
+    assert len(publish("tenant-a")) == 1
+    assert attest("tenant-b") is None
+    assert not publish("tenant-b")
+    (repo / path).write_bytes(b"def load(value):\n    return False\n")
+    assert attest("tenant-a") is None
+    assert not publish("tenant-a")

@@ -266,6 +266,9 @@ def _attest_repository_evidence(
     end_line: Optional[int],
     commit_hash: str,
     manifest: Any,
+    *,
+    persistent_index=None,
+    tenant_id: str = "",
 ) -> Tuple[Optional[_SourceAttestation], str]:
     """Validate a locator and bind it to exact bytes from the checked repository."""
     if not repo_dir or not rel_path or manifest is None:
@@ -294,8 +297,17 @@ def _attest_repository_evidence(
         ),
         None,
     )
+    if file_entry is None and persistent_index is not None:
+        from app.indexing.evidence_authority import resolve_indexed_evidence_file
+
+        if rel_path != canonical_path:
+            return None, "Noncanonical indexed evidence path."
+        file_entry = resolve_indexed_evidence_file(
+            persistent_index, manifest, canonical_path,
+            repo_dir=repo_dir, commit_sha=commit_hash, tenant_id=tenant_id,
+        )
     if file_entry is None:
-        return None, f"Unauthorized evidence file: '{canonical_path}' is not present in the repository manifest."
+        return None, f"Unauthorized evidence file: '{canonical_path}' is not present in the repository manifest or sealed index."
     if getattr(file_entry, "is_binary", False) or getattr(file_entry, "skipped_reason", None):
         return None, f"Unsupported evidence file: '{canonical_path}' is binary or was skipped during ingestion."
 
@@ -550,7 +562,9 @@ async def run_verifier_agent(
     if active_runtime is None:
         active_runtime = get_scan_runtime(str(scan_id))
 
-    active_manifest = getattr(getattr(active_runtime, "evidence_store", None), "manifest", None)
+    active_store = getattr(active_runtime, "evidence_store", None)
+    active_manifest = getattr(active_store, "manifest", None)
+    persistent_index = getattr(active_store, "persistent_index", None)
     commit_hash = str(
         state.get("commit_hash")
         or getattr(active_manifest, "commit_sha", None)
@@ -605,6 +619,8 @@ async def run_verifier_agent(
             evidence.end_line,
             str(commit_hash),
             active_manifest,
+            persistent_index=persistent_index,
+            tenant_id=str(state.get("tenant_id") or ""),
         )
         if attestation is None:
             rejected_findings.append(_rejection_record(
