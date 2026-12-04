@@ -118,3 +118,16 @@ def test_chainbrain_ai_disabled_api_checks_ownership_and_does_not_charge(client,
     assert result.json()["detail"]["error_code"] == "CHAINBRAIN_AI_DISABLED"
     called.assert_not_awaited()
     quota.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_model_free_explanation_never_invokes_injected_router(monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "AI_EXECUTION_MODE", "DETERMINISTIC")
+    fake = AsyncMock()
+    result = await explain_with_ai(
+        _SIGNAL, tenant_id=str(uuid4()), request_id="deterministic", router=fake,
+    )
+    fake.generate.assert_not_awaited()
+    assert result == deterministic_explanation(_SIGNAL)
