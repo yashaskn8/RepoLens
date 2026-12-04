@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 3e289559878648e93cd0d99d357c1f75305a2632
+      CANDIDATE_SHA: 267f0eda817600ca3647eb1e014772df54067667
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -76,14 +76,14 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: 3e289559878648e93cd0d99d357c1f75305a2632
+      candidate_sha: 267f0eda817600ca3647eb1e014772df54067667
 
   offline-public-scans:
     needs: isolated-security-regression
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 3e289559878648e93cd0d99d357c1f75305a2632
+      CANDIDATE_SHA: 267f0eda817600ca3647eb1e014772df54067667
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -157,7 +157,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      CANDIDATE_SHA: 3e289559878648e93cd0d99d357c1f75305a2632
+      CANDIDATE_SHA: 267f0eda817600ca3647eb1e014772df54067667
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -284,7 +284,7 @@ jobs:
             repository: nestjs/nest
             revision: 18326f418519b732805a8fbea0974fabf5189bf3
     env:
-      CANDIDATE_SHA: 3e289559878648e93cd0d99d357c1f75305a2632
+      CANDIDATE_SHA: 267f0eda817600ca3647eb1e014772df54067667
       TARGET_NAME: ${{ matrix.name }}
       TARGET_REPOSITORY: ${{ matrix.repository }}
       TARGET_REVISION: ${{ matrix.revision }}
