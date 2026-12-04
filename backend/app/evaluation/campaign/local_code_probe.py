@@ -89,6 +89,10 @@ async def run_probe(model: str, *, allow_live: bool = False) -> dict:
         "scope": "LOCAL_FIXED_CODE_QUESTIONS_ONLY", "model": model, "model_digest": digest,
         "model_identity_stable": stable, "correct": sum(item["correct"] for item in outcomes),
         "count": len(CASES), "cases": outcomes,
+        "probe_quality_status": "PASSED" if stable and all(row["correct"] for row in outcomes) else "FAILED",
+        "unknown_answers": sum(row.get("actual") == "UNKNOWN" for row in outcomes),
+        "answered_known_cases_correctly": sum(row["correct"] for row in outcomes if row["expected"] != "UNKNOWN"),
+        "known_cases": sum(row["expected"] != "UNKNOWN" for row in outcomes),
         "production_capabilities_granted": False, "full_repository_quality_measured": False,
     }
 

@@ -21,3 +21,20 @@ for real repository evaluation. The production registry remains conservative.
 Offline qualification must include OS-level egress isolation after model and
 repository provisioning. Scanner databases not provisioned for the run must
 be reported unavailable or disabled, not treated as clean coverage.
+
+
+## Benchmark readiness observations
+
+The frozen `7e439ae` run completed both pre-provisioned repository scans
+and the structured extraction smoke in a loopback-only Linux namespace.
+Neither of the two previously selected target defects was reproduced.
+The local 1.5B coder model answered UNKNOWN for all eight fixed questions,
+scoring 2/8 (0/6 determinate answers). A successful evidence-collection job
+does not mean that the model passed the reasoning probe. No advanced local
+capability is admitted. The original measurements remain unchanged.
+
+The next candidate extends only bounded single-file Python correctness
+coverage beyond the active manifest. It also requires an explicit model
+identity and completion marker in restricted-mode responses. The artifact
+reports distinguish scan completion, coverage, measured reasoning quality,
+and unmeasured repository-wide accuracy or connection-attempt counts.

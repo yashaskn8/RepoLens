@@ -169,6 +169,10 @@ class OllamaAdapter(BaseLLMAdapter):
             data = response.json()
             if not isinstance(data, dict) or ("done" in data and data["done"] is not True):
                 raise ValueError("incomplete chat response")
+            if execution_mode() == "LOCAL_ONLY" and (
+                data.get("model") != model or data.get("done") is not True
+            ):
+                raise ValueError("local response must explicitly attest model and completion")
             content = data.get("message", {}).get("content")
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("missing message content")
