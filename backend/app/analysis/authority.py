@@ -160,7 +160,7 @@ def runtime_authorities(
     # Changes to specialist orchestration and verification must invalidate exact reuse.
     values["verifier"] = source_fingerprint(*(str(root / "agents" / name) for name in (
         "verifier.py", "graph.py", "state.py", "grounding.py", "revision.py", "investigator.py",
-    )))
+    )), str(root / "agent_runtime" / "local_planner.py"))
     values["detectors"] = source_fingerprint(*(str(root / "agents" / name) for name in (
         "deterministic.py", "architecture.py", "integration.py", "security.py", "bug.py", "mapper.py",
     )))
