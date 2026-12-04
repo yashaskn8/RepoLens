@@ -80,3 +80,11 @@ jobs:
             ${{ runner.temp }}/defensive-security/*.log
           retention-days: 14
           if-no-files-found: warn
+
+  complete-security-candidate-ci:
+    needs: isolated-security-regression
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      candidate_sha: 8643180c6ea5d5a906410f06f89e2ef4d6e27f76
