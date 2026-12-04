@@ -71,7 +71,8 @@ class LLMRouter:
         singleflight: Optional[SingleFlight[LLMResponse]] = None,
     ):
         self._health = health or ProviderHealthRegistry()
-        self._adapters: Dict[LLMProvider, BaseLLMAdapter] = adapters or {
+        self._adapters: Dict[LLMProvider, BaseLLMAdapter] = (
+            adapters if adapters is not None else {} if execution_mode() == "DETERMINISTIC" else {
             LLMProvider.GEMINI: GeminiAdapter(),
             LLMProvider.GROQ: GroqAdapter(),
             LLMProvider.NVIDIA: NvidiaAdapter(),
@@ -80,7 +81,7 @@ class LLMRouter:
             LLMProvider.MISTRAL: MistralAdapter(),
             LLMProvider.OPENROUTER: OpenRouterAdapter(),
             LLMProvider.OLLAMA: OllamaAdapter(),
-        }
+        })
         self._capability_gateway = capability_gateway or CapabilityAIGateway(
             self._adapters,
             max_retries=max(0, get_settings().LLM_MAX_RETRIES),

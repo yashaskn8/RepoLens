@@ -13,7 +13,7 @@ from app.planning.validator import validate_fix_plan
 
 
 def supports_model_free_patch(finding):
-    return supports_model_free_plan(finding) and finding.detector_id == "ASYNC_BLOCKING_CALL"
+    return supports_model_free_plan(finding) and finding.detector_id in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL"}
 
 
 def build_model_free_patch(finding, plan, sources, manifest):
@@ -38,9 +38,32 @@ def build_model_free_patch(finding, plan, sources, manifest):
         unavailable()
     tree = ast.parse(source)
     matches = [x for x in python_correctness_findings(path, tree)
-               if x.rule_id == "ASYNC_BLOCKING_CALL" and x.evidence.start_line == line]
+               if x.rule_id == finding.detector_id and x.evidence.start_line == line]
     if len(matches) != 1:
         unavailable()
+    if finding.detector_id == "UNAWAITED_ASYNC_CALL":
+        # The detector independently proves a direct call to a prior coroutine.
+        # Only direct, single-line statements of module-level async functions
+        # are supported. Never insert an event loop or change sync callers.
+        owners = [(f, n) for f in tree.body if isinstance(f, ast.AsyncFunctionDef)
+                  and not f.decorator_list for n in f.body
+                  if isinstance(n, ast.Expr) and n.lineno == line]
+        if len(owners) != 1:
+            unavailable()
+        _, statement = owners[0]
+        call = statement.value
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or statement.end_lineno != line:
+            unavailable()
+        lines = source.splitlines(keepends=True)
+        match = re.fullmatch(r"( +)([A-Za-z_][A-Za-z0-9_]*[(][)]\n)", lines[line - 1])
+        if not match or call.args or call.keywords:
+            unavailable()
+        changed = lines.copy()
+        changed[line - 1] = match[1] + "await " + match[2]
+        return _finish(finding, plan, manifest, path, line, lines, changed,
+            "Await one source-attested discarded coroutine.",
+            "The coroutine body will run; ordering, side effects, and cancellation require maintainer review.")
+
     # Only existing, unaliased asyncio imports and direct statements in a
     # module-level async function; do not insert imports or rewrite nested scopes.
     imports = [n for n in tree.body if isinstance(n, ast.Import)
@@ -73,19 +96,23 @@ def build_model_free_patch(finding, plan, sources, manifest):
         unavailable()
     changed = lines.copy()
     changed[line - 1] = match[1] + "await asyncio.sleep(" + match[2] + ")\n"
-    patched = "".join(changed)
-    after = ast.parse(patched)
-    if any(x.rule_id == "ASYNC_BLOCKING_CALL" and x.evidence.start_line == line
+    return _finish(finding, plan, manifest, path, line, lines, changed,
+        "Replace one source-attested synchronous delay with an awaited asynchronous delay.",
+        "Other tasks can run during the delay; cancellation and scheduling behavior require maintainer review.")
+
+
+def _finish(finding, plan, manifest, path, line, lines, changed, explanation, behavior):
+    after = ast.parse("".join(changed))
+    if any(x.rule_id == finding.detector_id and x.evidence.start_line == line
            for x in python_correctness_findings(path, after)):
-        unavailable()
+        raise ValueError("No supported deterministic rewrite for this exact source.")
     diff = "".join(difflib.unified_diff(lines, changed, fromfile="a/" + path, tofile="b/" + path))
     proposal = PatchProposal(
         finding_id=finding.id, plan_id=plan.id, unified_diff=diff, files_modified=[path],
-        explanation="Replace one source-attested synchronous delay with an awaited asynchronous delay.",
-        expected_behavior_change="Other tasks can run during the delay; cancellation and scheduling behavior require maintainer review.",
+        explanation=explanation, expected_behavior_change=behavior,
         generated_tests_or_test_plan=plan.validation_plan,
     )
     proposal.validation_report = validate_patch_proposal(proposal, plan, manifest=manifest, repo_files={path})
     if not proposal.validation_report.is_valid:
-        unavailable()
+        raise ValueError("No supported deterministic rewrite for this exact source.")
     return proposal

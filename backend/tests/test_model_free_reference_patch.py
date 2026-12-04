@@ -21,7 +21,7 @@ def fixture(source=SOURCE):
         source_tool="repolens-python-correctness", detector_kind="static_scanner",
         detector_id="ASYNC_BLOCKING_CALL", evidences=[Evidence(file_path="main.py", start_line=5, end_line=5)])
     manifest = RepositoryManifest(repository_url="https://github.com/example/project", commit_hash="a"*40,
-        files=[FileEntry(path="main.py", language="python", size_bytes=len(source.encode()),
+        files=[FileEntry(path="main.py", language="python", lines_count=len(source.splitlines()), size_bytes=len(source.encode()),
         content_sha256=hashlib.sha256(source.encode()).hexdigest())])
     return finding, manifest, build_model_free_plan(finding, manifest=manifest)
 
@@ -54,3 +54,44 @@ def test_curated_research_is_dated_not_live():
     assert len(result.evidences) == 2
     assert "no live lookup" in result.migration_summary
     assert all(x.source_url.startswith("https://docs.python.org/3.12/") for x in result.evidences)
+
+
+COROUTINE_SOURCE = "async def work():\n    return 1\n\nasync def run():\n    work()\n"
+
+
+def test_model_free_coroutine_proposal():
+    finding, manifest, _ = fixture(COROUTINE_SOURCE)
+    finding.detector_id = "UNAWAITED_ASYNC_CALL"
+    plan = build_model_free_plan(finding, manifest=manifest)
+    proposal = build_model_free_patch(finding, plan, {"main.py": COROUTINE_SOURCE}, manifest)
+    assert proposal.validation_report.is_valid
+    assert "+    await work()" in proposal.unified_diff
+    assert proposal.model_metadata is None
+
+
+def test_model_free_coroutine_proposal_rejects_sync_caller():
+    source = COROUTINE_SOURCE.replace("async def run", "def run")
+    finding, manifest, _ = fixture(source)
+    finding.detector_id = "UNAWAITED_ASYNC_CALL"
+    plan = build_model_free_plan(finding, manifest=manifest)
+    with pytest.raises(ValueError, match="No supported"):
+        build_model_free_patch(finding, plan, {"main.py": source}, manifest)
+
+
+@pytest.mark.parametrize("detector", ["UNAWAITED_ASYNC_CALL", "ROUNDING_UNIT_BOUNDARY"])
+def test_extended_plans_and_curated_references(detector):
+    finding, manifest, _ = fixture()
+    finding.detector_id = detector
+    plan = build_model_free_plan(finding, manifest=manifest)
+    assert plan.validation_report.is_valid
+    assert plan.assumptions
+    result = documented_reference(finding, manifest)
+    assert result.evidences and result.recommended_version is None
+    assert result.model_metadata is None
+
+
+def test_reference_rejects_out_of_range_location():
+    finding, manifest, _ = fixture()
+    finding.evidences[0].start_line = 100
+    with pytest.raises(ValueError, match="authorized manifest"):
+        documented_reference(finding, manifest)
