@@ -91,6 +91,7 @@ async def lifespan(app: FastAPI):
     from app.artifacts.runtime import ArtifactLifecycleRuntime
     from app.core.database import SessionLocal
     from app.core.production_readiness import (
+        log_production_readiness,
         validate_production_artifact_storage,
         validate_production_database_schema,
     )
@@ -108,23 +109,29 @@ async def lifespan(app: FastAPI):
     production = settings.is_production
     try:
         if production:
+            startup_check = "RUNTIME_DEPENDENCIES_UNAVAILABLE"
             require_production_dependencies(settings)
+            startup_check = "PRODUCTION_CONFIGURATION_INVALID"
             _validate_production_configuration(settings)
+            startup_check = "PRODUCTION_DATABASE_SCHEMA_UNAVAILABLE"
             validate_production_database_schema(SessionLocal)
+            startup_check = "CHECKPOINTER_UNAVAILABLE"
             await asyncio.wait_for(
                 validate_analysis_checkpointer_ready(),
                 timeout=settings.DATABASE_POOL_TIMEOUT_SECONDS,
             )
+            startup_check = "ARTIFACT_STORAGE_UNAVAILABLE"
             validate_production_artifact_storage(settings)
+            startup_check = "APPLICATION_SCHEMA_METADATA_UNAVAILABLE"
             from app.core.schema_readiness import required_application_tables
 
             available_tables = set(required_application_tables())
         else:
             available_tables = set(sqlalchemy_inspect(engine).get_table_names())
-    except Exception as exc:
+    except Exception:
         await _run_startup_cleanup(cleanup_actions)
         if production:
-            logger.error("Production authority validation failed (%s).", type(exc).__name__)
+            log_production_readiness(logger, phase="startup", authority="not_checked", blockers=(startup_check,))
             raise RuntimeError("Production startup authority validation failed.") from None
         raise
 
@@ -172,7 +179,9 @@ async def lifespan(app: FastAPI):
         await _run_startup_cleanup(cleanup_actions)
         cleanup_actions = []
         if production:
-            logger.error("Production runtime initialization failed (%s).", type(exc).__name__)
+            log_production_readiness(
+                logger, phase="startup", authority="not_checked", blockers=("DURABLE_RUNTIME_UNAVAILABLE",),
+            )
             raise RuntimeError("Production runtime initialization failed.") from None
         logger.warning("Optional development runtime initialization degraded (%s).", type(exc).__name__)
 

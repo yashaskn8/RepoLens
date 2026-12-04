@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.schema_readiness import missing_scan_storage_tables
 from app.api.dependencies import require_operator
@@ -28,6 +28,7 @@ from app.schemas.auth import CurrentUser
 
 router = APIRouter(prefix="/health", tags=["Health & Telemetry"])
 settings = get_settings()
+_last_production_readiness: tuple[bool, tuple[str, ...]] | None = None
 
 
 def _utc_now() -> datetime:
@@ -43,36 +44,41 @@ def liveness() -> dict[str, str]:
 @router.get("/ready")
 async def readiness(response: Response, db: Session = Depends(get_db)) -> dict[str, str]:
     """Readiness requires schema and checkpointer, but never calls an LLM."""
+    from app.core.production_readiness import log_production_readiness, production_isolation_blockers
+
+    global _last_production_readiness
+    active_settings = get_settings()
+    isolation = production_isolation_blockers(active_settings)
+    blockers = isolation or await _storage_readiness_blockers(db, active_settings)
+    if active_settings.is_production:
+        observation = (bool(isolation), blockers)
+        if observation != _last_production_readiness:
+            _last_production_readiness = observation
+            log_production_readiness(
+                logger, phase="readiness",
+                authority="unavailable" if isolation else "available",
+                blockers=blockers,
+            )
+    if blockers:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    return {"status": "not_ready" if blockers else "ready"}
+
+
+async def _storage_readiness_blockers(db: Session, active_settings: Settings) -> tuple[str, ...]:
     from app.observability.operations import check_checkpointer_readiness, schema_readiness
 
-    # Database/checkpointer health is insufficient for an acquisition service:
-    # the production worker currently lacks enforced disk quotas/egress control.
-    # Never advertise a deployable scanner while those boundaries are absent.
-    from app.core.production_readiness import production_isolation_blockers
-
-    active_settings = get_settings()
-    if production_isolation_blockers(active_settings):
-        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        return {"status": "not_ready"}
-
-    database_ready = False
-    schema: dict[str, Any] = {"ready": False}
     try:
         db.execute(text("SELECT 1"))
-        database_ready = True
+    except Exception:
+        return ("DATABASE_UNAVAILABLE",)
+    try:
         schema = schema_readiness(db)
     except Exception:
-        database_ready = False
-        schema = {"ready": False}
-    checkpointer = {"ready": False}
-    if database_ready and bool(schema.get("ready")):
-        checkpointer = await check_checkpointer_readiness(active_settings)
-    ready = database_ready and bool(schema["ready"]) and bool(checkpointer["ready"])
-    if not ready:
-        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-    # Public health responses reveal no database names, paths, provider states,
-    # checkpoint details, or operational counts.
-    return {"status": "ready" if ready else "not_ready"}
+        return ("DATABASE_SCHEMA_UNAVAILABLE",)
+    if not schema.get("ready"):
+        return ("DATABASE_SCHEMA_INCOMPLETE",)
+    checkpointer = await check_checkpointer_readiness(active_settings)
+    return () if checkpointer["ready"] else ("CHECKPOINTER_UNAVAILABLE",)
 
 
 @router.get(

@@ -134,30 +134,28 @@ def test_locked_python_policy_exempts_issue_only_workflows_but_rejects_floating_
         )
 
 
-def test_arm64_frontend_base_uses_digest_pinned_patched_debian_release():
+def test_arm64_frontend_build_uses_a_verified_vendor_image():
     workflow = (_WORKFLOWS / "k3s-staging.yml").read_text(encoding="utf-8")
-    assert re.search(r"node='node:22[.][0-9]+[.][0-9]+-trixie-slim@sha256:[0-9a-f]{64}'", workflow)
-    assert 'docker pull "$node"' in workflow
+    assert re.search(r"node='cgr[.]dev/chainguard/node@sha256:[0-9a-f]{64}'", workflow)
+    assert 'verify_base "$node" > k3s-evidence/frontend-build-signature.json' in workflow
     assert 'NODE_BASE="$node"' in workflow
-    assert "node:22-bookworm-slim" not in workflow
 
 
 def test_frontend_separates_digest_pinned_build_and_minimal_runtime():
     workflow = (_WORKFLOWS / "k3s-staging.yml").read_text(encoding="utf-8")
-    assert re.search(r"runtime='gcr[.]io/distroless/nodejs22-debian13@sha256:[0-9a-f]{64}'", workflow)
+    assert re.search(r"runtime='cgr[.]dev/chainguard/node@sha256:[0-9a-f]{64}'", workflow)
     assert 'NODE_RUNTIME_BASE="$runtime"' in workflow
+    assert 'verify_base "$runtime" > k3s-evidence/frontend-base-signature.json' in workflow
+    assert 'verify-attestation' in workflow
+    assert 'frontend-base-arm64-attestation.jsonl' in workflow
+    assert 'assert.equal(process.versions.openssl, "4.0.4")' in workflow
+    assert 'assert.equal(libraries.length, 2)' in workflow
     containerfile = (_REPO_ROOT / "frontend" / "Dockerfile").read_text(encoding="utf-8")
-    assert re.search(r"os_base='gcr[.]io/distroless/base-nossl-debian13@sha256:[0-9a-f]{64}'", workflow)
-    assert 'NODE_OS_BASE="$os_base"' in workflow
-    assert '"$runtime" > k3s-evidence/frontend-base-signature.json' in workflow
-    assert '"$os_base" > k3s-evidence/frontend-os-signature.json' in workflow
-    runtime = containerfile.split("FROM ${NODE_OS_BASE}", 1)[1]
+    runtime = containerfile.split("FROM ${NODE_RUNTIME_BASE}", 1)[1]
     assert 'USER 10001:10001' in runtime
-    assert 'ENTRYPOINT ["/nodejs/bin/node"]' in runtime
-    assert "apt-get" not in runtime
-    assert "COPY --from=node-runtime /nodejs/bin/node /nodejs/bin/node" in runtime
-    assert "/var/lib/dpkg/status.d/libgcc-s1*" in runtime
-    assert "/var/lib/dpkg/status.d/libstdc++6*" in runtime
+    assert 'ENTRYPOINT ["/usr/bin/node"]' in runtime
+    assert "COPY --from=build --chown=10001:10001 /app/node_modules" in runtime
+    assert "apt-get" not in runtime and "apk add" not in runtime
 
 
 def test_arm64_backend_uses_a_verified_shared_python_base():

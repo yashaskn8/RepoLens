@@ -17,7 +17,7 @@ FROM python-base AS runtime
 ARG SOURCE_COMMIT
 LABEL org.opencontainers.image.source="https://github.com/yashaskn8/RepoLens" \
       org.opencontainers.image.revision="${SOURCE_COMMIT}"
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+ENV REPOLENS_SOURCE_REVISION=${SOURCE_COMMIT} PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH"
 WORKDIR /app
 COPY --from=build /app/.venv ./.venv

@@ -48,6 +48,21 @@ python3 - "$out/readiness.json" <<'PY'
 import json, sys
 assert json.load(open(sys.argv[1])) == {"status": "not_ready"}
 PY
+# Only copy the allowlisted operator event, never the full process log.
+n logs "pod/$pod" --tail=100 | python3 -c '
+import json, pathlib, sys
+out = pathlib.Path(sys.argv[1])
+revision = (out / "source-revision.txt").read_text().strip()
+marker = "{\"event\": \"repolens_production_readiness\""
+expected = {"event": "repolens_production_readiness", "phase": "readiness", "revision": revision,
+            "authority": "unavailable", "status": "blocked", "blockers": [
+                "ACQUISITION_HARD_QUOTA_EGRESS_UNAVAILABLE", "EXTERNAL_SCANNER_ISOLATION_UNAVAILABLE"]}
+events = (json.loads(marker + line.split(marker, 1)[1]) for line in sys.stdin if marker in line)
+observed = next((event for event in events if event == expected), None)
+if observed is None:
+    raise SystemExit("Missing exact-revision production readiness diagnostic")
+(out / "readiness-operator.json").write_text(json.dumps(observed, indent=2) + "\n")
+' "$out"
 # No ready backend endpoints or public services/ingresses.
 n get endpointslice -l kubernetes.io/service-name=backend -o json > "$out/backend-endpoints.json"
 n get svc,ingress -o json > "$out/services.json"

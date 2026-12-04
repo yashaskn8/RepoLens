@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
+import logging
 import os
 from pathlib import Path
+import re
 import tempfile
-from typing import Callable
+from typing import Callable, Literal
 from uuid import uuid4
 
 from sqlalchemy import text
@@ -23,6 +26,26 @@ from app.artifacts.store import (
     artifact_locator,
 )
 from app.core.config import Settings
+
+
+def log_production_readiness(
+    logger: logging.Logger,
+    *,
+    phase: Literal["startup", "readiness"],
+    authority: Literal["not_checked", "unavailable", "available"],
+    blockers: tuple[str, ...],
+) -> None:
+    """Emit only code-owned predicates and validated build metadata to operator logs."""
+    revision = os.environ.get("REPOLENS_SOURCE_REVISION", "")
+    level = logging.WARNING if blockers else logging.INFO
+    logger.log(level, "%s", json.dumps({
+        "event": "repolens_production_readiness",
+        "phase": phase,
+        "revision": revision if re.fullmatch(r"[0-9a-f]{40}", revision) else None,
+        "authority": authority,
+        "status": "blocked" if blockers else "ready",
+        "blockers": blockers,
+    }))
 
 
 def production_isolation_blockers(settings: Settings) -> tuple[str, ...]:

@@ -544,7 +544,7 @@ def test_production_database_preflight_sanitizes_connection_failures() -> None:
     assert "private-password" not in str(raised.value)
 
 
-def test_lifespan_rejects_invalid_production_authority_before_starting_workers(monkeypatch) -> None:
+def test_lifespan_rejects_invalid_production_authority_before_starting_workers(monkeypatch, caplog) -> None:
     import app.core.production_readiness as readiness
     import app.main as main
     from app.agents import checkpointer
@@ -809,3 +809,80 @@ def test_offline_production_release_capability_gate_fails_closed_without_isolati
     # Development must not be silently accepted as a production release.
     dev = Settings(_env_file=None, ENVIRONMENT="development")
     assert not check_production_release_capabilities(dev).eligible
+
+
+@pytest.mark.asyncio
+async def test_production_readiness_logs_only_safe_diagnostics_for_missing_authority(monkeypatch, caplog) -> None:
+    import json
+    from app.api.routes import health
+
+    monkeypatch.setattr(health, "get_settings", _production_settings)
+    monkeypatch.setenv("REPOLENS_SOURCE_REVISION", "a" * 40)
+
+    class UntouchedDatabase:
+        def execute(self, *_args):
+            pytest.fail("Blocked authority must short-circuit the database probe")
+
+    for _ in range(2):
+        response = Response()
+        assert await health.readiness(response, UntouchedDatabase()) == {"status": "not_ready"}
+        assert response.status_code == 503
+
+    records = [
+        json.loads(record.message) for record in caplog.records
+        if record.message.startswith('{"event": "repolens_production_readiness"')
+    ]
+    assert records == [{
+        "event": "repolens_production_readiness",
+        "phase": "readiness",
+        "revision": "a" * 40,
+        "authority": "unavailable",
+        "status": "blocked",
+        "blockers": ["ACQUISITION_HARD_QUOTA_EGRESS_UNAVAILABLE", "EXTERNAL_SCANNER_ISOLATION_UNAVAILABLE"],
+    }]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failure", "code"), [
+    ("database", "DATABASE_UNAVAILABLE"),
+    ("schema_exception", "DATABASE_SCHEMA_UNAVAILABLE"),
+    ("schema_incomplete", "DATABASE_SCHEMA_INCOMPLETE"),
+    ("checkpoint", "CHECKPOINTER_UNAVAILABLE"),
+])
+async def test_production_readiness_distinguishes_other_predicates(monkeypatch, caplog, failure, code) -> None:
+    import json
+    from app.api.routes import health
+    from app.core import production_readiness
+    from app.observability import operations
+
+    monkeypatch.setattr(health, "get_settings", _production_settings)
+    monkeypatch.setattr(production_readiness, "production_isolation_blockers", lambda _: ())
+    monkeypatch.setenv("REPOLENS_SOURCE_REVISION", "malformed-private-config")
+    payload = "private-db-marker.example"
+
+    class Database:
+        def execute(self, *_args):
+            if failure == "database":
+                raise RuntimeError(payload)
+
+    def schema(_):
+        if failure == "schema_exception":
+            raise RuntimeError(payload)
+        return {"ready": failure != "schema_incomplete"}
+
+    async def checkpoint(_):
+        assert failure == "checkpoint"
+        return {"ready": False}
+
+    monkeypatch.setattr(operations, "schema_readiness", schema)
+    monkeypatch.setattr(operations, "check_checkpointer_readiness", checkpoint)
+    response = Response()
+    assert await health.readiness(response, Database()) == {"status": "not_ready"}
+    assert response.status_code == 503
+    report = json.loads(next(record.message for record in caplog.records
+                              if record.message.startswith('{"event": "repolens_production_readiness"')))
+    assert report["revision"] is None
+    assert report["authority"] == "available"
+    assert report["blockers"] == [code]
+    assert payload not in caplog.text
+    assert "malformed-private-config" not in caplog.text
