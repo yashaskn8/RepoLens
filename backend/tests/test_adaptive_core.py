@@ -715,6 +715,16 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     assert db.evaluate(target)["advisories"] == active["advisories"]
     assert db.evaluate(target)["version"] == restored
     assert analyze_scan_advisories(**scan_args)["report"]["version"] == restored
+    # A rollback needs intact authorization for its original target.
+    with db.db:
+        original_receipt = db.db.execute("SELECT payload FROM approval_receipts WHERE version=?", (version,)).fetchone()[0]
+        db.db.execute("UPDATE approval_receipts SET payload='{}' WHERE version=?", (version,))
+    assert analyze_scan_advisories(**scan_args)["status"] == "unavailable"
+    with pytest.raises(ValueError, match="signed approval receipt invalid"):
+        db.apply_approval(**signed("rollback", restored, target_version=version))
+    with db.db:
+        db.db.execute("UPDATE approval_receipts SET payload=? WHERE version=?", (original_receipt, version))
+    assert analyze_scan_advisories(**scan_args)["report"]["version"] == restored
     with db.db:
         db.db.execute("UPDATE approval_receipts SET payload='{}' WHERE version=?", (restored,))
     assert analyze_scan_advisories(**scan_args)["status"] == "unavailable"
@@ -801,3 +811,38 @@ def test_flow_vocabulary_lifecycle_and_historical_replay(tmp_path):
         analyze_manifest(new, str(root), manifest, version=old, vocabulary=FLOW_VOCABULARY)
     db.close()
     new.close()
+
+
+def test_registry_reserves_disable_slot(tmp_path, monkeypatch):
+    import app.adaptive.core as core
+    db = LocalKnowledge(tmp_path / "db", digest("owner"), digest("experiment"))
+    for e in corpus("development", "dev"):
+        db.record(e)
+    initial = _qualify_and_activate(db, corpus("validation", "val"))
+    monkeypatch.setattr(core, "MAX_ACTIVATIONS", 3)
+    second = db.rollback(initial, digest("second"))
+    with pytest.raises(ValueError, match="reserved for disable"):
+        db.rollback(initial, digest("third"))
+    disabled = db.disable(digest("emergency disable"))
+    assert disabled > second
+    assert db.evaluate([]) == {"version": disabled, "advisories": []}
+    with pytest.raises(ValueError, match="activation budget"):
+        db.rollback(initial, digest("re-enable"))
+    with pytest.raises(ValueError, match="activation budget"):
+        db.disable(digest("unnecessary disable"))
+    db.close()
+
+
+def test_legacy_full_registry_can_disable_once(tmp_path, monkeypatch):
+    import app.adaptive.core as core
+    db = LocalKnowledge(tmp_path / "db", digest("owner"), digest("experiment"))
+    for e in corpus("development", "dev"):
+        db.record(e)
+    initial = _qualify_and_activate(db, corpus("validation", "val"))
+    second = db.rollback(initial, digest("second"))
+    monkeypatch.setattr(core, "MAX_ACTIVATIONS", 2)
+    disabled = db.disable(digest("emergency disable"))
+    assert disabled > second
+    with pytest.raises(ValueError, match="activation budget"):
+        db.disable(digest("another"))
+    db.close()

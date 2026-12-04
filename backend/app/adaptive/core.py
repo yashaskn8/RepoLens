@@ -373,9 +373,14 @@ class LocalKnowledge:
         if read_only:
             self.db = sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro",
                                       uri=True, timeout=2)
+        else:
+            self.db = sqlite3.connect(path, timeout=5)
+        self.db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * MAX_CAPTURE_BYTES)
+        self.db.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+        self.db.execute("PRAGMA trusted_schema=OFF")
+        if read_only:
             self.db.execute("PRAGMA query_only=ON")
             return
-        self.db = sqlite3.connect(path, timeout=5)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS observations (
@@ -502,6 +507,7 @@ class LocalKnowledge:
                 raise ValueError("stale approval version")
             scope = self.scope
             if action == "rollback":
+                self.verify_scan_version(target_version)
                 old = self._registry_version(target_version)
                 scope, proposal, qualification = old[1:]
             if proposal is not None:
@@ -903,8 +909,14 @@ class LocalKnowledge:
     def _append_registry_version(self, scope, identity, qualification_digest, approval_digest):
         count = self.db.execute("SELECT count(*) FROM registry_versions WHERE owner=?",
                                 (self.owner,)).fetchone()[0]
+        # Preserve the final slot for disabling, including a bounded migration
+        # exception for a legacy registry already at its old active cap.
+        if identity is not None and count >= MAX_ACTIVATIONS - 1:
+            raise ValueError("activation budget exceeded; final slot reserved for disable")
         if count >= MAX_ACTIVATIONS:
-            raise ValueError("activation budget exceeded")
+            current = self._registry_version(None)
+            if not (count == MAX_ACTIVATIONS and identity is None and current and current[2] is not None):
+                raise ValueError("activation budget exceeded")
         return self.db.execute(
             "INSERT INTO registry_versions(owner,scope,rule_id,qualification_digest,approval_digest) VALUES (?,?,?,?,?)",
             (self.owner, scope, identity, qualification_digest, approval_digest)).lastrowid
@@ -946,44 +958,55 @@ class LocalKnowledge:
         return row
 
     def verify_scan_version(self, version):
-        """Verify an exact signed registry transition before a scan can use it."""
+        """Authenticate the selected version and its bounded rollback target chain."""
         from app.adaptive.experience import approval_statement, verify_statement
-        if self.experiment is None or type(version) is not int or version < 1:
+        if self.experiment is None or type(version) is not int or not 1 <= version < 2**63:
             raise ValueError("signed scan version required")
-        row = self._registry_version(version)
         key = self.db.execute("SELECT approval_key FROM approval_policies WHERE owner=?",
                               (self.owner,)).fetchone()
         if key is None or self._review_policy() is None:
             raise ValueError("approval policy required")
-        receipt = self.db.execute(
-            "SELECT a.id,a.payload FROM approval_receipts a JOIN registry_versions v "
-            "ON a.version=v.version AND a.owner=v.owner AND a.id=v.approval_digest "
-            "WHERE a.owner=? AND a.version=?", (self.owner, version)).fetchone()
-        if receipt is None:
-            raise ValueError("signed approval receipt missing")
-        data = json.loads(receipt[1])
-        statement = data["statement"]
-        expected = approval_statement(owner=self.owner, scope=statement["scope"],
-            action=statement["action"], expected_version=statement["expected_version"],
-            proposal=statement["proposal"], qualification=statement["qualification"],
-            target_version=statement["target_version"], evidence=statement["evidence"])
-        if statement != expected or verify_statement(key[0], statement, data["signature"]) != receipt[0]:
-            raise ValueError("signed approval receipt mismatch")
-        previous = self.db.execute(
-            "SELECT version FROM registry_versions WHERE owner=? AND version<? ORDER BY version DESC LIMIT 1",
-            (self.owner, version)).fetchone()
-        if statement["expected_version"] != (previous[0] if previous else None):
-            raise ValueError("signed approval predecessor mismatch")
-        target = (statement["scope"], statement["proposal"], statement["qualification"])
-        if statement["action"] == "rollback":
-            if statement["target_version"] >= version:
-                raise ValueError("invalid rollback history")
-            target = self._registry_version(statement["target_version"])[1:]
-        if tuple(row[1:]) != tuple(target):
-            raise ValueError("signed approval target mismatch")
-        if row[2] is not None:
-            self._qualified_rule(row[2], row[3], row[1])
-        return row[0]
+        cursor = version
+        for _ in range(MAX_ACTIVATIONS + 1):
+            row = self._registry_version(cursor)
+            receipt = self.db.execute(
+                "SELECT a.id,a.payload FROM approval_receipts a JOIN registry_versions v "
+                "ON a.version=v.version AND a.owner=v.owner AND a.id=v.approval_digest "
+                "WHERE a.owner=? AND a.version=?", (self.owner, cursor)).fetchone()
+            if receipt is None:
+                raise ValueError("signed approval receipt missing")
+            try:
+                data = json.loads(receipt[1])
+                statement = data["statement"]
+                expected = approval_statement(owner=self.owner, scope=statement["scope"],
+                    action=statement["action"], expected_version=statement["expected_version"],
+                    proposal=statement["proposal"], qualification=statement["qualification"],
+                    target_version=statement["target_version"], evidence=statement["evidence"])
+                if statement != expected or verify_statement(key[0], statement, data["signature"]) != receipt[0]:
+                    raise ValueError("signed approval receipt mismatch")
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("signed approval receipt invalid") from exc
+            previous = self.db.execute(
+                "SELECT version FROM registry_versions WHERE owner=? AND version<? ORDER BY version DESC LIMIT 1",
+                (self.owner, cursor)).fetchone()
+            if statement["expected_version"] != (previous[0] if previous else None):
+                raise ValueError("signed approval predecessor mismatch")
+            target = (statement["scope"], statement["proposal"], statement["qualification"])
+            if statement["action"] == "rollback":
+                next_version = statement["target_version"]
+                if next_version >= cursor:
+                    raise ValueError("invalid rollback history")
+                target = self._registry_version(next_version)[1:]
+                if tuple(row[1:]) != tuple(target):
+                    raise ValueError("signed approval target mismatch")
+                cursor = next_version
+                continue
+            if tuple(row[1:]) != tuple(target):
+                raise ValueError("signed approval target mismatch")
+            if row[2] is not None:
+                self._qualified_rule(row[2], row[3], row[1])
+            return version
+        raise ValueError("rollback history budget exceeded")
 
     def version_vocabulary(self, version):
         """Return the exact vocabulary of an active historical version."""
