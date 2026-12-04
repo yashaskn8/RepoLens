@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      CANDIDATE_SHA: 7e439ae8f3fad5ebf7275afb77cb1a25c718896c
+      CANDIDATE_SHA: 264e162ba0e534e1bab280c2631c114d6dec94d5
       TESTING: "true"
       ENVIRONMENT: "development"
       GITHUB_DELIVERY_ENABLED: "false"
@@ -64,14 +64,14 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: 7e439ae8f3fad5ebf7275afb77cb1a25c718896c
+      candidate_sha: 264e162ba0e534e1bab280c2631c114d6dec94d5
 
   offline-public-scans:
     needs: focused-regressions
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 7e439ae8f3fad5ebf7275afb77cb1a25c718896c
+      CANDIDATE_SHA: 264e162ba0e534e1bab280c2631c114d6dec94d5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -134,7 +134,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      CANDIDATE_SHA: 7e439ae8f3fad5ebf7275afb77cb1a25c718896c
+      CANDIDATE_SHA: 264e162ba0e534e1bab280c2631c114d6dec94d5
       LOCAL_MODEL: "qwen2.5-coder:1.5b-instruct"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -174,7 +174,7 @@ jobs:
           done
           timeout 600 "$ollama" pull "$LOCAL_MODEL"
           curl -fsS http://127.0.0.1:11434/api/tags > "$RUNNER_TEMP/repolens-local-results/provisioned-model.json"
-          python -c 'import json,sys; items=json.load(open(sys.argv[1]))["models"]; assert any(m["name"]==sys.argv[2] and m["digest"].startswith("d7372fd82851") for m in items)' "$RUNNER_TEMP/repolens-local-results/provisioned-model.json" "$LOCAL_MODEL"
+          python -c 'import json,sys; items=json.load(open(sys.argv[1]))["models"]; assert any(m["name"]==sys.argv[2] and m["digest"]=="d7372fd828518a4d38b1eb196c673c31a85f2ed302b3d1e406c4c2d1b64a0668" for m in items)' "$RUNNER_TEMP/repolens-local-results/provisioned-model.json" "$LOCAL_MODEL"
       - name: Run actual loopback inference with no external network
         shell: bash
         working-directory: backend
