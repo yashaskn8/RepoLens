@@ -8,9 +8,11 @@ requests admitted as cloud work.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from typing import Any, Mapping
+
+from app.core.config import get_settings
 
 
 class AdmissionDecision(str, Enum):
@@ -138,6 +140,19 @@ def _output_budget(evidence_count: int) -> int:
     # Structured findings are intentionally small.  This is a deterministic
     # cap, not a promise that a model will use the entire allowance.
     return min(2_400, 640 + max(1, evidence_count) * 240)
+
+
+def _restrict_execution_mode(plan: AIAdmissionPlan) -> AIAdmissionPlan:
+    """Keep unresolved evidence visible without admitting inference in deterministic mode."""
+    if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC" and plan.decision in {
+        AdmissionDecision.CLOUD_REQUIRED, AdmissionDecision.LOCAL_ELIGIBLE,
+    }:
+        return replace(
+            plan, decision=AdmissionDecision.DETERMINISTIC_ONLY,
+            reason="Model inference disabled; unresolved questions require deterministic evidence.",
+            unresolved=True, max_output_tokens=0,
+        )
+    return plan
 
 
 def build_admission_plan(state: Mapping[str, Any], specialist: str) -> AIAdmissionPlan:
@@ -289,7 +304,7 @@ def build_admission_plan(state: Mapping[str, Any], specialist: str) -> AIAdmissi
         for value in tool_coverage.values()
     ):
         priority = 95
-    return AIAdmissionPlan(
+    return _restrict_execution_mode(AIAdmissionPlan(
         specialist=specialist,
         decision=AdmissionDecision.CLOUD_REQUIRED,
         reason="Locatable evidence leaves a specialist question unresolved; bounded model reasoning is justified.",
@@ -297,7 +312,7 @@ def build_admission_plan(state: Mapping[str, Any], specialist: str) -> AIAdmissi
         unresolved=unresolved,
         priority=priority,
         max_output_tokens=_output_budget(evidence_count),
-    )
+    ))
 
 
 def build_admission_map(state: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -313,7 +328,7 @@ def admission_for_state(state: Mapping[str, Any], specialist: str) -> AIAdmissio
     raw = (state.get("ai_admission") or {}).get(specialist)
     if isinstance(raw, Mapping):
         try:
-            return AIAdmissionPlan(
+            return _restrict_execution_mode(AIAdmissionPlan(
                 specialist=specialist,
                 decision=AdmissionDecision(str(raw.get("decision"))),
                 reason=str(raw.get("reason") or "Admission plan available."),
@@ -321,7 +336,7 @@ def admission_for_state(state: Mapping[str, Any], specialist: str) -> AIAdmissio
                 unresolved=bool(raw.get("unresolved", True)),
                 priority=max(0, int(raw.get("priority", 0))),
                 max_output_tokens=max(0, int(raw.get("max_output_tokens", 0))),
-            )
+            ))
         except (TypeError, ValueError):
             pass
     return build_admission_plan(state, specialist)
