@@ -313,13 +313,18 @@ class LocalKnowledge:
 
     Store only sanitized facts. Not exposed through the production HTTP API.
     """
-    def __init__(self, path: Path, scope: str, experiment: str | None = None):
+    def __init__(self, path: Path, scope: str, experiment: str | None = None, *, read_only=False):
         _check_hex(scope)
         if experiment is not None:
             _check_hex(experiment)
         self.owner = scope
         self.experiment = experiment
         self.scope = scope if experiment is None else digest(["experiment/1", scope, experiment])
+        if read_only:
+            self.db = sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro",
+                                      uri=True, timeout=2)
+            self.db.execute("PRAGMA query_only=ON")
+            return
         self.db = sqlite3.connect(path, timeout=5)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript("""
@@ -878,6 +883,46 @@ class LocalKnowledge:
         if row is None:
             raise ValueError("unknown version")
         return row
+
+    def verify_scan_version(self, version):
+        """Verify an exact signed registry transition before a scan can use it."""
+        from app.adaptive.experience import approval_statement, verify_statement
+        if self.experiment is None or type(version) is not int or version < 1:
+            raise ValueError("signed scan version required")
+        row = self._registry_version(version)
+        key = self.db.execute("SELECT approval_key FROM approval_policies WHERE owner=?",
+                              (self.owner,)).fetchone()
+        if key is None or self._review_policy() is None:
+            raise ValueError("approval policy required")
+        receipt = self.db.execute(
+            "SELECT a.id,a.payload FROM approval_receipts a JOIN registry_versions v "
+            "ON a.version=v.version AND a.owner=v.owner AND a.id=v.approval_digest "
+            "WHERE a.owner=? AND a.version=?", (self.owner, version)).fetchone()
+        if receipt is None:
+            raise ValueError("signed approval receipt missing")
+        data = json.loads(receipt[1])
+        statement = data["statement"]
+        expected = approval_statement(owner=self.owner, scope=statement["scope"],
+            action=statement["action"], expected_version=statement["expected_version"],
+            proposal=statement["proposal"], qualification=statement["qualification"],
+            target_version=statement["target_version"], evidence=statement["evidence"])
+        if statement != expected or verify_statement(key[0], statement, data["signature"]) != receipt[0]:
+            raise ValueError("signed approval receipt mismatch")
+        previous = self.db.execute(
+            "SELECT version FROM registry_versions WHERE owner=? AND version<? ORDER BY version DESC LIMIT 1",
+            (self.owner, version)).fetchone()
+        if statement["expected_version"] != (previous[0] if previous else None):
+            raise ValueError("signed approval predecessor mismatch")
+        target = (statement["scope"], statement["proposal"], statement["qualification"])
+        if statement["action"] == "rollback":
+            if statement["target_version"] >= version:
+                raise ValueError("invalid rollback history")
+            target = self._registry_version(statement["target_version"])[1:]
+        if tuple(row[1:]) != tuple(target):
+            raise ValueError("signed approval target mismatch")
+        if row[2] is not None:
+            self._qualified_rule(row[2], row[3], row[1])
+        return row[0]
 
     def evaluate(self, facts, version=None):
         if len(facts) > MAX_FACTS:

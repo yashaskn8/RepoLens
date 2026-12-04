@@ -561,7 +561,13 @@ def test_registry_rejects_cross_experiment_contradiction(tmp_path):
 def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     from app.adaptive.core import Fact, canonical
     from app.adaptive.experience import review_statement
-    db = LocalKnowledge(tmp_path / "db", digest("owner"), digest("experiment"))
+    from app.adaptive.scan_bridge import analyze_scan_advisories, scan_owner_scope
+    owner_user_id = "fixture-owner"
+    directory = tmp_path / "registries"
+    directory.mkdir()
+    owner = scan_owner_scope(owner_user_id)
+    registry_path = directory / (owner + ".sqlite3")
+    db = LocalKnowledge(registry_path, owner, digest("experiment"))
     dev, val = _review_keys()
     db.enroll_reviewers(dev.public_key().public_bytes_raw().hex(),
                        val.public_key().public_bytes_raw().hex())
@@ -639,6 +645,13 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     target = [e.fact for _, e in validation]
     active = db.evaluate(target, version)
     assert active["advisories"]
+    scan_args = {"directory": str(directory), "owner_user_id": owner_user_id,
+                 "workspace": str(root), "manifest": manifest}
+    scan = analyze_scan_advisories(**scan_args)
+    assert scan["status"] == "completed" and scan["report"]["version"] == version
+    assert scan["report"]["advisories"]
+    assert analyze_scan_advisories(**{**scan_args, "owner_user_id": "other-owner"})["status"] == "unavailable"
+    assert analyze_scan_advisories(**{**scan_args, "directory": ""})["status"] == "disabled"
     with pytest.raises(ValueError, match="already consumed"):
         db.apply_approval(**args)
     with pytest.raises(ValueError, match="stale approval"):
@@ -648,9 +661,16 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     disabled = db.apply_approval(**signed("disable", version))
     assert db.evaluate(target) == {"version": disabled, "advisories": []}
     assert db.evaluate(target, version) == active
+    assert analyze_scan_advisories(**scan_args)["report"]["advisories"] == []
+    assert analyze_scan_advisories(**scan_args, previous=scan) == scan
     restored = db.apply_approval(**signed("rollback", disabled, target_version=version))
     assert db.evaluate(target)["advisories"] == active["advisories"]
     assert db.evaluate(target)["version"] == restored
+    assert analyze_scan_advisories(**scan_args)["report"]["version"] == restored
+    with db.db:
+        db.db.execute("UPDATE approval_receipts SET payload='{}' WHERE version=?", (restored,))
+    assert analyze_scan_advisories(**scan_args)["status"] == "unavailable"
+    assert analyze_scan_advisories(**scan_args, previous=scan) == scan
     # A valid signature cannot authorize a qualification whose evidence changed.
     with db.db:
         db.db.execute("DELETE FROM review_receipts WHERE owner=?", (db.owner,))

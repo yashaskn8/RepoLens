@@ -334,6 +334,19 @@ async def execute_background_scan(
         # Update scan metadata with analysis scope and scanner coverage
         meta = dict(scan_model.model_metadata or {})
         meta["scanner_coverage"] = scanner_summary
+        # Adaptive knowledge never enters EvidenceStore or the finding verifier.
+        settings = get_settings()
+        if settings.ADAPTIVE_REGISTRY_DIRECTORY:
+            from app.adaptive.scan_bridge import analyze_scan_advisories
+
+            meta["adaptive_analysis"] = await asyncio.to_thread(
+                analyze_scan_advisories,
+                directory=settings.ADAPTIVE_REGISTRY_DIRECTORY,
+                owner_user_id=scan_model.owner_user_id,
+                workspace=workspace_dir,
+                manifest=evidence_store.manifest,
+                previous=meta.get("adaptive_analysis"),
+            )
         # Store bounded, purely deterministic risk signals separately from the
         # confirmed finding catalog. A heuristic signal is NOT verified malware.
         supply = (evidence_store.scanner_results or {}).get("chainbrain")
