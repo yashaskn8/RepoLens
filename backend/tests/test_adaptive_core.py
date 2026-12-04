@@ -4,7 +4,8 @@ from dataclasses import replace
 
 import pytest
 
-from app.adaptive.core import Example, LocalKnowledge, digest, extract_facts, synthesize
+from app.adaptive.core import (Example, LocalKnowledge, RuleUnion, assess,
+                               digest, extract_facts, synthesize)
 
 
 def facts(repo, body, serial):
@@ -208,3 +209,96 @@ def test_validation_seal_persists_and_is_scope_local(tmp_path):
     assert a.validate(proposal)["passed"]
     a.close()
     b.close()
+
+
+def union_corpus(partition, suffix):
+    cases = [
+        ("def f() -> int:\n    return None\n", "positive"),
+        ("async def f() -> int:\n    return None\n", "positive"),
+        ("def f() -> str:\n    return None\n", "positive"),
+        ("async def f() -> str:\n    return None\n", "positive"),
+        ("def f() -> int:\n    return 1\n", "negative"),
+        ("def f() -> str:\n    return 'x'\n", "negative"),
+        ("def f() -> bool:\n    return None\n", "negative"),
+        ("async def f() -> bool:\n    return None\n", "negative"),
+        ("def f():\n    return None\n", "ambiguous"),
+        ("async def f():\n    return None\n", "ambiguous"),
+    ]
+    return [Example(facts(f"{suffix}-{i%2}", body, f"{suffix}-{i}")[0],
+                    label, digest([suffix, i]), partition)
+            for i, (body, label) in enumerate(cases)]
+
+
+def test_two_clause_synthesis_deterministic_and_matches_truth_table():
+    import itertools
+    from app.adaptive.core import FEATURES
+    dev = union_corpus("development", "dev-union")
+    rule = synthesize(dev)
+    assert isinstance(rule, RuleUnion)
+    assert rule.identity == synthesize(list(reversed(dev))).identity
+    assert len(rule.clauses) == 2
+    # Exhaustive oracle over all 72 feature vectors; independent of synthesis.
+    for annotation, returned, function in itertools.product(
+            sorted(FEATURES["annotation"]), sorted(FEATURES["returned"]),
+            sorted(FEATURES["function"])):
+        fact = replace(dev[0].fact, annotation=annotation, returned=returned,
+                       function=function)
+        assert rule.matches(fact) == (annotation in {"int", "str"} and returned == "none")
+    assert assess(rule, dev) == {"tp": 4, "fn": 0, "fp": 0, "tn": 4,
+                                 "ambiguous_matches": 0, "unsupported_clauses": 0}
+
+
+def test_two_clause_support_and_conflicts_fail_closed():
+    dev = union_corpus("development", "dev-union")
+    # One branch has only one positive, so two-clause synthesis must abstain.
+    assert synthesize(dev[:3] + dev[4:]) is None
+    same_repo = replace(dev[3], fact=replace(dev[3].fact, repository=dev[2].fact.repository))
+    assert synthesize(dev[:3] + [same_repo] + dev[4:]) is None
+    conflict = replace(dev[4], fact=replace(dev[0].fact, source_digest=digest("conflict")))
+    assert synthesize(dev[:4] + [conflict] + dev[5:]) is None
+    with pytest.raises(ValueError, match="redundant"):
+        RuleUnion(((("annotation", "int"),), (("annotation", "int"), ("returned", "none"))))
+
+
+def test_two_clause_qualification_and_version_replay(tmp_path):
+    dev = union_corpus("development", "dev-union")
+    val = union_corpus("validation", "val-union")
+    path = tmp_path / "db"
+    db = LocalKnowledge(path, digest("owner"))
+    for e in dev:
+        db.record(e)
+    proposal = db.propose()
+    db.seal_validation(proposal, db.corpus_digest(val))
+    for e in val:
+        db.record(e)
+    report = db.validate(proposal)
+    assert report["passed"]
+    assert report["metrics"]["tp"] == 4
+    assert report["disabled_metrics"]["fn"] == 4
+    version = db.activate(proposal, report["qualification_digest"], digest("approval"))
+    expected = db.evaluate([e.fact for e in val])
+    assert len(expected["advisories"]) == 4
+    db.close()
+    db = LocalKnowledge(path, digest("owner"))
+    assert db.evaluate([e.fact for e in val], version) == expected
+    db.close()
+
+
+def test_two_clause_unrepresented_validation_branch_rejects_activation(tmp_path):
+    dev = union_corpus("development", "dev-union")
+    val = union_corpus("validation", "val-union")
+    val = val[:2] + val[4:]  # one learned branch has no validation positives
+    db = LocalKnowledge(tmp_path / "db", digest("owner"))
+    for e in dev:
+        db.record(e)
+    proposal = db.propose()
+    db.seal_validation(proposal, db.corpus_digest(val))
+    for e in val:
+        db.record(e)
+    report = db.validate(proposal)
+    assert report["metrics"]["fn"] == report["metrics"]["fp"] == 0
+    assert report["metrics"]["unsupported_clauses"] == 1
+    assert not report["passed"]
+    with pytest.raises(ValueError, match="not passed"):
+        db.activate(proposal, report["qualification_digest"], digest("approval"))
+    db.close()

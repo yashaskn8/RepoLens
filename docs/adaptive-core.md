@@ -8,7 +8,7 @@ Audit decisions:
 - Use a finite, typed literal-return fact vocabulary before considering solvers or external graph frameworks.
 - No raw source, source names, literal values or paths are stored. Scope keys are namespacing only; secure local file permissions and trusted operator access are required.
 - Development and validation repository, source and review digests must be disjoint. This is a mechanical check, not independent custody. Repeated validation tuning invalidates holdout status.
-- Candidate search considers at most seven conjunctions. Matching only emits ADVISORY_ONLY; it proves no defect.
+- Candidate search prefers the original at-most-seven shared conjunctions. If none fits, it enumerates at most 107 clauses and 5,671 unordered pairs, choosing a consistent two-clause disjunction by predicate count and canonical order. Every branch needs two distinguishing positive examples from different repository identities in both development and validation. This is a support heuristic, not independent custody or proof of generalization. Matching only emits ADVISORY_ONLY; it proves no defect. Legacy single-clause rule identities and payloads remain unchanged.
 - Append-only observations, proposals, qualification records and activation history bind rule versions. Rollback reactivates a previously qualified version as a new record. Database administrators can alter the local store; this is not a tamper-proof audit log.
 - Explicit operator invocation is required for activation; an approval digest is a reference, not authentication.
 

@@ -156,6 +156,46 @@ class Rule:
             getattr(fact, key) == value for key, value in self.predicates)
 
 
+@dataclass(frozen=True)
+class RuleUnion:
+    """Two bounded conjunctions; legacy single-clause rule identity is unchanged."""
+    clauses: tuple[tuple[tuple[str, str], ...], ...]
+    vocabulary: str = VOCABULARY
+    grammar: str = "two-clause/1"
+
+    def __post_init__(self):
+        if self.grammar != "two-clause/1" or self.vocabulary != VOCABULARY:
+            raise ValueError("unsupported union grammar")
+        if len(self.clauses) != 2 or tuple(sorted(self.clauses)) != self.clauses:
+            raise ValueError("noncanonical union")
+        left, right = (Rule(clause, self.vocabulary) for clause in self.clauses)
+        if set(left.predicates) <= set(right.predicates) or set(right.predicates) <= set(left.predicates):
+            raise ValueError("redundant union clause")
+
+    @property
+    def identity(self):
+        return digest(asdict(self))
+
+    def matches(self, fact):
+        return fact.vocabulary == self.vocabulary and any(
+            all(getattr(fact, key) == value for key, value in clause)
+            for clause in self.clauses)
+
+
+def _supported(positive_facts):
+    return len(positive_facts) >= 2 and len({f.repository for f in positive_facts}) >= 2
+
+
+def _unsupported_clauses(rule, examples):
+    positives = [e.fact for e in examples if e.label == "positive"]
+    clauses = [Rule(predicates) for predicates in rule.clauses]
+    # Each branch needs independently supported distinguishing observations,
+    # not just positives already covered by the other branch.
+    return sum(not _supported([f for f in positives if clause.matches(f)
+                              and not other.matches(f)])
+               for clause, other in (clauses, clauses[::-1]))
+
+
 def _checked(examples, partition):
     if not 1 <= len(examples) <= MAX_EXAMPLES:
         raise ValueError("example budget exceeded")
@@ -172,21 +212,26 @@ def _checked(examples, partition):
 
 
 def assess(rule, examples):
-    return {
+    metrics = {
         "tp": sum(e.label == "positive" and rule.matches(e.fact) for e in examples),
         "fn": sum(e.label == "positive" and not rule.matches(e.fact) for e in examples),
         "fp": sum(e.label == "negative" and rule.matches(e.fact) for e in examples),
         "tn": sum(e.label == "negative" and not rule.matches(e.fact) for e in examples),
         "ambiguous_matches": sum(e.label == "ambiguous" and rule.matches(e.fact) for e in examples),
     }
+    if isinstance(rule, RuleUnion):
+        metrics["unsupported_clauses"] = _unsupported_clauses(rule, examples)
+    return metrics
 
 
 def passes(metrics):
-    return metrics["tp"] >= 2 and not any(metrics[k] for k in ("fn", "fp", "ambiguous_matches"))
+    return (metrics["tp"] >= 2
+            and not any(metrics[k] for k in ("fn", "fp", "ambiguous_matches"))
+            and not metrics.get("unsupported_clauses", 0))
 
 
 def synthesize(development):
-    """Enumerate at most seven conjunctions shared by reviewed positives."""
+    """Prefer legacy conjunctions, then a bounded two-clause exact cover."""
     _checked(development, "development")
     positives = [e.fact for e in development if e.label == "positive"]
     shared = [(key, getattr(positives[0], key)) for key in sorted(FEATURES)
@@ -197,7 +242,41 @@ def synthesize(development):
             rule = Rule(predicates)
             if passes(assess(rule, development)):
                 return rule
-    return None
+    return _synthesize_union(development, positives)
+
+
+def _synthesize_union(development, positives):
+    # Grammar has 107 possible nonempty conjunctions (5, 5, 2 values).
+    # Enumerate only clauses instantiated by positives; evaluate each once.
+    blockers = [e.fact for e in development if e.label != "positive"]
+    candidates = set()
+    for fact in positives:
+        predicates = [(key, getattr(fact, key)) for key in sorted(FEATURES)
+                      if getattr(fact, key) != "unknown"]
+        for width in range(1, len(predicates) + 1):
+            candidates.update(itertools.combinations(predicates, width))
+    eligible = []
+    for predicates in sorted(candidates):
+        clause = Rule(predicates)
+        if any(clause.matches(f) for f in blockers):
+            continue
+        mask = sum(1 << i for i, fact in enumerate(positives) if clause.matches(fact))
+        if _supported([f for i, f in enumerate(positives) if mask & (1 << i)]):
+            eligible.append((predicates, mask))
+    full = (1 << len(positives)) - 1
+    best = None
+    for (left, a), (right, b) in itertools.combinations(eligible, 2):
+        if a | b != full or not (a & ~b) or not (b & ~a):
+            continue
+        clauses = (left, right)
+        # At most 5,671 pairs; prefer fewer predicates, then canonical order.
+        key = (len(left) + len(right), clauses)
+        if best is not None and key >= best[0]:
+            continue
+        rule = RuleUnion(clauses)
+        if _unsupported_clauses(rule, development) == 0:
+            best = (key, rule)
+    return None if best is None else best[1]
 
 
 def qualify(rule, development, validation):
@@ -220,6 +299,10 @@ def _example(payload):
 
 def _rule(payload):
     data = json.loads(payload)
+    if "clauses" in data:
+        return RuleUnion(tuple(tuple(tuple(p) for p in clause)
+                               for clause in data["clauses"]),
+                         data["vocabulary"], data["grammar"])
     return Rule(tuple(tuple(p) for p in data["predicates"]), data["vocabulary"])
 
 
