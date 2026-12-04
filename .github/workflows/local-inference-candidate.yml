@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      CANDIDATE_SHA: 264e162ba0e534e1bab280c2631c114d6dec94d5
+      CANDIDATE_SHA: 1de35fdb846756fa133b09293905c5c8646f0586
       TESTING: "true"
       ENVIRONMENT: "development"
       GITHUB_DELIVERY_ENABLED: "false"
@@ -49,7 +49,7 @@ jobs:
         working-directory: backend
         run: |
           uv run --locked --extra dev --extra observability python -m compileall -q app
-          uv run --locked --extra dev --extra observability python -m pytest -q tests/test_ai_execution_mode.py tests/test_llm_router.py tests/test_multi_provider_router.py tests/test_capability_ai_gateway.py tests/test_ollama_adapter.py tests/test_ai_admission_economy.py tests/test_local_embeddings.py tests/test_hybrid_retrieval.py tests/test_full_analysis_evaluation.py tests/test_verifier_rigor.py tests/test_verifier_attestation_bounds.py tests/test_deterministic_core_contracts.py tests/test_candidate_first_analysis.py tests/test_evidence_investigator.py tests/test_local_investigator_planner.py tests/test_persistent_intelligence.py --junitxml=../local-inference.xml
+          uv run --locked --extra dev --extra observability python -m pytest -q tests/test_ai_execution_mode.py tests/test_llm_router.py tests/test_multi_provider_router.py tests/test_capability_ai_gateway.py tests/test_ollama_adapter.py tests/test_ai_admission_economy.py tests/test_local_embeddings.py tests/test_hybrid_retrieval.py tests/test_full_analysis_evaluation.py tests/test_verifier_rigor.py tests/test_verifier_attestation_bounds.py tests/test_deterministic_core_contracts.py tests/test_python_numeric_witness.py tests/test_candidate_first_analysis.py tests/test_evidence_investigator.py tests/test_local_investigator_planner.py tests/test_persistent_intelligence.py --junitxml=../local-inference.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -64,14 +64,14 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: 264e162ba0e534e1bab280c2631c114d6dec94d5
+      candidate_sha: 1de35fdb846756fa133b09293905c5c8646f0586
 
   offline-public-scans:
     needs: focused-regressions
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 264e162ba0e534e1bab280c2631c114d6dec94d5
+      CANDIDATE_SHA: 1de35fdb846756fa133b09293905c5c8646f0586
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -121,6 +121,17 @@ jobs:
               REPOLENS_OFFLINE_CORPUS="$3" REPOLENS_OFFLINE_REPORT_DIR="$4" \
               "$5" -m pytest -q tests/test_offline_public_repository_scans.py --junitxml="$4/results.xml"
           ' bash "$USER" "$HOME" "$RUNNER_TEMP/repolens-corpus" "$RUNNER_TEMP/repolens-offline-reports" "$PWD/.venv/bin/python"
+      - name: Require the known correctness regressions to remain resolved
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "repolens-offline-reports"
+          for name, rule in (("humanize", "ROUNDING_UNIT_BOUNDARY"), ("weaviate", "ASYNC_BLOCKING_CALL")):
+              report = json.loads((root / f"{name}.json").read_text())
+              assert any(f["rule_id"] == rule and f["verdict"] == "CONFIRMED"
+                         for f in report["findings"]), (name, rule)
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -134,7 +145,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      CANDIDATE_SHA: 264e162ba0e534e1bab280c2631c114d6dec94d5
+      CANDIDATE_SHA: 1de35fdb846756fa133b09293905c5c8646f0586
       LOCAL_MODEL: "qwen2.5-coder:1.5b-instruct"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
