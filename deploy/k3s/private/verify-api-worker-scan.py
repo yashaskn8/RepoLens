@@ -199,10 +199,14 @@ class Provisioner:
         profiles = [list(profile) for profile in self.options]
         while not stop.is_set():
             try:
+                stage = "network_policy"
                 assert network_policy_digest(self.kubectl) == policy_digest
+                stage = "runtime_class"
                 runtime = json.loads(self.kubectl("get", "runtimeclass", "repolens-sandbox", "-o", "json"))
                 assert runtime["handler"] == "runsc"
+                stage = "host_swap"
                 assert len(Path("/proc/swaps").read_text().splitlines()) == 1
+                stage = "broker_socket"
                 endpoint = socket.lstat()
                 assert stat.S_ISSOCK(endpoint.st_mode) and endpoint.st_uid == BROKER_UID
                 now = int(time())
@@ -210,6 +214,7 @@ class Provisioner:
                     "broker": [endpoint.st_dev, endpoint.st_ino, endpoint.st_uid],
                     "issued_at": now, "expires_at": now + 15, "profiles": profiles,
                 })
+                stage = "publish_signed_proof"
                 pending = proof.with_suffix(".pending")
                 root_command(
                     sys.executable, "-I", "-B", "-c",
@@ -220,6 +225,7 @@ class Provisioner:
                     data=json.dumps({"payload": payload.hex(), "signature": self.key.sign(payload).hex()}).encode(),
                 )
             except (OSError, KeyError, ValueError, AssertionError, subprocess.SubprocessError):
+                print("REPOLENS_AUTHORITY_REFRESH_BLOCKED " + stage, flush=True)
                 root_command("rm", "-f", str(proof))
             stop.wait(3)
         root_command("rm", "-f", str(proof))
