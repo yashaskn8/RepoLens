@@ -3,8 +3,11 @@
 The server operator provisions per-owner SQLite registries outside workspaces.
 No HTTP request controls database paths, reviewer keys or experiment identity.
 """
+import os
 from pathlib import Path
+import re
 import sqlite3
+import stat
 
 from app.adaptive.core import LocalKnowledge, digest
 from app.adaptive.reports import validate_report
@@ -25,8 +28,26 @@ def _status(state, reason):
             "status": state, "reason": reason}
 
 
+def _read_external_anchor(directory, owner, registry_root, workspace_root):
+    from app.execution.isolated_scan import _bounded_file
+
+    root = Path(directory)
+    if (os.name != "posix" or os.geteuid() == 0 or not root.is_absolute() or root != root.resolve(strict=True)
+            or any(root.is_relative_to(other) or other.is_relative_to(root)
+                   for other in (registry_root, workspace_root))):
+        raise ValueError("external registry anchor requires a separate canonical directory")
+    for ancestor in (root, *root.parents):
+        info = ancestor.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("external registry anchor directory is not protected")
+    data = _bounded_file(root / (owner + ".sha256"), 65, root_owned=True)
+    if not re.fullmatch(rb"[0-9a-f]{64}\n?", data):
+        raise ValueError("invalid external registry anchor")
+    return data.rstrip(b"\n").decode("ascii")
+
+
 def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
-                            previous=None):
+                            previous=None, require_anchor=False, anchor_directory=""):
     """Read only a server-provisioned owner registry; pin one approved version.
 
     A persisted successful report is replayed instead of silently refreshing a
@@ -51,6 +72,8 @@ def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
             return previous
         except (KeyError, TypeError, ValueError):
             return _status("unavailable", "historical_report_invalid")
+    if require_anchor and not anchor_directory:
+        return _status("unavailable", "registry_anchor_required")
     db = None
     try:
         root = Path(directory)
@@ -71,8 +94,16 @@ def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
         pinned = db.evaluate([])
         if pinned["version"] is None:
             return _status("disabled", "no_approved_version")
-        db.verify_scan_version(pinned["version"])
+        anchor = None
+        if anchor_directory:
+            anchor = _read_external_anchor(anchor_directory, owner, root, workspace_root)
+            if db.registry_anchor() != anchor:
+                return _status("unavailable", "registry_anchor_mismatch")
+        else:
+            db.verify_scan_version(pinned["version"])
         report = analyze_manifest(db, workspace, manifest, version=pinned["version"])
+        if anchor is not None and anchor != _read_external_anchor(anchor_directory, owner, root, workspace_root):
+            return _status("unavailable", "registry_anchor_changed")
         validate_report(report, repository=repository, revision=revision)
         return {"policy": POLICY, "classification": "ADVISORY_ONLY", "status": "completed",
                 "owner": owner, "report": report}

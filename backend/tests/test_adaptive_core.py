@@ -558,7 +558,7 @@ def test_registry_rejects_cross_experiment_contradiction(tmp_path):
     b.close()
 
 
-def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
+def test_signed_validation_role_and_full_capture_lifecycle(tmp_path, monkeypatch):
     from app.adaptive.core import Fact, canonical
     from app.adaptive.experience import review_statement
     from app.adaptive.scan_bridge import analyze_scan_advisories, scan_owner_scope
@@ -650,6 +650,19 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     scan = analyze_scan_advisories(**scan_args)
     assert scan["status"] == "completed" and scan["report"]["version"] == version
     assert scan["report"]["advisories"]
+    from contextlib import closing
+    import sqlite3
+    from app.adaptive import scan_bridge
+
+    old_registry = tmp_path / "old-registry"
+    old_registry.mkdir()
+    with closing(sqlite3.connect(old_registry / (db.owner + ".sqlite3"))) as saved:
+        db.db.backup(saved)
+    external_anchor = [db.registry_anchor()]
+    monkeypatch.setattr(scan_bridge, "_read_external_anchor", lambda *_: external_anchor[0])
+    anchor_args = {**scan_args, "require_anchor": True, "anchor_directory": str(tmp_path / "anchors")}
+    assert analyze_scan_advisories(**{**anchor_args, "anchor_directory": ""})["status"] == "unavailable"
+    assert analyze_scan_advisories(**anchor_args) == scan
     assert analyze_scan_advisories(**{**scan_args, "owner_user_id": "other-owner"})["status"] == "unavailable"
     assert analyze_scan_advisories(**{**scan_args, "directory": ""})["status"] == "disabled"
     # Use a distinct, never-held-out repository for application experience.
@@ -708,6 +721,13 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
         db.rollback(version, digest("unsigned"))
     disabled = db.apply_approval(**signed("disable", version))
     assert db.evaluate(target) == {"version": disabled, "advisories": []}
+    assert analyze_scan_advisories(**anchor_args)["status"] == "unavailable"
+    external_anchor[0] = db.registry_anchor()
+    restored_old_registry = analyze_scan_advisories(**{**anchor_args, "directory": str(old_registry)})
+    assert restored_old_registry["status"] == "unavailable"
+    assert restored_old_registry["reason"] == "registry_anchor_mismatch"
+    current = analyze_scan_advisories(**anchor_args)
+    assert current["status"] == "completed" and current["report"]["advisories"] == []
     assert db.evaluate(target, version) == active
     assert analyze_scan_advisories(**scan_args)["report"]["advisories"] == []
     assert analyze_scan_advisories(**scan_args, previous=scan) == scan
@@ -894,3 +914,50 @@ def test_hardened_annotation_vocabulary_preserves_legacy_facts():
     rule = Rule((("returned", "none"),), HARDENED_FLOW_VOCABULARY)
     assert [rule.matches(f) for f in hardened] == [False, False, True, True]
     assert not any(rule.matches(f) for f in old)
+
+
+
+def test_manifest_advisory_batches_literal_lookups_within_file_budget(tmp_path, monkeypatch):
+    from contextlib import closing
+    from app.adaptive import repository
+
+    root, manifest = _git_fixture(tmp_path, {
+        name: "def fixture() -> int: return 1\n"
+        for name in ("a[1].py", "a1.py", "b.py", "c.py", "d.py", "excluded.py")
+    })
+    monkeypatch.setattr(repository, "MAX_FILES", 5)
+    opened = []
+    original = repository.GitInventory._open
+
+    def observe(self, *args, **kwargs):
+        if "ls-tree" in args:
+            opened.append(args[args.index("--") + 1:])
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(repository.GitInventory, "_open", observe)
+    with closing(LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("experiment"))) as db:
+        report = repository.analyze_manifest(db, str(root), manifest)
+    assert report["coverage"]["stop_reason"] == "file_limit"
+    assert report["coverage"]["analyzed"] == 5
+    assert len(report["facts"]) == 5
+    assert opened == [("a1.py", "a[1].py", "b.py"), ("c.py", "d.py")]
+
+
+
+def test_manifest_advisory_rejects_one_unconfined_path_without_losing_its_peers(tmp_path):
+    from contextlib import closing
+    from app.adaptive.repository import analyze_manifest
+
+    root, manifest = _git_fixture(tmp_path, {
+        "a.py": "def f() -> int: return 1\n",
+        "b.py": "def f() -> int: return 2\n",
+        "c.py": "def f() -> int: return 3\n",
+    })
+    manifest.files[0] = manifest.files[0].model_copy(update={"path": "../outside.py"})
+    with closing(LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("experiment"))) as db:
+        report = analyze_manifest(db, str(root), manifest)
+    assert report["coverage"]["examined"] == 3
+    assert report["coverage"]["analyzed"] == 2
+    assert report["coverage"]["unavailable"] == 1
+    assert not report["coverage"]["complete"]
+    assert {fact["path_digest"] for fact in report["facts"]} == {digest("b.py"), digest("c.py")}

@@ -6,6 +6,7 @@ import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { downloadScanDataReport } from '@/lib/api';
+import { AdaptiveAdvisorySummary } from './AdaptiveAdvisorySummary';
 
 export interface ScanOverviewProps {
   scan: Scan;
@@ -82,6 +83,7 @@ export const ScanOverview: React.FC<ScanOverviewProps> = ({ scan }) => {
         {languages.map(([lang, count]) => <Badge key={lang} variant="tag">{lang}: {count} files</Badge>)}
         {frameworks.map((fw, index) => <Badge key={fw + index} variant="tag">Framework: {fw}</Badge>)}
       </div>
+      <AdaptiveAdvisorySummary value={details.adaptive_analysis} commit={scan.commit_sha ?? scan.commit_hash} />
       <div className="flex gap-2 flex-wrap mt-3">
         <Button variant="secondary" size="sm" disabled={busy !== null || scan.status !== 'COMPLETED'} isLoading={busy === 'markdown'} onClick={() => void download('markdown')}>Export Markdown Report</Button>
         <Button variant="secondary" size="sm" disabled={busy !== null || scan.status !== 'COMPLETED'} isLoading={busy === 'json'} onClick={() => void download('json')}>Export JSON Report</Button>

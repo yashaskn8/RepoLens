@@ -11,12 +11,17 @@ import time
 from app.adaptive.core import (MAX_FACTS, MAX_SOURCE, REVISION, VOCABULARY,
                                FLOW_VOCABULARIES, VOCABULARIES, digest, extract_facts)
 from app.ingestion.git_inventory import GitInventory, InventoryBound
-from app.ingestion.schemas import RepositoryManifest
+from app.ingestion.schemas import FileEntry, RepositoryManifest
 
 MAX_FILES = 64
 MAX_BYTES = 4 * 1024 * 1024
 MAX_MANIFEST_FILES = 4096
 DEADLINE_SECONDS = 10.0
+
+
+def _readable(entry: FileEntry) -> bool:
+    return (not entry.is_binary and not entry.skipped_reason and bool(entry.content_sha256)
+            and entry.size_bytes <= MAX_SOURCE)
 
 
 def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, version=None, vocabulary=None):
@@ -57,7 +62,9 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
     inventory = GitInventory(repo_dir, timeout=min(2.0, DEADLINE_SECONDS))
     try:
         tree = inventory.root_tree(revision)
-        for entry in candidates:
+        lookup_end = 0
+        exact_paths = None
+        for index, entry in enumerate(candidates):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 coverage["stop_reason"] = "time_limit"
@@ -66,8 +73,7 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
                 coverage["stop_reason"] = "file_limit"
                 break
             coverage["examined"] += 1
-            if (entry.is_binary or entry.skipped_reason or not entry.content_sha256
-                    or entry.size_bytes > MAX_SOURCE):
+            if not _readable(entry):
                 coverage["unavailable"] += 1
                 continue
             if coverage["source_bytes"] + entry.size_bytes > MAX_BYTES:
@@ -75,7 +81,21 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
                 break
             try:
                 inventory.timeout = min(2.0, remaining)
-                item = inventory.path_entry(tree, entry.path)
+                if index >= lookup_end:
+                    lookup_end = min(index + 3, MAX_FILES)
+                    paths = tuple(candidate.path for candidate in candidates[index:lookup_end] if _readable(candidate))
+                    try:
+                        exact_paths = inventory.path_entries(tree, paths)
+                    except (InventoryBound, OSError, ValueError, subprocess.TimeoutExpired):
+                        # One unsupported path must not make its peers unavailable.
+                        exact_paths = None
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        coverage["stop_reason"] = "time_limit"
+                        break
+                    inventory.timeout = min(2.0, remaining)
+                item = (inventory.path_entry(tree, entry.path) if exact_paths is None
+                        else exact_paths.get(entry.path))
                 if item is None or item.kind != "blob" or item.mode not in {"100644", "100755"}:
                     raise ValueError("manifest path not a regular immutable blob")
                 remaining = deadline - time.monotonic()

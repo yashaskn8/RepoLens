@@ -1016,6 +1016,19 @@ class LocalKnowledge:
             return version
         raise ValueError("rollback history budget exceeded")
 
+    def registry_anchor(self):
+        """Identify the current signed registry head and enrolled keys in a read snapshot."""
+        head = self._registry_version(None)
+        if head is None:
+            raise ValueError("signed registry head required")
+        self.verify_scan_version(head[0])
+        receipt, approver = self.db.execute(
+            "SELECT v.approval_digest,p.approval_key FROM registry_versions v "
+            "JOIN approval_policies p ON v.owner=p.owner WHERE v.owner=? AND v.version=?",
+            (self.owner, head[0]),
+        ).fetchone()
+        return digest(["registry-anchor/1", self.owner, head, receipt, self._review_policy(), approver])
+
     def version_vocabulary(self, version):
         """Return the exact vocabulary of an active historical version."""
         if version is None:

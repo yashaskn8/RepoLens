@@ -61,6 +61,7 @@ def main():
     record = sub.add_parser("record")
     record.add_argument("example")
     sub.add_parser("propose")
+    sub.add_parser("registry-anchor", help="Export the verified signed registry head digest")
     seal = sub.add_parser("seal")
     seal.add_argument("proposal")
     seal.add_argument("validation_digest")
@@ -83,7 +84,7 @@ def main():
             revision=args.revision, path_digest=args.path_digest,
             expected_digest=args.expected_digest, vocabulary=args.vocabulary)]
     else:
-        db = LocalKnowledge(args.db, args.scope, args.experiment)
+        db = LocalKnowledge(args.db, args.scope, args.experiment, read_only=args.command == "registry-anchor")
         try:
             if args.command in {"analyze-manifest", "capture-manifest"}:
                 from app.adaptive.repository import analyze_manifest
@@ -140,6 +141,9 @@ def main():
                 result = {"recorded": True}
             elif args.command == "propose":
                 result = {"proposal": db.propose()}
+            elif args.command == "registry-anchor":
+                db.db.execute("BEGIN")
+                result = {"owner": db.owner, "sha256": db.registry_anchor()}
             elif args.command == "seal":
                 db.seal_validation(args.proposal, args.validation_digest)
                 result = {"sealed": True}

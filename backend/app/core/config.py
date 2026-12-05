@@ -163,6 +163,7 @@ class Settings(BaseSettings):
     # Optional operator-managed, loopback-only local generation
     # Optional server-owned read-only adaptive registry mount. Empty disables it.
     ADAPTIVE_REGISTRY_DIRECTORY: str = ""
+    ADAPTIVE_REGISTRY_ANCHOR_DIRECTORY: str = ""
     AI_EXECUTION_MODE: Literal["HYBRID", "LOCAL_ONLY", "DETERMINISTIC"] = "DETERMINISTIC"
     LOCAL_LLM_ENABLED: bool = False
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
