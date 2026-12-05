@@ -558,7 +558,7 @@ def test_registry_rejects_cross_experiment_contradiction(tmp_path):
     b.close()
 
 
-def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
+def test_signed_validation_role_and_full_capture_lifecycle(tmp_path, monkeypatch):
     from app.adaptive.core import Fact, canonical
     from app.adaptive.experience import review_statement
     from app.adaptive.scan_bridge import analyze_scan_advisories, scan_owner_scope
@@ -653,6 +653,15 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     assert active["advisories"]
     completed_cycle = advance_learning_cycle(db, None, owner_user_id=owner_user_id, vocabulary=VOCABULARY)
     assert completed_cycle["status"] == "active" and completed_cycle["version"] == version
+    from app.adaptive.core import MAX_EXAMPLES
+    assert completed_cycle["development_capacity_remaining"] == MAX_EXAMPLES - completed_cycle["development_count"]
+    assert completed_cycle["validation_capacity_remaining"] == MAX_EXAMPLES - completed_cycle["validation_count"]
+    with monkeypatch.context() as patch:
+        def unavailable_authority(_version):
+            raise ValueError("authority verification unavailable")
+        patch.setattr(db, "verify_scan_version", unavailable_authority)
+        with pytest.raises(ValueError, match="authority verification unavailable"):
+            advance_learning_cycle(db, None, owner_user_id=owner_user_id, vocabulary=VOCABULARY)
     # A distinct custodian freezes a never-disclosed corpus against this
     # exact signed version. These are synthetic mechanics tests, not an
     # independent external accuracy result.
@@ -2144,3 +2153,27 @@ def test_retention_rejects_regression_on_prior_development_despite_new_gain():
     result = retention_metrics(old, new, prior)
     assert result["regressed_cases"] >= 1
     assert result["reviewed_cases"] == len(prior)
+
+
+def test_learning_cycle_reports_full_development_capacity_without_import(monkeypatch):
+    from app.adaptive import cycle
+    from app.adaptive.core import VOCABULARY
+    from types import SimpleNamespace
+    from app.adaptive.scan_bridge import scan_owner_scope
+    from uuid import uuid4
+    owner = str(uuid4())
+    evidence = corpus("development", "capacity-fixture")
+    monkeypatch.setattr(cycle, "MAX_EXAMPLES", len(evidence))
+    monkeypatch.setattr(cycle, "_read_state", lambda *_: (evidence, [], None, None, None))
+    def no_import(*args, **kwargs):
+        pytest.fail("full development corpus must not import more scans")
+    monkeypatch.setattr(cycle, "import_completed_batch", no_import)
+    knowledge = SimpleNamespace(owner=scan_owner_scope(owner), experiment=digest("capacity"),
+                                propose=lambda: None)
+    result = cycle.advance_learning_cycle(knowledge, None, owner_user_id=owner, vocabulary=VOCABULARY)
+    assert result["status"] == "development_capacity_exhausted"
+    assert result["development_capacity_remaining"] == 0
+    knowledge.propose = lambda: digest("qualified-proposal")
+    result = cycle.advance_learning_cycle(knowledge, None, owner_user_id=owner, vocabulary=VOCABULARY)
+    assert result["status"] == "awaiting_validation_seal"
+    assert result["proposal"] == digest("qualified-proposal")

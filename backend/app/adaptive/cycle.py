@@ -4,7 +4,7 @@ Acquisition, synthesis, and qualification may advance automatically. The
 reviewer labels, validation seal, and activation remain separate explicit
 authorities. A cycle never creates labels or activates a rule.
 """
-from app.adaptive.core import VOCABULARIES, _checked
+from app.adaptive.core import MAX_EXAMPLES, VOCABULARIES, _checked
 from app.adaptive.keyring import load_history
 from app.adaptive.scan_bridge import scan_owner_scope
 from app.adaptive.scan_experience import import_completed_batch
@@ -48,7 +48,9 @@ def advance_learning_cycle(knowledge, session, *, owner_user_id, vocabulary, lim
 
     def state(name, **fields):
         return {**report, "status": name, "development_count": len(development),
-                "validation_count": len(validation), **fields}
+                "validation_count": len(validation),
+                "development_capacity_remaining": MAX_EXAMPLES - len(development),
+                "validation_capacity_remaining": MAX_EXAMPLES - len(validation), **fields}
 
     if seal:
         if knowledge.corpus_digest(validation) != seal[1]:
@@ -56,14 +58,15 @@ def advance_learning_cycle(knowledge, session, *, owner_user_id, vocabulary, lim
         qualification = knowledge.validate(seal[0])
         if not qualification["passed"]:
             return state("rejected_requires_fresh_experiment", qualification=qualification)
-        if (current and current[2] == seal[0]
-                and current[3] == qualification["qualification_digest"]):
-            return state("active", qualification=qualification, version=current[0])
         with knowledge.db:
             knowledge.db.execute("BEGIN")
             current = knowledge._registry_version(None)
-            if current and current[2] is not None:
+            if current is not None:
                 knowledge.verify_scan_version(current[0])
+            if (current and current[2] == seal[0]
+                    and current[3] == qualification["qualification_digest"]):
+                return state("active", qualification=qualification, version=current[0])
+            if current and current[2] is not None:
                 if knowledge.version_vocabulary(current[0]) == vocabulary:
                     from app.adaptive.improvement import compare_qualified
                     comparison = compare_qualified(knowledge, scope=knowledge.scope,
@@ -78,6 +81,14 @@ def advance_learning_cycle(knowledge, session, *, owner_user_id, vocabulary, lim
 
     if validation:
         raise ValueError("unsealed validation evidence")
+    if len(development) >= MAX_EXAMPLES:
+        # A full development corpus can still yield a candidate, but must not
+        # collect additional captures it cannot accommodate as reviewed facts.
+        _checked(development, "development")
+        proposal = knowledge.propose()
+        if proposal is None:
+            return state("development_capacity_exhausted")
+        return state("awaiting_validation_seal", proposal=proposal)
     if session is None:
         raise ValueError("application read session required")
     # Advance the discovery cursor even past blocked entries; wrap on exhaustion.
