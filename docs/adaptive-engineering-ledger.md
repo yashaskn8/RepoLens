@@ -204,3 +204,7 @@ Parent 3058c940cb25b4a464f7e86898e2a7509c98347f passed exact focused [4752871764
 ## Cycle 030 — ECMAScript cross-file module summaries — candidate
 
 Parent 9f6fe5b1035aed0eda52adab3e9c51a70e5df7f5. Exact focused [47531301108](https://github.com/yashaskn8/RepoLens/actions/runs/47531301108) succeeded; previous multilingual worker native [47531142775](https://github.com/yashaskn8/RepoLens/actions/runs/47531142775) succeeded. Add separate JS/TS module vocabularies, explicit named local imports/exports, bounded type-context summaries, lexical shadow checks, immutable supporting digests and coverage accounting. Tests cover actual Git snapshots, parameter propagation, dirty worktree replay, missing/ambiguous calls, optional calls and recursion. No source execution, new dependency, benchmark changes or finding authority. Pending exact qualification; not broad semantic completeness.
+
+## Cycle 031 — bounded semantic reuse and paired measurement — candidate
+
+Parent fc890b446acd2e4c1dfd0f37ad10a07833ec19b6. Add tenant/repository/profile/content-bound process-local semantic LRU, unchanged-file reuse across revisions, whole-snapshot invalidation for module semantics and operator cold/warm comparison. Tests prove exact report equivalence, tenant isolation, one unchanged-file hit and one changed-file miss after a real Git commit, and unchanged immutable blob verification. This is measured extraction-work reduction on fixtures, not a real-repository latency benchmark. No workflow, benchmark, approval or confirmation changes. Pending exact qualification.

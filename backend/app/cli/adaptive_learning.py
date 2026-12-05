@@ -40,6 +40,11 @@ def main():
     portfolio.add_argument("workspace")
     portfolio.add_argument("manifest")
     portfolio.add_argument("attestation")
+    measure = sub.add_parser("measure-manifest-reuse")
+    measure.add_argument("workspace")
+    measure.add_argument("manifest")
+    measure.add_argument("--version", type=int)
+    measure.add_argument("--vocabulary", choices=sorted(VOCABULARIES))
     capture = sub.add_parser("capture-manifest")
     capture.add_argument("workspace")
     capture.add_argument("manifest")
@@ -125,6 +130,12 @@ def main():
                     result = db.capture_manifest(args.workspace, manifest, version=args.version, vocabulary=args.vocabulary)
                 else:
                     result = analyze_manifest(db, args.workspace, manifest, version=args.version, vocabulary=args.vocabulary)
+            elif args.command == "measure-manifest-reuse":
+                from app.adaptive.repository import measure_manifest_reuse
+                from app.ingestion.schemas import RepositoryManifest
+                manifest = RepositoryManifest.model_validate_json(_read(args.manifest, 8 * 1024 * 1024))
+                result = measure_manifest_reuse(db, args.workspace, manifest,
+                    version=args.version, vocabulary=args.vocabulary)
             elif args.command == "analyze-portfolio":
                 from app.adaptive.portfolio import analyze_portfolio
                 from app.ingestion.schemas import RepositoryManifest

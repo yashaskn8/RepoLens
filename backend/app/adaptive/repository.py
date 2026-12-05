@@ -20,7 +20,7 @@ DEADLINE_SECONDS = 10.0
 
 
 def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, version=None, vocabulary=None,
-                     deadline_seconds=DEADLINE_SECONDS):
+                     deadline_seconds=DEADLINE_SECONDS, semantic_cache=None, cache_stats=None):
     """Analyze authorized snapshot facts under one frozen advisory version.
 
     Completeness is limited to admitted Python files, not semantic or repository
@@ -46,6 +46,17 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
         raise ValueError("active rule vocabulary mismatch; use a disabled version for new vocabulary")
     facts = []
     module_sources = {}
+    stats = cache_stats if cache_stats is not None else {"hits": 0, "misses": 0}
+    stats.setdefault("hits", 0)
+    stats.setdefault("misses", 0)
+
+    def cached(inputs, compute):
+        if semantic_cache is None:
+            stats["misses"] += 1
+            return compute()
+        return semantic_cache.extract(owner=knowledge.owner, repository=repository,
+            revision=revision, vocabulary=vocabulary, inputs=inputs,
+            compute=compute, stats=stats)
     file_key = file_counter(vocabulary)
     coverage = {
         file_key: 0, "examined": 0, "analyzed": 0, "unavailable": 0,
@@ -98,10 +109,13 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
                     # snapshot, avoiding duplicate AST construction.
                     module_sources[entry.path] = (raw, digest(entry.path), entry.content_sha256)
                     continue
-                diagnostics = {}
-                extracted = extract_facts(raw, repository=repository, revision=revision,
-                                          path_digest=digest(entry.path), expected_digest=entry.content_sha256,
-                                          vocabulary=vocabulary, diagnostics=diagnostics)
+                def compute_file():
+                    diagnostics = {}
+                    extracted = extract_facts(raw, repository=repository, revision=revision,
+                                              path_digest=digest(entry.path), expected_digest=entry.content_sha256,
+                                              vocabulary=vocabulary, diagnostics=diagnostics)
+                    return extracted, diagnostics
+                extracted, diagnostics = cached(["file", digest(entry.path), entry.content_sha256], compute_file)
                 if len(facts) + len(extracted) > MAX_FACTS:
                     coverage["stop_reason"] = "fact_limit"
                     break
@@ -129,10 +143,18 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
             from app.adaptive.ecma_modules import extract_ecma_module_facts as extract_module_facts
         else:
             from app.adaptive.module_analysis import extract_module_facts
-        diagnostics = {}
         try:
-            facts = list(extract_module_facts(module_sources, repository=repository, revision=revision,
-                         all_paths=paths, diagnostics=diagnostics, deadline=deadline, vocabulary=vocabulary))
+            def compute_snapshot():
+                diagnostics = {}
+                result = extract_module_facts(module_sources, repository=repository, revision=revision,
+                         all_paths=paths, diagnostics=diagnostics, deadline=deadline, vocabulary=vocabulary)
+                return result, diagnostics
+            inputs = ["snapshot", digest(sorted(paths)),
+                      sorted((path, data[2]) for path, data in module_sources.items())]
+            extracted, diagnostics = cached(inputs, compute_snapshot)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("semantic deadline")
+            facts = list(extracted)
             coverage.update(diagnostics)
             coverage["analyzed"] = len(module_sources)
         except (ValueError, SyntaxError, UnicodeError, RecursionError, TimeoutError):
@@ -150,3 +172,30 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
     if vocabulary in FLOW_VOCABULARIES:
         payload["vocabulary"] = vocabulary
     return {**payload, "report_digest": digest(payload)}
+
+
+def measure_manifest_reuse(knowledge, repo_dir, manifest, *, version=None, vocabulary=None):
+    """Paired cold/warm measurement; never changes rules or benchmark labels."""
+    from app.adaptive.semantic_cache import SemanticCache
+    cache = SemanticCache()
+    if knowledge.db.in_transaction:
+        raise ValueError("measurement requires independent read snapshot")
+    knowledge.db.execute("BEGIN")
+    try:
+        pinned = knowledge.evaluate([], version)["version"]
+        runs = []
+        reports = []
+        for _ in range(2):
+            stats = {"hits": 0, "misses": 0}
+            started = time.monotonic()
+            report = analyze_manifest(knowledge, repo_dir, manifest, version=pinned,
+                vocabulary=vocabulary, semantic_cache=cache, cache_stats=stats)
+            runs.append({**stats, "elapsed_seconds": time.monotonic() - started,
+                         "coverage_complete": report["coverage"]["complete"]})
+            reports.append(report)
+        return {"classification": "PERFORMANCE_MEASUREMENT_ONLY",
+                "equivalent_reports": reports[0] == reports[1],
+                "cold": runs[0], "warm": runs[1],
+                "version": pinned, "report_digest": reports[0]["report_digest"]}
+    finally:
+        knowledge.db.rollback()

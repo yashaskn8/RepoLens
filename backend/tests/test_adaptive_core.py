@@ -1632,3 +1632,63 @@ def test_ecma_module_uncertainty_abstains(tmp_path, caller):
     assert not any(f.path_digest == digest("caller.ts") for f in validate_report(report))
     assert report["coverage"]["unsupported_functions"] >= 1
     db.close()
+
+
+@pytest.mark.parametrize("vocabulary", ["literal-return/1", "module-return/2"])
+def test_semantic_cache_exact_equivalence_and_owner_isolation(tmp_path, vocabulary):
+    from app.adaptive.repository import analyze_manifest, measure_manifest_reuse
+    from app.adaptive.semantic_cache import SemanticCache
+    root, manifest = _git_fixture(tmp_path, {"a.py": "def f() -> int: return None\n",
+                                           "b.py": "def g() -> int: return 1\n"})
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("cache"))
+    cache = SemanticCache()
+    stats = {}
+    cold = analyze_manifest(db, str(root), manifest, vocabulary=vocabulary,
+                            semantic_cache=cache, cache_stats=stats)
+    expected = 2 if vocabulary == "literal-return/1" else 1
+    assert stats == {"hits": 0, "misses": expected}
+    stats = {}
+    warm = analyze_manifest(db, str(root), manifest, vocabulary=vocabulary,
+                            semantic_cache=cache, cache_stats=stats)
+    assert warm == cold and stats == {"hits": expected, "misses": 0}
+    other = LocalKnowledge(tmp_path / "other.db", digest("other-owner"), digest("cache"))
+    stats = {}
+    assert analyze_manifest(other, str(root), manifest, vocabulary=vocabulary,
+                            semantic_cache=cache, cache_stats=stats) == cold
+    assert stats == {"hits": 0, "misses": expected}
+    measurement = measure_manifest_reuse(db, str(root), manifest, vocabulary=vocabulary)
+    assert measurement["equivalent_reports"]
+    assert measurement["cold"]["misses"] == measurement["warm"]["hits"] == expected
+    assert measurement["cold"]["coverage_complete"] and measurement["warm"]["coverage_complete"]
+    # Cache reuse never bypasses immutable source admission.
+    manifest.files[0].content_sha256 = digest("incorrect")
+    invalid = analyze_manifest(db, str(root), manifest, vocabulary=vocabulary, semantic_cache=cache)
+    assert not invalid["coverage"]["complete"]
+    db.close()
+    other.close()
+
+
+def test_semantic_cache_incremental_revision_rebind(tmp_path):
+    import subprocess
+    from app.adaptive.repository import analyze_manifest
+    from app.adaptive.semantic_cache import SemanticCache
+    root, manifest = _git_fixture(tmp_path, {"a.py": "def f() -> int: return None\n",
+                                           "b.py": "def g() -> int: return 1\n"})
+    db = LocalKnowledge(tmp_path / "db", digest("owner"), digest("cache"))
+    cache = SemanticCache()
+    original = analyze_manifest(db, str(root), manifest, semantic_cache=cache)
+    raw = b"def g() -> int: return 2\n"
+    (root / "b.py").write_bytes(raw)
+    subprocess.check_call(["git", "add", "b.py"], cwd=root)
+    subprocess.check_call(["git", "-c", "core.hooksPath=" + __import__("os").devnull, "commit", "-qm", "update"], cwd=root)
+    manifest.commit_hash = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root).decode().strip()
+    for entry in manifest.files:
+        if entry.path == "b.py":
+            entry.content_sha256 = hashlib.sha256(raw).hexdigest()
+            entry.size_bytes = len(raw)
+    stats = {}
+    updated = analyze_manifest(db, str(root), manifest, semantic_cache=cache, cache_stats=stats)
+    assert stats == {"hits": 1, "misses": 1}
+    assert updated != original and updated == analyze_manifest(db, str(root), manifest)
+    assert all(f["revision"] == manifest.commit_hash for f in updated["facts"])
+    db.close()
