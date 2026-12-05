@@ -1081,3 +1081,73 @@ def test_revocation_requires_distinct_authorized_signatures(tmp_path):
         signatures={"development": sig, "approval": approver.sign(raw).hex()})
     assert receipt and db.is_revoked()
     db.close()
+
+
+def _portfolio_corpus(partition, suffix, annotation_types):
+    from app.adaptive.core import Fact, HARDENED_FLOW_VOCABULARY
+    import itertools
+    examples = []
+    for i, (annotation, returned, function) in enumerate(itertools.product(
+            ("int", "str", "float", "bool", "none", "unknown"),
+            ("none", "int"), ("sync", "async"))):
+        label = ("ambiguous" if annotation == "unknown" else
+                 "positive" if annotation in annotation_types and returned == "none" else "negative")
+        fact = Fact(digest([suffix, function]), "a"*40, digest([suffix, i]), digest("portfolio.py"),
+                    1, annotation, returned, function, HARDENED_FLOW_VOCABULARY)
+        examples.append(Example(fact, label, digest(["review", suffix, i]), partition))
+    return examples
+
+
+@pytest.mark.parametrize("annotation_types", [("int", "str", "bool"), ("int", "str", "bool", "float")])
+def test_rule_portfolio_qualified_learning_and_replay(tmp_path, annotation_types):
+    from app.adaptive.core import RuleSet
+    dev = _portfolio_corpus("development", "portfolio-dev", annotation_types)
+    val = _portfolio_corpus("validation", "portfolio-val", annotation_types)
+    rule = synthesize(dev)
+    assert isinstance(rule, RuleSet) and len(rule.clauses) == len(annotation_types)
+    assert rule.identity == synthesize(list(reversed(dev))).identity
+    assert assess(rule, val)["unsupported_clauses"] == 0
+    assert assess(rule, val)["tp"] == 2 * len(annotation_types)
+    path = tmp_path / "db"
+    db = LocalKnowledge(path, digest("owner"), digest("portfolio"))
+    for example in dev:
+        db.record(example)
+    disabled = db.disable(digest("off"))
+    active = _qualify_and_activate(db, val)
+    target = [example.fact for example in val]
+    assert db.evaluate(target, disabled)["advisories"] == []
+    expected = db.evaluate(target, active)
+    assert len(expected["advisories"]) == 2 * len(annotation_types)
+    db.close()
+    db = LocalKnowledge(path, digest("owner"), digest("portfolio"))
+    assert db.evaluate(target, active) == expected
+    db.close()
+
+
+def test_rule_portfolio_unrepresented_validation_component_rejected(tmp_path):
+    from app.adaptive.core import RuleSet
+    types = ("int", "str", "bool")
+    dev = _portfolio_corpus("development", "dev", types)
+    val = [example for example in _portfolio_corpus("validation", "val", types)
+           if not (example.label == "positive" and example.fact.annotation == "bool")]
+    assert isinstance(synthesize(dev), RuleSet)
+    db = LocalKnowledge(tmp_path / "db", digest("owner"), digest("portfolio"))
+    for example in dev:
+        db.record(example)
+    proposal = db.propose()
+    db.seal_validation(proposal, db.corpus_digest(val))
+    for example in val:
+        db.record(example)
+    result = db.validate(proposal)
+    assert result["metrics"]["unsupported_clauses"] == 1
+    assert not result["passed"]
+    with pytest.raises(ValueError, match="not passed"):
+        db.activate(proposal, result["qualification_digest"], digest("approval"))
+    db.close()
+
+
+def test_rule_portfolio_search_budget_abstains(monkeypatch):
+    import app.adaptive.core as core
+    dev = _portfolio_corpus("development", "dev", ("int", "str", "bool"))
+    monkeypatch.setattr(core, "MAX_PORTFOLIO_STATES", 0)
+    assert synthesize(dev) is None

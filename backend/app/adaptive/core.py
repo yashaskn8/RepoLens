@@ -311,6 +311,38 @@ class RuleUnion:
                         for clause in self.clauses))
 
 
+MAX_PORTFOLIO_CLAUSES = 4
+MAX_PORTFOLIO_STATES = 16384
+
+
+@dataclass(frozen=True)
+class RuleSet:
+    """A single qualified portfolio of three or four distinct same-vocabulary rules."""
+    clauses: tuple[tuple[tuple[str, str], ...], ...]
+    vocabulary: str = VOCABULARY
+    grammar: str = "rule-set/1"
+
+    def __post_init__(self):
+        if self.grammar != "rule-set/1" or self.vocabulary not in VOCABULARIES:
+            raise ValueError("unsupported rule-set grammar")
+        if not 3 <= len(self.clauses) <= MAX_PORTFOLIO_CLAUSES or tuple(sorted(self.clauses)) != self.clauses:
+            raise ValueError("noncanonical rule set")
+        rules = [Rule(clause, self.vocabulary) for clause in self.clauses]
+        for left, right in itertools.combinations(rules, 2):
+            if set(left.predicates) <= set(right.predicates) or set(right.predicates) <= set(left.predicates):
+                raise ValueError("redundant rule-set clause")
+
+    @property
+    def identity(self):
+        return digest(asdict(self))
+
+    def matches(self, fact):
+        return (fact.vocabulary == self.vocabulary
+                and (self.vocabulary not in FLOW_VOCABULARIES or "unknown" not in (fact.annotation, fact.returned))
+                and any(all(getattr(fact, key) == value for key, value in clause)
+                        for clause in self.clauses))
+
+
 def _supported(positive_facts):
     return len(positive_facts) >= 2 and len({f.repository for f in positive_facts}) >= 2
 
@@ -321,8 +353,8 @@ def _unsupported_clauses(rule, examples):
     # Each branch needs independently supported distinguishing observations,
     # not just positives already covered by the other branch.
     return sum(not _supported([f for f in positives if clause.matches(f)
-                              and not other.matches(f)])
-               for clause, other in (clauses, clauses[::-1]))
+                              and not any(other.matches(f) for j, other in enumerate(clauses) if j != i)])
+               for i, clause in enumerate(clauses))
 
 
 def _checked(examples, partition):
@@ -350,7 +382,7 @@ def assess(rule, examples):
         "tn": sum(e.label == "negative" and not rule.matches(e.fact) for e in examples),
         "ambiguous_matches": sum(e.label == "ambiguous" and rule.matches(e.fact) for e in examples),
     }
-    if isinstance(rule, RuleUnion):
+    if isinstance(rule, (RuleUnion, RuleSet)):
         metrics["unsupported_clauses"] = _unsupported_clauses(rule, examples)
     return metrics
 
@@ -362,7 +394,7 @@ def passes(metrics):
 
 
 def synthesize(development):
-    """Prefer legacy conjunctions, then a bounded two-clause exact cover."""
+    """Prefer legacy conjunctions/unions, then a bounded same-vocabulary portfolio."""
     _checked(development, "development")
     positives = [e.fact for e in development if e.label == "positive"]
     vocabulary = positives[0].vocabulary
@@ -412,7 +444,71 @@ def _synthesize_union(development, positives):
         rule = RuleUnion(clauses, positives[0].vocabulary)
         if _unsupported_clauses(rule, development) == 0:
             best = (key, rule)
-    return None if best is None else best[1]
+    if best is not None:
+        return best[1]
+    return _synthesize_portfolio(eligible, positives)
+
+
+def _synthesize_portfolio(eligible, positives):
+    """Bounded search for an exact, independently supported three/four-rule cover.
+
+    Adding a clause can only reduce distinguishing support. Prune unsupported
+    partial covers; do not generalize from incomplete search evidence.
+    """
+    eligible = sorted(eligible, key=lambda entry: (len(entry[0]), entry[0]))
+    full = (1 << len(positives)) - 1
+    repo_masks = {}
+    for i, fact in enumerate(positives):
+        repo_masks[fact.repository] = repo_masks.get(fact.repository, 0) | (1 << i)
+
+    def supported(mask):
+        return mask.bit_count() >= 2 and sum(bool(mask & bits) for bits in repo_masks.values()) >= 2
+
+    def exclusive(masks):
+        for i, mask in enumerate(masks):
+            other = 0
+            for j, other_mask in enumerate(masks):
+                if i != j:
+                    other |= other_mask
+            if not supported(mask & ~other):
+                return False
+        return True
+
+    suffix = [0] * (len(eligible) + 1)
+    for i in range(len(eligible) - 1, -1, -1):
+        suffix[i] = suffix[i + 1] | eligible[i][1]
+    states = 0
+
+    def search(start, width, chosen, masks, covered):
+        nonlocal states
+        if not width:
+            if covered == full:
+                return RuleSet(tuple(sorted(chosen)), positives[0].vocabulary)
+            return None
+        if covered | suffix[start] != full or len(eligible) - start < width:
+            return None
+        for index in range(start, len(eligible) - width + 1):
+            if states >= MAX_PORTFOLIO_STATES:
+                return None
+            states += 1
+            predicates, mask = eligible[index]
+            if not mask & ~covered:
+                continue
+            new_masks = (*masks, mask)
+            if not exclusive(new_masks):
+                continue
+            result = search(index + 1, width - 1, (*chosen, predicates), new_masks, covered | mask)
+            if result is not None:
+                return result
+        return None
+
+    for width in range(3, MAX_PORTFOLIO_CLAUSES + 1):
+        result = search(0, width, (), (), 0)
+        if result is not None:
+            return result
+        if states >= MAX_PORTFOLIO_STATES:
+            break
+    return None
 
 
 def qualify(rule, development, validation):
@@ -442,9 +538,10 @@ def _example(payload):
 def _rule(payload):
     data = json.loads(payload)
     if "clauses" in data:
-        return RuleUnion(tuple(tuple(tuple(p) for p in clause)
-                               for clause in data["clauses"]),
-                         data["vocabulary"], data["grammar"])
+        cls = RuleSet if data.get("grammar") == "rule-set/1" else RuleUnion
+        return cls(tuple(tuple(tuple(p) for p in clause)
+                         for clause in data["clauses"]),
+                   data["vocabulary"], data["grammar"])
     return Rule(tuple(tuple(p) for p in data["predicates"]), data["vocabulary"])
 
 
