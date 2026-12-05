@@ -1463,8 +1463,14 @@ def test_signed_multilingual_portfolio(tmp_path):
     from app.adaptive.core import Fact, canonical, VOCABULARY, TS_VOCABULARY
     from app.adaptive.experience import approval_statement, review_statement
     from app.adaptive.portfolio import analyze_portfolio, portfolio_statement, validate_portfolio
-    owner = digest("portfolio-owner")
-    path = tmp_path / "registry.db"
+    from app.adaptive.presentation import adaptive_scan_view
+    from app.adaptive.scan_bridge import scan_owner_scope, analyze_scan_advisories
+    from app.adaptive.checkpoint import authority_checkpoint
+    owner_id = "portfolio-owner"
+    owner = scan_owner_scope(owner_id)
+    registries = tmp_path / "registries"
+    registries.mkdir()
+    path = registries / (owner + ".sqlite3")
     dev, val = _review_keys()
     approver = Ed25519PrivateKey.generate()
     versions = []
@@ -1533,6 +1539,22 @@ def test_signed_multilingual_portfolio(tmp_path):
         assert validate_portfolio(result, primary=result["reports"][0]) == result["reports"]
         with pytest.raises(ValueError, match="signature"):
             analyze_portfolio(db, str(root), manifest, attestation={**attestation, "evidence": digest("changed")})
+    checkpoints = tmp_path / "checkpoints"
+    checkpoints.mkdir()
+    with db.db:
+        db.db.execute("BEGIN")
+        checkpoint = authority_checkpoint(db)
+    (checkpoints / (owner + ".json")).write_text(canonical(checkpoint), encoding="ascii")
+    (checkpoints / (owner + ".portfolio.json")).write_text(canonical(attestation), encoding="ascii")
+    scan_args = {"directory": str(registries), "checkpoint_directory": str(checkpoints),
+                 "owner_user_id": owner_id, "workspace": str(root), "manifest": manifest,
+                 "multilingual_portfolio": True}
+    envelope = analyze_scan_advisories(**scan_args)
+    assert envelope["status"] == "completed" and envelope["portfolio"] == result
+    view = adaptive_scan_view(envelope, owner_user_id=owner_id, repository_url=manifest.repository_url,
+                              revision=manifest.commit_hash, completed=True)
+    assert len(view["additional_profiles"]) == 1 and view["classification"] == "ADVISORY_ONLY"
+    assert analyze_scan_advisories(**scan_args, previous=envelope) == envelope
     approve("disable", versions[-1])
     with db.db:
         db.db.execute("BEGIN")

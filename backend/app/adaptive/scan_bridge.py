@@ -27,7 +27,7 @@ def _status(state, reason):
 
 def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
                             previous=None, checkpoint_directory="", require_external_checkpoint=False,
-                            collection_vocabulary=""):
+                            collection_vocabulary="", multilingual_portfolio=False):
     """Read only a server-provisioned owner registry; pin one approved version.
 
     A persisted successful report is replayed instead of silently refreshing a
@@ -49,6 +49,9 @@ def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
             validate_report(report, repository=repository, revision=revision)
             if report["version"] is None:
                 raise ValueError("historical report has no approved version")
+            if "portfolio" in previous:
+                from app.adaptive.portfolio import validate_portfolio
+                validate_portfolio(previous["portfolio"], primary=report)
             return previous
         except (KeyError, TypeError, ValueError):
             return _status("unavailable", "historical_report_invalid")
@@ -71,7 +74,7 @@ def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
         db.db.execute("BEGIN")
         if db.is_revoked():
             return _status("disabled", "policy_revoked")
-        if require_external_checkpoint and not checkpoint_directory:
+        if (require_external_checkpoint or multilingual_portfolio) and not checkpoint_directory:
             return _status("unavailable", "authority_checkpoint_required")
         if checkpoint_directory:
             from app.adaptive.checkpoint import require_checkpoint
@@ -92,6 +95,14 @@ def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
         vocabulary = None
         if pinned.get("proposal") is None and collection_vocabulary:
             vocabulary = collection_vocabulary
+        if multilingual_portfolio and pinned.get("proposal") is not None:
+            from app.adaptive.portfolio import analyze_portfolio, read_attestation
+            portfolio = analyze_portfolio(db, workspace, manifest,
+                                          attestation=read_attestation(checkpoint_directory, owner))
+            report = portfolio["reports"][0]
+            validate_report(report, repository=repository, revision=revision)
+            return {"policy": POLICY, "classification": "ADVISORY_ONLY", "status": "completed",
+                    "owner": owner, "report": report, "portfolio": portfolio}
         report = analyze_manifest(db, workspace, manifest, version=pinned["version"],
                                   vocabulary=vocabulary)
         validate_report(report, repository=repository, revision=revision)

@@ -31,7 +31,7 @@ def adaptive_scan_view(envelope, *, owner_user_id, repository_url, revision, com
             advisories.append({"fact": fact.identity, "path_digest": fact.path_digest,
                 "line": fact.line, "declared_type": fact.annotation, "returned_type": fact.returned,
                 "supporting_files": len(fact.dependencies)})
-        return {
+        view = {
             "status": "completed", "classification": "ADVISORY_ONLY",
             "version": report["version"], "vocabulary": vocabulary,
             "report_digest": report["report_digest"], "active": report["proposal"] is not None,
@@ -42,5 +42,13 @@ def adaptive_scan_view(envelope, *, owner_user_id, repository_url, revision, com
                 "unsupported_functions": coverage.get("unsupported_functions"),
                 "stop_reason": coverage["stop_reason"]},
         }
+        if "portfolio" in envelope:
+            from app.adaptive.portfolio import validate_portfolio
+            reports = validate_portfolio(envelope["portfolio"], primary=report)
+            view["additional_profiles"] = [adaptive_scan_view(
+                {**{k: v for k, v in envelope.items() if k != "portfolio"}, "report": component},
+                owner_user_id=owner_user_id, repository_url=repository_url,
+                revision=revision, completed=completed) for component in reports[1:]]
+        return view
     except (ValueError, KeyError, TypeError, OverflowError):
         return unavailable

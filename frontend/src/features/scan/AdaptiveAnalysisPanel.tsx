@@ -15,6 +15,17 @@ function count(value: unknown): number | null {
 
 export function AdaptiveAnalysisPanel({ analysis }: { analysis: unknown }) {
   const view = record(analysis);
+  const additional = Array.isArray(view.additional_profiles) ? view.additional_profiles.slice(0, 2).map(record) : [];
+  return (
+    <>
+      <AdaptiveProfile analysis={view} />
+      {additional.map((profile, index) => <AdaptiveProfile key={index} analysis={profile} />)}
+    </>
+  );
+}
+
+function AdaptiveProfile({ analysis }: { analysis: unknown }) {
+  const view = record(analysis);
   const available = view.status === 'completed' && view.classification === 'ADVISORY_ONLY';
   const coverage = record(view.coverage);
   const advisories = Array.isArray(view.advisories) ? view.advisories.map(record) : [];

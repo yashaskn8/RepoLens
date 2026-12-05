@@ -3,8 +3,11 @@
 Historical versions are selected only by a current, head-bound approval.
 No finding confirmation, knowledge mutation or target execution occurs.
 """
+import json
 import time
+from pathlib import Path
 
+from app.ingestion.manifest import _is_link_or_reparse_point
 from app.adaptive.core import _check_hex, digest, file_counter, VOCABULARY
 from app.adaptive.experience import verify_statement
 from app.adaptive.keyring import load_history, key_for
@@ -94,3 +97,21 @@ def validate_portfolio(portfolio, *, primary):
         versions.add(report["version"])
         families.add(family)
     return reports
+
+
+def read_attestation(directory, owner):
+    """Read the separately provisioned approval from the checkpoint mount."""
+    _check_hex(owner)
+    root = Path(directory)
+    if not root.is_absolute() or _is_link_or_reparse_point(str(root)):
+        raise ValueError("invalid portfolio directory")
+    root = root.resolve(strict=True)
+    path = root / (owner + ".portfolio.json")
+    if (_is_link_or_reparse_point(str(path)) or not path.is_file()
+            or path.resolve(strict=True).parent != root):
+        raise ValueError("portfolio not provisioned")
+    with path.open("rb") as stream:
+        raw = stream.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("portfolio attestation budget")
+    return json.loads(raw)
