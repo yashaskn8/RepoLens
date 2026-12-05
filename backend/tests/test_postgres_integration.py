@@ -160,3 +160,26 @@ def test_postgres_durable_execution_concurrent_enqueue_is_idempotent():
             db.query(WorkItemModel).filter_by(tenant_id=tenant).delete()
             db.query(UserModel).filter_by(id=tenant).delete()
         engine.dispose()
+
+
+
+def test_postgres_durable_execution_dispatch_respects_production_authority(monkeypatch):
+    from app.models.execution import WorkItemModel
+    from app.models.user import UserModel
+    from tests.test_execution_platform_kernel import _assert_production_dispatch_scope
+
+    command.upgrade(_get_alembic_config(_driver_url()), "head")
+    engine = create_engine(_driver_url(), pool_pre_ping=True, pool_timeout=2)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
+    tenant = str(uuid4())
+    try:
+        with sessions.begin() as db:
+            db.add(UserModel(id=tenant, email=f"{tenant}@invalid.example",
+                             password_hash="fixture-only", role="USER"))
+        with sessions() as db:
+            _assert_production_dispatch_scope(db, monkeypatch, sessions, tenant)
+    finally:
+        with sessions.begin() as db:
+            db.query(WorkItemModel).filter_by(tenant_id=tenant).delete()
+            db.query(UserModel).filter_by(id=tenant).delete()
+        engine.dispose()

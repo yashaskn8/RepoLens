@@ -507,15 +507,56 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out, uri)
             scan_id = response.json()["id"]
             record("scan_admitted", http=202, scan_id=scan_id)
             seen, evidence = set(), []
-            for scanner in (None, *SCANNERS):
+
+            def dispatch_state(resource_id):
+                with psycopg.connect(uri, connect_timeout=3) as db:
+                    row = db.execute(
+                        "SELECT s.status, w.state, w.attempt_count, a.worker_id "
+                        "FROM scans s JOIN execution_work_items w ON w.resource_id=s.id AND w.tenant_id=s.owner_user_id "
+                        "LEFT JOIN execution_attempts a ON a.work_item_id=w.id AND a.attempt_number=w.attempt_count "
+                        "WHERE s.id=%s AND w.work_kind='SCAN'",
+                        (resource_id,),
+                    ).fetchone()
+                if row is None:
+                    raise RuntimeError("The accepted scan has no owned durable work item")
+                scan_state, work_state, attempts, worker = row
+                owner = ("qualification_host" if worker.split(":", 1)[0] == os.uname().nodename
+                         else "other_replica") if worker else "unclaimed"
+                return dict(scan_state=scan_state, work_state=work_state, attempts=attempts, dispatcher=owner)
+
+            def wait_for_request(resource_id, label):
+                next_check = 0.0
+
                 def new_request():
+                    nonlocal next_check
                     files = [file for file in (work / "exchange/requests").glob("*.json") if file not in seen]
-                    return files[0] if len(files) == 1 else None
-                file = wait_for(new_request, 180, "The scan never requested its next worker")
+                    if len(files) == 1:
+                        return files[0]
+                    if files:
+                        raise RuntimeError("Unexpected concurrent worker requests for the fixture")
+                    if monotonic() >= next_check:
+                        next_check = monotonic() + 2
+                        state = dispatch_state(resource_id)
+                        if (state["scan_state"] == "FAILED" or
+                                state["work_state"] in {"FAILED", "CANCELLED", "TIMED_OUT"}):
+                            raise RuntimeError("The durable scan stopped before the next worker request")
+                    return None
+
+                try:
+                    return wait_for(new_request, 180, "The scan never requested its next worker")
+                except RuntimeError:
+                    record("dispatch_stopped", phase=label, **dispatch_state(resource_id))
+                    raise
+
+            for scanner in (None, *SCANNERS):
+                file = wait_for_request(scan_id, scanner or "acquisition")
                 seen.add(file)
                 request = read_worker_request(file)
                 assert (request.profile, request.scanner) == ("acquisition" if scanner is None else "scanner", scanner)
                 owned_jobs.append(job_name(request.profile, request.run_id))
+                state = dispatch_state(scan_id)
+                assert state["dispatcher"] == "qualification_host" and state["work_state"] == "RUNNING"
+                record("worker_requested", profile=request.profile, scanner=scanner, **state)
                 evidence.append(controller.phase(request, last=(scanner == SCANNERS[-1])))
 
             def completed():
@@ -567,7 +608,7 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out, uri)
             )
             assert response.status_code == 202
             failed_scan = response.json()["id"]
-            failure_file = wait_for(new_request, 180, "The failing scan never requested its worker")
+            failure_file = wait_for_request(failed_scan, "controlled_failure")
             failure_request = read_worker_request(failure_file)
             assert failure_request.profile == "acquisition" and failure_request.branch == missing_branch
             owned_jobs.append(job_name(failure_request.profile, failure_request.run_id))

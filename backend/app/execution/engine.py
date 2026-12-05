@@ -315,18 +315,19 @@ class DurableExecutionEngine:
         if not worker_id or len(worker_id) > 128:
             raise ValueError("worker_id must be 1-128 characters")
         now = self.clock()
-        kind_values = [_enum_value(kind) for kind in allowed_kinds] if allowed_kinds else None
+        kind_values = [_enum_value(kind) for kind in allowed_kinds] if allowed_kinds is not None else None
         try:
             self._expire_unstarted_deadlines(now, scan_limit)
             self._promote_retries(now, scan_limit)
-            self._admit_ready_internal(now, scan_limit)
+            if self._admit_ready_internal(now, scan_limit, kind_values):
+                self.db.flush()
             query = self.db.query(WorkItemModel).filter(
                 WorkItemModel.state == ExecutionState.READY.value,
                 WorkItemModel.available_at <= now,
                 WorkItemModel.deadline_at > now,
                 WorkItemModel.cancel_requested_at.is_(None),
             )
-            if kind_values:
+            if kind_values is not None:
                 query = query.filter(WorkItemModel.work_kind.in_(kind_values))
             query = query.order_by(WorkItemModel.priority.desc(), WorkItemModel.created_at.asc())
             if self._dialect == "postgresql":
@@ -1388,19 +1389,18 @@ class DurableExecutionEngine:
             self.db.expire_all()
             return None
 
-    def _admit_ready_internal(self, now: datetime, limit: int) -> list[str]:
-        candidates = (
-            self.db.query(WorkItemModel)
-            .filter(
-                WorkItemModel.state == ExecutionState.QUEUED.value,
-                WorkItemModel.available_at <= now,
-                WorkItemModel.deadline_at > now,
-                WorkItemModel.cancel_requested_at.is_(None),
-            )
-            .order_by(WorkItemModel.priority.desc(), WorkItemModel.created_at.asc())
-            .limit(limit)
-            .all()
+    def _admit_ready_internal(
+        self, now: datetime, limit: int, kind_values: list[str] | None,
+    ) -> list[str]:
+        query = self.db.query(WorkItemModel).filter(
+            WorkItemModel.state == ExecutionState.QUEUED.value,
+            WorkItemModel.available_at <= now,
+            WorkItemModel.deadline_at > now,
+            WorkItemModel.cancel_requested_at.is_(None),
         )
+        if kind_values is not None:
+            query = query.filter(WorkItemModel.work_kind.in_(kind_values))
+        candidates = query.order_by(WorkItemModel.priority.desc(), WorkItemModel.created_at.asc()).limit(limit).all()
         ready: list[str] = []
         for work in candidates:
             self._ensure_work_pools(work)

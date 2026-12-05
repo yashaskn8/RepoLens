@@ -71,6 +71,9 @@ class _AttemptControl:
     lease_lost: bool = False
 
 
+_ACQUISITION_WORK_KINDS = frozenset({WorkKind.SCAN, WorkKind.CHANGE_ANALYSIS})
+
+
 _RETRYABLE_SCAN_FAILURES = frozenset(
     {
         FailureCode.REPOSITORY_UNAVAILABLE,
@@ -248,6 +251,14 @@ class DurableWorkDispatcher:
                 if result.recovered:
                     logger.warning("Recovered %s expired durable work leases.", result.recovered)
             cls._reconcile_terminal_scan_statuses(db, limit=100)
+            settings = get_settings()
+            if settings.is_production:
+                from app.ingestion.acquisition_boundary import acquisition_boundary_available
+
+                if not acquisition_boundary_available(settings):
+                    # Other ready replicas still own the right to claim these jobs.
+                    allowed = (kind for kind in WorkKind if kind not in _ACQUISITION_WORK_KINDS)
+                    return engine.claim_next(cls._worker_prefix, allowed_kinds=allowed)
             return engine.claim_next(cls._worker_prefix)
         finally:
             db.close()

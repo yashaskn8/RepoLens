@@ -397,3 +397,47 @@ def test_enqueue_and_claim_with_foreign_keys_enabled():
         session.rollback()
         session.close()
         engine.dispose()
+
+
+
+@pytest.mark.parametrize("autoflush", [True, False])
+def test_production_dispatch_leaves_acquisition_for_an_authorized_replica(execution_db, monkeypatch, autoflush):
+    sessions = sessionmaker(bind=execution_db.get_bind(), expire_on_commit=False, autoflush=autoflush)
+    _assert_production_dispatch_scope(execution_db, monkeypatch, sessions, "tenant-1")
+
+
+def _assert_production_dispatch_scope(execution_db, monkeypatch, sessions, tenant):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from app.execution import dispatcher
+    from app.ingestion import acquisition_boundary
+    from app.models.execution import ResourceReservationModel
+
+    monkeypatch.setattr(dispatcher, "SessionLocal", sessions)
+    monkeypatch.setattr(dispatcher, "get_settings", lambda: SimpleNamespace(
+        is_production=True, EXECUTION_LEASE_SECONDS=300,
+    ))
+    allowed = False
+    monkeypatch.setattr(acquisition_boundary, "acquisition_boundary_available", lambda settings: allowed)
+    engine = DurableExecutionEngine(execution_db)
+    scan = engine.enqueue(replace(_request("pending-scan", resource_id=str(uuid4())), priority=100,
+                                  tenant_id=tenant, requested_by=f"user:{tenant}"))
+    report = engine.enqueue(replace(_request("report", resource_id=str(uuid4())),
+                                   work_kind=WorkKind.REPORT_GENERATION, tenant_id=tenant,
+                                   requested_by=f"user:{tenant}", resource_type="REPORT",
+                                   resource_profile=ResourceProfile.REPORT_RENDER))
+
+    claim = DurableWorkDispatcher._recover_and_claim(False)
+    assert claim is not None and claim.work_item_id == report.work_item_id
+    execution_db.expire_all()
+    assert execution_db.get(WorkItemModel, scan.work_item_id).state == ExecutionState.QUEUED.value
+    assert execution_db.query(ResourceReservationModel).filter_by(work_item_id=scan.work_item_id).count() == 0
+
+    engine.start(claim.work_item_id, claim.lease_token)
+    engine.complete(claim.work_item_id, claim.lease_token, outcome=DomainOutcome.COMPLETE, coverage_summary={})
+    allowed = True
+    claim = DurableWorkDispatcher._recover_and_claim(False)
+    assert claim is not None and claim.work_item_id == scan.work_item_id
+    engine.start(claim.work_item_id, claim.lease_token)
+    engine.complete(claim.work_item_id, claim.lease_token, outcome=DomainOutcome.COMPLETE, coverage_summary={})
