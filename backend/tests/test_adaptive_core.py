@@ -2056,8 +2056,21 @@ def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_pat
         approve(second, "advance", baseline, proposal, qualification, digest("wrong-comparison"))
     assert second._registry_version(None)[0] == baseline
     version = approve(second, "advance", baseline, proposal, qualification, comparison["comparison_digest"])
+    assert not second.db.in_transaction
     assert second.verify_scan_version(version) == version
+    assert not second.db.in_transaction
+    with second.db:
+        second.db.execute("BEGIN")
+        assert second.verify_scan_version(version) == version
+        assert second.db.in_transaction
+    with pytest.raises(ValueError):
+        second.verify_scan_version(version + 1000)
+    assert not second.db.in_transaction
     second.close()
+    reader = LocalKnowledge(path, owner, digest("reader"), read_only=True)
+    assert reader.verify_scan_version(version) == version
+    assert not reader.db.in_transaction
+    reader.close()
     third, proposal, qualification = qualify_profile("third", False, version)
     with third.db:
         third.db.execute("BEGIN")

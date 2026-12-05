@@ -1382,7 +1382,16 @@ class LocalKnowledge:
         return row
 
     def verify_scan_version(self, version):
-        """Authenticate the selected version and its bounded rollback target chain."""
+        """Authenticate the selected version in a consistent registry snapshot."""
+        if not self.db.in_transaction:
+            # CLI callers and read-only consumers may enter without a transaction.
+            # Keep all authority and corpus reads in one snapshot, without taking
+            # ownership of a transaction already held by the caller.
+            self.db.execute("BEGIN")
+            try:
+                return self.verify_scan_version(version)
+            finally:
+                self.db.rollback()
         from app.adaptive.experience import approval_statement, verify_statement
         if self.experiment is None or type(version) is not int or not 1 <= version < 2**63:
             raise ValueError("signed scan version required")
