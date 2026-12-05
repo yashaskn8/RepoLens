@@ -212,3 +212,7 @@ Parent fc890b446acd2e4c1dfd0f37ad10a07833ec19b6. Add tenant/repository/profile/c
 ## Cycle 032 — optional-call regression and opt-in worker semantic reuse — candidate
 
 Parent a9cf251addafd3b46df814417edcbfc59b0c38a2. Initial module focused [47531756367](https://github.com/yashaskn8/RepoLens/actions/runs/47531756367) failed one optional-call abstention case (90 passed, 1 failed). Tighten plain call admission using source punctuation in addition to grammar node types; retain the regression. Connect the bounded semantic cache to opt-in single/multilingual scan execution, default disabled; assert cached worker output exactly equals uncached output. No authority caching or immutable admission changes. Pending exact qualification.
+
+## Cycle 033 — authenticated owner registry inspection — candidate
+
+Parent 2146f29d8a7bf0783f4aa35ec034d505b3ba99ac. Corrected module/cache candidate passed 94 Linux focused tests on [47532069660](https://github.com/yashaskn8/RepoLens/actions/runs/47532069660); Windows and full native pending at time of change. Add no-store, authenticated-owner-only registry status endpoint and on-demand UI, bounded recorded experiment progress, current authority revalidation and production checkpoint enforcement. Keep operator registry read-only to the application; no key/holdout/receipt/path disclosure. API regression covers owner scope, no-store, absence of writes, missing production anchor and anonymous rejection. No new dependencies or workflow changes. Pending exact qualification.

@@ -74,9 +74,9 @@ def require_checkpoint(knowledge, directory, *, registry_root, workspace_root):
     if not root.is_absolute() or _is_link_or_reparse_point(str(root)):
         raise ValueError("invalid checkpoint directory")
     root = root.resolve(strict=True)
-    if (not root.is_dir() or root.is_relative_to(workspace_root)
-            or workspace_root.is_relative_to(root) or root.is_relative_to(registry_root)
-            or registry_root.is_relative_to(root)):
+    if (not root.is_dir() or (workspace_root is not None and (
+            root.is_relative_to(workspace_root) or workspace_root.is_relative_to(root)))
+            or root.is_relative_to(registry_root) or registry_root.is_relative_to(root)):
         raise ValueError("checkpoint directory must be separate")
     path = root / (knowledge.owner + ".json")
     if (_is_link_or_reparse_point(str(path)) or not path.is_file()
