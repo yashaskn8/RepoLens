@@ -9,7 +9,7 @@ import time
 
 from app.adaptive.core import (MAX_FACTS, MAX_SOURCE, REVISION, VOCABULARY,
                                FLOW_VOCABULARIES, VOCABULARIES, MODULE_VOCABULARY,
-                               digest, extract_facts, fact_payload)
+                               digest, extract_facts, fact_payload, file_counter, source_suffixes)
 from app.ingestion.git_inventory import GitInventory, InventoryBound
 from app.ingestion.schemas import RepositoryManifest
 
@@ -45,15 +45,16 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
         raise ValueError("active rule vocabulary mismatch; use a disabled version for new vocabulary")
     facts = []
     module_sources = {}
+    file_key = file_counter(vocabulary)
     coverage = {
-        "python_files": 0, "examined": 0, "analyzed": 0, "unavailable": 0,
+        file_key: 0, "examined": 0, "analyzed": 0, "unavailable": 0,
         "source_bytes": 0, "stop_reason": None, "complete": False,
     }
     if vocabulary in FLOW_VOCABULARIES:
         coverage.update(unsupported_functions=0, unknown_facts=0)
     candidates = sorted((entry for entry in manifest.files
-                         if entry.path.lower().endswith(".py")), key=lambda entry: entry.path)
-    coverage["python_files"] = len(candidates)
+                         if entry.path.lower().endswith(source_suffixes(vocabulary))), key=lambda entry: entry.path)
+    coverage[file_key] = len(candidates)
     deadline = time.monotonic() + DEADLINE_SECONDS
     inventory = GitInventory(repo_dir, timeout=min(2.0, DEADLINE_SECONDS))
     try:

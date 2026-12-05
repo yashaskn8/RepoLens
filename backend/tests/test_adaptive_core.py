@@ -954,3 +954,69 @@ def test_module_dependency_contamination_and_legacy_identity():
         dependencies=((digest("support.py"), dev[0].fact.source_digest),)))
     with pytest.raises(ValueError, match="validation overlaps development"):
         qualify(synthesize(dev), dev, val)
+
+
+@pytest.mark.parametrize("vocabulary, source, expected", [
+    ("typescript-return/1", 'function f(): number { const x = "hello"; return x; }', ("number", "string")),
+    ("javascript-return/1", '/** @returns {number} */\nfunction f() { const x = "hello"; return x; }', ("number", "string")),
+    ("typescript-return/1", 'function f(): boolean { let x = "hello"; x = true; return x; }', ("boolean", "boolean")),
+    ("javascript-return/1", '/** @returns {undefined} */\nfunction f() { return; }', ("undefined", "undefined")),
+    ("typescript-return/1", 'function f(): void {}', ("void", "undefined")),
+    ("typescript-return/1", 'function f(): number { return 12n; }', ("number", "unknown")),
+    ("typescript-return/1", 'function f(): number { if (false) { return "x"; } return 3; }', ("number", "number")),
+    ("typescript-return/1", 'function f(): number { return undefined; }', ("number", "unknown")),
+])
+def test_ecma_semantic_facts(vocabulary, source, expected):
+    raw = source.encode()
+    result = extract_facts(raw, repository=digest("ecma"), revision="a"*40,
+                         path_digest=digest("f"), expected_digest=hashlib.sha256(raw).hexdigest(),
+                         vocabulary=vocabulary)
+    assert [(f.annotation, f.returned) for f in result] == [expected]
+
+
+@pytest.mark.parametrize("source", [
+    'async function f(): number { return 1; }',
+    'function f(x: number): number { return x; }',
+    'function f(): number { return unknown(); }',
+    'function f(): number { let x = 1; { let x = "x"; } return x; }',
+    'function f(): number { const x = 1; x = 2; return x; }',
+])
+def test_ecma_unsupported_semantics_abstain(source):
+    raw = source.encode()
+    diagnostics = {}
+    assert extract_facts(raw, repository=digest("ecma"), revision="a"*40,
+                         path_digest=digest("f"), expected_digest=hashlib.sha256(raw).hexdigest(),
+                         vocabulary="typescript-return/1", diagnostics=diagnostics) == ()
+    assert diagnostics["unsupported_functions"] == 1
+
+
+def test_ecma_manifest_and_learning_ablation(tmp_path):
+    from app.adaptive.core import TS_VOCABULARY
+    from app.adaptive.repository import analyze_manifest
+    from app.adaptive.reports import validate_report
+    root, manifest = _git_fixture(tmp_path, {
+        "service.ts": 'function f(): number { const result = "value"; return result; }',
+        "other.py": "def f() -> int: return None\n",
+    })
+    cases = [("number", "string", "positive"), ("number", "string", "positive"),
+             ("number", "number", "negative"), ("string", "string", "negative"),
+             ("unknown", "string", "ambiguous")]
+    def reviewed(partition):
+        output = []
+        from app.adaptive.core import Fact
+        for i, (annotation, returned, label) in enumerate(cases):
+            fact = Fact(digest([partition, i%2]), "a"*40, digest([partition, i]),
+                        digest("f.ts"), 1, annotation, returned, "sync", TS_VOCABULARY)
+            output.append(Example(fact, label, digest(["review", partition, i]), partition))
+        return output
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("ts"))
+    disabled = db.disable(digest("disabled"))
+    before = analyze_manifest(db, str(root), manifest, version=disabled, vocabulary=TS_VOCABULARY)
+    assert len(validate_report(before)) == 1 and before["coverage"]["typescript_files"] == 1
+    for example in reviewed("development"):
+        db.record(example)
+    active = _qualify_and_activate(db, reviewed("validation"))
+    after = analyze_manifest(db, str(root), manifest, version=active)
+    assert before["facts"] == after["facts"] and len(after["advisories"]) == 1
+    assert before["advisories"] == [] and len(validate_report(after)) == 1
+    db.close()

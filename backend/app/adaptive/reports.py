@@ -1,11 +1,11 @@
 """Validate sanitized adaptive reports at every persistence/replay boundary."""
 from app.adaptive.core import (Fact, MAX_CAPTURE_BYTES, MAX_FACTS, REVISION,
                                VOCABULARY, FLOW_VOCABULARIES, VOCABULARIES,
-                               MODULE_VOCABULARY, fact_payload, _check_hex, canonical, digest)
+                               MODULE_VOCABULARY, fact_payload, file_counter, _check_hex, canonical, digest)
 
 _REQUIRED = {"repository", "revision", "version", "proposal", "advisories", "facts",
              "coverage", "classification", "policy", "report_digest"}
-_COUNTS = {"python_files", "examined", "analyzed", "unavailable", "source_bytes"}
+_COUNTS = {"examined", "analyzed", "unavailable", "source_bytes"}
 _STOP_REASONS = (None, "time_limit", "file_limit", "byte_limit", "fact_limit", "snapshot_unavailable", "semantic_limit")
 
 
@@ -74,17 +74,18 @@ def validate_report(report, *, repository=None, revision=None):
             raise ValueError("adaptive advisory evidence mismatch")
         seen.add(entry["fact"])
     coverage = report["coverage"]
-    counts = _COUNTS | ({"unsupported_functions", "unknown_facts"} if flow else set())
+    file_key = file_counter(vocabulary)
+    counts = _COUNTS | {file_key} | ({"unsupported_functions", "unknown_facts"} if flow else set())
     if (not isinstance(coverage, dict) or set(coverage) != counts | {"stop_reason", "complete"}
             or any(type(coverage[key]) is not int or coverage[key] < 0 for key in counts)
             or type(coverage["complete"]) is not bool
             or coverage["stop_reason"] not in _STOP_REASONS):
         raise ValueError("invalid adaptive coverage")
-    if (coverage["python_files"] > 4096 or coverage["examined"] > min(64, coverage["python_files"])
+    if (coverage[file_key] > 4096 or coverage["examined"] > min(64, coverage[file_key])
             or coverage["analyzed"] + coverage["unavailable"] > coverage["examined"]
             or coverage["source_bytes"] > 4 * 1024 * 1024
             or (coverage["complete"] and (coverage["stop_reason"] is not None or coverage["unavailable"]
-                    or coverage["analyzed"] != coverage["python_files"]))
+                    or coverage["analyzed"] != coverage[file_key]))
             or (flow and coverage["unknown_facts"] !=
                     sum("unknown" in (f.annotation, f.returned) for f in facts))):
         raise ValueError("adaptive coverage counters inconsistent")

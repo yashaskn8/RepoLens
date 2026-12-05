@@ -30,11 +30,39 @@ VOCABULARY = "literal-return/1"
 FLOW_VOCABULARY = "flow-return/1"
 HARDENED_FLOW_VOCABULARY = "flow-return/2"
 MODULE_VOCABULARY = "module-return/1"
+JS_VOCABULARY = "javascript-return/1"
+TS_VOCABULARY = "typescript-return/1"
+ECMA_VOCABULARIES = frozenset({JS_VOCABULARY, TS_VOCABULARY})
 MAX_SUPPORT_FILES = 16
-FLOW_VOCABULARIES = frozenset({FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY, MODULE_VOCABULARY})
+FLOW_VOCABULARIES = frozenset({FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY, MODULE_VOCABULARY, *ECMA_VOCABULARIES})
 VOCABULARIES = frozenset({VOCABULARY, *FLOW_VOCABULARIES})
 HEX = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+ECMA_FEATURES = {
+    "annotation": frozenset({"number", "string", "boolean", "null", "undefined", "void", "unknown"}),
+    "returned": frozenset({"number", "string", "boolean", "null", "undefined", "unknown"}),
+    "function": frozenset({"sync"}),
+}
+
+
+def features_for(vocabulary):
+    return ECMA_FEATURES if vocabulary in ECMA_VOCABULARIES else FEATURES
+
+
+def file_counter(vocabulary):
+    if vocabulary == JS_VOCABULARY:
+        return "javascript_files"
+    if vocabulary == TS_VOCABULARY:
+        return "typescript_files"
+    return "python_files"
+
+
+def source_suffixes(vocabulary):
+    if vocabulary == JS_VOCABULARY:
+        return (".js", ".mjs", ".cjs")
+    if vocabulary == TS_VOCABULARY:
+        return (".ts", ".mts", ".cts")
+    return (".py",)
 
 
 def canonical(value):
@@ -72,7 +100,7 @@ class Fact:
             raise ValueError("invalid evidence line")
         if not isinstance(self.vocabulary, str) or self.vocabulary not in VOCABULARIES:
             raise ValueError("unsupported fact vocabulary")
-        for name, allowed in FEATURES.items():
+        for name, allowed in features_for(self.vocabulary).items():
             if not isinstance(getattr(self, name), str) or getattr(self, name) not in allowed:
                 raise ValueError("invalid feature")
 
@@ -140,6 +168,11 @@ def extract_facts(source: bytes, *, repository: str, revision: str,
         raise ValueError("source digest mismatch")
     if vocabulary not in VOCABULARIES:
         raise ValueError("unsupported fact vocabulary")
+    if vocabulary in ECMA_VOCABULARIES:
+        from app.adaptive.ecmascript import extract_ecma_facts
+        return extract_ecma_facts(source, repository=repository, revision=revision,
+                                  path_digest=path_digest, source_digest=expected_digest,
+                                  vocabulary=vocabulary, diagnostics=diagnostics)
     if vocabulary == MODULE_VOCABULARY:
         from app.adaptive.module_analysis import extract_module_facts
         return extract_module_facts({"module.py": (source, path_digest, expected_digest)},
@@ -236,8 +269,9 @@ class Rule:
             raise ValueError("noncanonical rule")
         if len({key for key, _ in self.predicates}) != len(self.predicates):
             raise ValueError("duplicate predicate")
+        domain = features_for(self.vocabulary)
         for key, value in self.predicates:
-            if key not in FEATURES or value not in FEATURES[key] or value == "unknown":
+            if key not in domain or value not in domain[key] or value == "unknown":
                 raise ValueError("unsupported rule predicate")
 
     @property
@@ -347,7 +381,8 @@ def synthesize(development):
 
 
 def _synthesize_union(development, positives):
-    # Grammar has 107 possible nonempty conjunctions (5, 5, 2 values).
+    # Legacy grammar has 107 possible conjunctions; ECMA has at most 83.
+    # All domains retain the same three finite predicate dimensions.
     # Enumerate only clauses instantiated by positives; evaluate each once.
     blockers = [e.fact for e in development if e.label != "positive"]
     candidates = set()
