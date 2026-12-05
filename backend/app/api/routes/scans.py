@@ -143,7 +143,14 @@ def _scan_finding_counts(db: Session, scans: list[ScanModel]) -> dict[str, int]:
 def _scan_resource(db: Session, scan_model: ScanModel, *, findings_count: int | None = None) -> Scan:
     if findings_count is None:
         findings_count = _scan_finding_counts(db, [scan_model])[scan_model.id]
-    metadata = scan_model.model_metadata if isinstance(scan_model.model_metadata, dict) else {}
+    metadata = dict(scan_model.model_metadata) if isinstance(scan_model.model_metadata, dict) else {}
+    if "adaptive_analysis" in metadata:
+        from app.adaptive.presentation import adaptive_scan_view
+        metadata["adaptive_analysis"] = adaptive_scan_view(
+            metadata["adaptive_analysis"], owner_user_id=scan_model.owner_user_id,
+            repository_url=scan_model.repository_url, revision=scan_model.commit_hash,
+            completed=scan_model.status == ScanStatus.COMPLETED.value,
+        )
     requested_branch = metadata.get("requested_branch")
     resolved_branch = metadata.get("resolved_branch_or_ref")
     return Scan(
