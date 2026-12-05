@@ -1190,3 +1190,71 @@ def test_module_snapshot_parsed_once_per_admitted_file(tmp_path, monkeypatch):
     assert parsed == Counter({source: 1 for source in contents.values()})
     assert len(report["facts"]) == 2
     db.close()
+
+
+def test_signed_key_rotation_and_historical_receipts(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from app.adaptive.core import canonical
+    from app.adaptive.experience import approval_statement, review_statement
+    from app.adaptive.keyring import rotation_statement
+    db = LocalKnowledge(tmp_path / "db", digest("owner"), digest("experiment"))
+    dev, val = _review_keys()
+    approver = Ed25519PrivateKey.generate()
+    def public(key):
+        return key.public_key().public_bytes_raw().hex()
+    db.enroll_reviewers(public(dev), public(val))
+    db.enroll_approver(public(approver))
+    root, manifest = _git_fixture(tmp_path, {"a.py": "def f() -> int: return None\\ndef g() -> str: return None\\n".replace("\\n", "\n")})
+    report = db.capture_manifest(str(root), manifest)
+    first = _review_args(db, report, report["facts"][0], "positive", "development", dev)
+    old_receipt = db.record_review(**first)
+    def approval(signer, version, epoch=None):
+        args = {"action": "disable", "expected_version": version, "proposal": None,
+                "qualification": None, "target_version": None, "evidence": digest("off")}
+        if epoch is not None:
+            args["epoch"] = epoch
+        statement = approval_statement(owner=db.owner, scope=db.scope, **args)
+        return {**args, "signature": signer.sign(canonical(statement).encode("ascii")).hex()}
+    old_version = db.apply_approval(**approval(approver, None))
+    replacement = Ed25519PrivateKey.generate()
+    statement = rotation_statement(owner=db.owner, expected_epoch=0, role="approval",
+                                   replacement=public(replacement), evidence=digest("rotation"))
+    raw = canonical(statement).encode("ascii")
+    args = {k: v for k, v in statement.items() if k not in {"type", "owner"}}
+    sigs = {"development": dev.sign(raw).hex(), "validation": val.sign(raw).hex(),
+            "replacement": replacement.sign(raw).hex()}
+    with pytest.raises(ValueError, match="unaffected roles"):
+        db.rotate_key(**args, signatures={"development": sigs["development"]})
+    assert db.rotate_key(**args, signatures=sigs)["epoch"] == 1
+    assert db.key_status()["roles"]["approval"] == public(replacement)
+    assert db.verify_scan_version(old_version) == old_version
+    with pytest.raises(ValueError, match="stale key epoch"):
+        db.apply_approval(**approval(approver, old_version))
+    with pytest.raises(ValueError, match="signature"):
+        db.apply_approval(**approval(approver, old_version, 1))
+    new_version = db.apply_approval(**approval(replacement, old_version, 1))
+    assert db.verify_scan_version(new_version) == new_version
+    with pytest.raises(ValueError, match="stale rotation epoch"):
+        db.rotate_key(**args, signatures=sigs)
+    next_dev = Ed25519PrivateKey.generate()
+    statement = rotation_statement(owner=db.owner, expected_epoch=1, role="development",
+                                   replacement=public(next_dev), evidence=digest("second rotation"))
+    raw = canonical(statement).encode("ascii")
+    args = {k: v for k, v in statement.items() if k not in {"type", "owner"}}
+    db.rotate_key(**args, signatures={"validation": val.sign(raw).hex(),
+        "approval": replacement.sign(raw).hex(), "replacement": next_dev.sign(raw).hex()})
+    assert db.examples("development")[0].review_digest == old_receipt
+    review = _review_args(db, report, report["facts"][1], "positive", "development", dev)
+    with pytest.raises(ValueError, match="stale key epoch"):
+        db.record_review(**review)
+    review.pop("signature")
+    review["epoch"] = 2
+    statement = review_statement(owner=db.owner, scope=db.scope, **review)
+    review["signature"] = next_dev.sign(canonical(statement).encode("ascii")).hex()
+    db.record_review(**review)
+    assert len(db.examples("development")) == 2
+    with db.db:
+        db.db.execute("UPDATE policy_rotations SET payload='{}' WHERE epoch=1")
+    with pytest.raises((ValueError, KeyError)):
+        db.verify_scan_version(new_version)
+    db.close()

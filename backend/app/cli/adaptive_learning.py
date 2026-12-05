@@ -48,6 +48,9 @@ def main():
     approver.add_argument("approval_key")
     approval = sub.add_parser("apply-approval")
     approval.add_argument("attestation")
+    sub.add_parser("key-status")
+    rotation = sub.add_parser("rotate-key")
+    rotation.add_argument("attestation")
     revocation = sub.add_parser("revoke-policy")
     revocation.add_argument("attestation")
     review = sub.add_parser("record-review")
@@ -107,18 +110,26 @@ def main():
                 attestation = json.loads(_read(args.attestation, 4096))
                 expected = {"action", "expected_version", "proposal", "qualification",
                             "target_version", "evidence", "signature"}
-                if not isinstance(attestation, dict) or set(attestation) != expected:
+                if not isinstance(attestation, dict) or set(attestation) not in (expected, expected | {"epoch"}):
                     raise ValueError("invalid approval attestation fields")
                 result = {"version": db.apply_approval(**attestation)}
+            elif args.command == "key-status":
+                result = db.key_status()
+            elif args.command == "rotate-key":
+                attestation = json.loads(_read(args.attestation, 4096))
+                if not isinstance(attestation, dict) or set(attestation) != {"expected_epoch", "role", "replacement", "evidence", "signatures"}:
+                    raise ValueError("invalid rotation attestation fields")
+                result = db.rotate_key(**attestation)
             elif args.command == "revoke-policy":
                 attestation = json.loads(_read(args.attestation, 4096))
-                if not isinstance(attestation, dict) or set(attestation) != {"expected_version", "evidence", "signatures"}:
+                expected = {"expected_version", "evidence", "signatures"}
+                if not isinstance(attestation, dict) or set(attestation) not in (expected, expected | {"epoch"}):
                     raise ValueError("invalid revocation attestation fields")
                 result = {"revocation": db.revoke_policy(**attestation)}
             elif args.command == "record-review":
                 attestation = json.loads(_read(args.attestation, 4096))
                 expected = {"report", "fact", "label", "partition", "evidence", "signature"}
-                if not isinstance(attestation, dict) or set(attestation) != expected:
+                if not isinstance(attestation, dict) or set(attestation) not in (expected, expected | {"epoch"}):
                     raise ValueError("invalid review attestation fields")
                 result = {"review_digest": db.record_review(**attestation)}
             elif args.command == "analyze-source":

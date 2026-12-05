@@ -578,6 +578,9 @@ class LocalKnowledge:
             CREATE TABLE IF NOT EXISTS legacy_namespaces (scope TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS policy_revocations (
                 owner TEXT PRIMARY KEY, id TEXT NOT NULL, payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS policy_rotations (
+                owner TEXT NOT NULL, epoch INTEGER NOT NULL, id TEXT NOT NULL,
+                payload TEXT NOT NULL, PRIMARY KEY(owner,epoch), UNIQUE(owner,id));
             CREATE TABLE IF NOT EXISTS observations (
                 scope TEXT NOT NULL, id TEXT NOT NULL, partition TEXT NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY(scope,id));
@@ -674,29 +677,36 @@ class LocalKnowledge:
         if self.is_revoked():
             raise ValueError("owner policy revoked")
 
-    def revoke_policy(self, *, expected_version, evidence, signatures):
+    def key_status(self):
+        from app.adaptive.keyring import load_history
+        history = load_history(self)
+        return {"epoch": len(history)-1, "roles": history[-1], "revoked": self.is_revoked()}
+
+    def rotate_key(self, **attestation):
+        from app.adaptive.keyring import rotate
+        return rotate(self, **attestation)
+
+    def revoke_policy(self, *, expected_version, evidence, signatures, epoch=None):
         """Two distinct enrolled role keys may permanently freeze an owner.
 
         This emergency control has no activation/experiment capacity dependency.
         Historic facts and explicit replay remain available; new use fails closed.
         """
         from app.adaptive.experience import revocation_statement, verify_statement
+        from app.adaptive.keyring import load_history, key_for
         statement = revocation_statement(owner=self.owner, expected_version=expected_version,
-                                         evidence=evidence)
+                                         evidence=evidence, epoch=epoch)
         if self.experiment is None or not isinstance(signatures, dict) or len(signatures) != 2 or not set(signatures) <= {
                 "development", "validation", "approval"}:
             raise ValueError("two distinct enrolled roles required")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self._namespace_check()
-            policy = self._review_policy()
-            approver = self.db.execute("SELECT approval_key FROM approval_policies WHERE owner=?",
-                                       (self.owner,)).fetchone()
-            if policy is None or approver is None or len({*policy, approver[0]}) != 3:
+            history = load_history(self)
+            if set(history[-1]) != {"development", "validation", "approval"}:
                 raise ValueError("distinct enrolled roles required")
-            keys = dict(zip(("development", "validation", "approval"), (*policy, approver[0])))
             for role, signature in sorted(signatures.items()):
-                verify_statement(keys[role], statement, signature)
+                verify_statement(key_for(history, role, epoch, current=True), statement, signature)
             payload = canonical({"statement": statement, "signatures": signatures})
             identity = digest({"statement": statement, "signatures": signatures})
             previous = self.db.execute("SELECT id,payload FROM policy_revocations WHERE owner=?",
@@ -759,22 +769,22 @@ class LocalKnowledge:
                             (self.owner, approval_key))
 
     def apply_approval(self, action, expected_version, proposal, qualification,
-                       target_version, evidence, signature):
+                       target_version, evidence, signature, epoch=None):
         """Apply a signed compare-and-swap transition under one write transaction."""
         from app.adaptive.experience import approval_statement, verify_statement
         if self.experiment is None:
             raise ValueError("managed experiment required")
         statement = approval_statement(owner=self.owner, scope=self.scope, action=action,
             expected_version=expected_version, proposal=proposal, qualification=qualification,
-            target_version=target_version, evidence=evidence)
+            target_version=target_version, evidence=evidence, epoch=epoch)
+        from app.adaptive.keyring import load_history, key_for
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self._require_unrevoked()
-            key = self.db.execute("SELECT approval_key FROM approval_policies WHERE owner=?",
-                                  (self.owner,)).fetchone()
-            if key is None or self._review_policy() is None:
+            history = load_history(self)
+            if "approval" not in history[-1]:
                 raise ValueError("approval policy required")
-            receipt = verify_statement(key[0], statement, signature)
+            receipt = verify_statement(key_for(history, "approval", epoch, current=True), statement, signature)
             if self.db.execute("SELECT 1 FROM approval_receipts WHERE owner=? AND id=?",
                                (self.owner, receipt)).fetchone():
                 raise ValueError("approval already consumed")
@@ -801,6 +811,8 @@ class LocalKnowledge:
     def _verify_qualified_corpus(self, scope, identity, qualification):
         rule, development_digest = self._proposal(identity, scope)
         policy = self._review_policy()
+        from app.adaptive.keyring import load_history
+        history = load_history(self)
         corpora = []
         capture_cache = {}
         for partition in ("development", "validation"):
@@ -811,7 +823,7 @@ class LocalKnowledge:
                 raise ValueError("example budget exceeded")
             examples = [_example(row[0]) for row in rows]
             for example in examples:
-                self._verify_review_receipt(example, policy, capture_cache)
+                self._verify_review_receipt(example, policy, capture_cache, history)
             corpora.append(examples)
         development, validation = corpora
         if self.corpus_digest(development) != development_digest:
@@ -891,19 +903,20 @@ class LocalKnowledge:
             raise ValueError("fact absent from captured report")
         return fact
 
-    def record_review(self, report, fact, label, partition, evidence, signature):
+    def record_review(self, report, fact, label, partition, evidence, signature, epoch=None):
         from app.adaptive.experience import review_statement, verify_statement
         if self.experiment is None:
             raise ValueError("managed experiment required")
         statement = review_statement(owner=self.owner, scope=self.scope, report=report,
-                                     fact=fact, label=label, partition=partition, evidence=evidence)
+                                     fact=fact, label=label, partition=partition, evidence=evidence, epoch=epoch)
+        from app.adaptive.keyring import load_history, key_for
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self._require_unrevoked()
             policy = self._review_policy()
             if policy is None:
                 raise ValueError("review policy required")
-            key = policy[0 if partition == "development" else 1]
+            key = key_for(load_history(self), partition, epoch, current=True)
             receipt = verify_statement(key, statement, signature)
             observation = self._captured_fact(self.scope, report, fact)
             if partition == "validation" and self.db.execute(
@@ -923,8 +936,9 @@ class LocalKnowledge:
                                 (self.owner, receipt, self.scope, payload))
             return receipt
 
-    def _verify_review_receipt(self, example, policy, cache=None):
+    def _verify_review_receipt(self, example, policy, cache=None, history=None):
         from app.adaptive.experience import review_statement, verify_statement
+        from app.adaptive.keyring import load_history, key_for
         row = self.db.execute(
             "SELECT scope,payload FROM review_receipts WHERE owner=? AND id=?",
             (self.owner, example.review_digest)).fetchone()
@@ -934,8 +948,9 @@ class LocalKnowledge:
         statement = data["statement"]
         expected = review_statement(owner=self.owner, scope=row[0],
             report=statement["report"], fact=example.fact.identity, label=example.label,
-            partition=example.partition, evidence=statement["evidence"])
-        key = policy[0 if example.partition == "development" else 1]
+            partition=example.partition, evidence=statement["evidence"], epoch=statement.get("epoch"))
+        key = key_for(history if history is not None else load_history(self),
+                      example.partition, statement.get("epoch"))
         if statement != expected or verify_statement(key, statement, data["signature"]) != example.review_digest:
             raise ValueError("signed review receipt mismatch")
         if self._captured_fact(row[0], statement["report"], statement["fact"], cache) != example.fact:
@@ -1012,9 +1027,11 @@ class LocalKnowledge:
         examples = [_example(row[0]) for row in rows]
         policy = self._review_policy()
         if policy is not None:
+            from app.adaptive.keyring import load_history
+            history = load_history(self)
             capture_cache = {}
             for example in examples:
-                self._verify_review_receipt(example, policy, capture_cache)
+                self._verify_review_receipt(example, policy, capture_cache, history)
         return examples
 
     @staticmethod
@@ -1105,10 +1122,13 @@ class LocalKnowledge:
             if not rows or len(rows) > MAX_EXAMPLES:
                 raise ValueError("invalid previous development corpus")
             policy = self._review_policy()
+            from app.adaptive.keyring import load_history
+            history = load_history(self) if policy is not None else None
+            cache = {}
             for (payload,) in rows:
                 example = _example(payload)
                 if policy is not None:
-                    self._verify_review_receipt(example, policy)
+                    self._verify_review_receipt(example, policy, cache, history)
                 self._record(example)
             return len(rows)
 
@@ -1254,9 +1274,9 @@ class LocalKnowledge:
         if self.experiment is None or type(version) is not int or not 1 <= version < 2**63:
             raise ValueError("signed scan version required")
         self._require_unrevoked()
-        key = self.db.execute("SELECT approval_key FROM approval_policies WHERE owner=?",
-                              (self.owner,)).fetchone()
-        if key is None or self._review_policy() is None:
+        from app.adaptive.keyring import load_history, key_for
+        history = load_history(self)
+        if "approval" not in history[-1] or self._review_policy() is None:
             raise ValueError("approval policy required")
         cursor = version
         for _ in range(MAX_ACTIVATIONS + 1):
@@ -1273,8 +1293,9 @@ class LocalKnowledge:
                 expected = approval_statement(owner=self.owner, scope=statement["scope"],
                     action=statement["action"], expected_version=statement["expected_version"],
                     proposal=statement["proposal"], qualification=statement["qualification"],
-                    target_version=statement["target_version"], evidence=statement["evidence"])
-                if statement != expected or verify_statement(key[0], statement, data["signature"]) != receipt[0]:
+                    target_version=statement["target_version"], evidence=statement["evidence"], epoch=statement.get("epoch"))
+                key = key_for(history, "approval", statement.get("epoch"))
+                if statement != expected or verify_statement(key, statement, data["signature"]) != receipt[0]:
                     raise ValueError("signed approval receipt mismatch")
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError("signed approval receipt invalid") from exc
