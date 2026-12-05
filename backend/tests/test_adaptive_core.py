@@ -818,12 +818,21 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     assert analyze_scan_advisories(**anchored_args)["reason"] == "authority_checkpoint_invalid"
     publish_checkpoint()
     assert analyze_scan_advisories(**anchored_args)["report"]["advisories"] == []
+    collection = analyze_scan_advisories(**anchored_args, collection_vocabulary="module-return/1")
+    assert collection["status"] == "completed"
+    assert collection["report"]["version"] == disabled
+    assert collection["report"]["vocabulary"] == "module-return/1"
+    assert collection["report"]["proposal"] is None
+    assert collection["report"]["advisories"] == []
+    assert collection["report"]["facts"]
+    assert analyze_scan_advisories(**anchored_args, collection_vocabulary="invalid")["reason"] == "invalid_collection_vocabulary"
     assert analyze_scan_advisories(**anchored_args, previous=scan) == scan
     assert analyze_scan_advisories(**scan_args, previous=scan) == scan
     restored = db.apply_approval(**signed("rollback", disabled, target_version=version))
     assert db.evaluate(target)["advisories"] == active["advisories"]
     assert db.evaluate(target)["version"] == restored
     assert analyze_scan_advisories(**scan_args)["report"]["version"] == restored
+    assert analyze_scan_advisories(**scan_args, collection_vocabulary="typescript-return/1") == analyze_scan_advisories(**scan_args)
     # A rollback needs intact authorization for its original target.
     with db.db:
         original_receipt = db.db.execute("SELECT payload FROM approval_receipts WHERE version=?", (version,)).fetchone()[0]

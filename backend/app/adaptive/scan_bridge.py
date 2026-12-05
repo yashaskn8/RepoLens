@@ -6,7 +6,7 @@ No HTTP request controls database paths, reviewer keys or experiment identity.
 from pathlib import Path
 import sqlite3
 
-from app.adaptive.core import LocalKnowledge, digest
+from app.adaptive.core import LocalKnowledge, VOCABULARIES, digest
 from app.adaptive.reports import validate_report
 from app.adaptive.repository import analyze_manifest
 from app.ingestion.manifest import _is_link_or_reparse_point
@@ -26,7 +26,8 @@ def _status(state, reason):
 
 
 def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
-                            previous=None, checkpoint_directory="", require_external_checkpoint=False):
+                            previous=None, checkpoint_directory="", require_external_checkpoint=False,
+                            collection_vocabulary=""):
     """Read only a server-provisioned owner registry; pin one approved version.
 
     A persisted successful report is replayed instead of silently refreshing a
@@ -83,7 +84,16 @@ def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
         if pinned["version"] is None:
             return _status("disabled", "no_approved_version")
         db.verify_scan_version(pinned["version"])
-        report = analyze_manifest(db, workspace, manifest, version=pinned["version"])
+        # A signed disabled version may collect development observations in a
+        # new vocabulary. It cannot produce learned advisories. A live rule
+        # always retains its exact approved vocabulary.
+        if collection_vocabulary and collection_vocabulary not in VOCABULARIES:
+            return _status("unavailable", "invalid_collection_vocabulary")
+        vocabulary = None
+        if pinned.get("proposal") is None and collection_vocabulary:
+            vocabulary = collection_vocabulary
+        report = analyze_manifest(db, workspace, manifest, version=pinned["version"],
+                                  vocabulary=vocabulary)
         validate_report(report, repository=repository, revision=revision)
         return {"policy": POLICY, "classification": "ADVISORY_ONLY", "status": "completed",
                 "owner": owner, "report": report}

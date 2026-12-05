@@ -51,6 +51,9 @@ def import_completed_scan(knowledge, session, *, owner_user_id: str, scan_id: st
         if knowledge._seal() or knowledge.examples("validation"):
             raise ValueError("development frozen after validation seal or disclosure")
         knowledge.verify_scan_version(report.get("version"))
+        active_vocabulary = knowledge.version_vocabulary(report["version"])
+        if active_vocabulary is not None and report.get("vocabulary", VOCABULARY) != active_vocabulary:
+            raise ValueError("scan approved vocabulary mismatch")
         expected = knowledge.evaluate(facts, report["version"])
         if expected["advisories"] != report.get("advisories") or expected.get("proposal") != report.get("proposal"):
             raise ValueError("scan advisory evaluation mismatch")
