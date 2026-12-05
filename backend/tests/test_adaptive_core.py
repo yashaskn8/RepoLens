@@ -894,3 +894,63 @@ def test_hardened_annotation_vocabulary_preserves_legacy_facts():
     rule = Rule((("returned", "none"),), HARDENED_FLOW_VOCABULARY)
     assert [rule.matches(f) for f in hardened] == [False, False, True, True]
     assert not any(rule.matches(f) for f in old)
+
+
+def test_module_semantics_pinned_dependencies_and_partial_input(tmp_path):
+    from app.adaptive.core import MODULE_VOCABULARY
+    from app.adaptive.repository import analyze_manifest
+    from app.adaptive.reports import validate_report
+    root, manifest = _git_fixture(tmp_path, {
+        "leaf.py": "def value(): return None\n",
+        "helper.py": "from leaf import value\ndef helper():\n    result = value()\n    return result\n",
+        "caller.py": "from helper import helper as get\ndef caller() -> int:\n    return get()\n",
+    })
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("module"))
+    report = analyze_manifest(db, str(root), manifest, vocabulary=MODULE_VOCABULARY)
+    fact = next(f for f in validate_report(report) if f.path_digest == digest("caller.py"))
+    assert fact.returned == "none" and fact.annotation == "int"
+    assert {p for p, _ in fact.dependencies} == {digest("leaf.py"), digest("helper.py")}
+    assert len(fact.source_digests) == 3
+    (root / "leaf.py").write_text("def value(): return 8\n", encoding="utf-8")
+    assert analyze_manifest(db, str(root), manifest, vocabulary=MODULE_VOCABULARY) == report
+    manifest.files[0].content_sha256 = digest("incorrect")
+    partial = analyze_manifest(db, str(root), manifest, vocabulary=MODULE_VOCABULARY)
+    assert partial["facts"] == [] and not partial["coverage"]["complete"]
+    db.close()
+
+
+@pytest.mark.parametrize("contents", [
+    {"helper.py": "def f(): return None\n", "caller.py": "from helper import f\ndef run(f) -> int: return f()\n"},
+    {"helper.py": "def f(): return None\n", "caller.py": "from helper import f\ndef run() -> int:\n    if False:\n        f = 1\n    return f()\n"},
+    {"helper.py": "def f(): return None\n", "helper/__init__.py": "def f(): return 1\n", "caller.py": "from helper import f\ndef run() -> int: return f()\n"},
+    {"helper.py": "def f(): return None\ndef f(): return 1\n", "caller.py": "from helper import f\ndef run() -> int: return f()\n"},
+    {"helper.py": "async def f(): return None\n", "caller.py": "from helper import f\ndef run() -> int: return f()\n"},
+    {"helper.py": "def f(): return f()\n", "caller.py": "from helper import f\ndef run() -> int: return f()\n"},
+    {"helper.py": "def f(flag=True): return None\n", "caller.py": "from helper import f\ndef run() -> int: return f()\n"},
+    {"helper.py": "def f(): return None\n", "caller.py": "from helper import f\ndef run() -> int: return f(1)\n"},
+    {"helper.py": "def f(): return None\n", "caller.py": "from helper import f\ndef run() -> int:\n    if unknown:\n        return 1\n    return f()\n"},
+])
+def test_module_semantics_uncertain_calls_abstain(tmp_path, contents):
+    from app.adaptive.core import MODULE_VOCABULARY
+    from app.adaptive.repository import analyze_manifest
+    root, manifest = _git_fixture(tmp_path, contents)
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("module"))
+    report = analyze_manifest(db, str(root), manifest, vocabulary=MODULE_VOCABULARY)
+    assert not any(f["path_digest"] == digest("caller.py") for f in report["facts"])
+    assert report["coverage"]["unsupported_functions"] >= 1
+    db.close()
+
+
+def test_module_dependency_contamination_and_legacy_identity():
+    from app.adaptive.core import MODULE_VOCABULARY, fact_payload, qualify
+    legacy = corpus("development", "old")[0].fact
+    assert "dependencies" not in fact_payload(legacy)
+    assert legacy.identity == digest(fact_payload(legacy))
+    dev = [replace(e, fact=replace(e.fact, vocabulary=MODULE_VOCABULARY))
+           for e in corpus("development", "dev")]
+    val = [replace(e, fact=replace(e.fact, vocabulary=MODULE_VOCABULARY))
+           for e in corpus("validation", "val")]
+    val[0] = replace(val[0], fact=replace(val[0].fact,
+        dependencies=((digest("support.py"), dev[0].fact.source_digest),)))
+    with pytest.raises(ValueError, match="validation overlaps development"):
+        qualify(synthesize(dev), dev, val)

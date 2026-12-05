@@ -3,13 +3,13 @@
 Use the production immutable Git object reader, never the worktree's bytes.
 Do not publish findings, create reviewed labels, or modify the knowledge registry.
 """
-from dataclasses import asdict
 import hashlib
 import subprocess
 import time
 
 from app.adaptive.core import (MAX_FACTS, MAX_SOURCE, REVISION, VOCABULARY,
-                               FLOW_VOCABULARIES, VOCABULARIES, digest, extract_facts)
+                               FLOW_VOCABULARIES, VOCABULARIES, MODULE_VOCABULARY,
+                               digest, extract_facts, fact_payload)
 from app.ingestion.git_inventory import GitInventory, InventoryBound
 from app.ingestion.schemas import RepositoryManifest
 
@@ -44,6 +44,7 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
     if active_vocabulary is not None and active_vocabulary != vocabulary:
         raise ValueError("active rule vocabulary mismatch; use a disabled version for new vocabulary")
     facts = []
+    module_sources = {}
     coverage = {
         "python_files": 0, "examined": 0, "analyzed": 0, "unavailable": 0,
         "source_bytes": 0, "stop_reason": None, "complete": False,
@@ -88,6 +89,12 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
                 if (len(raw) != entry.size_bytes
                         or hashlib.sha256(raw).hexdigest() != entry.content_sha256):
                     raise ValueError("manifest source mismatch")
+                if vocabulary == MODULE_VOCABULARY:
+                    import ast
+                    ast.parse(raw.decode("utf-8"))
+                    module_sources[entry.path] = (raw, digest(entry.path), entry.content_sha256)
+                    coverage["analyzed"] += 1
+                    continue
                 diagnostics = {}
                 extracted = extract_facts(raw, repository=repository, revision=revision,
                                           path_digest=digest(entry.path), expected_digest=entry.content_sha256,
@@ -114,12 +121,22 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
     if time.monotonic() >= deadline:
         coverage["complete"] = False
         coverage["stop_reason"] = coverage["stop_reason"] or "time_limit"
+    if vocabulary == MODULE_VOCABULARY and coverage["complete"]:
+        from app.adaptive.module_analysis import extract_module_facts
+        diagnostics = {}
+        try:
+            facts = list(extract_module_facts(module_sources, repository=repository, revision=revision,
+                         all_paths=paths, diagnostics=diagnostics, deadline=deadline))
+            coverage.update(diagnostics)
+        except (ValueError, RecursionError, TimeoutError):
+            coverage["complete"] = False
+            coverage["stop_reason"] = "semantic_limit"
     # No active version at start is a frozen disabled state, not a later lookup.
     result = pinned if pinned_version is None else knowledge.evaluate(facts, pinned_version)
     payload = {
         "repository": repository, "revision": revision,
         "version": pinned_version, "proposal": result.get("proposal"),
-        "advisories": result["advisories"], "facts": [asdict(f) for f in facts],
+        "advisories": result["advisories"], "facts": [fact_payload(f) for f in facts],
         "coverage": coverage, "classification": "ADVISORY_ONLY",
         "policy": "manifest-advisory/1",
     }

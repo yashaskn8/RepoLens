@@ -15,7 +15,7 @@ class UnsupportedFlow(ValueError):
     pass
 
 
-def infer_returns(function, literal):
+def infer_returns(function, literal, *, resolve_call=None, include_implicit=False):
     """Return (line, abstract type) pairs for a restricted acyclic function.
 
     Unsupported statements invalidate this function rather than preserving
@@ -33,6 +33,11 @@ def infer_returns(function, literal):
     def value(node, env):
         if isinstance(node, ast.Name):
             return env.get(node.id, "unknown")
+        if resolve_call is not None:
+            if isinstance(node, ast.Call):
+                return resolve_call(node)
+            if not isinstance(node, ast.Constant):
+                raise UnsupportedFlow("unsupported semantic expression")
         return literal(node)
 
     def bind(env, name, kind):
@@ -61,7 +66,8 @@ def infer_returns(function, literal):
                 env = None
             elif isinstance(statement, ast.Assign):
                 if (not all(isinstance(target, ast.Name) for target in statement.targets)
-                        or not isinstance(statement.value, (ast.Name, ast.Constant))):
+                        or not isinstance(statement.value, (ast.Name, ast.Constant) +
+                                          ((ast.Call,) if resolve_call is not None else ()))):
                     raise UnsupportedFlow("unsupported assignment")
                 kind = value(statement.value, env)
                 for target in statement.targets:
@@ -71,6 +77,8 @@ def infer_returns(function, literal):
                     env = block(statement.body if statement.test.value else statement.orelse,
                                 env, depth + 1)
                 elif isinstance(statement.test, ast.Name):
+                    if resolve_call is not None and value(statement.test, env) == "unknown":
+                        raise UnsupportedFlow("unresolved branch truthiness")
                     env = join(block(statement.body, dict(env), depth + 1),
                                block(statement.orelse, dict(env), depth + 1))
                 else:
@@ -90,5 +98,7 @@ def infer_returns(function, literal):
         if isinstance(node, (ast.Yield, ast.YieldFrom, ast.Global, ast.Nonlocal,
                              ast.NamedExpr, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node is not function:
             raise UnsupportedFlow("unsupported scope or generator")
-    block(function.body, {}, 0)
+    remaining = block(function.body, {}, 0)
+    if include_implicit and remaining is not None:
+        returns.append((function.lineno, "none"))
     return sorted(returns)

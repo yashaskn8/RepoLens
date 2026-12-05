@@ -1,10 +1,9 @@
 """Local operator-only interface for the experimental adaptive core."""
 import argparse
 import json
-from dataclasses import asdict
 from pathlib import Path
 
-from app.adaptive.core import Example, Fact, LocalKnowledge, VOCABULARIES, VOCABULARY, extract_facts
+from app.adaptive.core import Example, Fact, LocalKnowledge, VOCABULARIES, VOCABULARY, extract_facts, fact_payload
 
 
 def _read(path, limit):
@@ -78,7 +77,7 @@ def main():
     rollback.add_argument("approval_digest")
     args = p.parse_args()
     if args.command == "extract":
-        result = [asdict(f) for f in extract_facts(
+        result = [fact_payload(f) for f in extract_facts(
             _read(args.source, 131072), repository=args.repository,
             revision=args.revision, path_digest=args.path_digest,
             expected_digest=args.expected_digest, vocabulary=args.vocabulary)]

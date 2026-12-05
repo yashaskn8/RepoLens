@@ -54,7 +54,7 @@ def import_completed_scan(knowledge, session, *, owner_user_id: str, scan_id: st
         # review, so exposed scan evidence cannot become a managed holdout.
         knowledge._register_experiment()
         keys = {("repository", f.repository) for f in facts}
-        keys.update(("source", f.source_digest) for f in facts)
+        keys.update(("source", source) for f in facts for source in f.source_digests)
         for kind, value in sorted(keys):
             existing = knowledge.db.execute(
                 "SELECT partition FROM registry_evidence WHERE owner=? AND kind=? AND value=?",

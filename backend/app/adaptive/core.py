@@ -29,7 +29,9 @@ MAX_CAPTURE_BYTES = 256 * 1024
 VOCABULARY = "literal-return/1"
 FLOW_VOCABULARY = "flow-return/1"
 HARDENED_FLOW_VOCABULARY = "flow-return/2"
-FLOW_VOCABULARIES = frozenset({FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY})
+MODULE_VOCABULARY = "module-return/1"
+MAX_SUPPORT_FILES = 16
+FLOW_VOCABULARIES = frozenset({FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY, MODULE_VOCABULARY})
 VOCABULARIES = frozenset({VOCABULARY, *FLOW_VOCABULARIES})
 HEX = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -59,6 +61,7 @@ class Fact:
     returned: str
     function: str
     vocabulary: str = VOCABULARY
+    dependencies: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self):
         for value in (self.repository, self.source_digest, self.path_digest):
@@ -73,9 +76,43 @@ class Fact:
             if not isinstance(getattr(self, name), str) or getattr(self, name) not in allowed:
                 raise ValueError("invalid feature")
 
+        if not isinstance(self.dependencies, (list, tuple)) or len(self.dependencies) > MAX_SUPPORT_FILES:
+            raise ValueError("dependency budget exceeded")
+        pairs = []
+        for pair in self.dependencies:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError("invalid dependency evidence")
+            path, source = pair
+            _check_hex(path)
+            _check_hex(source)
+            if path == self.path_digest:
+                raise ValueError("redundant self dependency")
+            pairs.append((path, source))
+        if (pairs != sorted(pairs) or len({p for p, _ in pairs}) != len(pairs)
+                or (pairs and self.vocabulary != MODULE_VOCABULARY)):
+            raise ValueError("noncanonical dependency evidence")
+        object.__setattr__(self, "dependencies", tuple(pairs))
+
+    @property
+    def source_digests(self):
+        return frozenset({self.source_digest, *(source for _, source in self.dependencies)})
+
     @property
     def identity(self):
-        return digest(asdict(self))
+        return digest(fact_payload(self))
+
+
+def fact_payload(fact):
+    """Legacy serialized identities remain byte-for-byte compatible."""
+    data = asdict(fact)
+    if fact.vocabulary != MODULE_VOCABULARY:
+        data.pop("dependencies")
+    return data
+
+
+def example_payload(example):
+    return {"fact": fact_payload(example.fact), "label": example.label,
+            "review_digest": example.review_digest, "partition": example.partition}
 
 
 def _literal(node):
@@ -103,6 +140,10 @@ def extract_facts(source: bytes, *, repository: str, revision: str,
         raise ValueError("source digest mismatch")
     if vocabulary not in VOCABULARIES:
         raise ValueError("unsupported fact vocabulary")
+    if vocabulary == MODULE_VOCABULARY:
+        from app.adaptive.module_analysis import extract_module_facts
+        return extract_module_facts({"module.py": (source, path_digest, expected_digest)},
+            repository=repository, revision=revision, all_paths=("module.py",), diagnostics=diagnostics)
     tree = ast.parse(source.decode("utf-8"))
     if vocabulary in FLOW_VOCABULARIES:
         return _extract_flow(tree, repository, revision, path_digest, expected_digest, diagnostics, vocabulary)
@@ -346,9 +387,11 @@ def qualify(rule, development, validation):
         raise ValueError("qualification vocabulary mismatch")
     if rule.vocabulary in FLOW_VOCABULARIES and not _supported([e.fact for e in validation if e.label == "positive"]):
         raise ValueError("insufficient cross-repository positive support")
-    for field in ("repository", "source_digest"):
-        if {getattr(e.fact, field) for e in development} & {getattr(e.fact, field) for e in validation}:
-            raise ValueError("validation overlaps development")
+    if {e.fact.repository for e in development} & {e.fact.repository for e in validation}:
+        raise ValueError("validation overlaps development")
+    if set().union(*(e.fact.source_digests for e in development)) & set().union(
+            *(e.fact.source_digests for e in validation)):
+        raise ValueError("validation overlaps development")
     if {e.review_digest for e in development} & {e.review_digest for e in validation}:
         raise ValueError("review evidence overlaps development")
     if not passes(assess(rule, development)):
@@ -699,9 +742,8 @@ class LocalKnowledge:
                 raise ValueError("contradictory cross-experiment observation")
             self.db.execute("INSERT INTO registry_fact_labels VALUES (?,?,?)",
                             (self.owner, example.fact.identity, example.label))
-        keys = [("repository", example.fact.repository),
-                ("source", example.fact.source_digest),
-                ("review", example.review_digest)]
+        keys = [("repository", example.fact.repository), ("review", example.review_digest)]
+        keys.extend(("source", source) for source in sorted(example.fact.source_digests))
         for kind, value in keys:
             row = self.db.execute(
                 "SELECT partition,scope FROM registry_evidence WHERE owner=? AND kind=? AND value=?",
@@ -738,7 +780,7 @@ class LocalKnowledge:
 
     @staticmethod
     def corpus_digest(examples):
-        return digest(sorted(digest(asdict(e)) for e in examples))
+        return digest(sorted(digest(example_payload(e)) for e in examples))
 
     def _seal(self):
         return self.db.execute(
@@ -783,7 +825,7 @@ class LocalKnowledge:
     def _record(self, example):
         existing = self.db.execute("SELECT payload FROM observations WHERE scope=? AND id=?",
             (self.scope, example.fact.identity)).fetchone()
-        payload = canonical(asdict(example))
+        payload = canonical(example_payload(example))
         if existing:
             if existing[0] != payload:
                 raise ValueError("contradictory or repartitioned observation")
