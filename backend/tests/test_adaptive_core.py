@@ -1613,6 +1613,57 @@ def test_signed_multilingual_portfolio(tmp_path):
         finally:
             learner.close()
     engine.dispose()
+
+    # A separately committed snapshot holdout exercises the actual extractor,
+    # including positive cases it cannot represent, without tuning the rule.
+    from app.adaptive.holdout import enroll_custodian, holdout_statement, commit_holdout, evaluate_holdout, read_holdout
+    from app.adaptive.snapshot_holdout import manifest_commitment
+    custodian = Ed25519PrivateKey.generate()
+    enroll_custodian(db, custodian.public_key().public_bytes_raw().hex())
+    snapshots, cases = [], []
+    for i in range(2):
+        folder = tmp_path / f"final-snapshot-{i}"
+        folder.mkdir()
+        contents = {
+            "positive.ts": f'// final {i}\nfunction f(): number {{ return "x"; }}\n',
+            "missing.ts": f'// final {i}\nfunction f(): number {{ while (true) {{ return "x"; }} }}\n',
+            "negative.ts": f'// final {i}\nfunction f(): number {{ return 1; }}\n',
+            "ambiguous.ts": f'// final {i}\nfunction f() {{ return "x"; }}\n',
+            "unreviewed.ts": f'// unreviewed final {i}\nfunction f(): number {{ return "x"; }}\n',
+        }
+        final_root, final_manifest = _git_fixture(folder, contents)
+        final_manifest.repository_url = f"https://github.com/fixture/final-snapshot-{i}"
+        snapshots.append((str(final_root), final_manifest))
+        for filename, label, annotation, returned in (
+                ("positive.ts", "positive", "number", "string"),
+                ("missing.ts", "positive", "number", "string"),
+                ("negative.ts", "negative", "number", "number"),
+                ("ambiguous.ts", "ambiguous", "unknown", "string")):
+            expected = Fact(digest(final_manifest.repository_url), final_manifest.commit_hash,
+                            hashlib.sha256(contents[filename].encode()).hexdigest(), digest(filename),
+                            2, annotation, returned, "sync", TS_VOCABULARY)
+            cases.append(Example(expected, label, digest(["final review", i, filename]), "validation"))
+    frozen = {"version": versions[-1], "proposal": result["reports"][0]["proposal"],
+              "corpus": db.corpus_digest(cases), "engine_revision": "b"*40,
+              "custody_evidence": digest("fixture custodian"),
+              "snapshot_digest": manifest_commitment([m for _, m in snapshots])}
+    statement = holdout_statement(owner=owner, **frozen)
+    commitment = commit_holdout(db, **frozen, signature=custodian.sign(canonical(statement).encode("ascii")).hex())
+    with pytest.raises(ValueError, match="evaluation mode mismatch"):
+        evaluate_holdout(db, commitment, cases, engine_revision="b"*40)
+    with pytest.raises(ValueError, match="snapshot commitment mismatch"):
+        evaluate_holdout(db, commitment, cases, engine_revision="b"*40, snapshots=snapshots[:1])
+    audit = evaluate_holdout(db, commitment, cases, engine_revision="b"*40, snapshots=snapshots)
+    assert audit["enabled"]["tp"] == 2 and audit["enabled"]["fn"] == 2
+    assert audit["enabled"]["fp"] == 0 and audit["enabled"]["tn"] == 2
+    assert audit["missing_expected_observations"]["positive"] == 2
+    assert audit["unreviewed_advisories"] == 2
+    assert audit["disabled"]["fn"] == 4 and audit["metric_scope"] == "reviewed_cases_only"
+    assert read_holdout(db, commitment) == audit
+    assert db.db.execute("SELECT partition FROM registry_evidence WHERE owner=? AND kind='source' AND value=?",
+        (owner, snapshots[0][1].files[-1].content_sha256)).fetchone() == ("validation",)
+    with pytest.raises(ValueError, match="already evaluated"):
+        evaluate_holdout(db, commitment, cases, engine_revision="b"*40, snapshots=snapshots)
     approve("disable", versions[-1])
     with db.db:
         db.db.execute("BEGIN")

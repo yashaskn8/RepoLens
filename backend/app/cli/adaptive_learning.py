@@ -14,6 +14,17 @@ def _read(path, limit):
     return data
 
 
+def _snapshots(path):
+    from app.ingestion.schemas import RepositoryManifest
+    from app.adaptive.snapshot_holdout import MAX_SNAPSHOTS
+    rows = json.loads(_read(path, 8 * 1024 * 1024))
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_SNAPSHOTS:
+        raise ValueError("holdout snapshot budget exceeded")
+    if any(not isinstance(row, dict) or set(row) != {"workspace", "manifest"} for row in rows):
+        raise ValueError("invalid holdout snapshot descriptor")
+    return [(row["workspace"], RepositoryManifest.model_validate(row["manifest"])) for row in rows]
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--db", required=True, type=Path)
@@ -65,6 +76,9 @@ def main():
     evaluate_final.add_argument("commitment")
     evaluate_final.add_argument("examples")
     evaluate_final.add_argument("--engine-revision", required=True)
+    evaluate_final.add_argument("--snapshots", help="JSON array of local workspace and immutable manifest objects")
+    snapshot_digest = sub.add_parser("snapshot-holdout-digest")
+    snapshot_digest.add_argument("snapshots")
     read_final = sub.add_parser("read-final-holdout")
     read_final.add_argument("commitment")
     repair = sub.add_parser("propose-annotation-repair")
@@ -169,8 +183,8 @@ def main():
             elif args.command == "commit-final-holdout":
                 from app.adaptive.holdout import commit_holdout
                 attestation = json.loads(_read(args.attestation, 4096))
-                if not isinstance(attestation, dict) or set(attestation) != {
-                        "version", "proposal", "corpus", "engine_revision", "custody_evidence", "signature"}:
+                expected = {"version", "proposal", "corpus", "engine_revision", "custody_evidence", "signature"}
+                if not isinstance(attestation, dict) or set(attestation) not in (expected, expected | {"snapshot_digest"}):
                     raise ValueError("invalid final holdout attestation fields")
                 result = {"commitment": commit_holdout(db, **attestation)}
             elif args.command == "evaluate-final-holdout":
@@ -181,7 +195,11 @@ def main():
                     raise ValueError("final holdout example budget")
                 examples = [Example(Fact(**item["fact"]), item["label"], item["review_digest"],
                             item["partition"]) for item in rows]
-                result = evaluate_holdout(db, args.commitment, examples, engine_revision=args.engine_revision)
+                result = evaluate_holdout(db, args.commitment, examples, engine_revision=args.engine_revision,
+                    snapshots=_snapshots(args.snapshots) if args.snapshots else None)
+            elif args.command == "snapshot-holdout-digest":
+                from app.adaptive.snapshot_holdout import manifest_commitment
+                result = {"snapshot_digest": manifest_commitment([manifest for _, manifest in _snapshots(args.snapshots)])}
             elif args.command == "read-final-holdout":
                 from app.adaptive.holdout import read_holdout
                 result = read_holdout(db, args.commitment)

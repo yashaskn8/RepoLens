@@ -47,16 +47,22 @@ def enroll_custodian(knowledge, key):
         knowledge.db.execute("INSERT INTO holdout_custodians VALUES (?,?)", (knowledge.owner, key))
 
 
-def holdout_statement(*, owner, version, proposal, corpus, engine_revision, custody_evidence):
+def holdout_statement(*, owner, version, proposal, corpus, engine_revision, custody_evidence,
+                      snapshot_digest=None):
     for value in (owner, proposal, corpus, custody_evidence):
         _check_hex(value)
     if type(version) is not int or not 1 <= version < 2**63:
         raise ValueError("invalid holdout version")
     if not isinstance(engine_revision, str) or not REVISION.fullmatch(engine_revision):
         raise ValueError("pinned engine revision required")
-    return {"type": "repolens-adaptive-final-holdout/1", "owner": owner,
+    statement = {"type": "repolens-adaptive-final-holdout/1", "owner": owner,
             "version": version, "proposal": proposal, "corpus": corpus,
             "engine_revision": engine_revision, "custody_evidence": custody_evidence}
+    if snapshot_digest is not None:
+        _check_hex(snapshot_digest)
+        statement["type"] = "repolens-adaptive-snapshot-holdout/1"
+        statement["snapshot_digest"] = snapshot_digest
+    return statement
 
 
 def _target(knowledge, statement):
@@ -68,11 +74,12 @@ def _target(knowledge, statement):
 
 
 def commit_holdout(knowledge, *, version, proposal, corpus, engine_revision,
-                   custody_evidence, signature):
+                   custody_evidence, signature, snapshot_digest=None):
     if knowledge.experiment is None:
         raise ValueError("managed experiment required")
     statement = holdout_statement(owner=knowledge.owner, version=version, proposal=proposal,
-        corpus=corpus, engine_revision=engine_revision, custody_evidence=custody_evidence)
+        corpus=corpus, engine_revision=engine_revision, custody_evidence=custody_evidence,
+        snapshot_digest=snapshot_digest)
     with knowledge.db:
         knowledge.db.execute("BEGIN IMMEDIATE")
         knowledge._namespace_check()
@@ -119,7 +126,7 @@ def _metrics(rule, examples):
             "f1": ratio(2*tp, 2*tp+fp+fn)}
 
 
-def evaluate_holdout(knowledge, identity, examples, *, engine_revision):
+def evaluate_holdout(knowledge, identity, examples, *, engine_revision, snapshots=None):
     """Consume a signed commitment once. Persist metrics and reserve evidence IDs."""
     _check_hex(identity)
     if knowledge.experiment is None:
@@ -140,7 +147,7 @@ def evaluate_holdout(knowledge, identity, examples, *, engine_revision):
         statement = data["statement"]
         expected = holdout_statement(owner=knowledge.owner, version=statement["version"],
             proposal=row[0], corpus=row[1], engine_revision=statement["engine_revision"],
-            custody_evidence=statement["custody_evidence"])
+            custody_evidence=statement["custody_evidence"], snapshot_digest=statement.get("snapshot_digest"))
         if statement != expected or verify_statement(_custodian(knowledge), statement, data["signature"]) != identity:
             raise ValueError("final holdout signature mismatch")
         if engine_revision != statement["engine_revision"]:
@@ -153,6 +160,13 @@ def evaluate_holdout(knowledge, identity, examples, *, engine_revision):
         keys = {("repository", e.fact.repository) for e in examples}
         keys.update(("source", source) for e in examples for source in e.fact.source_digests)
         keys.update(("review", e.review_digest) for e in examples)
+        snapshot_mode = "snapshot_digest" in statement
+        if snapshot_mode != (snapshots is not None):
+            raise ValueError("committed evaluation mode mismatch")
+        if snapshot_mode:
+            from app.adaptive.snapshot_holdout import prepare_snapshots, score_snapshots
+            snapshots, reserved = prepare_snapshots(snapshots, examples, statement["snapshot_digest"])
+            keys.update(reserved)
         for kind, value in sorted(keys):
             if knowledge.db.execute("SELECT 1 FROM registry_evidence WHERE owner=? AND kind=? AND value=?",
                                     (knowledge.owner, kind, value)).fetchone():
@@ -160,6 +174,7 @@ def evaluate_holdout(knowledge, identity, examples, *, engine_revision):
         for kind, value in sorted(keys):
             knowledge.db.execute("INSERT INTO registry_evidence VALUES (?,?,?,?,?)",
                 (knowledge.owner, kind, value, "validation", identity))
+        snapshot_result = score_snapshots(knowledge, statement, examples, snapshots) if snapshot_mode else None
         report = {"classification": "ADVISORY_EVALUATION_ONLY",
             "commitment": identity, "version": statement["version"], "proposal": row[0],
             "engine_revision": engine_revision, "corpus": row[1], "cases": len(examples),
@@ -170,6 +185,8 @@ def evaluate_holdout(knowledge, identity, examples, *, engine_revision):
                 and "unknown" in (e.fact.annotation, e.fact.returned) for e in examples),
             "independence": "external_custody_not_verified",
             "runtime_revision_attestation": "caller_supplied"}
+        if snapshot_result is not None:
+            report.update(snapshot_result)
         report["report_digest"] = digest(report)
         knowledge.db.execute("UPDATE final_holdouts SET result=? WHERE owner=? AND id=?",
                              (canonical(report), knowledge.owner, identity))
