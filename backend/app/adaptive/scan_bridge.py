@@ -26,7 +26,7 @@ def _status(state, reason):
 
 
 def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
-                            previous=None):
+                            previous=None, checkpoint_directory="", require_external_checkpoint=False):
     """Read only a server-provisioned owner registry; pin one approved version.
 
     A persisted successful report is replayed instead of silently refreshing a
@@ -70,6 +70,15 @@ def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
         db.db.execute("BEGIN")
         if db.is_revoked():
             return _status("disabled", "policy_revoked")
+        if require_external_checkpoint and not checkpoint_directory:
+            return _status("unavailable", "authority_checkpoint_required")
+        if checkpoint_directory:
+            from app.adaptive.checkpoint import require_checkpoint
+            try:
+                require_checkpoint(db, checkpoint_directory, registry_root=root,
+                                   workspace_root=workspace_root)
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                return _status("unavailable", "authority_checkpoint_invalid")
         pinned = db.evaluate([])
         if pinned["version"] is None:
             return _status("disabled", "no_approved_version")

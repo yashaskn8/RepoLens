@@ -62,6 +62,7 @@ def main():
     repair.add_argument("source")
     repair.add_argument("fact")
     repair.add_argument("attestation")
+    sub.add_parser("authority-checkpoint")
     sub.add_parser("key-status")
     rotation = sub.add_parser("rotate-key")
     rotation.add_argument("attestation")
@@ -158,6 +159,11 @@ def main():
                 if not isinstance(attestation, dict) or set(attestation) not in (expected, expected | {"epoch"}):
                     raise ValueError("invalid remediation attestation fields")
                 result = propose_annotation_repair(db, _read(args.source, 131072), fact, **attestation)
+            elif args.command == "authority-checkpoint":
+                from app.adaptive.checkpoint import authority_checkpoint
+                with db.db:
+                    db.db.execute("BEGIN")
+                    result = authority_checkpoint(db)
             elif args.command == "key-status":
                 result = db.key_status()
             elif args.command == "rotate-key":

@@ -391,6 +391,8 @@ async def execute_background_scan(
                 workspace=workspace_dir,
                 manifest=evidence_store.manifest,
                 previous=meta.get("adaptive_analysis"),
+                checkpoint_directory=settings.ADAPTIVE_CHECKPOINT_DIRECTORY,
+                require_external_checkpoint=settings.is_production,
             )
         # Store bounded, purely deterministic risk signals separately from the
         # confirmed finding catalog. A heuristic signal is NOT verified malware.

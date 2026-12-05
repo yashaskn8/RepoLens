@@ -689,6 +689,25 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     scan = analyze_scan_advisories(**scan_args)
     assert scan["status"] == "completed" and scan["report"]["version"] == version
     assert scan["report"]["advisories"]
+    from app.adaptive.checkpoint import authority_checkpoint
+    from app.adaptive.core import canonical
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    checkpoint_file = checkpoint_dir / (owner + ".json")
+    anchored_args = {**scan_args, "checkpoint_directory": str(checkpoint_dir),
+                     "require_external_checkpoint": True}
+    assert analyze_scan_advisories(**scan_args, require_external_checkpoint=True)["reason"] == "authority_checkpoint_required"
+    assert analyze_scan_advisories(**anchored_args)["reason"] == "authority_checkpoint_invalid"
+    def publish_checkpoint():
+        with db.db:
+            db.db.execute("BEGIN")
+            checkpoint_file.write_text(canonical(authority_checkpoint(db)), encoding="ascii")
+    publish_checkpoint()
+    assert analyze_scan_advisories(**anchored_args) == scan
+    assert analyze_scan_advisories(**{**anchored_args, "checkpoint_directory": str(registry_directory)})["reason"] == "authority_checkpoint_invalid"
+    checkpoint_file.write_text("{}", encoding="ascii")
+    assert analyze_scan_advisories(**anchored_args)["reason"] == "authority_checkpoint_invalid"
+    publish_checkpoint()
     assert analyze_scan_advisories(**{**scan_args, "owner_user_id": "other-owner"})["status"] == "unavailable"
     assert analyze_scan_advisories(**{**scan_args, "directory": ""})["status"] == "disabled"
     # Use a distinct, never-held-out repository for application experience.
@@ -782,6 +801,10 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     assert db.evaluate(target) == {"version": disabled, "advisories": []}
     assert db.evaluate(target, version) == active
     assert analyze_scan_advisories(**scan_args)["report"]["advisories"] == []
+    assert analyze_scan_advisories(**anchored_args)["reason"] == "authority_checkpoint_invalid"
+    publish_checkpoint()
+    assert analyze_scan_advisories(**anchored_args)["report"]["advisories"] == []
+    assert analyze_scan_advisories(**anchored_args, previous=scan) == scan
     assert analyze_scan_advisories(**scan_args, previous=scan) == scan
     restored = db.apply_approval(**signed("rollback", disabled, target_version=version))
     assert db.evaluate(target)["advisories"] == active["advisories"]
