@@ -3,7 +3,7 @@
 This is paired reviewed-fact evidence, not independent final holdout accuracy.
 Thresholds are deliberately fixed before validation and no rule is retuned here.
 """
-from app.adaptive.core import _checked, assess, digest, passes
+from app.adaptive.core import _checked, assess, digest, example_payload, passes
 
 MIN_CORRECTED_CASES = 2
 MIN_CORRECTED_REPOSITORIES = 2
@@ -65,15 +65,26 @@ def retention_metrics(incumbent, candidate, development):
             "regressed_cases": regressions}
 
 
+def inheritance_metrics(prior, successor):
+    """Require exact reviewed development examples to survive the next cycle."""
+    _checked(prior, "development")
+    _checked(successor, "development")
+    old = {digest(example_payload(example)) for example in prior}
+    new = {digest(example_payload(example)) for example in successor}
+    return {"prior_examples": len(old), "successor_examples": len(new),
+            "inherited_examples": len(old & new), "missing_examples": len(old - new)}
+
+
 def compare_qualified(knowledge, *, scope, proposal, qualification, baseline_version,
-                      retain_development=True):
+                      retain_development=True, require_inheritance=True):
     """Caller holds a read/write snapshot; compare only exact verified corpora."""
     if knowledge.experiment is None or not knowledge.db.in_transaction:
         raise ValueError("managed comparison snapshot required")
     if type(baseline_version) is not int or baseline_version < 1:
         raise ValueError("active baseline version required")
     candidate = knowledge._qualified_rule(proposal, qualification, scope)
-    validation = knowledge._verify_qualified_corpus(scope, proposal, qualification)
+    successor_development, validation = knowledge._verify_qualified_corpus(
+        scope, proposal, qualification, include_development=True)
     baseline = knowledge._registry_version(baseline_version)
     if baseline[2] is None:
         raise ValueError("active baseline version required")
@@ -91,4 +102,10 @@ def compare_qualified(knowledge, *, scope, proposal, qualification, baseline_ver
             "retention_development": knowledge.corpus_digest(development),
             "retention": retention,
             "accepted": report["accepted"] and retention["regressed_cases"] == 0})
+        if require_inheritance:
+            inherited = inheritance_metrics(development, successor_development)
+            report.update({"policy": "paired-reviewed-improvement/3",
+                "successor_development": knowledge.corpus_digest(successor_development),
+                "inheritance": inherited,
+                "accepted": report["accepted"] and inherited["missing_examples"] == 0})
     return {**report, "comparison_digest": digest(report)}

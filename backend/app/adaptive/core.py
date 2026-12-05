@@ -1446,8 +1446,12 @@ class LocalKnowledge:
                 comparison = compare_qualified(self, scope=row[1], proposal=row[2],
                     qualification=row[3], baseline_version=statement["expected_version"])
                 if comparison["comparison_digest"] != statement["evidence"]:
-                    # Preserve exact replay of historical v1 receipts; new advances
-                    # always use the current retention-aware policy.
+                    # Replay historical comparison policies exactly. Only the
+                    # current policy can authorize a new signed advance.
+                    comparison = compare_qualified(self, scope=row[1], proposal=row[2],
+                        qualification=row[3], baseline_version=statement["expected_version"],
+                        require_inheritance=False)
+                if comparison["comparison_digest"] != statement["evidence"]:
                     comparison = compare_qualified(self, scope=row[1], proposal=row[2],
                         qualification=row[3], baseline_version=statement["expected_version"],
                         retain_development=False)

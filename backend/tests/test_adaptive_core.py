@@ -1983,8 +1983,11 @@ def test_paired_improvement_rejects_noop_regression_and_single_repository():
     assert not compare_rules(incumbent, candidate, same_repo)["accepted"]
 
 
-@pytest.mark.parametrize("incompatible_prior_label", [False, True])
-def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_path, incompatible_prior_label):
+@pytest.mark.parametrize("incompatible_prior_label,inherit_prior", [
+    (False, True), (False, False), (True, False),
+])
+def test_signed_successor_requires_measured_gain_and_preserves_incumbent(
+        tmp_path, incompatible_prior_label, inherit_prior):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from app.adaptive.core import Fact, canonical
     from app.adaptive.experience import approval_statement, review_statement
@@ -1994,10 +1997,13 @@ def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_pat
     approver = Ed25519PrivateKey.generate()
     path = tmp_path / "improvement.db"
 
-    def qualify_profile(name, narrow, baseline, *, incompatible_prior_label=False):
+    def qualify_profile(name, narrow, baseline, *, incompatible_prior_label=False,
+                        inherit_from=None):
         db = LocalKnowledge(path, owner, digest(name))
         db.enroll_reviewers(dev.public_key().public_bytes_raw().hex(), val.public_key().public_bytes_raw().hex())
         db.enroll_approver(approver.public_key().public_bytes_raw().hex())
+        if inherit_from is not None:
+            assert db.inherit_development(digest(inherit_from)) > 0
         pending = []
         for partition, signer in (("development", dev), ("validation", val)):
             for i in range(2):
@@ -2050,15 +2056,24 @@ def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_pat
         incompatible_prior_label=incompatible_prior_label)
     baseline = approve(first, "activate", None, proposal, qualification, digest("initial"))
     first.close()
-    second, proposal, qualification = qualify_profile("second", False, baseline)
+    second, proposal, qualification = qualify_profile("second", False, baseline,
+        inherit_from="first" if inherit_prior else None)
     with second.db:
         second.db.execute("BEGIN")
         comparison = compare_qualified(second, scope=second.scope, proposal=proposal,
             qualification=qualification, baseline_version=baseline)
         legacy = compare_qualified(second, scope=second.scope, proposal=proposal,
             qualification=qualification, baseline_version=baseline, retain_development=False)
+        prior_policy = compare_qualified(second, scope=second.scope, proposal=proposal,
+            qualification=qualification, baseline_version=baseline, require_inheritance=False)
     assert legacy["accepted"] and comparison["corrected_cases"] == 2
-    assert comparison["policy"] == "paired-reviewed-improvement/2"
+    assert comparison["policy"] == "paired-reviewed-improvement/3"
+    assert prior_policy["accepted"] == (not incompatible_prior_label)
+    with pytest.raises(ValueError, match="significant improvement"):
+        approve(second, "advance", baseline, proposal, qualification, prior_policy["comparison_digest"])
+    assert second._registry_version(None)[0] == baseline
+    assert comparison["inheritance"]["missing_examples"] == (
+        0 if inherit_prior else comparison["inheritance"]["prior_examples"])
     with pytest.raises(ValueError, match="significant improvement"):
         approve(second, "advance", baseline, proposal, qualification, legacy["comparison_digest"])
     assert second._registry_version(None)[0] == baseline
@@ -2071,8 +2086,15 @@ def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_pat
         assert second.verify_scan_version(baseline) == baseline
         second.close()
         return
-    assert comparison["accepted"]
     assert comparison["retention"]["regressed_cases"] == 0
+    if not inherit_prior:
+        assert not comparison["accepted"]
+        with pytest.raises(ValueError, match="significant improvement"):
+            approve(second, "advance", baseline, proposal, qualification, comparison["comparison_digest"])
+        assert second._registry_version(None)[0] == baseline
+        second.close()
+        return
+    assert comparison["accepted"]
     with pytest.raises(ValueError, match="significant improvement"):
         approve(second, "advance", baseline, proposal, qualification, digest("wrong-comparison"))
     assert second._registry_version(None)[0] == baseline
@@ -2092,12 +2114,14 @@ def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_pat
     assert reader.verify_scan_version(version) == version
     assert not reader.db.in_transaction
     reader.close()
-    third, proposal, qualification = qualify_profile("third", False, version)
+    third, proposal, qualification = qualify_profile("third", False, version, inherit_from="second")
     with third.db:
         third.db.execute("BEGIN")
         comparison = compare_qualified(third, scope=third.scope, proposal=proposal,
             qualification=qualification, baseline_version=version)
     assert not comparison["accepted"] and comparison["f1_gain"] == 0
+    assert comparison["inheritance"]["missing_examples"] == 0
+    assert comparison["inheritance"]["prior_examples"] > 12
     with pytest.raises(ValueError, match="significant improvement"):
         approve(third, "advance", version, proposal, qualification, comparison["comparison_digest"])
     assert third._registry_version(None)[0] == version
