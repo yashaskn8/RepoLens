@@ -10,7 +10,8 @@ import difflib
 import hashlib
 
 from app.adaptive.core import (VOCABULARY, FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY,
-                               MAX_SOURCE, _check_hex, _literal, digest, extract_facts)
+                               MAX_SOURCE, JS_VOCABULARY, TS_VOCABULARY,
+                               _check_hex, _literal, digest, extract_facts)
 from app.adaptive.experience import verify_statement
 from app.adaptive.keyring import load_history, key_for
 
@@ -18,39 +19,31 @@ _TYPES = {"int": "int", "float": "float", "str": "str", "bool": "bool", "none": 
 _ALLOWED = {VOCABULARY, FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY}
 
 
-def remediation_statement(*, owner, version, proposal, fact, intended_type, evidence, epoch=None):
+def remediation_statement(*, owner, version, proposal, fact, intended_type, evidence, epoch=None,
+                          action="align-literal-return-annotation"):
     for identity in (owner, proposal, fact, evidence):
         _check_hex(identity)
     if type(version) is not int or not 1 <= version < 2**63:
         raise ValueError("invalid remediation version")
-    if intended_type not in _TYPES:
+    if action not in {"align-literal-return-annotation", "align-ecma-return-contract"}:
+        raise ValueError("unsupported repair action")
+    types = _TYPES if action == "align-literal-return-annotation" else {
+        "number", "string", "boolean", "null", "undefined"}
+    if intended_type not in types:
         raise ValueError("unsupported intended type")
     if epoch is not None and (type(epoch) is not int or not 1 <= epoch <= 32):
         raise ValueError("invalid key epoch")
     return {"type": "repolens-adaptive-repair-review/1", "owner": owner,
             "version": version, "proposal": proposal, "fact": fact,
-            "intended_type": intended_type, "action": "align-literal-return-annotation",
+            "intended_type": intended_type, "action": action,
             "evidence": evidence, "epoch": epoch}
 
 
-def propose_annotation_repair(knowledge, source, fact, *, version, proposal, intended_type,
-                              evidence, signature, epoch=None):
-    """Construct a bounded diff after a signed contract review and source recheck.
-
-    The result is NOT a PatchProposal, cannot be applied by this module, and
-    remains subject to independent confirmation, approved planning, and the
-    existing patch verification gates.
-    """
-    if (not isinstance(source, bytes) or len(source) > MAX_SOURCE
-            or fact.vocabulary not in _ALLOWED or fact.dependencies
-            or fact.annotation not in _TYPES or fact.returned not in _TYPES
-            or fact.annotation == fact.returned or intended_type != fact.returned
-            or hashlib.sha256(source).hexdigest() != fact.source_digest):
-        raise ValueError("unsupported or changed repair evidence")
+def _authorize(knowledge, fact, *, version, proposal, intended_type, evidence, signature, epoch, action):
     if knowledge.experiment is None:
         raise ValueError("managed experiment required")
     statement = remediation_statement(owner=knowledge.owner, version=version, proposal=proposal,
-        fact=fact.identity, intended_type=intended_type, evidence=evidence, epoch=epoch)
+        fact=fact.identity, intended_type=intended_type, evidence=evidence, epoch=epoch, action=action)
     # This API is intended for a fresh read-only operator session.
     if knowledge.db.in_transaction:
         raise ValueError("repair requires an independent read snapshot")
@@ -66,6 +59,31 @@ def propose_annotation_repair(knowledge, source, fact, *, version, proposal, int
             raise ValueError("repair requires qualified matching advisory")
     finally:
         knowledge.db.rollback()
+
+    return review
+
+
+def propose_annotation_repair(knowledge, source, fact, *, version, proposal, intended_type,
+                              evidence, signature, epoch=None):
+    """Construct a bounded diff after a signed contract review and source recheck.
+
+    The result is NOT a PatchProposal, cannot be applied by this module, and
+    remains subject to independent confirmation, approved planning, and the
+    existing patch verification gates.
+    """
+    if fact.vocabulary in {JS_VOCABULARY, TS_VOCABULARY}:
+        from app.adaptive.ecma_repair import propose_ecma_repair
+        return propose_ecma_repair(knowledge, source, fact, version=version, proposal=proposal,
+            intended_type=intended_type, evidence=evidence, signature=signature, epoch=epoch)
+    if (not isinstance(source, bytes) or len(source) > MAX_SOURCE
+            or fact.vocabulary not in _ALLOWED or fact.dependencies
+            or fact.annotation not in _TYPES or fact.returned not in _TYPES
+            or fact.annotation == fact.returned or intended_type != fact.returned
+            or hashlib.sha256(source).hexdigest() != fact.source_digest):
+        raise ValueError("unsupported or changed repair evidence")
+    review = _authorize(knowledge, fact, version=version, proposal=proposal,
+                        intended_type=intended_type, evidence=evidence, signature=signature,
+                        epoch=epoch, action="align-literal-return-annotation")
 
     observed = extract_facts(source, repository=fact.repository, revision=fact.revision,
         path_digest=fact.path_digest, expected_digest=fact.source_digest, vocabulary=fact.vocabulary)

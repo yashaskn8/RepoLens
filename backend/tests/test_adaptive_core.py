@@ -1526,7 +1526,7 @@ def test_signed_multilingual_portfolio(tmp_path):
     folder.mkdir()
     root, manifest = _git_fixture(folder, {
         "a.py": "def f() -> int: return None\n",
-        "b.ts": 'function f(): number { return "x"; }',
+        "b.ts": 'function f(): number { return "x"; }\n',
     })
     args = {"head": versions[-1], "versions": versions, "epoch": None, "evidence": digest("portfolio")}
     statement = portfolio_statement(owner=owner, **args)
@@ -1539,6 +1539,21 @@ def test_signed_multilingual_portfolio(tmp_path):
         assert validate_portfolio(result, primary=result["reports"][0]) == result["reports"]
         with pytest.raises(ValueError, match="signature"):
             analyze_portfolio(db, str(root), manifest, attestation={**attestation, "evidence": digest("changed")})
+    from app.adaptive.remediation import remediation_statement, propose_annotation_repair
+    fact = Fact(**result["reports"][0]["facts"][0])
+    source = (root / "b.ts").read_bytes()
+    repair_args = {"version": versions[-1], "proposal": result["reports"][0]["proposal"],
+                   "intended_type": "string", "evidence": digest("ts contract review")}
+    repair_statement = remediation_statement(owner=owner, fact=fact.identity,
+        action="align-ecma-return-contract", **repair_args)
+    raw = canonical(repair_statement).encode("ascii")
+    with pytest.raises(ValueError, match="signature"):
+        propose_annotation_repair(db, source, fact, **repair_args, signature=dev.sign(raw).hex())
+    repair = propose_annotation_repair(db, source, fact, **repair_args, signature=val.sign(raw).hex())
+    assert repair["classification"] == "REPAIR_HYPOTHESIS_ONLY"
+    assert repair["requires_confirmed_finding"] and repair["requires_maintainer_approval"]
+    assert '+function f(): string { return "x"; }' in repair["diff"]
+    assert (root / "b.ts").read_bytes() == source
     checkpoints = tmp_path / "checkpoints"
     checkpoints.mkdir()
     with db.db:
@@ -1694,3 +1709,30 @@ def test_semantic_cache_incremental_revision_rebind(tmp_path):
     assert updated != original and updated == analyze_manifest(db, str(root), manifest)
     assert all(f["revision"] == manifest.commit_hash for f in updated["facts"])
     db.close()
+
+
+@pytest.mark.parametrize("vocabulary,raw,expected", [
+    ("javascript-return/1", b'/** @returns {number} */\nfunction f() { return "x"; }\n',
+     b'/** @returns {string} */\nfunction f() { return "x"; }\n'),
+    ("typescript-return/1", b'export function f(): number { return "x"; }\n',
+     b'export function f(): string { return "x"; }\n'),
+])
+def test_ecma_repair_changes_only_contract_token(vocabulary, raw, expected):
+    from app.adaptive.ecma_repair import build_ecma_contract_candidate
+    facts = extract_facts(raw, repository=digest("repair"), revision="a"*40,
+        path_digest=digest("source"), expected_digest=hashlib.sha256(raw).hexdigest(), vocabulary=vocabulary)
+    assert len(facts) == 1
+    changed, diff = build_ecma_contract_candidate(raw, facts[0], "string")
+    assert changed == expected and diff.startswith("--- a/source.")
+    with pytest.raises(ValueError, match="changed repair evidence"):
+        build_ecma_contract_candidate(raw + b"\n", facts[0], "string")
+
+
+def test_ecma_repair_abstains_on_multiple_statements():
+    from app.adaptive.ecma_repair import build_ecma_contract_candidate
+    raw = b'function f(): number { const x = "x"; return x; }\n'
+    facts = extract_facts(raw, repository=digest("repair"), revision="a"*40,
+        path_digest=digest("source"), expected_digest=hashlib.sha256(raw).hexdigest(), vocabulary="typescript-return/1")
+    assert facts[0].returned == "string"
+    with pytest.raises(ValueError, match="direct literal return"):
+        build_ecma_contract_candidate(raw, facts[0], "string")
