@@ -1,0 +1,73 @@
+"""Compare a qualified successor with its incumbent on one sealed validation corpus.
+
+This is paired reviewed-fact evidence, not independent final holdout accuracy.
+Thresholds are deliberately fixed before validation and no rule is retuned here.
+"""
+from app.adaptive.core import _checked, assess, digest, passes
+
+MIN_CORRECTED_CASES = 2
+MIN_CORRECTED_REPOSITORIES = 2
+MIN_F1_GAIN_PERCENT_POINTS = 5
+
+
+def compare_rules(incumbent, candidate, validation):
+    _checked(validation, "validation")
+    if incumbent.vocabulary != candidate.vocabulary or any(
+            e.fact.vocabulary != candidate.vocabulary for e in validation):
+        raise ValueError("comparison vocabulary mismatch")
+    before, after = assess(incumbent, validation), assess(candidate, validation)
+    corrected = []
+    regressed = []
+    for example in validation:
+        expected = example.label == "positive"
+        old_correct = incumbent.matches(example.fact) == expected
+        new_correct = candidate.matches(example.fact) == expected
+        if new_correct and not old_correct:
+            corrected.append(example)
+        if old_correct and not new_correct:
+            regressed.append(example)
+    def fraction(metrics):
+        numerator = 2 * metrics["tp"]
+        denominator = numerator + metrics["fp"] + metrics["fn"]
+        return numerator, denominator or 1
+    bn, bd = fraction(before)
+    an, ad = fraction(after)
+    # Integer arithmetic prevents a rounding edge from admitting a tie.
+    gain_numerator = an * bd - bn * ad
+    gain_denominator = ad * bd
+    repositories = len({e.fact.repository for e in corrected})
+    accepted = (passes(after) and not regressed
+        and len(corrected) >= MIN_CORRECTED_CASES
+        and repositories >= MIN_CORRECTED_REPOSITORIES
+        and 100 * gain_numerator >= MIN_F1_GAIN_PERCENT_POINTS * gain_denominator)
+    return {"policy": "paired-reviewed-improvement/1",
+        "classification": "VALIDATION_COMPARISON_ONLY",
+        "incumbent_metrics": before, "candidate_metrics": after,
+        "incumbent_f1": bn / bd, "candidate_f1": an / ad,
+        "f1_gain": gain_numerator / gain_denominator,
+        "corrected_cases": len(corrected), "corrected_repositories": repositories,
+        "regressed_cases": len(regressed), "accepted": accepted,
+        "minimum_corrected_cases": MIN_CORRECTED_CASES,
+        "minimum_corrected_repositories": MIN_CORRECTED_REPOSITORIES,
+        "minimum_f1_gain_percentage_points": MIN_F1_GAIN_PERCENT_POINTS}
+
+
+def compare_qualified(knowledge, *, scope, proposal, qualification, baseline_version):
+    """Caller holds a read/write snapshot; compare only exact verified corpora."""
+    if knowledge.experiment is None or not knowledge.db.in_transaction:
+        raise ValueError("managed comparison snapshot required")
+    if type(baseline_version) is not int or baseline_version < 1:
+        raise ValueError("active baseline version required")
+    candidate = knowledge._qualified_rule(proposal, qualification, scope)
+    validation = knowledge._verify_qualified_corpus(scope, proposal, qualification)
+    baseline = knowledge._registry_version(baseline_version)
+    if baseline[2] is None:
+        raise ValueError("active baseline version required")
+    incumbent = knowledge._qualified_rule(baseline[2], baseline[3], baseline[1])
+    knowledge._verify_qualified_corpus(baseline[1], baseline[2], baseline[3])
+    report = {**compare_rules(incumbent, candidate, validation),
+        "owner": knowledge.owner, "scope": scope, "proposal": proposal,
+        "qualification": qualification, "baseline_version": baseline_version,
+        "baseline_proposal": baseline[2], "baseline_qualification": baseline[3],
+        "validation": knowledge.corpus_digest(validation)}
+    return {**report, "comparison_digest": digest(report)}

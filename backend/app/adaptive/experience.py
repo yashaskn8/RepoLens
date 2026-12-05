@@ -54,9 +54,11 @@ def approval_statement(*, owner, scope, action, expected_version, proposal,
     for version in (expected_version, target_version):
         if version is not None and (type(version) is not int or not 1 <= version < 2**63):
             raise ValueError("invalid approval version")
-    if action == "activate":
+    if action in {"activate", "advance"}:
         _check_hex(proposal)
         _check_hex(qualification)
+        if action == "advance" and expected_version is None:
+            raise ValueError("active baseline version required")
         if target_version is not None:
             raise ValueError("unexpected rollback target")
     elif action == "rollback":

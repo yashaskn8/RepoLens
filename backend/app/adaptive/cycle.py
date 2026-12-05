@@ -59,6 +59,21 @@ def advance_learning_cycle(knowledge, session, *, owner_user_id, vocabulary, lim
         if (current and current[2] == seal[0]
                 and current[3] == qualification["qualification_digest"]):
             return state("active", qualification=qualification, version=current[0])
+        with knowledge.db:
+            knowledge.db.execute("BEGIN")
+            current = knowledge._registry_version(None)
+            if current and current[2] is not None:
+                knowledge.verify_scan_version(current[0])
+                if knowledge.version_vocabulary(current[0]) == vocabulary:
+                    from app.adaptive.improvement import compare_qualified
+                    comparison = compare_qualified(knowledge, scope=knowledge.scope,
+                        proposal=seal[0], qualification=qualification["qualification_digest"],
+                        baseline_version=current[0])
+                    if not comparison["accepted"]:
+                        return state("no_significant_improvement", qualification=qualification,
+                                     comparison=comparison)
+                    return state("awaiting_signed_advance", qualification=qualification,
+                                 comparison=comparison)
         return state("awaiting_signed_approval", qualification=qualification)
 
     if validation:

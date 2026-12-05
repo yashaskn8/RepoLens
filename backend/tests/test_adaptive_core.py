@@ -1964,3 +1964,108 @@ def test_default_argument_signed_repair_lifecycle(tmp_path):
     assert handoff["hypothesis"]["candidate_source_digest"] == hashlib.sha256(candidate).hexdigest()
     assert (root / "target.py").read_bytes() == source
     db.close()
+
+
+def test_paired_improvement_rejects_noop_regression_and_single_repository():
+    from app.adaptive.core import Rule
+    from app.adaptive.improvement import compare_rules
+    validation = corpus("validation", "paired")
+    incumbent = Rule((("function", "sync"), ("returned", "none")))
+    candidate = synthesize(corpus("development", "paired-dev"))
+    report = compare_rules(incumbent, candidate, validation)
+    assert report["accepted"] and report["corrected_cases"] >= 2
+    assert report["regressed_cases"] == 0
+    assert report["f1_gain"] >= .05
+    assert not compare_rules(candidate, candidate, validation)["accepted"]
+    assert not compare_rules(candidate, incumbent, validation)["accepted"]
+    same_repo = [replace(e, fact=replace(e.fact, repository=digest("one")))
+                 if i != 2 else e for i, e in enumerate(validation)]
+    assert not compare_rules(incumbent, candidate, same_repo)["accepted"]
+
+
+def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from app.adaptive.core import Fact, canonical
+    from app.adaptive.experience import approval_statement, review_statement
+    from app.adaptive.improvement import compare_qualified
+    owner = digest("improvement-owner")
+    dev, val = _review_keys()
+    approver = Ed25519PrivateKey.generate()
+    path = tmp_path / "improvement.db"
+
+    def qualify_profile(name, narrow, baseline):
+        db = LocalKnowledge(path, owner, digest(name))
+        db.enroll_reviewers(dev.public_key().public_bytes_raw().hex(), val.public_key().public_bytes_raw().hex())
+        db.enroll_approver(approver.public_key().public_bytes_raw().hex())
+        pending = []
+        for partition, signer in (("development", dev), ("validation", val)):
+            for i in range(2):
+                suffix = f"{name}-{partition}-{i}"
+                folder = tmp_path / suffix
+                folder.mkdir()
+                bodies = {"positive.py": "def f() -> int: return None",
+                          "negative.py": "def f() -> int: return 1",
+                          "negative2.py": "def f() -> None: return None",
+                          "ambiguous.py": "def f(): return None"}
+                if narrow:
+                    bodies["negative3.py"] = "def f() -> str: return None"
+                else:
+                    bodies["positive2.py"] = "def f() -> str: return None"
+                root, manifest = _git_fixture(folder, {k: f"# {suffix}\n{v}\n"
+                    for k, v in bodies.items()})
+                manifest.repository_url = "https://github.com/fixture/" + suffix
+                # Use direct literal extraction; active rule has identical vocabulary.
+                report = db.capture_manifest(str(root), manifest, version=baseline)
+                for item in report["facts"]:
+                    f = Fact(**item)
+                    label = ("ambiguous" if f.annotation == "unknown" else
+                             "positive" if f.annotation in ({"int"} if narrow else {"int", "str"})
+                             and f.returned == "none" else "negative")
+                    args = _review_args(db, report, item, label, partition, signer)
+                    if partition == "development":
+                        db.record_review(**args)
+                    else:
+                        statement = review_statement(owner=owner, scope=db.scope,
+                            **{k: v for k, v in args.items() if k != "signature"})
+                        pending.append((args, Example(f, label, digest({"statement": statement,
+                            "signature": args["signature"]}), partition)))
+        proposal = db.propose()
+        db.seal_validation(proposal, db.corpus_digest([e for _, e in pending]))
+        for args, _ in pending:
+            db.record_review(**args)
+        q = db.validate(proposal)
+        assert q["passed"]
+        return db, proposal, q["qualification_digest"]
+
+    def approve(db, action, baseline, proposal, qualification, evidence):
+        args = {"action": action, "expected_version": baseline, "proposal": proposal,
+                "qualification": qualification, "target_version": None, "evidence": evidence}
+        statement = approval_statement(owner=owner, scope=db.scope, **args)
+        return db.apply_approval(**args, signature=approver.sign(canonical(statement).encode("ascii")).hex())
+
+    first, proposal, qualification = qualify_profile("first", True, None)
+    baseline = approve(first, "activate", None, proposal, qualification, digest("initial"))
+    first.close()
+    second, proposal, qualification = qualify_profile("second", False, baseline)
+    with second.db:
+        second.db.execute("BEGIN")
+        comparison = compare_qualified(second, scope=second.scope, proposal=proposal,
+            qualification=qualification, baseline_version=baseline)
+    assert comparison["accepted"] and comparison["corrected_cases"] == 2
+    with pytest.raises(ValueError, match="significant improvement"):
+        approve(second, "advance", baseline, proposal, qualification, digest("wrong-comparison"))
+    assert second._registry_version(None)[0] == baseline
+    version = approve(second, "advance", baseline, proposal, qualification, comparison["comparison_digest"])
+    assert second.verify_scan_version(version) == version
+    second.close()
+    third, proposal, qualification = qualify_profile("third", False, version)
+    with third.db:
+        third.db.execute("BEGIN")
+        comparison = compare_qualified(third, scope=third.scope, proposal=proposal,
+            qualification=qualification, baseline_version=version)
+    assert not comparison["accepted"] and comparison["f1_gain"] == 0
+    with pytest.raises(ValueError, match="significant improvement"):
+        approve(third, "advance", version, proposal, qualification, comparison["comparison_digest"])
+    assert third._registry_version(None)[0] == version
+    assert third.verify_scan_version(version) == version
+    third.close()

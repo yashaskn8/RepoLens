@@ -68,6 +68,9 @@ def main():
     approver.add_argument("approval_key")
     approval = sub.add_parser("apply-approval")
     approval.add_argument("attestation")
+    comparison = sub.add_parser("compare-qualified-candidate")
+    comparison.add_argument("proposal")
+    comparison.add_argument("qualification")
     custodian = sub.add_parser("enroll-holdout-custodian")
     custodian.add_argument("public_key")
     commit_final = sub.add_parser("commit-final-holdout")
@@ -176,6 +179,16 @@ def main():
                 if not isinstance(attestation, dict) or set(attestation) not in (expected, expected | {"epoch"}):
                     raise ValueError("invalid approval attestation fields")
                 result = {"version": db.apply_approval(**attestation)}
+            elif args.command == "compare-qualified-candidate":
+                from app.adaptive.improvement import compare_qualified
+                with db.db:
+                    db.db.execute("BEGIN")
+                    current = db._registry_version(None)
+                    if current is None:
+                        raise ValueError("active baseline version required")
+                    db.verify_scan_version(current[0])
+                    result = compare_qualified(db, scope=db.scope, proposal=args.proposal,
+                        qualification=args.qualification, baseline_version=current[0])
             elif args.command == "enroll-holdout-custodian":
                 from app.adaptive.holdout import enroll_custodian
                 enroll_custodian(db, args.public_key)

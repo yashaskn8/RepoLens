@@ -832,6 +832,13 @@ class LocalKnowledge:
                 # Recompute the report from signed evidence on the activation path.
                 if action != "rollback":
                     self._verify_qualified_corpus(scope, proposal, qualification)
+            if action == "advance":
+                from app.adaptive.improvement import compare_qualified
+                self.verify_scan_version(expected_version)
+                comparison = compare_qualified(self, scope=scope, proposal=proposal,
+                    qualification=qualification, baseline_version=expected_version)
+                if not comparison["accepted"] or comparison["comparison_digest"] != evidence:
+                    raise ValueError("significant improvement not established")
             self._register_experiment()
             version = self._append_registry_version(scope, proposal, qualification, receipt)
             payload = canonical({"statement": statement, "signature": signature})
@@ -866,6 +873,7 @@ class LocalKnowledge:
         if (self.corpus_digest(validation) != report["validation"]
                 or qualify(rule, development, validation) != report["metrics"]):
             raise ValueError("signed qualification corpus mismatch")
+        return validation
 
     def _require_legacy_approval(self):
         if self._review_policy() is not None:
@@ -1424,6 +1432,12 @@ class LocalKnowledge:
             if row[2] is not None:
                 self._qualified_rule(row[2], row[3], row[1])
                 self._verify_qualified_corpus(row[1], row[2], row[3])
+            if statement["action"] == "advance":
+                from app.adaptive.improvement import compare_qualified
+                comparison = compare_qualified(self, scope=row[1], proposal=row[2],
+                    qualification=row[3], baseline_version=statement["expected_version"])
+                if not comparison["accepted"] or comparison["comparison_digest"] != statement["evidence"]:
+                    raise ValueError("signed improvement evidence mismatch")
             return version
         raise ValueError("rollback history budget exceeded")
 
