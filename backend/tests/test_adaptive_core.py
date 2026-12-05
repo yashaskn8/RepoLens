@@ -1983,7 +1983,8 @@ def test_paired_improvement_rejects_noop_regression_and_single_repository():
     assert not compare_rules(incumbent, candidate, same_repo)["accepted"]
 
 
-def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_path):
+@pytest.mark.parametrize("incompatible_prior_label", [False, True])
+def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_path, incompatible_prior_label):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from app.adaptive.core import Fact, canonical
     from app.adaptive.experience import approval_statement, review_statement
@@ -1993,7 +1994,7 @@ def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_pat
     approver = Ed25519PrivateKey.generate()
     path = tmp_path / "improvement.db"
 
-    def qualify_profile(name, narrow, baseline):
+    def qualify_profile(name, narrow, baseline, *, incompatible_prior_label=False):
         db = LocalKnowledge(path, owner, digest(name))
         db.enroll_reviewers(dev.public_key().public_bytes_raw().hex(), val.public_key().public_bytes_raw().hex())
         db.enroll_approver(approver.public_key().public_bytes_raw().hex())
@@ -2008,9 +2009,11 @@ def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_pat
                           "negative2.py": "def f() -> None: return None",
                           "ambiguous.py": "def f(): return None"}
                 if narrow:
-                    bodies["negative3.py"] = "def f() -> str: return None"
+                    bodies["negative3.py"] = ("def f() -> str: return None"
+                        if incompatible_prior_label else "def f() -> str: return 1")
                 else:
                     bodies["positive2.py"] = "def f() -> str: return None"
+                    bodies["negative3.py"] = "def f() -> str: return 1"
                 root, manifest = _git_fixture(folder, {k: f"# {suffix}\n{v}\n"
                     for k, v in bodies.items()})
                 manifest.repository_url = "https://github.com/fixture/" + suffix
@@ -2043,7 +2046,8 @@ def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_pat
         statement = approval_statement(owner=owner, scope=db.scope, **args)
         return db.apply_approval(**args, signature=approver.sign(canonical(statement).encode("ascii")).hex())
 
-    first, proposal, qualification = qualify_profile("first", True, None)
+    first, proposal, qualification = qualify_profile("first", True, None,
+        incompatible_prior_label=incompatible_prior_label)
     baseline = approve(first, "activate", None, proposal, qualification, digest("initial"))
     first.close()
     second, proposal, qualification = qualify_profile("second", False, baseline)
@@ -2051,7 +2055,24 @@ def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_pat
         second.db.execute("BEGIN")
         comparison = compare_qualified(second, scope=second.scope, proposal=proposal,
             qualification=qualification, baseline_version=baseline)
-    assert comparison["accepted"] and comparison["corrected_cases"] == 2
+        legacy = compare_qualified(second, scope=second.scope, proposal=proposal,
+            qualification=qualification, baseline_version=baseline, retain_development=False)
+    assert legacy["accepted"] and comparison["corrected_cases"] == 2
+    assert comparison["policy"] == "paired-reviewed-improvement/2"
+    with pytest.raises(ValueError, match="significant improvement"):
+        approve(second, "advance", baseline, proposal, qualification, legacy["comparison_digest"])
+    assert second._registry_version(None)[0] == baseline
+    if incompatible_prior_label:
+        assert not comparison["accepted"]
+        assert comparison["retention"]["regressed_cases"] == 2
+        with pytest.raises(ValueError, match="significant improvement"):
+            approve(second, "advance", baseline, proposal, qualification, comparison["comparison_digest"])
+        assert second._registry_version(None)[0] == baseline
+        assert second.verify_scan_version(baseline) == baseline
+        second.close()
+        return
+    assert comparison["accepted"]
+    assert comparison["retention"]["regressed_cases"] == 0
     with pytest.raises(ValueError, match="significant improvement"):
         approve(second, "advance", baseline, proposal, qualification, digest("wrong-comparison"))
     assert second._registry_version(None)[0] == baseline
@@ -2082,3 +2103,20 @@ def test_signed_successor_requires_measured_gain_and_preserves_incumbent(tmp_pat
     assert third._registry_version(None)[0] == version
     assert third.verify_scan_version(version) == version
     third.close()
+
+def test_retention_rejects_regression_on_prior_development_despite_new_gain():
+    from app.adaptive.core import Rule
+    from app.adaptive.improvement import compare_rules, retention_metrics
+    # Independent synthetic cohorts: the new candidate corrects two reviewed
+    # cases, but loses a previously supported behavior on the development set.
+    old = Rule((("function", "sync"), ("returned", "none")))
+    new = synthesize(corpus("development", "retention-new-dev"))
+    validation = corpus("validation", "retention-new-val")
+    assert compare_rules(old, new, validation)["accepted"]
+    prior = corpus("development", "retention-old-dev")
+    # Explicitly reviewed prior positive with a different declared primitive.
+    prior[0] = replace(prior[0], fact=replace(prior[0].fact, annotation="str"))
+    assert old.matches(prior[0].fact) and not new.matches(prior[0].fact)
+    result = retention_metrics(old, new, prior)
+    assert result["regressed_cases"] >= 1
+    assert result["reviewed_cases"] == len(prior)

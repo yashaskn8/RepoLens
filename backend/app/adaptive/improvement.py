@@ -52,7 +52,21 @@ def compare_rules(incumbent, candidate, validation):
         "minimum_f1_gain_percentage_points": MIN_F1_GAIN_PERCENT_POINTS}
 
 
-def compare_qualified(knowledge, *, scope, proposal, qualification, baseline_version):
+def retention_metrics(incumbent, candidate, development):
+    """Protect previously reviewed development behavior without using old holdouts."""
+    _checked(development, "development")
+    if incumbent.vocabulary != candidate.vocabulary or any(
+            e.fact.vocabulary != candidate.vocabulary for e in development):
+        raise ValueError("retention vocabulary mismatch")
+    regressions = sum(incumbent.matches(e.fact) == (e.label == "positive")
+        and candidate.matches(e.fact) != (e.label == "positive") for e in development)
+    return {"reviewed_cases": len(development),
+            "repositories": len({e.fact.repository for e in development}),
+            "regressed_cases": regressions}
+
+
+def compare_qualified(knowledge, *, scope, proposal, qualification, baseline_version,
+                      retain_development=True):
     """Caller holds a read/write snapshot; compare only exact verified corpora."""
     if knowledge.experiment is None or not knowledge.db.in_transaction:
         raise ValueError("managed comparison snapshot required")
@@ -64,10 +78,17 @@ def compare_qualified(knowledge, *, scope, proposal, qualification, baseline_ver
     if baseline[2] is None:
         raise ValueError("active baseline version required")
     incumbent = knowledge._qualified_rule(baseline[2], baseline[3], baseline[1])
-    knowledge._verify_qualified_corpus(baseline[1], baseline[2], baseline[3])
+    development, _ = knowledge._verify_qualified_corpus(
+        baseline[1], baseline[2], baseline[3], include_development=True)
     report = {**compare_rules(incumbent, candidate, validation),
         "owner": knowledge.owner, "scope": scope, "proposal": proposal,
         "qualification": qualification, "baseline_version": baseline_version,
         "baseline_proposal": baseline[2], "baseline_qualification": baseline[3],
         "validation": knowledge.corpus_digest(validation)}
+    if retain_development:
+        retention = retention_metrics(incumbent, candidate, development)
+        report.update({"policy": "paired-reviewed-improvement/2",
+            "retention_development": knowledge.corpus_digest(development),
+            "retention": retention,
+            "accepted": report["accepted"] and retention["regressed_cases"] == 0})
     return {**report, "comparison_digest": digest(report)}

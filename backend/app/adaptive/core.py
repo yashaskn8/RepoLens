@@ -846,7 +846,7 @@ class LocalKnowledge:
                             (self.owner, receipt, version, payload))
             return version
 
-    def _verify_qualified_corpus(self, scope, identity, qualification):
+    def _verify_qualified_corpus(self, scope, identity, qualification, *, include_development=False):
         rule, development_digest = self._proposal(identity, scope)
         policy = self._review_policy()
         from app.adaptive.keyring import load_history
@@ -873,7 +873,7 @@ class LocalKnowledge:
         if (self.corpus_digest(validation) != report["validation"]
                 or qualify(rule, development, validation) != report["metrics"]):
             raise ValueError("signed qualification corpus mismatch")
-        return validation
+        return (development, validation) if include_development else validation
 
     def _require_legacy_approval(self):
         if self._review_policy() is not None:
@@ -1445,6 +1445,12 @@ class LocalKnowledge:
                 from app.adaptive.improvement import compare_qualified
                 comparison = compare_qualified(self, scope=row[1], proposal=row[2],
                     qualification=row[3], baseline_version=statement["expected_version"])
+                if comparison["comparison_digest"] != statement["evidence"]:
+                    # Preserve exact replay of historical v1 receipts; new advances
+                    # always use the current retention-aware policy.
+                    comparison = compare_qualified(self, scope=row[1], proposal=row[2],
+                        qualification=row[3], baseline_version=statement["expected_version"],
+                        retain_development=False)
                 if not comparison["accepted"] or comparison["comparison_digest"] != statement["evidence"]:
                     raise ValueError("signed improvement evidence mismatch")
             return version
