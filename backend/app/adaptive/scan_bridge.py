@@ -68,6 +68,8 @@ def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
         db = LocalKnowledge(path, owner, digest("scan-reader/1"), read_only=True)
         # Hold a read snapshot across version selection and evaluation.
         db.db.execute("BEGIN")
+        if db.is_revoked():
+            return _status("disabled", "policy_revoked")
         pinned = db.evaluate([])
         if pinned["version"] is None:
             return _status("disabled", "no_approved_version")

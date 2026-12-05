@@ -62,3 +62,13 @@ def approval_statement(*, owner, scope, action, expected_version, proposal,
             "action": action, "expected_version": expected_version, "proposal": proposal,
             "qualification": qualification, "target_version": target_version,
             "evidence": evidence}
+
+
+def revocation_statement(*, owner, expected_version, evidence):
+    """Owner-wide emergency freeze, authorized by two distinct enrolled roles."""
+    _check_hex(owner)
+    _check_hex(evidence)
+    if expected_version is not None and (type(expected_version) is not int or not 1 <= expected_version < 2**63):
+        raise ValueError("invalid revocation version")
+    return {"type": "repolens-adaptive-revocation/1", "owner": owner,
+            "expected_version": expected_version, "evidence": evidence}

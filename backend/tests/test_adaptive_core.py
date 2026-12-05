@@ -725,6 +725,14 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     with db.db:
         db.db.execute("UPDATE approval_receipts SET payload=? WHERE version=?", (original_receipt, version))
     assert analyze_scan_advisories(**scan_args)["report"]["version"] == restored
+    # New scans require the complete signed qualification evidence.
+    with db.db:
+        receipt_rows = db.db.execute("SELECT * FROM review_receipts WHERE owner=?", (db.owner,)).fetchall()
+        db.db.execute("DELETE FROM review_receipts WHERE owner=?", (db.owner,))
+    assert analyze_scan_advisories(**scan_args)["status"] == "unavailable"
+    with db.db:
+        db.db.executemany("INSERT INTO review_receipts VALUES (?,?,?,?)", receipt_rows)
+    assert analyze_scan_advisories(**scan_args)["report"]["version"] == restored
     with db.db:
         db.db.execute("UPDATE approval_receipts SET payload='{}' WHERE version=?", (restored,))
     assert analyze_scan_advisories(**scan_args)["status"] == "unavailable"
@@ -735,6 +743,17 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     with pytest.raises(ValueError, match="signed review receipt missing"):
         db.apply_approval(**signed("rollback", restored, target_version=version))
     assert db.evaluate(target)["version"] == restored
+    # Emergency owner freeze is available even if the normal version history is damaged.
+    from app.adaptive.experience import revocation_statement
+    statement = revocation_statement(owner=db.owner, expected_version=restored, evidence=digest("incident"))
+    raw = canonical(statement).encode("ascii")
+    signatures = {"development": dev.sign(raw).hex(), "validation": val.sign(raw).hex()}
+    receipt = db.revoke_policy(expected_version=restored, evidence=statement["evidence"], signatures=signatures)
+    assert db.revoke_policy(expected_version=restored, evidence=statement["evidence"], signatures=signatures) == receipt
+    assert db.is_revoked() and db.evaluate(target)["advisories"] == []
+    assert analyze_scan_advisories(**scan_args)["reason"] == "policy_revoked"
+    with pytest.raises(ValueError, match="owner policy revoked"):
+        db.apply_approval(**signed("rollback", restored, target_version=version))
     db.close()
 
 
@@ -1019,4 +1038,46 @@ def test_ecma_manifest_and_learning_ablation(tmp_path):
     after = analyze_manifest(db, str(root), manifest, version=active)
     assert before["facts"] == after["facts"] and len(after["advisories"]) == 1
     assert before["advisories"] == [] and len(validate_report(after)) == 1
+    db.close()
+
+
+def test_legacy_and_managed_namespaces_are_disjoint(tmp_path):
+    owner, experiment = digest("owner"), digest("experiment")
+    path = tmp_path / "registry.db"
+    managed = LocalKnowledge(path, owner, experiment)
+    for example in corpus("development", "managed"):
+        managed.record(example)
+    with pytest.raises(ValueError, match="managed namespace required"):
+        LocalKnowledge(path, managed.scope)
+    managed.close()
+
+    other = digest("other")
+    reserved = digest(["experiment/1", owner, other])
+    legacy = LocalKnowledge(path, reserved)
+    legacy.close()
+    with pytest.raises(ValueError, match="legacy namespace cannot be adopted"):
+        LocalKnowledge(path, owner, other)
+
+
+def test_revocation_requires_distinct_authorized_signatures(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from app.adaptive.core import canonical
+    from app.adaptive.experience import revocation_statement
+    db = LocalKnowledge(tmp_path / "db", digest("owner"), digest("experiment"))
+    dev, val = _review_keys()
+    approver = Ed25519PrivateKey.generate()
+    db.enroll_reviewers(dev.public_key().public_bytes_raw().hex(), val.public_key().public_bytes_raw().hex())
+    db.enroll_approver(approver.public_key().public_bytes_raw().hex())
+    statement = revocation_statement(owner=db.owner, expected_version=None, evidence=digest("reason"))
+    raw = canonical(statement).encode("ascii")
+    sig = dev.sign(raw).hex()
+    with pytest.raises(ValueError, match="two distinct"):
+        db.revoke_policy(expected_version=None, evidence=statement["evidence"], signatures={"development": sig})
+    with pytest.raises(ValueError, match="signature"):
+        db.revoke_policy(expected_version=None, evidence=statement["evidence"],
+                         signatures={"development": sig, "validation": sig})
+    assert not db.is_revoked()
+    receipt = db.revoke_policy(expected_version=None, evidence=statement["evidence"],
+        signatures={"development": sig, "approval": approver.sign(raw).hex()})
+    assert receipt and db.is_revoked()
     db.close()

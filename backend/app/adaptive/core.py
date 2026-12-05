@@ -470,9 +470,17 @@ class LocalKnowledge:
         self.db.execute("PRAGMA trusted_schema=OFF")
         if read_only:
             self.db.execute("PRAGMA query_only=ON")
+            try:
+                self._namespace_check()
+            except Exception:
+                self.db.close()
+                raise
             return
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS legacy_namespaces (scope TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS policy_revocations (
+                owner TEXT PRIMARY KEY, id TEXT NOT NULL, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS observations (
                 scope TEXT NOT NULL, id TEXT NOT NULL, partition TEXT NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY(scope,id));
@@ -527,6 +535,84 @@ class LocalKnowledge:
                 rule_id TEXT NOT NULL, qualification_digest TEXT NOT NULL,
                 approval_digest TEXT NOT NULL);
         """)
+        try:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self._namespace_check(reserve_legacy=True)
+        except Exception:
+            self.db.close()
+            raise
+
+    def _has_table(self, name):
+        return self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                               (name,)).fetchone() is not None
+
+    def _namespace_check(self, *, reserve_legacy=False):
+        """Legacy and managed namespaces may never address the same state."""
+        managed = self.db.execute("SELECT owner,experiment FROM registry_experiments WHERE scope=?",
+                                  (self.scope,)).fetchone()
+        if self.experiment is None:
+            if managed is not None:
+                raise ValueError("managed namespace required")
+            if reserve_legacy:
+                self.db.execute("INSERT OR IGNORE INTO legacy_namespaces VALUES (?)", (self.scope,))
+            return
+        if managed is not None:
+            if managed != (self.owner, self.experiment):
+                raise ValueError("managed namespace identity mismatch")
+            return
+        if self._has_table("legacy_namespaces") and self.db.execute(
+                "SELECT 1 FROM legacy_namespaces WHERE scope=?", (self.scope,)).fetchone():
+            raise ValueError("legacy namespace cannot be adopted")
+        for table in ("observations", "rules", "validation_seals", "qualifications", "activations"):
+            if self.db.execute(f"SELECT 1 FROM {table} WHERE scope=? LIMIT 1", (self.scope,)).fetchone():
+                raise ValueError("unregistered namespace contains historical state")
+
+    def is_revoked(self):
+        return self.experiment is not None and self._has_table("policy_revocations") and (
+            self.db.execute("SELECT 1 FROM policy_revocations WHERE owner=?",
+                            (self.owner,)).fetchone() is not None)
+
+    def _require_unrevoked(self):
+        if self.is_revoked():
+            raise ValueError("owner policy revoked")
+
+    def revoke_policy(self, *, expected_version, evidence, signatures):
+        """Two distinct enrolled role keys may permanently freeze an owner.
+
+        This emergency control has no activation/experiment capacity dependency.
+        Historic facts and explicit replay remain available; new use fails closed.
+        """
+        from app.adaptive.experience import revocation_statement, verify_statement
+        statement = revocation_statement(owner=self.owner, expected_version=expected_version,
+                                         evidence=evidence)
+        if self.experiment is None or not isinstance(signatures, dict) or len(signatures) != 2 or not set(signatures) <= {
+                "development", "validation", "approval"}:
+            raise ValueError("two distinct enrolled roles required")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._namespace_check()
+            policy = self._review_policy()
+            approver = self.db.execute("SELECT approval_key FROM approval_policies WHERE owner=?",
+                                       (self.owner,)).fetchone()
+            if policy is None or approver is None or len({*policy, approver[0]}) != 3:
+                raise ValueError("distinct enrolled roles required")
+            keys = dict(zip(("development", "validation", "approval"), (*policy, approver[0])))
+            for role, signature in sorted(signatures.items()):
+                verify_statement(keys[role], statement, signature)
+            payload = canonical({"statement": statement, "signatures": signatures})
+            identity = digest({"statement": statement, "signatures": signatures})
+            previous = self.db.execute("SELECT id,payload FROM policy_revocations WHERE owner=?",
+                                       (self.owner,)).fetchone()
+            if previous is not None:
+                if previous != (identity, payload):
+                    raise ValueError("owner policy revoked")
+                return identity
+            current = self._registry_version(None)
+            if expected_version != (current[0] if current else None):
+                raise ValueError("stale revocation version")
+            self.db.execute("INSERT INTO policy_revocations VALUES (?,?,?)", (self.owner, identity, payload))
+            return identity
 
     def _review_policy(self):
         if self.experiment is None:
@@ -544,6 +630,7 @@ class LocalKnowledge:
             raise ValueError("distinct reviewer keys and managed experiment required")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            self._require_unrevoked()
             existing = self._review_policy()
             if existing is not None:
                 if existing != (development_key, validation_key):
@@ -561,6 +648,7 @@ class LocalKnowledge:
         public_key(approval_key)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            self._require_unrevoked()
             policy = self._review_policy()
             if policy is None or approval_key in policy:
                 raise ValueError("distinct approver and enrolled reviewers required")
@@ -584,6 +672,7 @@ class LocalKnowledge:
             target_version=target_version, evidence=evidence)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            self._require_unrevoked()
             key = self.db.execute("SELECT approval_key FROM approval_policies WHERE owner=?",
                                   (self.owner,)).fetchone()
             if key is None or self._review_policy() is None:
@@ -603,7 +692,8 @@ class LocalKnowledge:
             if proposal is not None:
                 self._qualified_rule(proposal, qualification, scope)
                 # Recompute the report from signed evidence on the activation path.
-                self._verify_qualified_corpus(scope, proposal, qualification)
+                if action != "rollback":
+                    self._verify_qualified_corpus(scope, proposal, qualification)
             self._register_experiment()
             version = self._append_registry_version(scope, proposal, qualification, receipt)
             payload = canonical({"statement": statement, "signature": signature})
@@ -615,6 +705,7 @@ class LocalKnowledge:
         rule, development_digest = self._proposal(identity, scope)
         policy = self._review_policy()
         corpora = []
+        capture_cache = {}
         for partition in ("development", "validation"):
             rows = self.db.execute(
                 "SELECT payload FROM observations WHERE scope=? AND partition=? ORDER BY id LIMIT ?",
@@ -623,7 +714,7 @@ class LocalKnowledge:
                 raise ValueError("example budget exceeded")
             examples = [_example(row[0]) for row in rows]
             for example in examples:
-                self._verify_review_receipt(example, policy)
+                self._verify_review_receipt(example, policy, capture_cache)
             corpora.append(examples)
         development, validation = corpora
         if self.corpus_digest(development) != development_digest:
@@ -673,9 +764,15 @@ class LocalKnowledge:
         self.db.execute("INSERT INTO captured_reports VALUES (?,?,?,?)",
                         (self.owner, self.scope, identity, payload))
 
-    def _captured_fact(self, scope, report_id, fact_id):
+    def _captured_fact(self, scope, report_id, fact_id, cache=None):
         _check_hex(report_id)
         _check_hex(fact_id)
+        cache_key = (scope, report_id)
+        if cache is not None and cache_key in cache:
+            fact = cache[cache_key].get(fact_id)
+            if fact is None:
+                raise ValueError("fact absent from captured report")
+            return fact
         row = self.db.execute(
             "SELECT payload FROM captured_reports WHERE owner=? AND scope=? AND id=?",
             (self.owner, scope, report_id)).fetchone()
@@ -687,10 +784,15 @@ class LocalKnowledge:
         report = json.loads(row[0])
         if not isinstance(report, dict) or report.get("report_digest") != report_id:
             raise ValueError("captured report identity mismatch")
-        for fact in validate_report(report):
-            if fact.identity == fact_id:
-                return fact
-        raise ValueError("fact absent from captured report")
+        facts = {fact.identity: fact for fact in validate_report(report)}
+        if cache is not None:
+            if len(cache) >= MAX_CAPTURES:
+                raise ValueError("capture verification budget")
+            cache[cache_key] = facts
+        fact = facts.get(fact_id)
+        if fact is None:
+            raise ValueError("fact absent from captured report")
+        return fact
 
     def record_review(self, report, fact, label, partition, evidence, signature):
         from app.adaptive.experience import review_statement, verify_statement
@@ -700,6 +802,7 @@ class LocalKnowledge:
                                      fact=fact, label=label, partition=partition, evidence=evidence)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            self._require_unrevoked()
             policy = self._review_policy()
             if policy is None:
                 raise ValueError("review policy required")
@@ -723,7 +826,7 @@ class LocalKnowledge:
                                 (self.owner, receipt, self.scope, payload))
             return receipt
 
-    def _verify_review_receipt(self, example, policy):
+    def _verify_review_receipt(self, example, policy, cache=None):
         from app.adaptive.experience import review_statement, verify_statement
         row = self.db.execute(
             "SELECT scope,payload FROM review_receipts WHERE owner=? AND id=?",
@@ -738,12 +841,14 @@ class LocalKnowledge:
         key = policy[0 if example.partition == "development" else 1]
         if statement != expected or verify_statement(key, statement, data["signature"]) != example.review_digest:
             raise ValueError("signed review receipt mismatch")
-        if self._captured_fact(row[0], statement["report"], statement["fact"]) != example.fact:
+        if self._captured_fact(row[0], statement["report"], statement["fact"], cache) != example.fact:
             raise ValueError("signed review fact mismatch")
 
     def _register_experiment(self):
         if self.experiment is None:
             raise ValueError("experiment required")
+        self._namespace_check()
+        self._require_unrevoked()
         existing = self.db.execute(
             "SELECT scope FROM registry_experiments WHERE owner=? AND experiment=?",
             (self.owner, self.experiment)).fetchone()
@@ -799,6 +904,7 @@ class LocalKnowledge:
                                (self.scope,)).fetchone()[0]
 
     def examples(self, partition):
+        self._namespace_check()
         if partition not in {"development", "validation"}:
             raise ValueError("invalid partition")
         rows = self.db.execute(
@@ -809,8 +915,9 @@ class LocalKnowledge:
         examples = [_example(row[0]) for row in rows]
         policy = self._review_policy()
         if policy is not None:
+            capture_cache = {}
             for example in examples:
-                self._verify_review_receipt(example, policy)
+                self._verify_review_receipt(example, policy, capture_cache)
         return examples
 
     @staticmethod
@@ -858,6 +965,8 @@ class LocalKnowledge:
             self._record(example)
 
     def _record(self, example):
+        self._namespace_check()
+        self._require_unrevoked()
         existing = self.db.execute("SELECT payload FROM observations WHERE scope=? AND id=?",
             (self.scope, example.fact.identity)).fetchone()
         payload = canonical(example_payload(example))
@@ -1047,6 +1156,7 @@ class LocalKnowledge:
         from app.adaptive.experience import approval_statement, verify_statement
         if self.experiment is None or type(version) is not int or not 1 <= version < 2**63:
             raise ValueError("signed scan version required")
+        self._require_unrevoked()
         key = self.db.execute("SELECT approval_key FROM approval_policies WHERE owner=?",
                               (self.owner,)).fetchone()
         if key is None or self._review_policy() is None:
@@ -1090,6 +1200,7 @@ class LocalKnowledge:
                 raise ValueError("signed approval target mismatch")
             if row[2] is not None:
                 self._qualified_rule(row[2], row[3], row[1])
+                self._verify_qualified_corpus(row[1], row[2], row[3])
             return version
         raise ValueError("rollback history budget exceeded")
 
@@ -1107,6 +1218,9 @@ class LocalKnowledge:
         return self._proposal(row[0])[0].vocabulary
 
     def evaluate(self, facts, version=None):
+        self._namespace_check()
+        if version is None and self.is_revoked():
+            return {"version": None, "advisories": []}
         if len(facts) > MAX_FACTS:
             raise ValueError("fact budget exceeded")
         if self.experiment is not None:
