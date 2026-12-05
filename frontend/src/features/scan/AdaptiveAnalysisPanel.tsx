@@ -66,7 +66,7 @@ function AdaptiveProfile({ analysis }: { analysis: unknown }) {
                 <li key={typeof item.fact === 'string' ? item.fact : index} style={{ borderTop: '1px solid var(--border-color)', paddingTop: '0.5rem' }}>
                   <strong>Advisory hypothesis — line {count(item.line) ?? 'unknown'}</strong>
                   <p>Declared: {typeof item.declared_type === 'string' ? item.declared_type : 'unknown'}.
-                    {' '}Observed: {typeof item.returned_type === 'string' ? item.returned_type : 'unknown'}.</p>
+                    {' '}{view.vocabulary === 'default-argument/1' ? 'Default value type' : 'Observed'}: {typeof item.returned_type === 'string' ? item.returned_type : 'unknown'}.</p>
                   <p style={{ color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>
                     Source path identity: {typeof item.path_digest === 'string' ? item.path_digest : 'unknown'}
                     {' '}· Supporting files: {count(item.supporting_files) ?? 'unknown'}

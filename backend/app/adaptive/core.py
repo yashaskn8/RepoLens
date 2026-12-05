@@ -27,6 +27,7 @@ MAX_ACTIVATIONS = 256
 MAX_CAPTURES = 128
 MAX_CAPTURE_BYTES = 256 * 1024
 VOCABULARY = "literal-return/1"
+DEFAULT_ARGUMENT_VOCABULARY = "default-argument/1"
 FLOW_VOCABULARY = "flow-return/1"
 HARDENED_FLOW_VOCABULARY = "flow-return/2"
 MODULE_VOCABULARY = "module-return/1"
@@ -42,7 +43,7 @@ ECMA_MODULE_VOCABULARIES = frozenset({JS_MODULE_VOCABULARY, TS_MODULE_VOCABULARY
 SNAPSHOT_VOCABULARIES = MODULE_VOCABULARIES | ECMA_MODULE_VOCABULARIES
 ECMA_VOCABULARIES = JS_VOCABULARIES | TS_VOCABULARIES
 MAX_SUPPORT_FILES = 16
-FLOW_VOCABULARIES = frozenset({FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY, *MODULE_VOCABULARIES, *ECMA_VOCABULARIES})
+FLOW_VOCABULARIES = frozenset({FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY, DEFAULT_ARGUMENT_VOCABULARY, *MODULE_VOCABULARIES, *ECMA_VOCABULARIES})
 VOCABULARIES = frozenset({VOCABULARY, *FLOW_VOCABULARIES})
 HEX = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -193,6 +194,9 @@ def extract_facts(source: bytes, *, repository: str, revision: str,
             repository=repository, revision=revision, all_paths=("module.py",),
             diagnostics=diagnostics, vocabulary=vocabulary)
     tree = ast.parse(source.decode("utf-8"))
+    if vocabulary == DEFAULT_ARGUMENT_VOCABULARY:
+        from app.adaptive.default_argument import extract_default_facts
+        return extract_default_facts(tree, repository, revision, path_digest, expected_digest, diagnostics)
     if vocabulary in FLOW_VOCABULARIES:
         return _extract_flow(tree, repository, revision, path_digest, expected_digest, diagnostics, vocabulary)
     facts = []

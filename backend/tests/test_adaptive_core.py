@@ -1870,3 +1870,97 @@ def test_comparative_benchmark_real_git_sample(tmp_path):
     assert all(row["uncached"]["misses"] == row["warm"]["hits"] == 2 for row in measured["pairs"])
     with pytest.raises(ValueError, match="not an immutable regular file"):
         compare_sample(str(root), manifest.commit_hash, manifest.repository_url, ["missing.py"])
+
+
+@pytest.mark.parametrize("source", [
+    "int = str\ndef f(x: int = None): pass\n",
+    "def int(): pass\ndef f(x: int = None): pass\n",
+    "def f(x: int = None, y=1): pass\n",
+    "def f(x: int = object()): pass\n",
+    "@decorator\ndef f(x: int = None): pass\n",
+    "def f(x: 'int' = None): pass\n",
+    "def f(x: int = None): pass\ndef f(x: int = 1): pass\n",
+])
+def test_default_argument_profile_abstains_on_unsupported_context(source):
+    from app.adaptive.core import DEFAULT_ARGUMENT_VOCABULARY
+    raw = source.encode()
+    diagnostics = {}
+    assert extract_facts(raw, repository=digest("default"), revision="a"*40,
+        path_digest=digest("default.py"), expected_digest=hashlib.sha256(raw).hexdigest(),
+        vocabulary=DEFAULT_ARGUMENT_VOCABULARY, diagnostics=diagnostics) == ()
+    assert diagnostics["unsupported_functions"] >= 1
+
+
+def test_default_argument_signed_repair_lifecycle(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from app.adaptive.core import Fact, canonical, DEFAULT_ARGUMENT_VOCABULARY, Rule
+    from app.adaptive.experience import approval_statement, review_statement
+    from app.adaptive.remediation import remediation_statement, propose_manifest_repair
+    from app.adaptive.default_argument import build_default_candidate
+    from app.adaptive.reports import validate_report
+    owner = digest("default-owner")
+    db = LocalKnowledge(tmp_path / "default.db", owner, digest("default-experiment"))
+    dev, val = _review_keys()
+    approver = Ed25519PrivateKey.generate()
+    db.enroll_reviewers(dev.public_key().public_bytes_raw().hex(), val.public_key().public_bytes_raw().hex())
+    db.enroll_approver(approver.public_key().public_bytes_raw().hex())
+    pending = []
+    for partition, signer in (("development", dev), ("validation", val)):
+        for i in range(2):
+            suffix = f"{partition}-{i}"
+            folder = tmp_path / suffix
+            folder.mkdir()
+            root, manifest = _git_fixture(folder, {
+                "positive.py": f"# {suffix}\ndef f(x: int = None): return x\n",
+                "negative.py": f"# {suffix}\ndef f(x: int = 1): return x\n",
+                "ambiguous.py": f"# {suffix}\ndef f(x=None): return x\n"})
+            manifest.repository_url = "https://github.com/fixture/default-" + suffix
+            report = db.capture_manifest(str(root), manifest, vocabulary=DEFAULT_ARGUMENT_VOCABULARY)
+            assert len(validate_report(report)) == 3
+            for payload in report["facts"]:
+                fact = Fact(**payload)
+                label = "ambiguous" if fact.annotation == "unknown" else "negative" if fact.returned == "int" else "positive"
+                args = _review_args(db, report, payload, label, partition, signer)
+                if partition == "development":
+                    db.record_review(**args)
+                else:
+                    statement = review_statement(owner=owner, scope=db.scope,
+                        **{k: v for k, v in args.items() if k != "signature"})
+                    pending.append((args, Example(fact, label, digest({"statement": statement,
+                        "signature": args["signature"]}), partition)))
+    proposal = db.propose()
+    db.seal_validation(proposal, db.corpus_digest([e for _, e in pending]))
+    for args, _ in pending:
+        db.record_review(**args)
+    qualification = db.validate(proposal)
+    assert qualification["passed"]
+    args = {"action": "activate", "expected_version": None, "proposal": proposal,
+            "qualification": qualification["qualification_digest"], "target_version": None,
+            "evidence": digest("default approval")}
+    statement = approval_statement(owner=owner, scope=db.scope, **args)
+    version = db.apply_approval(**args, signature=approver.sign(canonical(statement).encode("ascii")).hex())
+    folder = tmp_path / "target-default"
+    folder.mkdir()
+    source = b"def f(x: int = None): return x\n"
+    root, manifest = _git_fixture(folder, {"target.py": source.decode()})
+    from app.adaptive.repository import analyze_manifest
+    report = analyze_manifest(db, str(root), manifest, version=version)
+    fact = validate_report(report)[0]
+    assert report["advisories"][0]["fact"] == fact.identity
+    assert not Rule((("returned", "none"),)).matches(fact)
+    args = {"version": version, "proposal": proposal, "intended_type": "none",
+            "evidence": digest("reviewed default contract")}
+    statement = remediation_statement(owner=owner, fact=fact.identity,
+        action="align-default-argument-annotation", **args)
+    raw = canonical(statement).encode("ascii")
+    with pytest.raises(ValueError, match="signature"):
+        propose_manifest_repair(db, str(root), manifest, fact, **args, signature=dev.sign(raw).hex())
+    candidate = build_default_candidate(source, fact, "none")
+    assert candidate == b"def f(x: None = None): return x\n"
+    with pytest.raises(ValueError, match="changed"):
+        build_default_candidate(source + b"\n", fact, "none")
+    handoff = propose_manifest_repair(db, str(root), manifest, fact, **args, signature=val.sign(raw).hex())
+    assert handoff["requires_independent_patch_verification"] and handoff["requires_approved_fix_plan"]
+    assert handoff["hypothesis"]["candidate_source_digest"] == hashlib.sha256(candidate).hexdigest()
+    assert (root / "target.py").read_bytes() == source
+    db.close()

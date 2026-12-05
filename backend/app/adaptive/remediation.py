@@ -10,7 +10,7 @@ import difflib
 import hashlib
 
 from app.adaptive.core import (VOCABULARY, FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY,
-                               MAX_SOURCE, JS_VOCABULARY, TS_VOCABULARY,
+                               MAX_SOURCE, JS_VOCABULARY, TS_VOCABULARY, DEFAULT_ARGUMENT_VOCABULARY,
                                _check_hex, _literal, digest, extract_facts)
 from app.adaptive.experience import verify_statement
 from app.adaptive.keyring import load_history, key_for
@@ -25,9 +25,10 @@ def remediation_statement(*, owner, version, proposal, fact, intended_type, evid
         _check_hex(identity)
     if type(version) is not int or not 1 <= version < 2**63:
         raise ValueError("invalid remediation version")
-    if action not in {"align-literal-return-annotation", "align-ecma-return-contract"}:
+    if action not in {"align-literal-return-annotation", "align-ecma-return-contract",
+                      "align-default-argument-annotation"}:
         raise ValueError("unsupported repair action")
-    types = _TYPES if action == "align-literal-return-annotation" else {
+    types = _TYPES if action != "align-ecma-return-contract" else {
         "number", "string", "boolean", "null", "undefined"}
     if intended_type not in types:
         raise ValueError("unsupported intended type")
@@ -71,6 +72,10 @@ def propose_annotation_repair(knowledge, source, fact, *, version, proposal, int
     remains subject to independent confirmation, approved planning, and the
     existing patch verification gates.
     """
+    if fact.vocabulary == DEFAULT_ARGUMENT_VOCABULARY:
+        from app.adaptive.default_argument import propose_default_repair
+        return propose_default_repair(knowledge, source, fact, version=version, proposal=proposal,
+            intended_type=intended_type, evidence=evidence, signature=signature, epoch=epoch)
     if fact.vocabulary in {JS_VOCABULARY, TS_VOCABULARY}:
         from app.adaptive.ecma_repair import propose_ecma_repair
         return propose_ecma_repair(knowledge, source, fact, version=version, proposal=proposal,
