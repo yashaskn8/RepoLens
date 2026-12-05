@@ -140,6 +140,7 @@ jobs:
           cd backend
           uv run --locked --extra dev --extra observability --extra production python -m pytest \
             tests/test_postgres_integration.py \
+            tests/test_postgres_signed_scan.py \
             tests/test_pgvector_index.py \
             tests/test_checkpoint_recovery.py \
             tests/test_redis_service.py \

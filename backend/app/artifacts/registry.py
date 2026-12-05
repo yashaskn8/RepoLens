@@ -165,6 +165,9 @@ class ArtifactRegistry:
         try:
             with self.session.begin_nested():
                 self.session.add(model)
+                if artifact.lineage:
+                    # Lineage rows have immediate foreign keys to this artifact.
+                    self.session.flush()
                 self.session.add_all(
                     ArtifactLineageModel(
                         tenant_id=edge.tenant_id,

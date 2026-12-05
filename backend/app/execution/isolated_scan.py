@@ -187,14 +187,14 @@ class IsolatedScanExecution:
         outbound = self._root / "requests"
         inbound = self._root / "delivery" / request.run_id
         assert_current_claim(**self._lease_scope)
-        with NamedTemporaryFile(dir=outbound, prefix=".pending-", delete=False) as pending:
-            path = Path(pending.name)
-            try:
+        pending = NamedTemporaryFile(dir=outbound, prefix=".pending-", delete=False)
+        path = Path(pending.name)
+        try:
+            with pending:
                 pending.write(_canonical(request.model_dump()))
-                pending.flush()
-                os.link(path, outbound / (request.run_id + ".json"))
-            finally:
-                path.unlink(missing_ok=True)
+            os.link(path, outbound / (request.run_id + ".json"))
+        finally:
+            path.unlink(missing_ok=True)
 
         try:
             frame = json.loads(self._wait(inbound / "admission.json", _ENVELOPE_BYTES), object_pairs_hook=_unique_object)

@@ -883,6 +883,8 @@ async def execute_background_scan(
         db.rollback()
         raise
     except Exception as exc:
+        # Commit the terminal state separately from any incomplete stage writes.
+        db.rollback()
         failure = safe_failure(exc, default=GovernanceFailureCode.INTERNAL_INVARIANT_VIOLATION)
         logger.error("Scan %s failed (%s)", scan_id, failure.code.value, exc_info=True)
         try:

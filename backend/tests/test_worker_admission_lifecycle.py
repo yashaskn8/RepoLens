@@ -85,3 +85,43 @@ def test_ambiguous_kubernetes_submit_cannot_be_reissued_or_recovered(tmp_path):
         with pytest.raises(IsolationBrokerError):
             reopened.submit(request, payload, signature)
     assert calls == ["POST"]
+
+
+def test_job_is_deleted_if_its_uid_cannot_be_persisted(tmp_path):
+    import sqlite3
+
+    key = Ed25519PrivateKey.generate()
+    request = WorkerRequest(profile="acquisition", run_id=str(uuid4()), tenant=str(uuid4()), job=str(uuid4()),
+                            repository="https://github.com/example/repository.git", commit="a" * 40)
+    options = {"image": "registry.example/worker@sha256:" + "b" * 64, "proxy_ip": "10.43.0.20"}
+    controls = "c" * 64
+    now = int(time())
+    payload = receipt_payload(request, options, controls, now, now + 30)
+    uid = str(uuid4())
+    replay = tmp_path / "admissions.db"
+    calls = []
+
+    def handle(http_request):
+        calls.append(http_request.method)
+        if http_request.method == "POST":
+            with sqlite3.connect(replay) as db:
+                db.execute("CREATE TRIGGER fail_handle BEFORE INSERT ON worker_job_handles "
+                           "BEGIN SELECT RAISE(ABORT, 'disposable write failure'); END")
+            metadata = json.loads(http_request.content)["metadata"]
+            return httpx.Response(201, json={"metadata": dict(metadata, uid=uid)})
+        assert http_request.method == "DELETE"
+        request_body = json.loads(http_request.content)
+        assert request_body["preconditions"] == {"uid": uid}
+        assert request_body["propagationPolicy"] == "Foreground"
+        return httpx.Response(200, json={"status": "Success"})
+
+    with httpx.Client(base_url="https://kubernetes.default.svc", transport=httpx.MockTransport(handle)) as client:
+        scheduler = KubernetesProbeBroker(client, lambda: "test-only")
+        admission = WorkerAdmission(scheduler, key.public_key(), replay, controls, **options)
+        with pytest.raises(IsolationBrokerError, match="handle could not be recorded"):
+            admission.submit(request, payload, key.sign(payload))
+        with pytest.raises(IsolationBrokerError):
+            admission.recover(request)
+        with pytest.raises(IsolationBrokerError):
+            admission.submit(request, payload, key.sign(payload))
+    assert calls == ["POST", "DELETE"]

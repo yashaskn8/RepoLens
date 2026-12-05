@@ -299,12 +299,14 @@ class Provisioner:
         if expect_failure:
             assert exit_code != 0
             root_command("test", "!", "-e", str(worker_path / filename))
+        if exit_code != 0:
             signed(inbound / "result.json", self.key,
                    delivery_payload(request, uid, "result", failed=True, host_controls=live_controls))
+            # There can be no later scanner to release the retained acquisition.
             self.verify_cleanup(request, uid, job, [*names, source_name], inbound)
+            assert expect_failure, f"Private worker failed for profile {request.profile}"
             return {"job_uid": uid, "exit_code": exit_code, "cleanup_verified": True,
                     "host_controls": live_controls}
-        assert exit_code == 0, f"Private worker failed for profile {request.profile}"
         raw = root_command(sys.executable, "-c",
                            "import os,stat,sys; f=os.fdopen(os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb'); "
                            "assert stat.S_ISREG(os.fstat(f.fileno()).st_mode); sys.stdout.buffer.write(f.read(int(sys.argv[2])+1))",
@@ -592,20 +594,38 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out, uri)
             # Verify the actual canonical SQL rows and persisted snapshot, in
             # addition to the API response and the provisioner's file evidence.
             with psycopg.connect(uri, connect_timeout=3) as db:
+                tenant, = db.execute("SELECT owner_user_id FROM scans WHERE id=%s", (scan_id,)).fetchone()
                 artifact = db.execute(
-                    "SELECT content_digest,revision_id,media_type FROM artifacts WHERE artifact_id=%s", (snapshot_id,),
+                    "SELECT content_digest,revision_id,media_type,payload_locator,payload_size_bytes "
+                    "FROM artifacts WHERE id=%s AND tenant_id=%s", (snapshot_id, tenant),
                 ).fetchone()
-                assert artifact == (evidence[0]["sha256"], result["commit_hash"], "application/zip")
+                assert artifact[:3] == (evidence[0]["sha256"], result["commit_hash"], "application/zip")
                 results = db.execute(
-                    "SELECT revision_id,artifact_type FROM artifacts WHERE artifact_id=ANY(%s)",
-                    (list(scanner_artifacts.values()),),
+                    "SELECT revision_id,artifact_type FROM artifacts WHERE id=ANY(%s) AND tenant_id=%s",
+                    (list(scanner_artifacts.values()), tenant),
                 ).fetchall()
                 assert results == [(result["commit_hash"], "SCANNER")] * 3
                 sealed, = db.execute(
-                    "SELECT count(*) FROM index_snapshots WHERE commit_sha=%s AND status='SEALED'",
-                    (result["commit_hash"],),
+                    "SELECT count(*) FROM index_snapshots s JOIN index_pins p ON p.snapshot_id=s.id "
+                    "AND p.tenant_id=s.tenant_id WHERE s.commit_sha=%s AND s.status='SEALED' "
+                    "AND s.tenant_id=%s AND p.referrer_id=%s",
+                    (result["commit_hash"], tenant, "scan:" + scan_id),
                 ).fetchone()
                 assert sealed > 0
+            # Inspect the persisted object with the same OS identity that owns
+            # its store and the existing root-confined locator implementation.
+            locator, size = artifact[3:]
+            assert 0 < size <= MAX_BUNDLE_BYTES
+            persisted = root_command(
+                "setpriv", f"--reuid={API_UID}", f"--regid={API_UID}", "--clear-groups", "--no-new-privs",
+                sys.executable, "-I", "-B", "-c",
+                "import hashlib,sys; from pathlib import Path; from app.artifacts.store import LocalArtifactStore; "
+                "s=LocalArtifactStore(Path(sys.argv[1])); f=s.get(sys.argv[2]); "
+                "b=f.read(int(sys.argv[3])+1); f.close(); assert len(b)==int(sys.argv[3]); "
+                "print(hashlib.sha256(b).hexdigest())",
+                str(work / "app/artifacts"), locator, str(size),
+            ).decode().strip()
+            assert persisted == evidence[0]["sha256"]
             record("E", source_artifact=snapshot_id, scanner_artifacts=scanner_artifacts,
                    sealed_snapshot_count=sealed, worker_cleanup=True)
             from uuid import uuid4

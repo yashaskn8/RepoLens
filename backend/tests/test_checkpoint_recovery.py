@@ -621,3 +621,48 @@ def test_checkpoint_cli_handles_missing_dependencies_without_reimport(monkeypatc
     monkeypatch.setattr(sys, "argv", ["checkpoint", "setup"])
     assert checkpointer_cli.main() == 10
     assert "private diagnostic" not in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_parallel_postgres_checkpoints_wait_before_taking_sql_lease(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app.execution import context as execution_context
+
+    writing = asyncio.Event()
+    resume = asyncio.Event()
+    events = []
+
+    class Session:
+        def commit(self):
+            events.append("commit")
+
+        def rollback(self):
+            events.append("rollback")
+
+        def close(self):
+            events.append("close")
+
+    class Saver:
+        async def aput(self, config):
+            events.append("checkpoint")
+            writing.set()
+            await resume.wait()
+
+        async def aput_writes(self, config):
+            events.append("writes")
+
+    monkeypatch.setattr(execution_context, "current_claim", lambda: SimpleNamespace())
+    monkeypatch.setattr(execution_context, "new_execution_session", Session)
+    monkeypatch.setattr(execution_context, "assert_current_claim", lambda **kwargs: events.append("lease"))
+    saver = LeaseFencedPostgresSaver(Saver())
+    checkpoint = asyncio.create_task(saver.aput({}))
+    await asyncio.wait_for(writing.wait(), 2)
+    writes = asyncio.create_task(saver.aput_writes({}))
+    try:
+        await asyncio.sleep(0)
+        assert events == ["lease", "checkpoint"]
+    finally:
+        resume.set()
+        await asyncio.wait_for(asyncio.gather(checkpoint, writes), 2)
+    assert events == ["lease", "checkpoint", "commit", "close", "lease", "writes", "commit", "close"]
