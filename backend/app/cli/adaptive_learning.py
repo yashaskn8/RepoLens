@@ -243,7 +243,8 @@ def main():
             elif args.command == "record-review":
                 attestation = json.loads(_read(args.attestation, 4096))
                 expected = {"report", "fact", "label", "partition", "evidence", "signature"}
-                if not isinstance(attestation, dict) or set(attestation) not in (expected, expected | {"epoch"}):
+                allowed = (expected, expected | {"epoch"}, expected | {"outcome"}, expected | {"epoch", "outcome"})
+                if not isinstance(attestation, dict) or set(attestation) not in allowed:
                     raise ValueError("invalid review attestation fields")
                 result = {"review_digest": db.record_review(**attestation)}
             elif args.command == "analyze-source":

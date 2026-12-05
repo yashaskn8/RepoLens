@@ -969,11 +969,13 @@ class LocalKnowledge:
             self.db.execute("INSERT INTO capture_partitions VALUES (?,?,?,?)",
                             (self.owner, self.scope, report_id, partition))
 
-    def record_review(self, report, fact, label, partition, evidence, signature, epoch=None):
+    def record_review(self, report, fact, label, partition, evidence, signature, epoch=None, outcome=None):
         from app.adaptive.experience import review_statement, verify_statement
+        from app.adaptive.feedback import feedback_statement, verify_outcome
         if self.experiment is None:
             raise ValueError("managed experiment required")
-        statement = review_statement(owner=self.owner, scope=self.scope, report=report,
+        make_statement = feedback_statement if outcome is not None else review_statement
+        statement = make_statement(owner=self.owner, scope=self.scope, report=report,
                                      fact=fact, label=label, partition=partition, evidence=evidence, epoch=epoch)
         from app.adaptive.keyring import load_history, key_for
         with self.db:
@@ -982,15 +984,22 @@ class LocalKnowledge:
             policy = self._review_policy()
             if policy is None:
                 raise ValueError("review policy required")
-            key = key_for(load_history(self), partition, epoch, current=True)
+            history = load_history(self)
+            key = key_for(history, partition, epoch, current=True)
             receipt = verify_statement(key, statement, signature)
             observation = self._captured_fact(self.scope, report, fact)
+            if outcome is not None and verify_outcome(outcome, owner=self.owner, scope=self.scope,
+                    report=report, observation=observation, history=history, current=True) != evidence:
+                raise ValueError("repair outcome evidence mismatch")
             if partition == "validation" and self.db.execute(
                 "SELECT 1 FROM scan_capture_origins WHERE owner=? AND scope=? AND report=? LIMIT 1",
                 (self.owner, self.scope, report)).fetchone():
                 raise ValueError("production scan captures are development only")
             example = Example(observation, label, receipt, partition)
-            payload = canonical({"statement": statement, "signature": signature})
+            envelope = {"statement": statement, "signature": signature}
+            if outcome is not None:
+                envelope["outcome"] = outcome
+            payload = canonical(envelope)
             existing = self.db.execute(
                 "SELECT payload FROM review_receipts WHERE owner=? AND id=?",
                 (self.owner, receipt)).fetchone()
@@ -1005,6 +1014,7 @@ class LocalKnowledge:
 
     def _verify_review_receipt(self, example, policy, cache=None, history=None, *, expected_scope=None):
         from app.adaptive.experience import review_statement, verify_statement
+        from app.adaptive.feedback import feedback_statement, verify_outcome
         from app.adaptive.keyring import load_history, key_for
         row = self.db.execute(
             "SELECT scope,payload FROM review_receipts WHERE owner=? AND id=?",
@@ -1015,11 +1025,20 @@ class LocalKnowledge:
             raise ValueError("validation review scope mismatch")
         data = json.loads(row[1])
         statement = data["statement"]
-        expected = review_statement(owner=self.owner, scope=row[0],
+        is_feedback = statement.get("type") == "repolens-adaptive-remediation-feedback/1"
+        make_statement = feedback_statement if is_feedback else review_statement
+        expected = make_statement(owner=self.owner, scope=row[0],
             report=statement["report"], fact=example.fact.identity, label=example.label,
             partition=example.partition, evidence=statement["evidence"], epoch=statement.get("epoch"))
-        key = key_for(history if history is not None else load_history(self),
-                      example.partition, statement.get("epoch"))
+        history = history if history is not None else load_history(self)
+        key = key_for(history, example.partition, statement.get("epoch"))
+        if is_feedback:
+            if verify_outcome(data.get("outcome"), owner=self.owner, scope=row[0],
+                    report=statement["report"], observation=example.fact,
+                    history=history, current=False) != statement["evidence"]:
+                raise ValueError("repair outcome evidence mismatch")
+        elif "outcome" in data:
+            raise ValueError("unexpected repair outcome evidence")
         if statement != expected or verify_statement(key, statement, data["signature"]) != example.review_digest:
             raise ValueError("signed review receipt mismatch")
         if self._captured_fact(row[0], statement["report"], statement["fact"], cache) != example.fact:

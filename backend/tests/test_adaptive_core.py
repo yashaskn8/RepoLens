@@ -1804,3 +1804,69 @@ def test_ecma_repair_abstains_on_multiple_statements():
     assert facts[0].returned == "string"
     with pytest.raises(ValueError, match="direct literal return"):
         build_ecma_contract_candidate(raw, facts[0], "string")
+
+
+def test_verified_repair_feedback_is_dual_signed_development_only(tmp_path):
+    from app.adaptive.core import Fact, canonical
+    from app.adaptive.feedback import outcome_statement, feedback_statement
+    from app.adaptive.experience import verify_statement
+    path = tmp_path / "feedback.db"
+    owner = digest("feedback-owner")
+    experiment = digest("feedback-first")
+    db = LocalKnowledge(path, owner, experiment)
+    dev, val = _review_keys()
+    validation_key = val.public_key().public_bytes_raw().hex()
+    db.enroll_reviewers(dev.public_key().public_bytes_raw().hex(), validation_key)
+    root, manifest = _git_fixture(tmp_path, {"a.py": "def f() -> int: return None\n"})
+    report = db.capture_manifest(str(root), manifest)
+    fact = Fact(**report["facts"][0])
+    outcome = outcome_statement(owner=owner, scope=db.scope, report=report["report_digest"],
+        fact=fact.identity, original_source=fact.source_digest,
+        candidate_source=digest("candidate-source"), handoff=digest("repair-handoff"),
+        verification_evidence=digest("external-verification-evidence"))
+    signature = val.sign(canonical(outcome).encode("ascii")).hex()
+    evidence = verify_statement(validation_key, outcome, signature)
+    args = {"report": report["report_digest"], "fact": fact.identity, "label": "positive",
+            "partition": "development", "evidence": evidence}
+    statement = feedback_statement(owner=owner, scope=db.scope, **args)
+    args["signature"] = dev.sign(canonical(statement).encode("ascii")).hex()
+    args["outcome"] = {"statement": outcome, "signature": signature}
+    with pytest.raises(ValueError, match="development only"):
+        db.record_review(**{**args, "partition": "validation"})
+    with pytest.raises(ValueError, match="signature"):
+        db.record_review(**{**args, "outcome": {**args["outcome"],
+            "signature": dev.sign(canonical(outcome).encode("ascii")).hex()}})
+    with pytest.raises(ValueError, match="identity mismatch"):
+        db.record_review(**{**args, "outcome": {**args["outcome"],
+            "statement": {**outcome, "original_source": digest("unrelated-source")}}})
+    assert db.examples("development") == []
+    receipt = db.record_review(**args)
+    assert db.record_review(**args) == receipt
+    assert db.examples("development") == [Example(fact, "positive", receipt, "development")]
+    assert db.examples("validation") == []
+    db.close()
+    successor = LocalKnowledge(path, owner, digest("feedback-next"))
+    assert successor.inherit_development(experiment) == 1
+    assert successor.examples("development")[0].review_digest == receipt
+    with successor.db:
+        import json
+        payload = successor.db.execute("SELECT payload FROM review_receipts WHERE id=?", (receipt,)).fetchone()[0]
+        data = json.loads(payload)
+        del data["outcome"]
+        successor.db.execute("UPDATE review_receipts SET payload=? WHERE id=?", (canonical(data), receipt))
+    with pytest.raises(ValueError, match="invalid repair outcome envelope"):
+        successor.examples("development")
+    successor.close()
+
+
+def test_comparative_benchmark_real_git_sample(tmp_path):
+    from app.cli.adaptive_benchmark import compare_sample
+    root, manifest = _git_fixture(tmp_path, {"a.py": "def f() -> int: return None\n",
+                                           "b.py": "def g() -> int: return 1\n"})
+    measured = compare_sample(str(root), manifest.commit_hash, manifest.repository_url,
+                              ["a.py", "b.py"], pairs=2)
+    assert measured["equivalent_reports"] and not measured["learning_enabled"]
+    assert measured["coverage"]["analyzed"] == 2 and not measured["coverage"]["complete"]
+    assert all(row["uncached"]["misses"] == row["warm"]["hits"] == 2 for row in measured["pairs"])
+    with pytest.raises(ValueError, match="not an immutable regular file"):
+        compare_sample(str(root), manifest.commit_hash, manifest.repository_url, ["missing.py"])
