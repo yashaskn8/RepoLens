@@ -1,7 +1,7 @@
 """Validate sanitized adaptive reports at every persistence/replay boundary."""
 from app.adaptive.core import (Fact, MAX_CAPTURE_BYTES, MAX_FACTS, REVISION,
                                VOCABULARY, FLOW_VOCABULARIES, VOCABULARIES,
-                               MODULE_VOCABULARIES, fact_payload, file_counter, _check_hex, canonical, digest)
+                               SNAPSHOT_VOCABULARIES, fact_payload, file_counter, _check_hex, canonical, digest)
 
 _REQUIRED = {"repository", "revision", "version", "proposal", "advisories", "facts",
              "coverage", "classification", "policy", "report_digest"}
@@ -86,7 +86,7 @@ def validate_report(report, *, repository=None, revision=None):
             or coverage["source_bytes"] > 4 * 1024 * 1024
             or len(evidence) > coverage["analyzed"]
             or (facts and not coverage["source_bytes"])
-            or (vocabulary in MODULE_VOCABULARIES and facts and not coverage["complete"])
+            or (vocabulary in SNAPSHOT_VOCABULARIES and facts and not coverage["complete"])
             or (coverage["complete"] and (coverage["stop_reason"] is not None or coverage["unavailable"]
                     or coverage["analyzed"] != coverage[file_key]))
             or (flow and coverage["unknown_facts"] !=

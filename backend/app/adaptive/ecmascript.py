@@ -24,7 +24,7 @@ def _raw(source, node):
     return source[node.start_byte:node.end_byte]
 
 
-def _infer_body(source, function, body):
+def _infer_body(source, function, body, *, resolve_call=None, bindings=None):
     steps = 0
     returned = []
 
@@ -45,7 +45,12 @@ def _infer_body(source, function, body):
         if node.type == "undefined":
             return "unknown"
         if node.type == "identifier":
-            return env.get(_raw(source, node), ("unknown", False))[0]
+            key = _raw(source, node)
+            if resolve_call is not None and key not in env:
+                raise UnsupportedFlow("unresolved lexical binding")
+            return env.get(key, ("unknown", False))[0]
+        if resolve_call is not None and node.type == "call_expression":
+            return resolve_call(node, env, value)
         # Calls, coercions, member access and dynamic expressions are not modeled.
         raise UnsupportedFlow("unsupported ECMAScript expression")
 
@@ -128,7 +133,8 @@ def _infer_body(source, function, body):
             if condition.type in {"true", "false"}:
                 chosen = consequence if condition.type == "true" else alternative
                 return statement(chosen, env, depth + 1) if chosen is not None else env
-            if condition.type != "identifier" or value(condition, env) == "unknown":
+            if (resolve_call is not None or condition.type != "identifier"
+                    or value(condition, env) == "unknown"):
                 raise UnsupportedFlow("unresolved branch")
             left = statement(consequence, dict(env), depth + 1)
             right = statement(alternative, dict(env), depth + 1) if alternative is not None else dict(env)
@@ -137,7 +143,7 @@ def _infer_body(source, function, body):
             return env
         raise UnsupportedFlow("unsupported ECMAScript statement")
 
-    remaining = statement(body, {}, 0)
+    remaining = statement(body, dict(bindings or {}), 0)
     if remaining is not None:
         returned.append((function.start_point[0] + 1, "undefined"))
     return tuple(sorted(set(returned)))

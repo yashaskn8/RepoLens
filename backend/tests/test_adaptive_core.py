@@ -1585,3 +1585,50 @@ def test_signed_multilingual_portfolio(tmp_path):
         with pytest.raises(ValueError, match="current active head"):
             analyze_portfolio(db, str(root), manifest, attestation=attestation)
     db.close()
+
+
+@pytest.mark.parametrize("extension,vocabulary,helper,caller", [
+    ("js", "javascript-module-return/1", "export function identity(value) { return value; }",
+     '/** @returns {number} */\nexport function run() { return identity("text"); }'),
+    ("ts", "typescript-module-return/1", "export function identity(value: string): string { return value; }",
+     'export function run(): number { return identity("text"); }'),
+])
+def test_ecma_module_call_summary(tmp_path, extension, vocabulary, helper, caller):
+    from app.adaptive.repository import analyze_manifest
+    from app.adaptive.reports import validate_report
+    root, manifest = _git_fixture(tmp_path, {
+        f"helper.{extension}": helper,
+        f"caller.{extension}": f'import {{ identity }} from "./helper.{extension}";\n' + caller,
+    })
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("ecma-modules"))
+    report = analyze_manifest(db, str(root), manifest, vocabulary=vocabulary)
+    facts = validate_report(report)
+    fact = next(f for f in facts if f.path_digest == digest(f"caller.{extension}"))
+    assert (fact.annotation, fact.returned) == ("number", "string")
+    assert fact.dependencies == ((digest(f"helper.{extension}"), hashlib.sha256(helper.encode()).hexdigest()),)
+    assert report["coverage"]["complete"]
+    (root / f"helper.{extension}").write_text("export function identity() { return 2; }", encoding="utf-8")
+    assert analyze_manifest(db, str(root), manifest, vocabulary=vocabulary) == report
+    db.close()
+
+
+@pytest.mark.parametrize("caller", [
+    'import { identity } from "./missing.ts"; function run(): number { return identity("x"); }',
+    'import { identity } from "./helper"; function run(): number { return identity("x"); }',
+    'import { identity } from "./helper.ts"; function run(): number { return identity(); }',
+    'import { identity } from "./helper.ts"; function run(): number { return identity("x"); let identity = 1; }',
+    'import { identity } from "./helper.ts"; function run(): number { return identity?.("x"); }',
+    'function run(): number { return run(); }',
+])
+def test_ecma_module_uncertainty_abstains(tmp_path, caller):
+    from app.adaptive.repository import analyze_manifest
+    from app.adaptive.reports import validate_report
+    root, manifest = _git_fixture(tmp_path, {
+        "helper.ts": "export function identity(value: string): string { return value; }",
+        "caller.ts": caller,
+    })
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("ecma-modules"))
+    report = analyze_manifest(db, str(root), manifest, vocabulary="typescript-module-return/1")
+    assert not any(f.path_digest == digest("caller.ts") for f in validate_report(report))
+    assert report["coverage"]["unsupported_functions"] >= 1
+    db.close()

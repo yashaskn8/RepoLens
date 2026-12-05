@@ -34,7 +34,13 @@ ARGUMENT_MODULE_VOCABULARY = "module-return/2"
 MODULE_VOCABULARIES = frozenset({MODULE_VOCABULARY, ARGUMENT_MODULE_VOCABULARY})
 JS_VOCABULARY = "javascript-return/1"
 TS_VOCABULARY = "typescript-return/1"
-ECMA_VOCABULARIES = frozenset({JS_VOCABULARY, TS_VOCABULARY})
+JS_MODULE_VOCABULARY = "javascript-module-return/1"
+TS_MODULE_VOCABULARY = "typescript-module-return/1"
+JS_VOCABULARIES = frozenset({JS_VOCABULARY, JS_MODULE_VOCABULARY})
+TS_VOCABULARIES = frozenset({TS_VOCABULARY, TS_MODULE_VOCABULARY})
+ECMA_MODULE_VOCABULARIES = frozenset({JS_MODULE_VOCABULARY, TS_MODULE_VOCABULARY})
+SNAPSHOT_VOCABULARIES = MODULE_VOCABULARIES | ECMA_MODULE_VOCABULARIES
+ECMA_VOCABULARIES = JS_VOCABULARIES | TS_VOCABULARIES
 MAX_SUPPORT_FILES = 16
 FLOW_VOCABULARIES = frozenset({FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY, *MODULE_VOCABULARIES, *ECMA_VOCABULARIES})
 VOCABULARIES = frozenset({VOCABULARY, *FLOW_VOCABULARIES})
@@ -52,17 +58,17 @@ def features_for(vocabulary):
 
 
 def file_counter(vocabulary):
-    if vocabulary == JS_VOCABULARY:
+    if vocabulary in JS_VOCABULARIES:
         return "javascript_files"
-    if vocabulary == TS_VOCABULARY:
+    if vocabulary in TS_VOCABULARIES:
         return "typescript_files"
     return "python_files"
 
 
 def source_suffixes(vocabulary):
-    if vocabulary == JS_VOCABULARY:
+    if vocabulary in JS_VOCABULARIES:
         return (".js", ".mjs", ".cjs")
-    if vocabulary == TS_VOCABULARY:
+    if vocabulary in TS_VOCABULARIES:
         return (".ts", ".mts", ".cts")
     return (".py",)
 
@@ -119,7 +125,7 @@ class Fact:
                 raise ValueError("redundant self dependency")
             pairs.append((path, source))
         if (pairs != sorted(pairs) or len({p for p, _ in pairs}) != len(pairs)
-                or (pairs and self.vocabulary not in MODULE_VOCABULARIES)):
+                or (pairs and self.vocabulary not in SNAPSHOT_VOCABULARIES)):
             raise ValueError("noncanonical dependency evidence")
         object.__setattr__(self, "dependencies", tuple(pairs))
 
@@ -135,7 +141,7 @@ class Fact:
 def fact_payload(fact):
     """Legacy serialized identities remain byte-for-byte compatible."""
     data = asdict(fact)
-    if fact.vocabulary not in MODULE_VOCABULARIES:
+    if fact.vocabulary not in SNAPSHOT_VOCABULARIES:
         data.pop("dependencies")
     return data
 
@@ -170,6 +176,12 @@ def extract_facts(source: bytes, *, repository: str, revision: str,
         raise ValueError("source digest mismatch")
     if vocabulary not in VOCABULARIES:
         raise ValueError("unsupported fact vocabulary")
+    if vocabulary in ECMA_MODULE_VOCABULARIES:
+        from app.adaptive.ecma_modules import extract_ecma_module_facts
+        path = "module.js" if vocabulary in JS_VOCABULARIES else "module.ts"
+        return extract_ecma_module_facts({path: (source, path_digest, expected_digest)},
+            repository=repository, revision=revision, all_paths=(path,),
+            vocabulary=vocabulary, diagnostics=diagnostics)
     if vocabulary in ECMA_VOCABULARIES:
         from app.adaptive.ecmascript import extract_ecma_facts
         return extract_ecma_facts(source, repository=repository, revision=revision,
