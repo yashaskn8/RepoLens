@@ -645,6 +645,45 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     target = [e.fact for _, e in validation]
     active = db.evaluate(target, version)
     assert active["advisories"]
+    # A distinct custodian freezes a never-disclosed corpus against this
+    # exact signed version. These are synthetic mechanics tests, not an
+    # independent external accuracy result.
+    from app.adaptive.holdout import enroll_custodian, holdout_statement, commit_holdout, evaluate_holdout, read_holdout
+    custodian = Ed25519PrivateKey.generate()
+    with pytest.raises(ValueError, match="separate"):
+        enroll_custodian(db, key)
+    enroll_custodian(db, custodian.public_key().public_bytes_raw().hex())
+    holdout = corpus("validation", "final-fixture")
+    # Include a controlled missed positive to ensure failure is measured
+    # instead of being removed or hidden by the evaluation.
+    holdout[0] = replace(holdout[0], fact=replace(holdout[0].fact, annotation="str"))
+    engine_revision = "b" * 40
+    commitment_args = {"version": version, "proposal": proposal,
+        "corpus": db.corpus_digest(holdout), "engine_revision": engine_revision,
+        "custody_evidence": digest("synthetic-custody")}
+    statement = holdout_statement(owner=db.owner, **commitment_args)
+    signature = custodian.sign(canonical(statement).encode("ascii")).hex()
+    commitment = commit_holdout(db, **commitment_args, signature=signature)
+    assert commit_holdout(db, **commitment_args, signature=signature) == commitment
+    with pytest.raises(ValueError, match="revision mismatch"):
+        evaluate_holdout(db, commitment, holdout, engine_revision="c"*40)
+    with pytest.raises(ValueError, match="corpus mismatch"):
+        evaluate_holdout(db, commitment, holdout[:-1] + [replace(holdout[-1],
+            review_digest=digest("different evidence"))], engine_revision=engine_revision)
+    audit = evaluate_holdout(db, commitment, holdout, engine_revision=engine_revision)
+    assert audit["classification"] == "ADVISORY_EVALUATION_ONLY"
+    assert audit["enabled"]["fn"] >= 1 and audit["disabled"]["tp"] == 0
+    assert audit["independence"] == "external_custody_not_verified"
+    assert read_holdout(db, commitment) == audit
+    with pytest.raises(ValueError, match="already evaluated"):
+        evaluate_holdout(db, commitment, holdout, engine_revision=engine_revision)
+    assert db.evaluate(target, version) == active
+    held = LocalKnowledge(registry_path, owner, digest("post-final-experiment"))
+    with pytest.raises(ValueError, match="overlaps"):
+        with held.db:
+            held.db.execute("BEGIN IMMEDIATE")
+            held._reserve_evidence(replace(holdout[0], partition="development"))
+    held.close()
     scan_args = {"directory": str(registry_directory), "owner_user_id": owner_user_id,
                  "workspace": str(root), "manifest": manifest}
     scan = analyze_scan_advisories(**scan_args)

@@ -48,6 +48,16 @@ def main():
     approver.add_argument("approval_key")
     approval = sub.add_parser("apply-approval")
     approval.add_argument("attestation")
+    custodian = sub.add_parser("enroll-holdout-custodian")
+    custodian.add_argument("public_key")
+    commit_final = sub.add_parser("commit-final-holdout")
+    commit_final.add_argument("attestation")
+    evaluate_final = sub.add_parser("evaluate-final-holdout")
+    evaluate_final.add_argument("commitment")
+    evaluate_final.add_argument("examples")
+    evaluate_final.add_argument("--engine-revision", required=True)
+    read_final = sub.add_parser("read-final-holdout")
+    read_final.add_argument("commitment")
     sub.add_parser("key-status")
     rotation = sub.add_parser("rotate-key")
     rotation.add_argument("attestation")
@@ -113,6 +123,29 @@ def main():
                 if not isinstance(attestation, dict) or set(attestation) not in (expected, expected | {"epoch"}):
                     raise ValueError("invalid approval attestation fields")
                 result = {"version": db.apply_approval(**attestation)}
+            elif args.command == "enroll-holdout-custodian":
+                from app.adaptive.holdout import enroll_custodian
+                enroll_custodian(db, args.public_key)
+                result = {"enrolled": True}
+            elif args.command == "commit-final-holdout":
+                from app.adaptive.holdout import commit_holdout
+                attestation = json.loads(_read(args.attestation, 4096))
+                if not isinstance(attestation, dict) or set(attestation) != {
+                        "version", "proposal", "corpus", "engine_revision", "custody_evidence", "signature"}:
+                    raise ValueError("invalid final holdout attestation fields")
+                result = {"commitment": commit_holdout(db, **attestation)}
+            elif args.command == "evaluate-final-holdout":
+                from app.adaptive.holdout import evaluate_holdout
+                from app.adaptive.core import MAX_EXAMPLES
+                rows = json.loads(_read(args.examples, 1024 * 1024))
+                if not isinstance(rows, list) or len(rows) > MAX_EXAMPLES:
+                    raise ValueError("final holdout example budget")
+                examples = [Example(Fact(**item["fact"]), item["label"], item["review_digest"],
+                            item["partition"]) for item in rows]
+                result = evaluate_holdout(db, args.commitment, examples, engine_revision=args.engine_revision)
+            elif args.command == "read-final-holdout":
+                from app.adaptive.holdout import read_holdout
+                result = read_holdout(db, args.commitment)
             elif args.command == "key-status":
                 result = db.key_status()
             elif args.command == "rotate-key":

@@ -581,6 +581,12 @@ class LocalKnowledge:
             CREATE TABLE IF NOT EXISTS policy_rotations (
                 owner TEXT NOT NULL, epoch INTEGER NOT NULL, id TEXT NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY(owner,epoch), UNIQUE(owner,id));
+            CREATE TABLE IF NOT EXISTS holdout_custodians (
+                owner TEXT PRIMARY KEY, public_key TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS final_holdouts (
+                owner TEXT NOT NULL, id TEXT NOT NULL, proposal TEXT NOT NULL,
+                corpus TEXT NOT NULL, commitment TEXT NOT NULL, result TEXT,
+                PRIMARY KEY(owner,id), UNIQUE(owner,proposal), UNIQUE(owner,corpus));
             CREATE TABLE IF NOT EXISTS observations (
                 scope TEXT NOT NULL, id TEXT NOT NULL, partition TEXT NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY(scope,id));

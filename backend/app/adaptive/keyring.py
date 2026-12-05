@@ -104,6 +104,11 @@ def rotate(knowledge, *, expected_epoch, role, replacement, evidence, signatures
         if expected_epoch != len(history)-1:
             raise ValueError("stale rotation epoch")
         used = {key for keys in history for key in keys.values()}
+        if knowledge._has_table("holdout_custodians"):
+            custodian = knowledge.db.execute("SELECT public_key FROM holdout_custodians WHERE owner=?",
+                                             (knowledge.owner,)).fetchone()
+            if custodian is not None:
+                used.add(custodian[0])
         _transition(history[-1], used, statement, signatures)
         payload = {"statement": statement, "signatures": signatures}
         identity = digest(payload)
