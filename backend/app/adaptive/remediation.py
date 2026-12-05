@@ -1,0 +1,139 @@
+"""Source-bound, reviewer-authorized repair hypotheses, never executable patches.
+
+The established PatchService still requires an independently confirmed finding.
+A learned return mismatch does not by itself establish the intended contract.
+This narrow candidate may only adjust a directly observed literal-return
+annotation when the validator independently attests the intended type.
+"""
+import ast
+import difflib
+import hashlib
+
+from app.adaptive.core import (VOCABULARY, FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY,
+                               MAX_SOURCE, _check_hex, _literal, digest, extract_facts)
+from app.adaptive.experience import verify_statement
+from app.adaptive.keyring import load_history, key_for
+
+_TYPES = {"int": "int", "float": "float", "str": "str", "bool": "bool", "none": "None"}
+_ALLOWED = {VOCABULARY, FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY}
+
+
+def remediation_statement(*, owner, version, proposal, fact, intended_type, evidence, epoch=None):
+    for identity in (owner, proposal, fact, evidence):
+        _check_hex(identity)
+    if type(version) is not int or not 1 <= version < 2**63:
+        raise ValueError("invalid remediation version")
+    if intended_type not in _TYPES:
+        raise ValueError("unsupported intended type")
+    if epoch is not None and (type(epoch) is not int or not 1 <= epoch <= 32):
+        raise ValueError("invalid key epoch")
+    return {"type": "repolens-adaptive-repair-review/1", "owner": owner,
+            "version": version, "proposal": proposal, "fact": fact,
+            "intended_type": intended_type, "action": "align-literal-return-annotation",
+            "evidence": evidence, "epoch": epoch}
+
+
+def propose_annotation_repair(knowledge, source, fact, *, version, proposal, intended_type,
+                              evidence, signature, epoch=None):
+    """Construct a bounded diff after a signed contract review and source recheck.
+
+    The result is NOT a PatchProposal, cannot be applied by this module, and
+    remains subject to independent confirmation, approved planning, and the
+    existing patch verification gates.
+    """
+    if (not isinstance(source, bytes) or len(source) > MAX_SOURCE
+            or fact.vocabulary not in _ALLOWED or fact.dependencies
+            or fact.annotation not in _TYPES or fact.returned not in _TYPES
+            or fact.annotation == fact.returned or intended_type != fact.returned
+            or hashlib.sha256(source).hexdigest() != fact.source_digest):
+        raise ValueError("unsupported or changed repair evidence")
+    if knowledge.experiment is None:
+        raise ValueError("managed experiment required")
+    statement = remediation_statement(owner=knowledge.owner, version=version, proposal=proposal,
+        fact=fact.identity, intended_type=intended_type, evidence=evidence, epoch=epoch)
+    # This API is intended for a fresh read-only operator session.
+    if knowledge.db.in_transaction:
+        raise ValueError("repair requires an independent read snapshot")
+    knowledge.db.execute("BEGIN")
+    try:
+        knowledge.verify_scan_version(version)
+        if knowledge._registry_version(None)[0] != version:
+            raise ValueError("repair requires current approved knowledge")
+        key = key_for(load_history(knowledge), "validation", epoch, current=True)
+        review = verify_statement(key, statement, signature)
+        evaluation = knowledge.evaluate([fact], version)
+        if evaluation.get("proposal") != proposal or not evaluation["advisories"]:
+            raise ValueError("repair requires qualified matching advisory")
+    finally:
+        knowledge.db.rollback()
+
+    observed = extract_facts(source, repository=fact.repository, revision=fact.revision,
+        path_digest=fact.path_digest, expected_digest=fact.source_digest, vocabulary=fact.vocabulary)
+    if fact not in observed:
+        raise ValueError("repair fact not reproducible")
+    text = source.decode("utf-8")
+    if "\r" in text or "\x00" in text or not text.endswith("\n"):
+        raise ValueError("unsupported source encoding or line endings")
+    tree = ast.parse(text)
+    candidates = []
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or node.decorator_list or getattr(node, "type_params", ()):
+            continue
+        args = node.args
+        if args.posonlyargs or args.args or args.kwonlyargs or args.vararg or args.kwarg:
+            continue
+        if len(node.body) != 1 or not isinstance(node.body[0], ast.Return):
+            continue
+        returned = node.body[0]
+        if returned.lineno != fact.line or not isinstance(returned.value, ast.Constant):
+            continue
+        declared = (node.returns.id if isinstance(node.returns, ast.Name) else
+                    "none" if isinstance(node.returns, ast.Constant) and node.returns.value is None else "unknown")
+        if declared == fact.annotation and _literal(returned.value) == fact.returned:
+            candidates.append(node)
+    if len(candidates) != 1:
+        raise ValueError("repair requires one direct literal return")
+    node = candidates[0]
+    # Restrict module initialization to simple function definitions and docstrings.
+    # Unknown aliases or dynamic binding changes require maintainer investigation.
+    names = []
+    for item in tree.body:
+        if isinstance(item, ast.FunctionDef) and not item.decorator_list and not getattr(item, "type_params", ()):
+            names.append(item.name)
+        elif isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant) and isinstance(item.value.value, str):
+            continue
+        else:
+            raise ValueError("unsupported module initialization")
+    if len(names) != len(set(names)) or set(names) & set(_TYPES):
+        raise ValueError("ambiguous module binding")
+    annotation = node.returns
+    if annotation.lineno != annotation.end_lineno:
+        raise ValueError("unsupported annotation span")
+    lines = source.splitlines(keepends=True)
+    index = annotation.lineno - 1
+    original = lines[index]
+    start, end = annotation.col_offset, annotation.end_col_offset
+    if original[start:end] != _TYPES[fact.annotation].encode("ascii"):
+        raise ValueError("annotation token mismatch")
+    replacement = _TYPES[intended_type].encode("ascii")
+    lines[index] = original[:start] + replacement + original[end:]
+    changed = b"".join(lines)
+    if len(changed) > MAX_SOURCE:
+        raise ValueError("repair source budget exceeded")
+    parsed = ast.parse(changed.decode("utf-8"))
+    node.returns = ast.parse(_TYPES[intended_type], mode="eval").body
+    if ast.dump(tree, include_attributes=False) != ast.dump(parsed, include_attributes=False):
+        raise ValueError("repair changed unrelated syntax")
+    diff = "".join(difflib.unified_diff(text.splitlines(keepends=True),
+        changed.decode("utf-8").splitlines(keepends=True), fromfile="a/source.py",
+        tofile="b/source.py", n=0))
+    if not diff or len(diff.encode("utf-8")) > 4096:
+        raise ValueError("repair diff budget exceeded")
+    report = {"classification": "REPAIR_HYPOTHESIS_ONLY",
+        "verification": "STRUCTURAL_CHECK_ONLY", "requires_confirmed_finding": True,
+        "requires_maintainer_approval": True, "version": version, "proposal": proposal,
+        "fact": fact.identity, "review": review, "source_digest": fact.source_digest,
+        "candidate_source_digest": hashlib.sha256(changed).hexdigest(),
+        "path_digest": fact.path_digest, "diff": diff,
+        "limitation": "Changing a return annotation can alter the public contract; caller compatibility and intent require independent verification."}
+    return {**report, "report_digest": digest(report)}

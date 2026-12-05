@@ -58,6 +58,10 @@ def main():
     evaluate_final.add_argument("--engine-revision", required=True)
     read_final = sub.add_parser("read-final-holdout")
     read_final.add_argument("commitment")
+    repair = sub.add_parser("propose-annotation-repair")
+    repair.add_argument("source")
+    repair.add_argument("fact")
+    repair.add_argument("attestation")
     sub.add_parser("key-status")
     rotation = sub.add_parser("rotate-key")
     rotation.add_argument("attestation")
@@ -146,6 +150,14 @@ def main():
             elif args.command == "read-final-holdout":
                 from app.adaptive.holdout import read_holdout
                 result = read_holdout(db, args.commitment)
+            elif args.command == "propose-annotation-repair":
+                from app.adaptive.remediation import propose_annotation_repair
+                fact = Fact(**json.loads(_read(args.fact, 8192)))
+                attestation = json.loads(_read(args.attestation, 4096))
+                expected = {"version", "proposal", "intended_type", "evidence", "signature"}
+                if not isinstance(attestation, dict) or set(attestation) not in (expected, expected | {"epoch"}):
+                    raise ValueError("invalid remediation attestation fields")
+                result = propose_annotation_repair(db, _read(args.source, 131072), fact, **attestation)
             elif args.command == "key-status":
                 result = db.key_status()
             elif args.command == "rotate-key":

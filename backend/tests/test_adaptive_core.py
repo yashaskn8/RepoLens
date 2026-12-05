@@ -744,6 +744,25 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
         with pytest.raises(ValueError, match="completed owned scan unavailable"):
             import_completed_scan(next_db, session, owner_user_id=owner_user_id, scan_id=scan_id)
     fresh_report = fresh_scan["report"]
+    # A learned mismatch may suggest a narrow annotation adjustment only
+    # after the validation role explicitly attests intended contract type.
+    from app.adaptive.remediation import remediation_statement, propose_annotation_repair
+    repair_fact = Fact(**fresh_report["facts"][0])
+    source = (fresh_root / "review.py").read_bytes()
+    repair_args = {"version": version, "proposal": proposal, "intended_type": "none",
+                   "evidence": digest("reviewed contract")}
+    statement = remediation_statement(owner=db.owner, fact=repair_fact.identity, **repair_args)
+    raw = canonical(statement).encode("ascii")
+    with pytest.raises(ValueError, match="signature"):
+        propose_annotation_repair(db, source, repair_fact, **repair_args, signature=dev.sign(raw).hex())
+    repair_args["signature"] = val.sign(raw).hex()
+    repair = propose_annotation_repair(db, source, repair_fact, **repair_args)
+    assert repair["classification"] == "REPAIR_HYPOTHESIS_ONLY"
+    assert repair["requires_confirmed_finding"] and repair["requires_maintainer_approval"]
+    assert "+def f() -> None: return None" in repair["diff"]
+    assert (fresh_root / "review.py").read_bytes() == source
+    with pytest.raises(ValueError, match="changed repair evidence"):
+        propose_annotation_repair(db, source + b"\\n", repair_fact, **repair_args)
     feedback = _review_args(next_db, fresh_report, fresh_report["facts"][0], "positive", "development", dev)
     next_db.record_review(**feedback)
     assert len(next_db.examples("development")) == 1
