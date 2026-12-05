@@ -18,6 +18,7 @@ import httpx
 import psycopg
 
 from broker_socket import broker_socket_identity
+from worker_image import verify_manifest, verify_runtime_image
 
 from app.execution.isolated_scan import _READINESS_DOMAIN, delivery_payload
 from app.execution.kubernetes_isolation import NAMESPACE, job_name, probe_job
@@ -291,7 +292,9 @@ class Provisioner:
         assert any(ref["uid"] == uid for ref in pod["metadata"]["ownerReferences"])
         assert pod["spec"]["runtimeClassName"] == "repolens-sandbox"
         status, = pod["status"]["containerStatuses"]
-        assert status["imageID"] == item["config_image_id"]
+        container, = pod["spec"]["containers"]
+        verify_runtime_image(container["image"], status["imageID"],
+                             item["options"]["image"], item["config_image_id"])
         exit_code = status["state"]["terminated"]["exitCode"]
         if expect_failure:
             assert exit_code != 0
@@ -331,11 +334,13 @@ class Provisioner:
                 "host_controls": live_controls}
 
 
-def pinned_local_image(name):
+def pinned_local_image(name, config_digest):
     output = root_command("k3s", "ctr", "images", "ls", "name==" + name).decode().splitlines()
     _, record = output
     digest = record.split()[2]
-    assert digest.startswith("sha256:")
+    assert len(digest) == 71 and digest.startswith("sha256:")
+    manifest = root_command("k3s", "ctr", "content", "get", digest)
+    verify_manifest(digest, manifest, config_digest)
     pinned = name.rsplit(":", 1)[0] + "@" + digest
     root_command("k3s", "ctr", "images", "tag", name, pinned)
     return pinned
@@ -357,13 +362,17 @@ def main(out):
     controls = network_policy_digest(kubectl)
     key = Ed25519PrivateKey.generate()
     options = {}
-    images = {worker: pinned_local_image("docker.io/library/repolens-" + worker + ":local")
-              for worker in ("acquisition", "trivy-worker")}
+    images = {}
+    for worker in ("acquisition", "trivy-worker"):
+        build_id, architecture = (out / (worker + "-image.txt")).read_text().split()
+        assert architecture == "arm64"
+        name = "docker.io/library/repolens-" + worker + ":local"
+        images[worker] = (pinned_local_image(name, build_id), build_id)
     profiles = [("acquisition", None, "acquisition"),
                 *(("scanner", scanner, "trivy-worker") for scanner in SCANNERS)]
     for profile, scanner, worker in profiles:
-        build_id = (out / (worker + "-image.txt")).read_text().split()[0]
-        settings = {"image": images[worker], "require_live_controls": True}
+        image, build_id = images[worker]
+        settings = {"image": image, "require_live_controls": True}
         if scanner:
             settings.update(json.loads((out / (scanner + "-worker-assets.json")).read_bytes()))
         else:
