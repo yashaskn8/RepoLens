@@ -613,6 +613,8 @@ class LocalKnowledge:
             CREATE TABLE IF NOT EXISTS scan_capture_origins (
                 owner TEXT NOT NULL, scope TEXT NOT NULL, report TEXT NOT NULL,
                 scan_id TEXT NOT NULL, PRIMARY KEY(owner,scope,report,scan_id));
+            CREATE TABLE IF NOT EXISTS learning_cycle_cursors (
+                scope TEXT PRIMARY KEY, vocabulary TEXT NOT NULL, after_id TEXT);
             CREATE TABLE IF NOT EXISTS review_receipts (
                 owner TEXT NOT NULL, id TEXT NOT NULL, scope TEXT NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY(owner,id));
@@ -1141,6 +1143,7 @@ class LocalKnowledge:
     def propose(self):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            self._require_unrevoked()
             examples = self.examples("development")
             rule = synthesize(examples)
             if rule is None:
@@ -1174,6 +1177,8 @@ class LocalKnowledge:
     def validate(self, identity):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            self._namespace_check()
+            self._require_unrevoked()
             rule, development_digest = self._proposal(identity)
             development, validation = self.examples("development"), self.examples("validation")
             if development_digest != self.corpus_digest(development):

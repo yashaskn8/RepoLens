@@ -5,16 +5,17 @@ session is the trusted application store; caller-authored JSON is not accepted.
 """
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
-from app.adaptive.core import MAX_CAPTURES, digest
+from app.adaptive.core import MAX_CAPTURES, VOCABULARY, VOCABULARIES, digest
 from app.adaptive.reports import validate_report
 from app.adaptive.scan_bridge import POLICY, scan_owner_scope
 from app.models.scan import ScanModel
 from app.schemas.enums import ScanStatus
 
 
-def import_completed_scan(knowledge, session, *, owner_user_id: str, scan_id: str):
+def import_completed_scan(knowledge, session, *, owner_user_id: str, scan_id: str,
+                          expected_vocabulary=None):
     """Capture source-bound development evidence, without assigning any labels."""
     owner = scan_owner_scope(owner_user_id)
     if knowledge.owner != owner or knowledge.experiment is None:
@@ -40,6 +41,9 @@ def import_completed_scan(knowledge, session, *, owner_user_id: str, scan_id: st
     facts = validate_report(report, repository=digest(row.repository_url), revision=row.commit_hash)
     if not facts:
         raise ValueError("scan fact budget or empty evidence")
+    if expected_vocabulary is not None and (expected_vocabulary not in VOCABULARIES
+            or report.get("vocabulary", VOCABULARY) != expected_vocabulary):
+        raise ValueError("scan vocabulary mismatch")
     with knowledge.db:
         knowledge.db.execute("BEGIN IMMEDIATE")
         if knowledge._review_policy() is None:
@@ -90,7 +94,7 @@ def import_completed_scan(knowledge, session, *, owner_user_id: str, scan_id: st
 MAX_IMPORT_BATCH = 16
 
 
-def import_completed_batch(knowledge, session, *, owner_user_id, limit=8):
+def import_completed_batch(knowledge, session, *, owner_user_id, limit=8, vocabulary=None, after=None):
     """Discover a bounded batch of eligible, not-yet-imported completed scans.
 
     Durable origin records are the checkpoint: no timestamp cursor can skip
@@ -102,6 +106,10 @@ def import_completed_batch(knowledge, session, *, owner_user_id, limit=8):
         raise ValueError("registry owner mismatch")
     if type(limit) is not int or not 1 <= limit <= MAX_IMPORT_BATCH:
         raise ValueError("invalid import batch limit")
+    if vocabulary is not None and vocabulary not in VOCABULARIES:
+        raise ValueError("invalid import vocabulary")
+    if after is not None:
+        after = str(UUID(after))
     with knowledge.db:
         knowledge.db.execute("BEGIN IMMEDIATE")
         knowledge._namespace_check()
@@ -124,11 +132,18 @@ def import_completed_batch(knowledge, session, *, owner_user_id, limit=8):
         table.c.model_metadata["adaptive_analysis"]["status"].as_string() == "completed")
     if imported:
         query = query.where(table.c.id.not_in([row[0] for row in imported]))
+    if vocabulary is not None:
+        profile = table.c.model_metadata["adaptive_analysis"]["report"]["vocabulary"].as_string()
+        query = query.where(or_(profile == VOCABULARY, profile.is_(None))
+                            if vocabulary == VOCABULARY else profile == vocabulary)
+    if after is not None:
+        query = query.where(table.c.id > after)
     candidates = session.execute(query.order_by(table.c.id).limit(limit + 1)).scalars().all()
     results = []
     for scan_id in candidates[:limit]:
         try:
-            result = import_completed_scan(knowledge, session, owner_user_id=owner_user_id, scan_id=scan_id)
+            result = import_completed_scan(knowledge, session, owner_user_id=owner_user_id, scan_id=scan_id,
+                                           expected_vocabulary=vocabulary)
         except (ValueError, TypeError, KeyError):
             # Retain the candidate for retry. A failed or malformed report
             # must never be silently marked processed or become a label.
@@ -137,4 +152,5 @@ def import_completed_batch(knowledge, session, *, owner_user_id, limit=8):
             results.append({**result, "status": "imported"})
     return {"selected": len(results), "imported": sum(r["status"] == "imported" for r in results),
             "blocked": sum(r["status"] == "blocked" for r in results),
-            "more_candidates": len(candidates) > limit, "results": results}
+            "more_candidates": len(candidates) > limit, "results": results,
+            "next_after": candidates[limit - 1] if len(candidates) > limit else None}

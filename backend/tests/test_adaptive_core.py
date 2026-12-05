@@ -635,6 +635,12 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
         statement = approval_statement(owner=db.owner, scope=db.scope, **args)
         return {**args, "signature": signer.sign(canonical(statement).encode("ascii")).hex()}
 
+    from app.adaptive.cycle import advance_learning_cycle
+    from app.adaptive.core import VOCABULARY
+    ready = advance_learning_cycle(db, None, owner_user_id=owner_user_id, vocabulary=VOCABULARY)
+    assert ready["status"] == "awaiting_signed_approval"
+    assert ready["qualification"] == result
+    assert db.evaluate([])["version"] is None
     args = signed("activate", None, proposal=proposal, qualification=result["qualification_digest"])
     wrong = signed("activate", None, proposal=proposal, qualification=result["qualification_digest"], signer=val)
     with pytest.raises(ValueError, match="signature"):
@@ -645,6 +651,8 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     target = [e.fact for _, e in validation]
     active = db.evaluate(target, version)
     assert active["advisories"]
+    completed_cycle = advance_learning_cycle(db, None, owner_user_id=owner_user_id, vocabulary=VOCABULARY)
+    assert completed_cycle["status"] == "active" and completed_cycle["version"] == version
     # A distinct custodian freezes a never-disclosed corpus against this
     # exact signed version. These are synthetic mechanics tests, not an
     # independent external accuracy result.
@@ -744,10 +752,16 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
                       "meta": json.dumps({"adaptive_analysis": fresh_scan})})
     next_db = LocalKnowledge(registry_path, owner, digest("next-experiment"))
     with Session(engine) as session:
-        batch = import_completed_batch(next_db, session, owner_user_id=owner_user_id, limit=1)
+        step = advance_learning_cycle(next_db, session, owner_user_id=owner_user_id,
+                                      vocabulary=VOCABULARY, limit=1)
+        assert step["status"] == "awaiting_development_reviews"
+        batch = step["acquisition"]
         assert batch["selected"] == batch["imported"] == 1 and batch["blocked"] == 0
         assert not batch["more_candidates"] and batch["results"][0]["scan_id"] == scan_id
         assert import_completed_batch(next_db, session, owner_user_id=owner_user_id)["selected"] == 0
+        with pytest.raises(ValueError, match="vocabulary already pinned"):
+            advance_learning_cycle(next_db, session, owner_user_id=owner_user_id,
+                                   vocabulary="typescript-return/1")
         with pytest.raises(ValueError, match="batch limit"):
             import_completed_batch(next_db, session, owner_user_id=owner_user_id, limit=17)
         imported = import_completed_scan(next_db, session, owner_user_id=owner_user_id, scan_id=scan_id)

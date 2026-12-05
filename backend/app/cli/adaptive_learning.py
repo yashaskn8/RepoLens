@@ -62,6 +62,10 @@ def main():
     repair.add_argument("source")
     repair.add_argument("fact")
     repair.add_argument("attestation")
+    cycle = sub.add_parser("advance-learning-cycle")
+    cycle.add_argument("owner_user_id")
+    cycle.add_argument("--vocabulary", required=True, choices=sorted(VOCABULARIES))
+    cycle.add_argument("--limit", type=int, default=8)
     sub.add_parser("authority-checkpoint")
     sub.add_parser("key-status")
     rotation = sub.add_parser("rotate-key")
@@ -159,6 +163,12 @@ def main():
                 if not isinstance(attestation, dict) or set(attestation) not in (expected, expected | {"epoch"}):
                     raise ValueError("invalid remediation attestation fields")
                 result = propose_annotation_repair(db, _read(args.source, 131072), fact, **attestation)
+            elif args.command == "advance-learning-cycle":
+                from app.adaptive.cycle import advance_learning_cycle
+                from app.core.database import SessionLocal
+                with SessionLocal() as session:
+                    result = advance_learning_cycle(db, session, owner_user_id=args.owner_user_id,
+                        vocabulary=args.vocabulary, limit=args.limit)
             elif args.command == "authority-checkpoint":
                 from app.adaptive.checkpoint import authority_checkpoint
                 with db.db:
