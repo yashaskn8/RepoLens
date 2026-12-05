@@ -81,9 +81,11 @@ def main():
     import_scan = sub.add_parser("import-scan")
     import_scan.add_argument("owner_user_id")
     import_scan.add_argument("scan_id")
+    import_scan.add_argument("--vocabulary", choices=sorted(VOCABULARIES))
     import_batch = sub.add_parser("import-scan-batch")
     import_batch.add_argument("owner_user_id")
     import_batch.add_argument("--limit", type=int, default=8)
+    import_batch.add_argument("--vocabulary", choices=sorted(VOCABULARIES))
     inherit = sub.add_parser("inherit")
     inherit.add_argument("previous_experiment")
     disable = sub.add_parser("disable")
@@ -223,10 +225,10 @@ def main():
                 with SessionLocal() as session:
                     if args.command == "import-scan":
                         result = import_completed_scan(db, session, owner_user_id=args.owner_user_id,
-                                                       scan_id=args.scan_id)
+                                                       scan_id=args.scan_id, expected_vocabulary=args.vocabulary)
                     else:
                         result = import_completed_batch(db, session, owner_user_id=args.owner_user_id,
-                                                        limit=args.limit)
+                                                        limit=args.limit, vocabulary=args.vocabulary)
             elif args.command == "inherit":
                 result = {"inherited": db.inherit_development(args.previous_experiment)}
             elif args.command == "disable":

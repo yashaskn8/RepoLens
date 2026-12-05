@@ -1555,6 +1555,30 @@ def test_signed_multilingual_portfolio(tmp_path):
                               revision=manifest.commit_hash, completed=True)
     assert len(view["additional_profiles"]) == 1 and view["classification"] == "ADVISORY_ONLY"
     assert analyze_scan_advisories(**scan_args, previous=envelope) == envelope
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+    from app.adaptive.scan_experience import import_completed_batch
+    from uuid import uuid4
+    engine = create_engine("sqlite://")
+    scan_id = str(uuid4())
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE scans (id TEXT PRIMARY KEY, owner_user_id TEXT, status TEXT, repository_url TEXT, commit_hash TEXT, model_metadata JSON)"))
+        conn.execute(text("INSERT INTO scans VALUES (:id,:owner,'COMPLETED',:url,:rev,:metadata)"),
+                     {"id": scan_id, "owner": owner_id, "url": manifest.repository_url,
+                      "rev": manifest.commit_hash, "metadata": canonical({"adaptive_analysis": envelope})})
+    for profile in (VOCABULARY, TS_VOCABULARY):
+        learner = LocalKnowledge(path, owner, digest(["next", profile]))
+        try:
+            with Session(engine) as session:
+                batch = import_completed_batch(learner, session, owner_user_id=owner_id, vocabulary=profile)
+                assert batch["imported"] == 1 and batch["blocked"] == 0
+                component = next(r for r in result["reports"] if r.get("vocabulary", VOCABULARY) == profile)
+                assert batch["results"][0]["report_digest"] == component["report_digest"]
+                assert import_completed_batch(learner, session, owner_user_id=owner_id, vocabulary=profile)["selected"] == 0
+                assert learner.examples("development") == []
+        finally:
+            learner.close()
+    engine.dispose()
     approve("disable", versions[-1])
     with db.db:
         db.db.execute("BEGIN")
