@@ -30,11 +30,13 @@ VOCABULARY = "literal-return/1"
 FLOW_VOCABULARY = "flow-return/1"
 HARDENED_FLOW_VOCABULARY = "flow-return/2"
 MODULE_VOCABULARY = "module-return/1"
+ARGUMENT_MODULE_VOCABULARY = "module-return/2"
+MODULE_VOCABULARIES = frozenset({MODULE_VOCABULARY, ARGUMENT_MODULE_VOCABULARY})
 JS_VOCABULARY = "javascript-return/1"
 TS_VOCABULARY = "typescript-return/1"
 ECMA_VOCABULARIES = frozenset({JS_VOCABULARY, TS_VOCABULARY})
 MAX_SUPPORT_FILES = 16
-FLOW_VOCABULARIES = frozenset({FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY, MODULE_VOCABULARY, *ECMA_VOCABULARIES})
+FLOW_VOCABULARIES = frozenset({FLOW_VOCABULARY, HARDENED_FLOW_VOCABULARY, *MODULE_VOCABULARIES, *ECMA_VOCABULARIES})
 VOCABULARIES = frozenset({VOCABULARY, *FLOW_VOCABULARIES})
 HEX = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -117,7 +119,7 @@ class Fact:
                 raise ValueError("redundant self dependency")
             pairs.append((path, source))
         if (pairs != sorted(pairs) or len({p for p, _ in pairs}) != len(pairs)
-                or (pairs and self.vocabulary != MODULE_VOCABULARY)):
+                or (pairs and self.vocabulary not in MODULE_VOCABULARIES)):
             raise ValueError("noncanonical dependency evidence")
         object.__setattr__(self, "dependencies", tuple(pairs))
 
@@ -133,7 +135,7 @@ class Fact:
 def fact_payload(fact):
     """Legacy serialized identities remain byte-for-byte compatible."""
     data = asdict(fact)
-    if fact.vocabulary != MODULE_VOCABULARY:
+    if fact.vocabulary not in MODULE_VOCABULARIES:
         data.pop("dependencies")
     return data
 
@@ -173,10 +175,11 @@ def extract_facts(source: bytes, *, repository: str, revision: str,
         return extract_ecma_facts(source, repository=repository, revision=revision,
                                   path_digest=path_digest, source_digest=expected_digest,
                                   vocabulary=vocabulary, diagnostics=diagnostics)
-    if vocabulary == MODULE_VOCABULARY:
+    if vocabulary in MODULE_VOCABULARIES:
         from app.adaptive.module_analysis import extract_module_facts
         return extract_module_facts({"module.py": (source, path_digest, expected_digest)},
-            repository=repository, revision=revision, all_paths=("module.py",), diagnostics=diagnostics)
+            repository=repository, revision=revision, all_paths=("module.py",),
+            diagnostics=diagnostics, vocabulary=vocabulary)
     tree = ast.parse(source.decode("utf-8"))
     if vocabulary in FLOW_VOCABULARIES:
         return _extract_flow(tree, repository, revision, path_digest, expected_digest, diagnostics, vocabulary)

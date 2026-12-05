@@ -8,13 +8,15 @@ import time
 from dataclasses import dataclass
 
 from app.adaptive.core import (Fact, MAX_FACTS, MAX_SOURCE, MAX_SUPPORT_FILES,
-                               MODULE_VOCABULARY, _literal)
+                               MODULE_VOCABULARY, ARGUMENT_MODULE_VOCABULARY, _literal)
+from app.adaptive.module_flow import infer_argument_returns, parameters
 from app.adaptive.flow import UnsupportedFlow, infer_returns
 
 MAX_MODULE_NODES = 32768
 MAX_FUNCTIONS = 256
 MAX_CALL_DEPTH = 16
 MAX_FILES = 64
+MAX_SUMMARY_CONTEXTS = 512
 
 
 @dataclass
@@ -46,7 +48,8 @@ def _zero_args(fn):
             and not args.kwonlyargs and not args.vararg and not args.kwarg)
 
 
-def extract_module_facts(sources, *, repository, revision, all_paths, diagnostics=None, deadline=None):
+def extract_module_facts(sources, *, repository, revision, all_paths, diagnostics=None, deadline=None,
+                         vocabulary=MODULE_VOCABULARY):
     """Memoize narrow acyclic summaries with explicit supporting content.
 
     Only unique root modules and explicit local from-imports are admitted.
@@ -54,6 +57,9 @@ def extract_module_facts(sources, *, repository, revision, all_paths, diagnostic
     """
     if len(sources) > MAX_FILES:
         raise ValueError("module file budget exceeded")
+    argument_sensitive = vocabulary == ARGUMENT_MODULE_VOCABULARY
+    if vocabulary not in (MODULE_VOCABULARY, ARGUMENT_MODULE_VOCABULARY):
+        raise ValueError("unsupported module vocabulary")
     all_paths = tuple(all_paths)
     modules = {}
     node_count = function_count = unsupported = 0
@@ -129,13 +135,20 @@ def extract_module_facts(sources, *, repository, revision, all_paths, diagnostic
     cache = {}
     active = set()
 
-    def analyze(path, name):
+    contexts = 0
+
+    def analyze(path, name, arguments=None):
+        nonlocal contexts
         check_deadline()
-        key = (path, name)
+        key = (path, name, arguments)
         if key in cache:
             return cache[key]
-        if key in active or len(active) >= MAX_CALL_DEPTH or not eligible(path):
+        if any(item[:2] == key[:2] for item in active) or len(active) >= MAX_CALL_DEPTH or not eligible(path):
             raise UnsupportedFlow("unresolved module or recursive summary")
+        if argument_sensitive:
+            contexts += 1
+            if contexts > MAX_SUMMARY_CONTEXTS:
+                raise UnsupportedFlow("summary context budget")
         module = modules[path]
         fn = module.functions[name]
         active.add(key)
@@ -150,17 +163,24 @@ def extract_module_facts(sources, *, repository, revision, all_paths, diagnostic
             locals_.update(node.id for node in ast.walk(fn)
                            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store))
 
-            def resolve(call):
-                if (not isinstance(call.func, ast.Name) or call.args or call.keywords
+            def resolve(call, supplied=None):
+                if (not isinstance(call.func, ast.Name) or call.keywords
+                        or (not argument_sensitive and call.args)
                         or call.func.id in locals_):
                     raise UnsupportedFlow("unresolved call")
                 target = module.imports.get(call.func.id, (path, call.func.id))
                 callee = modules.get(target[0])
-                if callee is None or target[1] not in callee.functions or not _zero_args(callee.functions[target[1]]):
+                if callee is None or target[1] not in callee.functions:
                     raise UnsupportedFlow("unsupported callee")
-                result, support = analyze(*target)
+                target_fn = callee.functions[target[1]]
+                if argument_sensitive:
+                    if not isinstance(target_fn, ast.FunctionDef) or len(parameters(target_fn)) != len(supplied):
+                        raise UnsupportedFlow("unsupported callee arguments")
+                elif not _zero_args(target_fn):
+                    raise UnsupportedFlow("unsupported callee")
+                result, support = analyze(*target, supplied)
                 types = {kind for _, kind in result}
-                if len(types) != 1 or "unknown" in types:
+                if len(types) != 1 or (argument_sensitive and next(iter(types)).kind == "unknown") or "unknown" in types:
                     raise UnsupportedFlow("uncertain callee result")
                 dependencies.update(support)
                 if target[0] != path:
@@ -169,7 +189,10 @@ def extract_module_facts(sources, *, repository, revision, all_paths, diagnostic
                     raise UnsupportedFlow("summary support budget")
                 return next(iter(types))
 
-            returns = infer_returns(fn, _literal, resolve_call=resolve, include_implicit=True)
+            if argument_sensitive:
+                returns = infer_argument_returns(fn, _literal, resolve, arguments)
+            else:
+                returns = infer_returns(fn, _literal, resolve_call=resolve, include_implicit=True)
 
             def import_support(p, seen):
                 check_deadline()
@@ -210,8 +233,9 @@ def extract_module_facts(sources, *, repository, revision, all_paths, diagnostic
                 declared = "unknown"
             for line, returned in returns:
                 facts.append(Fact(repository, revision, module.source_digest, module.path_digest,
-                    line, declared, returned, "async" if isinstance(fn, ast.AsyncFunctionDef) else "sync",
-                    MODULE_VOCABULARY, support))
+                    line, declared, returned.kind if argument_sensitive else returned,
+                    "async" if isinstance(fn, ast.AsyncFunctionDef) else "sync",
+                    vocabulary, support))
                 if len(facts) > MAX_FACTS:
                     raise ValueError("module fact budget exceeded")
     if diagnostics is not None:

@@ -192,3 +192,7 @@ Parent 0a6b2dfad2390fdd5253d082259824c654e2c720. Cycle 022 focused [47497053822]
 ## Cycle 025 — defensive evidence consistency and capture custody — candidate
 
 Parent e816d70a835261bc21ab66187bd36fd7729ee510; exact focused [47497425695](https://github.com/yashaskn8/RepoLens/actions/runs/47497425695) and full native [47497425719](https://github.com/yashaskn8/RepoLens/actions/runs/47497425719) succeeded. Defensive review of capture partition, signed receipt scope, report identity and coverage consistency. Reserve all observed/supporting sources at first signed review, keep legacy receipt compatibility, require validation receipt scope and enforce report accounting for all profiles. Add actual immutable Git capture regression and report consistency regression. No external attacks, benchmark changes, dependency changes or confirmation authority changes. Pending qualification; independent custody still not established.
+
+## Cycle 026 — argument-sensitive module return abstraction — candidate
+
+Parent 5efcb33c938261d45dd75c323cab71758256cddb. Add opt-in module-return/2 with bounded positional argument contexts, primitive type/truthiness, known branch selection, strict lexical binding and immutable cross-file support. Existing module-return/1 remains unchanged; report validation and custody extend to the new profile. Tests compare old/new behavior, two distinct contexts of a helper, unsupported call shapes and known unreachable branch. No source execution, external attack or change to benchmark labels/confirmation gates. Pending candidate qualification.

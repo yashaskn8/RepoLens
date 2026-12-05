@@ -1405,3 +1405,54 @@ def test_report_reconciles_fact_sources_and_coverage(tmp_path):
         with pytest.raises(ValueError):
             validate_report(candidate)
     db.close()
+
+
+def test_argument_sensitive_module_summary_preserves_legacy_profile(tmp_path):
+    from app.adaptive.core import ARGUMENT_MODULE_VOCABULARY, MODULE_VOCABULARY
+    from app.adaptive.repository import analyze_manifest
+    from app.adaptive.reports import validate_report
+    root, manifest = _git_fixture(tmp_path, {
+        "helper.py": "def choose(flag, value):\n    if flag:\n        return value\n    return None\n",
+        "caller.py": 'from helper import choose\ndef first() -> int:\n    flag = True\n    return choose(flag, "text")\ndef second() -> int:\n    return choose(False, 4)\n',
+    })
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("module"))
+    old = analyze_manifest(db, str(root), manifest, vocabulary=MODULE_VOCABULARY)
+    assert not any(f.path_digest == digest("caller.py") for f in validate_report(old))
+    report = analyze_manifest(db, str(root), manifest, vocabulary=ARGUMENT_MODULE_VOCABULARY)
+    observed = [f for f in validate_report(report) if f.path_digest == digest("caller.py")]
+    assert [f.returned for f in observed] == ["str", "none"]
+    assert all(f.vocabulary == ARGUMENT_MODULE_VOCABULARY and len(f.dependencies) == 1 for f in observed)
+    assert observed[0].dependencies[0][0] == digest("helper.py")
+    assert report["coverage"]["complete"]
+    db.close()
+
+
+@pytest.mark.parametrize("body", [
+    "def f() -> int:\n    return choose(True)\n",
+    "def f(flag) -> int:\n    return choose(flag, 1)\n",
+    "def f() -> int:\n    return choose(flag=True, value=1)\n",
+    "def f() -> int:\n    return choose(missing, 1)\n",
+    "def f() -> int:\n    choose = 1\n    return choose(True, 1)\n",
+])
+def test_argument_sensitive_module_abstains_on_unresolved_calls(tmp_path, body):
+    from app.adaptive.core import ARGUMENT_MODULE_VOCABULARY
+    from app.adaptive.repository import analyze_manifest
+    from app.adaptive.reports import validate_report
+    root, manifest = _git_fixture(tmp_path, {
+        "helper.py": "def choose(flag, value):\n    if flag:\n        return value\n    return None\n",
+        "caller.py": "from helper import choose\n" + body,
+    })
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("module"))
+    report = analyze_manifest(db, str(root), manifest, vocabulary=ARGUMENT_MODULE_VOCABULARY)
+    assert not any(f.path_digest == digest("caller.py") for f in validate_report(report))
+    assert report["coverage"]["unsupported_functions"] >= 1
+    db.close()
+
+
+def test_argument_sensitive_module_known_branch():
+    from app.adaptive.core import ARGUMENT_MODULE_VOCABULARY
+    raw = b'def f() -> int:\n    flag = False\n    if flag:\n        return "unreachable"\n    return 3\n'
+    result = extract_facts(raw, repository=digest("module"), revision="a"*40,
+        path_digest=digest("f.py"), expected_digest=hashlib.sha256(raw).hexdigest(),
+        vocabulary=ARGUMENT_MODULE_VOCABULARY)
+    assert [f.returned for f in result] == ["int"]

@@ -8,7 +8,7 @@ import subprocess
 import time
 
 from app.adaptive.core import (MAX_FACTS, MAX_SOURCE, REVISION, VOCABULARY,
-                               FLOW_VOCABULARIES, VOCABULARIES, MODULE_VOCABULARY,
+                               FLOW_VOCABULARIES, VOCABULARIES, MODULE_VOCABULARIES,
                                digest, extract_facts, fact_payload, file_counter, source_suffixes)
 from app.ingestion.git_inventory import GitInventory, InventoryBound
 from app.ingestion.schemas import RepositoryManifest
@@ -90,7 +90,7 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
                 if (len(raw) != entry.size_bytes
                         or hashlib.sha256(raw).hexdigest() != entry.content_sha256):
                     raise ValueError("manifest source mismatch")
-                if vocabulary == MODULE_VOCABULARY:
+                if vocabulary in MODULE_VOCABULARIES:
                     # Parse only after admission of the complete immutable
                     # snapshot, avoiding duplicate AST construction.
                     module_sources[entry.path] = (raw, digest(entry.path), entry.content_sha256)
@@ -121,12 +121,12 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
     if time.monotonic() >= deadline:
         coverage["complete"] = False
         coverage["stop_reason"] = coverage["stop_reason"] or "time_limit"
-    if vocabulary == MODULE_VOCABULARY and coverage["complete"]:
+    if vocabulary in MODULE_VOCABULARIES and coverage["complete"]:
         from app.adaptive.module_analysis import extract_module_facts
         diagnostics = {}
         try:
             facts = list(extract_module_facts(module_sources, repository=repository, revision=revision,
-                         all_paths=paths, diagnostics=diagnostics, deadline=deadline))
+                         all_paths=paths, diagnostics=diagnostics, deadline=deadline, vocabulary=vocabulary))
             coverage.update(diagnostics)
             coverage["analyzed"] = len(module_sources)
         except (ValueError, SyntaxError, UnicodeError, RecursionError, TimeoutError):
