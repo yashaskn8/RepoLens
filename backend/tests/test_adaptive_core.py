@@ -653,7 +653,7 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
     assert analyze_scan_advisories(**{**scan_args, "owner_user_id": "other-owner"})["status"] == "unavailable"
     assert analyze_scan_advisories(**{**scan_args, "directory": ""})["status"] == "disabled"
     # Use a distinct, never-held-out repository for application experience.
-    from app.adaptive.scan_experience import import_completed_scan
+    from app.adaptive.scan_experience import import_completed_scan, import_completed_batch
     from sqlalchemy import create_engine, text
     from sqlalchemy.orm import Session
     from uuid import uuid4
@@ -676,8 +676,22 @@ def test_signed_validation_role_and_full_capture_lifecycle(tmp_path):
                      {"id": scan_id, "owner": owner_user_id, "status": "COMPLETED",
                       "url": fresh_manifest.repository_url, "sha": fresh_manifest.commit_hash,
                       "meta": json.dumps({"adaptive_analysis": fresh_scan})})
+        conn.execute(text("INSERT INTO scans VALUES (:id,:owner,:status,:url,:sha,:meta)"),
+                     {"id": str(uuid4()), "owner": "other-owner", "status": "COMPLETED",
+                      "url": fresh_manifest.repository_url, "sha": fresh_manifest.commit_hash,
+                      "meta": json.dumps({"adaptive_analysis": fresh_scan})})
+        conn.execute(text("INSERT INTO scans VALUES (:id,:owner,:status,:url,:sha,:meta)"),
+                     {"id": str(uuid4()), "owner": owner_user_id, "status": "RUNNING",
+                      "url": fresh_manifest.repository_url, "sha": fresh_manifest.commit_hash,
+                      "meta": json.dumps({"adaptive_analysis": fresh_scan})})
     next_db = LocalKnowledge(registry_path, owner, digest("next-experiment"))
     with Session(engine) as session:
+        batch = import_completed_batch(next_db, session, owner_user_id=owner_user_id, limit=1)
+        assert batch["selected"] == batch["imported"] == 1 and batch["blocked"] == 0
+        assert not batch["more_candidates"] and batch["results"][0]["scan_id"] == scan_id
+        assert import_completed_batch(next_db, session, owner_user_id=owner_user_id)["selected"] == 0
+        with pytest.raises(ValueError, match="batch limit"):
+            import_completed_batch(next_db, session, owner_user_id=owner_user_id, limit=17)
         imported = import_completed_scan(next_db, session, owner_user_id=owner_user_id, scan_id=scan_id)
         assert imported["fact_count"] == 1 and imported["review_required"]
         assert import_completed_scan(next_db, session, owner_user_id=owner_user_id, scan_id=scan_id) == imported
@@ -1151,3 +1165,28 @@ def test_rule_portfolio_search_budget_abstains(monkeypatch):
     dev = _portfolio_corpus("development", "dev", ("int", "str", "bool"))
     monkeypatch.setattr(core, "MAX_PORTFOLIO_STATES", 0)
     assert synthesize(dev) is None
+
+
+def test_module_snapshot_parsed_once_per_admitted_file(tmp_path, monkeypatch):
+    import ast
+    from collections import Counter
+    from app.adaptive.core import MODULE_VOCABULARY
+    from app.adaptive.repository import analyze_manifest
+    contents = {"helper.py": "def value(): return None\n",
+                "caller.py": "from helper import value\ndef f() -> int: return value()\n"}
+    root, manifest = _git_fixture(tmp_path, contents)
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("module"))
+    original = ast.parse
+    parsed = Counter()
+
+    def counted(source, *args, **kwargs):
+        if isinstance(source, str) and source in contents.values():
+            parsed[source] += 1
+        return original(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", counted)
+    report = analyze_manifest(db, str(root), manifest, vocabulary=MODULE_VOCABULARY)
+    assert report["coverage"]["complete"] and report["coverage"]["analyzed"] == 2
+    assert parsed == Counter({source: 1 for source in contents.values()})
+    assert len(report["facts"]) == 2
+    db.close()

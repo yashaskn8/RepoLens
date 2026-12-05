@@ -91,10 +91,9 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
                         or hashlib.sha256(raw).hexdigest() != entry.content_sha256):
                     raise ValueError("manifest source mismatch")
                 if vocabulary == MODULE_VOCABULARY:
-                    import ast
-                    ast.parse(raw.decode("utf-8"))
+                    # Parse only after admission of the complete immutable
+                    # snapshot, avoiding duplicate AST construction.
                     module_sources[entry.path] = (raw, digest(entry.path), entry.content_sha256)
-                    coverage["analyzed"] += 1
                     continue
                 diagnostics = {}
                 extracted = extract_facts(raw, repository=repository, revision=revision,
@@ -129,7 +128,8 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
             facts = list(extract_module_facts(module_sources, repository=repository, revision=revision,
                          all_paths=paths, diagnostics=diagnostics, deadline=deadline))
             coverage.update(diagnostics)
-        except (ValueError, RecursionError, TimeoutError):
+            coverage["analyzed"] = len(module_sources)
+        except (ValueError, SyntaxError, UnicodeError, RecursionError, TimeoutError):
             coverage["complete"] = False
             coverage["stop_reason"] = "semantic_limit"
     # No active version at start is a frozen disabled state, not a later lookup.

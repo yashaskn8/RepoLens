@@ -55,6 +55,9 @@ def main():
     import_scan = sub.add_parser("import-scan")
     import_scan.add_argument("owner_user_id")
     import_scan.add_argument("scan_id")
+    import_batch = sub.add_parser("import-scan-batch")
+    import_batch.add_argument("owner_user_id")
+    import_batch.add_argument("--limit", type=int, default=8)
     inherit = sub.add_parser("inherit")
     inherit.add_argument("previous_experiment")
     disable = sub.add_parser("disable")
@@ -130,12 +133,16 @@ def main():
                 result = {**(db.evaluate(facts, pinned["version"]) if pinned["version"] is not None else pinned), "source_digest": args.expected_digest,
                           "repository": args.repository, "revision": args.revision,
                           "path_digest": args.path_digest, "fact_count": len(facts)}
-            elif args.command == "import-scan":
-                from app.adaptive.scan_experience import import_completed_scan
+            elif args.command in {"import-scan", "import-scan-batch"}:
+                from app.adaptive.scan_experience import import_completed_scan, import_completed_batch
                 from app.core.database import SessionLocal
                 with SessionLocal() as session:
-                    result = import_completed_scan(db, session, owner_user_id=args.owner_user_id,
-                                                   scan_id=args.scan_id)
+                    if args.command == "import-scan":
+                        result = import_completed_scan(db, session, owner_user_id=args.owner_user_id,
+                                                       scan_id=args.scan_id)
+                    else:
+                        result = import_completed_batch(db, session, owner_user_id=args.owner_user_id,
+                                                        limit=args.limit)
             elif args.command == "inherit":
                 result = {"inherited": db.inherit_development(args.previous_experiment)}
             elif args.command == "disable":

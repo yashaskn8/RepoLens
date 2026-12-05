@@ -65,6 +65,11 @@ def import_completed_scan(knowledge, session, *, owner_user_id: str, scan_id: st
                 knowledge.db.execute("INSERT INTO registry_evidence VALUES (?,?,?,?,?)",
                     (owner, kind, value, "development", knowledge.scope))
         identity = report["report_digest"]
+        previous = knowledge.db.execute(
+            "SELECT report FROM scan_capture_origins WHERE owner=? AND scope=? AND scan_id=?",
+            (owner, knowledge.scope, scan_id)).fetchall()
+        if previous and previous != [(identity,)]:
+            raise ValueError("completed scan origin changed")
         origin = (owner, knowledge.scope, identity, scan_id)
         exists = knowledge.db.execute(
             "SELECT 1 FROM scan_capture_origins WHERE owner=? AND scope=? AND report=? AND scan_id=?",
@@ -80,3 +85,56 @@ def import_completed_scan(knowledge, session, *, owner_user_id: str, scan_id: st
             knowledge._store_capture(report)
     return {"report_digest": identity, "scan_id": scan_id, "fact_count": len(facts),
             "partition": "development", "review_required": True}
+
+
+MAX_IMPORT_BATCH = 16
+
+
+def import_completed_batch(knowledge, session, *, owner_user_id, limit=8):
+    """Discover a bounded batch of eligible, not-yet-imported completed scans.
+
+    Durable origin records are the checkpoint: no timestamp cursor can skip
+    a late-committed scan. The application session remains read-only. Each
+    import rechecks eligibility and verifies the signed qualification.
+    """
+    owner = scan_owner_scope(owner_user_id)
+    if knowledge.owner != owner or knowledge.experiment is None:
+        raise ValueError("registry owner mismatch")
+    if type(limit) is not int or not 1 <= limit <= MAX_IMPORT_BATCH:
+        raise ValueError("invalid import batch limit")
+    with knowledge.db:
+        knowledge.db.execute("BEGIN IMMEDIATE")
+        knowledge._namespace_check()
+        knowledge._require_unrevoked()
+        if knowledge._review_policy() is None:
+            raise ValueError("signed review policy required")
+        if knowledge._seal() or knowledge.examples("validation"):
+            raise ValueError("development frozen after validation seal or disclosure")
+        imported = knowledge.db.execute(
+            "SELECT DISTINCT scan_id FROM scan_capture_origins WHERE owner=? AND scope=? LIMIT ?",
+            (owner, knowledge.scope, MAX_CAPTURES + 1)).fetchall()
+        if len(imported) > MAX_CAPTURES:
+            raise ValueError("scan origin budget exceeded")
+    table = ScanModel.__table__
+    # The JSON predicate is only a discovery optimization. The individual
+    # import verifies every field again and cannot trust query eligibility.
+    query = select(table.c.id).where(
+        table.c.owner_user_id == owner_user_id,
+        table.c.status == ScanStatus.COMPLETED.value,
+        table.c.model_metadata["adaptive_analysis"]["status"].as_string() == "completed")
+    if imported:
+        query = query.where(table.c.id.not_in([row[0] for row in imported]))
+    candidates = session.execute(query.order_by(table.c.id).limit(limit + 1)).scalars().all()
+    results = []
+    for scan_id in candidates[:limit]:
+        try:
+            result = import_completed_scan(knowledge, session, owner_user_id=owner_user_id, scan_id=scan_id)
+        except (ValueError, TypeError, KeyError):
+            # Retain the candidate for retry. A failed or malformed report
+            # must never be silently marked processed or become a label.
+            results.append({"scan_id": scan_id, "status": "blocked"})
+        else:
+            results.append({**result, "status": "imported"})
+    return {"selected": len(results), "imported": sum(r["status"] == "imported" for r in results),
+            "blocked": sum(r["status"] == "blocked" for r in results),
+            "more_candidates": len(candidates) > limit, "results": results}
