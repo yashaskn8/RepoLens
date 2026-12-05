@@ -1456,3 +1456,86 @@ def test_argument_sensitive_module_known_branch():
         path_digest=digest("f.py"), expected_digest=hashlib.sha256(raw).hexdigest(),
         vocabulary=ARGUMENT_MODULE_VOCABULARY)
     assert [f.returned for f in result] == ["int"]
+
+
+def test_signed_multilingual_portfolio(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from app.adaptive.core import Fact, canonical, VOCABULARY, TS_VOCABULARY
+    from app.adaptive.experience import approval_statement, review_statement
+    from app.adaptive.portfolio import analyze_portfolio, portfolio_statement, validate_portfolio
+    owner = digest("portfolio-owner")
+    path = tmp_path / "registry.db"
+    dev, val = _review_keys()
+    approver = Ed25519PrivateKey.generate()
+    versions = []
+    disabled_version = None
+    for vocabulary, extension in ((VOCABULARY, "py"), (TS_VOCABULARY, "ts")):
+        db = LocalKnowledge(path, owner, digest(vocabulary))
+        db.enroll_reviewers(dev.public_key().public_bytes_raw().hex(),
+                           val.public_key().public_bytes_raw().hex())
+        db.enroll_approver(approver.public_key().public_bytes_raw().hex())
+        validation = []
+        for partition, signer in (("development", dev), ("validation", val)):
+            for i in range(2):
+                folder = tmp_path / f"{extension}-{partition}-{i}"
+                folder.mkdir()
+                suffix = f"{extension}-{partition}-{i}"
+                bodies = (["def f() -> int: return None", "def f() -> int: return 1", "def f(): return None"]
+                          if extension == "py" else
+                          ['function f(): number { return "x"; }', 'function f(): number { return 1; }', 'function f() { return "x"; }'])
+                comment = "#" if extension == "py" else "//"
+                root, manifest = _git_fixture(folder, {
+                    f"{name}.{extension}": f"{comment} {suffix}\n{body}\n"
+                    for name, body in zip(("positive", "negative", "ambiguous"), bodies)})
+                manifest.repository_url = "https://github.com/fixture/" + suffix
+                report = db.capture_manifest(str(root), manifest, vocabulary=vocabulary, version=disabled_version)
+                for item in report["facts"]:
+                    fact = Fact(**item)
+                    label = ("ambiguous" if fact.annotation == "unknown" else
+                             "negative" if fact.returned in {"int", "number"} else "positive")
+                    args = _review_args(db, report, item, label, partition, signer)
+                    if partition == "development":
+                        db.record_review(**args)
+                    else:
+                        statement = review_statement(owner=owner, scope=db.scope,
+                            **{k: v for k, v in args.items() if k != "signature"})
+                        validation.append((args, Example(fact, label, digest({"statement": statement,
+                            "signature": args["signature"]}), partition)))
+        proposal = db.propose()
+        db.seal_validation(proposal, db.corpus_digest([e for _, e in validation]))
+        for args, _ in validation:
+            db.record_review(**args)
+        qualification = db.validate(proposal)
+        assert qualification["passed"]
+        def approve(action, expected, proposal=None, qualification=None):
+            args = {"action": action, "expected_version": expected, "proposal": proposal,
+                    "qualification": qualification, "target_version": None, "evidence": digest("approve")}
+            statement = approval_statement(owner=owner, scope=db.scope, **args)
+            return db.apply_approval(**args, signature=approver.sign(canonical(statement).encode("ascii")).hex())
+        versions.append(approve("activate", disabled_version, proposal, qualification["qualification_digest"]))
+        if len(versions) == 1:
+            disabled_version = approve("disable", versions[-1])
+            db.close()
+    folder = tmp_path / "target"
+    folder.mkdir()
+    root, manifest = _git_fixture(folder, {
+        "a.py": "def f() -> int: return None\n",
+        "b.ts": 'function f(): number { return "x"; }',
+    })
+    args = {"head": versions[-1], "versions": versions, "epoch": None, "evidence": digest("portfolio")}
+    statement = portfolio_statement(owner=owner, **args)
+    attestation = {**args, "signature": approver.sign(canonical(statement).encode("ascii")).hex()}
+    with db.db:
+        db.db.execute("BEGIN")
+        result = analyze_portfolio(db, str(root), manifest, attestation=attestation)
+        assert len(result["reports"]) == 2
+        assert all(len(report["advisories"]) == 1 for report in result["reports"])
+        assert validate_portfolio(result, primary=result["reports"][0]) == result["reports"]
+        with pytest.raises(ValueError, match="signature"):
+            analyze_portfolio(db, str(root), manifest, attestation={**attestation, "evidence": digest("changed")})
+    approve("disable", versions[-1])
+    with db.db:
+        db.db.execute("BEGIN")
+        with pytest.raises(ValueError, match="current active head"):
+            analyze_portfolio(db, str(root), manifest, attestation=attestation)
+    db.close()

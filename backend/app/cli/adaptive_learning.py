@@ -36,6 +36,10 @@ def main():
     manifest_scan.add_argument("manifest")
     manifest_scan.add_argument("--version", type=int)
     manifest_scan.add_argument("--vocabulary", choices=sorted(VOCABULARIES))
+    portfolio = sub.add_parser("analyze-portfolio")
+    portfolio.add_argument("workspace")
+    portfolio.add_argument("manifest")
+    portfolio.add_argument("attestation")
     capture = sub.add_parser("capture-manifest")
     capture.add_argument("workspace")
     capture.add_argument("manifest")
@@ -119,6 +123,14 @@ def main():
                     result = db.capture_manifest(args.workspace, manifest, version=args.version, vocabulary=args.vocabulary)
                 else:
                     result = analyze_manifest(db, args.workspace, manifest, version=args.version, vocabulary=args.vocabulary)
+            elif args.command == "analyze-portfolio":
+                from app.adaptive.portfolio import analyze_portfolio
+                from app.ingestion.schemas import RepositoryManifest
+                manifest = RepositoryManifest.model_validate_json(_read(args.manifest, 8 * 1024 * 1024))
+                with db.db:
+                    db.db.execute("BEGIN")
+                    result = analyze_portfolio(db, args.workspace, manifest,
+                                               attestation=json.loads(_read(args.attestation, 4096)))
             elif args.command == "enroll-reviewers":
                 db.enroll_reviewers(args.development_key, args.validation_key)
                 result = {"enrolled": True}

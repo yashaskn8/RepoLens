@@ -19,7 +19,8 @@ MAX_MANIFEST_FILES = 4096
 DEADLINE_SECONDS = 10.0
 
 
-def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, version=None, vocabulary=None):
+def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, version=None, vocabulary=None,
+                     deadline_seconds=DEADLINE_SECONDS):
     """Analyze authorized snapshot facts under one frozen advisory version.
 
     Completeness is limited to admitted Python files, not semantic or repository
@@ -55,8 +56,10 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
     candidates = sorted((entry for entry in manifest.files
                          if entry.path.lower().endswith(source_suffixes(vocabulary))), key=lambda entry: entry.path)
     coverage[file_key] = len(candidates)
-    deadline = time.monotonic() + DEADLINE_SECONDS
-    inventory = GitInventory(repo_dir, timeout=min(2.0, DEADLINE_SECONDS))
+    if not 0 < deadline_seconds <= DEADLINE_SECONDS:
+        raise ValueError("invalid analysis deadline")
+    deadline = time.monotonic() + deadline_seconds
+    inventory = GitInventory(repo_dir, timeout=min(2.0, deadline_seconds))
     try:
         tree = inventory.root_tree(revision)
         for entry in candidates:
