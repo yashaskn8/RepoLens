@@ -44,3 +44,11 @@ class SemanticCache:
             while len(self._entries) > self.capacity:
                 self._entries.popitem(last=False)
         return facts, dict(diagnostics)
+
+
+_PROCESS_CACHE = SemanticCache()
+
+
+def process_cache():
+    """One bounded thread-safe cache per application process."""
+    return _PROCESS_CACHE

@@ -233,11 +233,15 @@ def extract_ecma_module_facts(sources, *, repository, revision, all_paths,
         add_support(path, set())
 
         def resolve(call, env, evaluate):
-            target_name = _name(m.raw, call.child_by_field_name("function"))
+            function = call.child_by_field_name("function")
+            target_name = _name(m.raw, function)
             args = call.child_by_field_name("arguments")
             if args is None or target_name in locals_ or target_name in env:
                 raise UnsupportedFlow("unresolved lexical call")
-            if any(child.type in {"optional_chain", "type_arguments"} for child in call.children):
+            # Admit only a plain identifier followed by an argument list.
+            # Optional-call punctuation differs between grammar versions.
+            if m.raw[function.end_byte:args.start_byte].strip() or any(
+                    child.type in {"optional_chain", "type_arguments", "?."} for child in call.children):
                 raise UnsupportedFlow("unsupported call form")
             values = tuple(evaluate(arg, env) for arg in _named(args))
             if len(values) > MAX_PARAMETERS or "unknown" in values:

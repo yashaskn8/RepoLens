@@ -208,3 +208,7 @@ Parent 9f6fe5b1035aed0eda52adab3e9c51a70e5df7f5. Exact focused [47531301108](htt
 ## Cycle 031 — bounded semantic reuse and paired measurement — candidate
 
 Parent fc890b446acd2e4c1dfd0f37ad10a07833ec19b6. Add tenant/repository/profile/content-bound process-local semantic LRU, unchanged-file reuse across revisions, whole-snapshot invalidation for module semantics and operator cold/warm comparison. Tests prove exact report equivalence, tenant isolation, one unchanged-file hit and one changed-file miss after a real Git commit, and unchanged immutable blob verification. This is measured extraction-work reduction on fixtures, not a real-repository latency benchmark. No workflow, benchmark, approval or confirmation changes. Pending exact qualification.
+
+## Cycle 032 — optional-call regression and opt-in worker semantic reuse — candidate
+
+Parent a9cf251addafd3b46df814417edcbfc59b0c38a2. Initial module focused [47531756367](https://github.com/yashaskn8/RepoLens/actions/runs/47531756367) failed one optional-call abstention case (90 passed, 1 failed). Tighten plain call admission using source punctuation in addition to grammar node types; retain the regression. Connect the bounded semantic cache to opt-in single/multilingual scan execution, default disabled; assert cached worker output exactly equals uncached output. No authority caching or immutable admission changes. Pending exact qualification.

@@ -32,7 +32,7 @@ def portfolio_statement(*, owner, head, versions, epoch, evidence):
             "versions": versions, "epoch": epoch, "evidence": evidence}
 
 
-def analyze_portfolio(knowledge, workspace, manifest, *, attestation):
+def analyze_portfolio(knowledge, workspace, manifest, *, attestation, semantic_cache=None):
     if knowledge.experiment is None or not knowledge.db.in_transaction:
         raise ValueError("managed read snapshot required")
     knowledge._require_unrevoked()
@@ -61,7 +61,7 @@ def analyze_portfolio(knowledge, workspace, manifest, *, attestation):
         if remaining <= 0:
             raise ValueError("portfolio time budget exceeded")
         report = analyze_manifest(knowledge, workspace, manifest, version=version,
-                                  deadline_seconds=remaining)
+                                  deadline_seconds=remaining, semantic_cache=semantic_cache)
         validate_report(report)
         reports.append(report)
     payload = {"policy": "manifest-portfolio/1", "classification": "ADVISORY_ONLY",

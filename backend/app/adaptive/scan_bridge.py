@@ -27,7 +27,8 @@ def _status(state, reason):
 
 def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
                             previous=None, checkpoint_directory="", require_external_checkpoint=False,
-                            collection_vocabulary="", multilingual_portfolio=False):
+                            collection_vocabulary="", multilingual_portfolio=False,
+                            use_semantic_cache=False):
     """Read only a server-provisioned owner registry; pin one approved version.
 
     A persisted successful report is replayed instead of silently refreshing a
@@ -95,16 +96,21 @@ def analyze_scan_advisories(*, directory, owner_user_id, workspace, manifest,
         vocabulary = None
         if pinned.get("proposal") is None and collection_vocabulary:
             vocabulary = collection_vocabulary
+        cache = None
+        if use_semantic_cache:
+            from app.adaptive.semantic_cache import process_cache
+            cache = process_cache()
         if multilingual_portfolio and pinned.get("proposal") is not None:
             from app.adaptive.portfolio import analyze_portfolio, read_attestation
             portfolio = analyze_portfolio(db, workspace, manifest,
-                                          attestation=read_attestation(checkpoint_directory, owner))
+                                          attestation=read_attestation(checkpoint_directory, owner),
+                                          semantic_cache=cache)
             report = portfolio["reports"][0]
             validate_report(report, repository=repository, revision=revision)
             return {"policy": POLICY, "classification": "ADVISORY_ONLY", "status": "completed",
                     "owner": owner, "report": report, "portfolio": portfolio}
         report = analyze_manifest(db, workspace, manifest, version=pinned["version"],
-                                  vocabulary=vocabulary)
+                                  vocabulary=vocabulary, semantic_cache=cache)
         validate_report(report, repository=repository, revision=revision)
         return {"policy": POLICY, "classification": "ADVISORY_ONLY", "status": "completed",
                 "owner": owner, "report": report}

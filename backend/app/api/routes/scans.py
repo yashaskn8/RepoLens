@@ -395,6 +395,7 @@ async def execute_background_scan(
                 require_external_checkpoint=settings.is_production,
                 collection_vocabulary=settings.ADAPTIVE_COLLECTION_VOCABULARY,
                 multilingual_portfolio=settings.ADAPTIVE_MULTILINGUAL_PORTFOLIO_ENABLED,
+                use_semantic_cache=settings.ADAPTIVE_SEMANTIC_CACHE_ENABLED,
             )
         # Store bounded, purely deterministic risk signals separately from the
         # confirmed finding catalog. A heuristic signal is NOT verified malware.

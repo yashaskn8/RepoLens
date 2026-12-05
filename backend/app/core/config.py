@@ -170,6 +170,7 @@ class Settings(BaseSettings):
     ADAPTIVE_COLLECTION_VOCABULARY: str = ""
     # Requires an independently provisioned checkpoint and signed portfolio.
     ADAPTIVE_MULTILINGUAL_PORTFOLIO_ENABLED: bool = False
+    ADAPTIVE_SEMANTIC_CACHE_ENABLED: bool = False
     AI_EXECUTION_MODE: Literal["HYBRID", "LOCAL_ONLY", "DETERMINISTIC"] = "DETERMINISTIC"
     LOCAL_LLM_ENABLED: bool = False
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"

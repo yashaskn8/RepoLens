@@ -1551,6 +1551,8 @@ def test_signed_multilingual_portfolio(tmp_path):
                  "multilingual_portfolio": True}
     envelope = analyze_scan_advisories(**scan_args)
     assert envelope["status"] == "completed" and envelope["portfolio"] == result
+    assert analyze_scan_advisories(**scan_args, use_semantic_cache=True) == envelope
+    assert analyze_scan_advisories(**scan_args, use_semantic_cache=True) == envelope
     view = adaptive_scan_view(envelope, owner_user_id=owner_id, repository_url=manifest.repository_url,
                               revision=manifest.commit_hash, completed=True)
     assert len(view["additional_profiles"]) == 1 and view["classification"] == "ADVISORY_ONLY"
