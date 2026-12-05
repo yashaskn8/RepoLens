@@ -51,15 +51,14 @@ def validate_report(report, *, repository=None, revision=None):
     if (len(by_id) != len(facts) or any(f.repository != report["repository"]
             or f.revision != report["revision"] or f.vocabulary != vocabulary for f in facts)):
         raise ValueError("adaptive report fact identity mismatch")
-    if vocabulary == MODULE_VOCABULARY:
-        evidence = {}
-        for item, fact in zip(data, facts):
-            if canonical(item) != canonical(fact_payload(fact)):
-                raise ValueError("noncanonical module evidence")
-            for path, source in ((fact.path_digest, fact.source_digest), *fact.dependencies):
-                if path in evidence and evidence[path] != source:
-                    raise ValueError("conflicting dependency evidence")
-                evidence[path] = source
+    evidence = {}
+    for item, fact in zip(data, facts):
+        if canonical(item) != canonical(fact_payload(fact)):
+            raise ValueError("noncanonical fact evidence")
+        for path, source in ((fact.path_digest, fact.source_digest), *fact.dependencies):
+            if path in evidence and evidence[path] != source:
+                raise ValueError("conflicting source evidence")
+            evidence[path] = source
     advisories = report["advisories"]
     if not isinstance(advisories, list) or len(advisories) > len(facts) or (advisories and proposal is None):
         raise ValueError("invalid adaptive advisories")
@@ -70,7 +69,8 @@ def validate_report(report, *, repository=None, revision=None):
         _check_hex(entry["fact"])
         fact = by_id.get(entry["fact"])
         if (fact is None or entry["fact"] in seen or type(entry["line"]) is not int
-                or entry["line"] != fact.line or entry["status"] != "ADVISORY_ONLY"):
+                or entry["line"] != fact.line or entry["status"] != "ADVISORY_ONLY"
+                or (flow and "unknown" in (fact.annotation, fact.returned))):
             raise ValueError("adaptive advisory evidence mismatch")
         seen.add(entry["fact"])
     coverage = report["coverage"]
@@ -84,6 +84,9 @@ def validate_report(report, *, repository=None, revision=None):
     if (coverage[file_key] > 4096 or coverage["examined"] > min(64, coverage[file_key])
             or coverage["analyzed"] + coverage["unavailable"] > coverage["examined"]
             or coverage["source_bytes"] > 4 * 1024 * 1024
+            or len(evidence) > coverage["analyzed"]
+            or (facts and not coverage["source_bytes"])
+            or (vocabulary == MODULE_VOCABULARY and facts and not coverage["complete"])
             or (coverage["complete"] and (coverage["stop_reason"] is not None or coverage["unavailable"]
                     or coverage["analyzed"] != coverage[file_key]))
             or (flow and coverage["unknown_facts"] !=

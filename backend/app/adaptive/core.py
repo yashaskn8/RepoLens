@@ -610,6 +610,10 @@ class LocalKnowledge:
             CREATE TABLE IF NOT EXISTS captured_reports (
                 owner TEXT NOT NULL, scope TEXT NOT NULL, id TEXT NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY(owner,scope,id));
+            CREATE TABLE IF NOT EXISTS capture_partitions (
+                owner TEXT NOT NULL, scope TEXT NOT NULL, report TEXT NOT NULL,
+                partition TEXT NOT NULL CHECK (partition IN ('development','validation')),
+                PRIMARY KEY(owner,scope,report));
             CREATE TABLE IF NOT EXISTS scan_capture_origins (
                 owner TEXT NOT NULL, scope TEXT NOT NULL, report TEXT NOT NULL,
                 scan_id TEXT NOT NULL, PRIMARY KEY(owner,scope,report,scan_id));
@@ -831,7 +835,7 @@ class LocalKnowledge:
                 raise ValueError("example budget exceeded")
             examples = [_example(row[0]) for row in rows]
             for example in examples:
-                self._verify_review_receipt(example, policy, capture_cache, history)
+                self._verify_review_receipt(example, policy, capture_cache, history, expected_scope=scope)
             corpora.append(examples)
         development, validation = corpora
         if self.corpus_digest(development) != development_digest:
@@ -911,6 +915,45 @@ class LocalKnowledge:
             raise ValueError("fact absent from captured report")
         return fact
 
+    def _reserve_capture_partition(self, report_id, partition):
+        """A signed review assigns custody to the entire immutable capture.
+
+        All observed source and supporting content identities travel together.
+        Existing historical receipts remain readable; new reviews enforce this
+        stronger capture-level partition rule before writing a label.
+        """
+        from app.adaptive.reports import validate_report
+        self._register_experiment()
+        existing = self.db.execute(
+            "SELECT partition FROM capture_partitions WHERE owner=? AND scope=? AND report=?",
+            (self.owner, self.scope, report_id)).fetchone()
+        if existing is not None and existing[0] != partition:
+            raise ValueError("capture partition already assigned")
+        row = self.db.execute(
+            "SELECT payload FROM captured_reports WHERE owner=? AND scope=? AND id=?",
+            (self.owner, self.scope, report_id)).fetchone()
+        if row is None:
+            raise ValueError("captured report unavailable")
+        report = json.loads(row[0])
+        if report.get("report_digest") != report_id:
+            raise ValueError("captured report identity mismatch")
+        facts = validate_report(report)
+        keys = {("repository", report["repository"])}
+        keys.update(("source", source) for fact in facts for source in fact.source_digests)
+        for kind, value in sorted(keys):
+            prior = self.db.execute(
+                "SELECT partition,scope FROM registry_evidence WHERE owner=? AND kind=? AND value=?",
+                (self.owner, kind, value)).fetchone()
+            if prior is not None:
+                if prior[0] != partition or (partition == "validation" and prior[1] != self.scope):
+                    raise ValueError("capture evidence overlaps an existing experiment holdout")
+            else:
+                self.db.execute("INSERT INTO registry_evidence VALUES (?,?,?,?,?)",
+                                (self.owner, kind, value, partition, self.scope))
+        if existing is None:
+            self.db.execute("INSERT INTO capture_partitions VALUES (?,?,?,?)",
+                            (self.owner, self.scope, report_id, partition))
+
     def record_review(self, report, fact, label, partition, evidence, signature, epoch=None):
         from app.adaptive.experience import review_statement, verify_statement
         if self.experiment is None:
@@ -939,12 +982,13 @@ class LocalKnowledge:
             if existing is not None and existing[0] != payload:
                 raise ValueError("review receipt identity mismatch")
             self._record(example)
+            self._reserve_capture_partition(report, partition)
             if existing is None:
                 self.db.execute("INSERT INTO review_receipts VALUES (?,?,?,?)",
                                 (self.owner, receipt, self.scope, payload))
             return receipt
 
-    def _verify_review_receipt(self, example, policy, cache=None, history=None):
+    def _verify_review_receipt(self, example, policy, cache=None, history=None, *, expected_scope=None):
         from app.adaptive.experience import review_statement, verify_statement
         from app.adaptive.keyring import load_history, key_for
         row = self.db.execute(
@@ -952,6 +996,8 @@ class LocalKnowledge:
             (self.owner, example.review_digest)).fetchone()
         if row is None:
             raise ValueError("signed review receipt missing")
+        if example.partition == "validation" and row[0] != (expected_scope or self.scope):
+            raise ValueError("validation review scope mismatch")
         data = json.loads(row[1])
         statement = data["statement"]
         expected = review_statement(owner=self.owner, scope=row[0],
@@ -963,6 +1009,16 @@ class LocalKnowledge:
             raise ValueError("signed review receipt mismatch")
         if self._captured_fact(row[0], statement["report"], statement["fact"], cache) != example.fact:
             raise ValueError("signed review fact mismatch")
+        if self._has_table("capture_partitions"):
+            assigned = self.db.execute(
+                "SELECT partition FROM capture_partitions WHERE owner=? AND scope=? AND report=?",
+                (self.owner, row[0], statement["report"])).fetchone()
+            if assigned is not None and assigned[0] != example.partition:
+                raise ValueError("signed review capture partition mismatch")
+        if example.partition == "validation" and self.db.execute(
+                "SELECT 1 FROM scan_capture_origins WHERE owner=? AND scope=? AND report=? LIMIT 1",
+                (self.owner, row[0], statement["report"])).fetchone():
+            raise ValueError("production scan captures are development only")
 
     def _register_experiment(self):
         if self.experiment is None:

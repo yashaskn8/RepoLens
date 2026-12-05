@@ -1362,3 +1362,46 @@ def test_signed_key_rotation_and_historical_receipts(tmp_path):
     with pytest.raises((ValueError, KeyError)):
         db.verify_scan_version(new_version)
     db.close()
+
+
+def test_capture_review_assigns_all_source_evidence(tmp_path):
+    from app.adaptive.core import Fact
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("review"))
+    dev, val = _review_keys()
+    db.enroll_reviewers(dev.public_key().public_bytes_raw().hex(),
+                       val.public_key().public_bytes_raw().hex())
+    root, manifest = _git_fixture(tmp_path, {
+        "a.py": "def first() -> int: return None\n",
+        "b.py": "def second() -> int: return 1\n",
+    })
+    report = db.capture_manifest(str(root), manifest)
+    first, second = [Fact(**item) for item in report["facts"]]
+    db.record_review(**_review_args(db, report, report["facts"][0], "positive", "development", dev))
+    rows = db.db.execute("SELECT value FROM registry_evidence WHERE owner=? AND kind='source' AND partition='development'",
+                         (db.owner,)).fetchall()
+    assert {row[0] for row in rows} == {first.source_digest, second.source_digest}
+    assert len(db.examples("development")) == 1
+    assert db.db.execute("SELECT partition FROM capture_partitions").fetchone() == ("development",)
+    db.close()
+
+
+def test_report_reconciles_fact_sources_and_coverage(tmp_path):
+    from copy import deepcopy
+    from app.adaptive.repository import analyze_manifest
+    from app.adaptive.reports import validate_report
+    root, manifest = _git_fixture(tmp_path, {"a.py": "def f() -> int: return None\ndef g() -> int: return 1\n"})
+    db = LocalKnowledge(tmp_path / "registry.db", digest("owner"), digest("report"))
+    report = analyze_manifest(db, str(root), manifest)
+    assert len(validate_report(report)) == 2
+    for mutate in (
+        lambda r: r["facts"][1].update(source_digest=digest("inconsistent")),
+        lambda r: r["coverage"].update(analyzed=0, complete=False),
+        lambda r: r["coverage"].update(source_bytes=0),
+        lambda r: r["facts"][0].update(dependencies=[]),
+    ):
+        candidate = deepcopy(report)
+        mutate(candidate)
+        candidate["report_digest"] = digest({k: v for k, v in candidate.items() if k != "report_digest"})
+        with pytest.raises(ValueError):
+            validate_report(candidate)
+    db.close()
