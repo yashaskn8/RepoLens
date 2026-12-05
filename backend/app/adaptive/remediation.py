@@ -155,3 +155,58 @@ def propose_annotation_repair(knowledge, source, fact, *, version, proposal, int
         "path_digest": fact.path_digest, "diff": diff,
         "limitation": "Changing a return annotation can alter the public contract; caller compatibility and intent require independent verification."}
     return {**report, "report_digest": digest(report)}
+
+
+def propose_manifest_repair(knowledge, repo_dir, manifest, fact, **attestation):
+    """Bind a reviewed hypothesis to an admitted immutable Git blob.
+
+    This is an operator-local evidence handoff, not a canonical PatchProposal.
+    The caller supplies an authorized repository manifest. No worktree content
+    is read, and no file is created or modified by this function.
+    """
+    import re
+    import subprocess
+    from app.adaptive.core import REVISION, source_suffixes
+    from app.adaptive.repository import MAX_MANIFEST_FILES
+    from app.ingestion.git_inventory import GitInventory, InventoryBound
+
+    revision = manifest.commit_sha or manifest.commit_hash
+    if (not isinstance(revision, str) or not REVISION.fullmatch(revision)
+            or manifest.commit_hash != revision or revision != fact.revision
+            or digest(manifest.repository_url) != fact.repository
+            or len(manifest.files) > MAX_MANIFEST_FILES):
+        raise ValueError("repair manifest snapshot mismatch")
+    entries = [entry for entry in manifest.files if digest(entry.path) == fact.path_digest]
+    if len(entries) != 1:
+        raise ValueError("repair source absent or ambiguous in manifest")
+    entry = entries[0]
+    path = entry.path
+    if (not re.fullmatch(r"[A-Za-z0-9_./-]+", path) or
+            any(part in {"", ".", ".."} for part in path.split("/"))
+            or not path.endswith(source_suffixes(fact.vocabulary))
+            or sum(other.path.casefold() == path.casefold() for other in manifest.files) != 1
+            or entry.is_binary or entry.skipped_reason is not None
+            or entry.content_sha256 != fact.source_digest
+            or not 0 <= entry.size_bytes <= MAX_SOURCE):
+        raise ValueError("repair source not admitted")
+    inventory = GitInventory(repo_dir, timeout=2.0)
+    try:
+        tree = inventory.root_tree(revision)
+        item = inventory.path_entry(tree, path)
+        if item is None or item.kind != "blob" or item.mode not in {"100644", "100755"}:
+            raise ValueError("repair source is not a regular immutable blob")
+        raw = inventory.read_object(item.object_id, kind="blob", max_bytes=entry.size_bytes)
+    except (InventoryBound, OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("repair snapshot unavailable") from exc
+    finally:
+        inventory.close()
+    if len(raw) != entry.size_bytes or hashlib.sha256(raw).hexdigest() != fact.source_digest:
+        raise ValueError("repair source identity mismatch")
+    hypothesis = propose_annotation_repair(knowledge, raw, fact, **attestation)
+    payload = {"classification": "REPAIR_EVIDENCE_HANDOFF_ONLY",
+        "repository": fact.repository, "revision": revision, "target_path": path,
+        "path_digest": fact.path_digest, "original_source_digest": fact.source_digest,
+        "hypothesis": hypothesis,
+        "requires_confirmed_finding": True, "requires_approved_fix_plan": True,
+        "requires_independent_patch_verification": True}
+    return {**payload, "handoff_digest": digest(payload)}

@@ -71,6 +71,11 @@ def main():
     repair.add_argument("source")
     repair.add_argument("fact")
     repair.add_argument("attestation")
+    manifest_repair = sub.add_parser("propose-manifest-repair")
+    manifest_repair.add_argument("workspace")
+    manifest_repair.add_argument("manifest")
+    manifest_repair.add_argument("fact")
+    manifest_repair.add_argument("attestation")
     cycle = sub.add_parser("advance-learning-cycle")
     cycle.add_argument("owner_user_id")
     cycle.add_argument("--vocabulary", required=True, choices=sorted(VOCABULARIES))
@@ -180,14 +185,19 @@ def main():
             elif args.command == "read-final-holdout":
                 from app.adaptive.holdout import read_holdout
                 result = read_holdout(db, args.commitment)
-            elif args.command == "propose-annotation-repair":
-                from app.adaptive.remediation import propose_annotation_repair
+            elif args.command in {"propose-annotation-repair", "propose-manifest-repair"}:
+                from app.adaptive.remediation import propose_annotation_repair, propose_manifest_repair
                 fact = Fact(**json.loads(_read(args.fact, 8192)))
                 attestation = json.loads(_read(args.attestation, 4096))
                 expected = {"version", "proposal", "intended_type", "evidence", "signature"}
                 if not isinstance(attestation, dict) or set(attestation) not in (expected, expected | {"epoch"}):
                     raise ValueError("invalid remediation attestation fields")
-                result = propose_annotation_repair(db, _read(args.source, 131072), fact, **attestation)
+                if args.command == "propose-manifest-repair":
+                    from app.ingestion.schemas import RepositoryManifest
+                    manifest = RepositoryManifest.model_validate_json(_read(args.manifest, 8 * 1024 * 1024))
+                    result = propose_manifest_repair(db, args.workspace, manifest, fact, **attestation)
+                else:
+                    result = propose_annotation_repair(db, _read(args.source, 131072), fact, **attestation)
             elif args.command == "advance-learning-cycle":
                 from app.adaptive.cycle import advance_learning_cycle
                 from app.core.database import SessionLocal

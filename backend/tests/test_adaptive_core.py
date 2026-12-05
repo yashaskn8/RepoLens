@@ -1554,6 +1554,23 @@ def test_signed_multilingual_portfolio(tmp_path):
     assert repair["requires_confirmed_finding"] and repair["requires_maintainer_approval"]
     assert '+function f(): string { return "x"; }' in repair["diff"]
     assert (root / "b.ts").read_bytes() == source
+    from app.adaptive.remediation import propose_manifest_repair
+    signed_repair = {**repair_args, "signature": val.sign(raw).hex()}
+    handoff = propose_manifest_repair(db, str(root), manifest, fact, **signed_repair)
+    assert handoff["target_path"] == "b.ts" and handoff["hypothesis"] == repair
+    assert handoff["requires_approved_fix_plan"] and handoff["requires_independent_patch_verification"]
+    (root / "b.ts").write_bytes(b"function f(): number { return 12; }\n")
+    assert propose_manifest_repair(db, str(root), manifest, fact, **signed_repair) == handoff
+    assert (root / "b.ts").read_bytes() != source
+    (root / "b.ts").write_bytes(source)
+    mismatched = manifest.model_copy(deep=True)
+    mismatched.commit_hash = "b" * 40
+    with pytest.raises(ValueError, match="snapshot mismatch"):
+        propose_manifest_repair(db, str(root), mismatched, fact, **signed_repair)
+    mismatched = manifest.model_copy(deep=True)
+    next(entry for entry in mismatched.files if entry.path == "b.ts").content_sha256 = digest("changed")
+    with pytest.raises(ValueError, match="source not admitted"):
+        propose_manifest_repair(db, str(root), mismatched, fact, **signed_repair)
     checkpoints = tmp_path / "checkpoints"
     checkpoints.mkdir()
     with db.db:
