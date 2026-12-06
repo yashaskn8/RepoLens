@@ -821,22 +821,25 @@ def run_orchestrator(args: argparse.Namespace) -> int:
     for arm in arms:
         arm["corpus_root"] = str(corpus_root)
 
-    runs: list[dict[str, Any]] = []
-    for arm in arms:
-        if arm["status"] != "MEASURED":
-            continue
-        for case in cases:
-            source = corpus_root / case[0]
-            try:
-                if _git("rev-parse", "HEAD", cwd=source) != case[2]:
-                    arm["status"] = "FAILED"
-                    arm["reason"] = f"corpus revision mismatch for {case[0]}"
-                    break
-            except (OSError, subprocess.SubprocessError) as exc:
+    measured_arms = [arm for arm in arms if arm["status"] == "MEASURED"]
+    validated_cases = []
+    for case in cases:
+        source = corpus_root / case[0]
+        try:
+            if _git("rev-parse", "HEAD", cwd=source) != case[2]:
+                raise ValueError("corpus revision mismatch")
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            for arm in measured_arms:
                 arm["status"] = "FAILED"
                 arm["reason"] = f"corpus unavailable for {case[0]}: {type(exc).__name__}"
-                break
-            for repetition in range(args.repetitions):
+            continue
+        validated_cases.append(case)
+
+    runs: list[dict[str, Any]] = []
+    for case in validated_cases:
+        for repetition in range(args.repetitions):
+            # Interleave arms within each repetition to limit thermal and load drift.
+            for arm in measured_arms:
                 payload = _invoke_worker(
                     script=script, arm=arm, case=case, output_dir=output_dir,
                     runs=1, acquisition=args.acquisition,
@@ -849,7 +852,8 @@ def run_orchestrator(args: argparse.Namespace) -> int:
                         "case": case[0], "label": f"cold-{repetition + 1}",
                         "error": payload.get("error"), "log": payload.get("log"),
                     })
-            if args.warm:
+        if args.warm:
+            for arm in measured_arms:
                 payload = _invoke_worker(
                     script=script, arm=arm, case=case, output_dir=output_dir,
                     runs=2, acquisition=args.acquisition,
