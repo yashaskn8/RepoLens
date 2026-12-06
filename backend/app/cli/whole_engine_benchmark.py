@@ -121,16 +121,22 @@ def _memory_snapshot() -> tuple[int, int]:
                 ("PeakPagefileUsage", ctypes.c_size_t),
             ]
 
-        counters = ProcessMemoryCounters()
-        counters.cb = ctypes.sizeof(counters)
-        process = ctypes.windll.kernel32.GetCurrentProcess()
-        function = getattr(ctypes.windll.psapi, "GetProcessMemoryInfo", None)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        process = kernel32.GetCurrentProcess()
+        function = getattr(psapi, "GetProcessMemoryInfo", None)
         if function is None:
-            function = getattr(ctypes.windll.kernel32, "K32GetProcessMemoryInfo", None)
-        if function is not None and function(
-            process, ctypes.byref(counters), counters.cb,
-        ):
-            return int(counters.WorkingSetSize), int(counters.PeakWorkingSetSize)
+            function = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+        if function is not None:
+            function.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD,
+            ]
+            function.restype = wintypes.BOOL
+            counters = ProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            if function(process, ctypes.byref(counters), counters.cb):
+                return int(counters.WorkingSetSize), int(counters.PeakWorkingSetSize)
         return 0, 0
     import resource
 
@@ -257,8 +263,8 @@ def _run_single_scan(
     checkpoint_root = Path(tempfile.mkdtemp(prefix="repolens-bench-checkpoint-"))
     checkpoint_db = checkpoint_root / "checkpoint.sqlite3"
 
-    def acquire(repo, branch=None, **kwargs):
-        if repo != repo_url:
+    def acquire(repo_url, branch=None, **kwargs):
+        if repo_url != f"https://github.com/{repository}.git":
             raise ValueError("unexpected repository requested")
         destination = Path(tempfile.mkdtemp(prefix="repolens-bench-scan-"))
         workspaces.append(destination)
@@ -862,6 +868,15 @@ def run_orchestrator(args: argparse.Namespace) -> int:
         arm["samples"] = sum(
             item["samples"] for item in aggregates if item["arm"] == arm["arm"]
         )
+        if arm["status"] == "MEASURED" and arm["samples"] == 0:
+            arm["status"] = "FAILED"
+            arm["reason"] = "all benchmark samples failed"
+    completed_runs = [run for run in runs if run.get("status") == "COMPLETED"]
+    disposition = (
+        "COMPLETED"
+        if completed_runs and not any(arm["status"] == "FAILED" for arm in arms)
+        else ("PARTIAL" if completed_runs else "FAILED")
+    )
     report = {
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -909,12 +924,13 @@ def run_orchestrator(args: argparse.Namespace) -> int:
     report_path.write_text(json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8")
     _write_markdown(report, output_dir / "BENCHMARK_REPORT.md")
     print(json.dumps({
-        "status": "COMPLETED" if runs else "NO_RUNS",
+        "status": disposition,
         "report": str(report_path),
         "runs": len(runs),
+        "completed_runs": len(completed_runs),
         "arms": {arm["arm"]: arm["status"] for arm in arms},
     }, indent=2))
-    return 0 if runs else 1
+    return 0 if disposition == "COMPLETED" else 1
 
 
 def _worker_parser() -> argparse.ArgumentParser:
