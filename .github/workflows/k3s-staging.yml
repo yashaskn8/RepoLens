@@ -1,4 +1,4 @@
-﻿name: ARM64 K3s private deployment
+name: ARM64 K3s private deployment
 on:
   push:
     branches: [main]

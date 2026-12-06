@@ -673,6 +673,7 @@ async def run_verifier_agent(
         return _attest_repository_evidence(
             repo_dir, path, start_line, end_line, commit_hash, active_manifest,
             persistent_index=persistent_index, indexed_files=indexed_files,
+            tenant_id=str(state.get("tenant_id") or ""),
         )
 
     unresolved_without_model = False
