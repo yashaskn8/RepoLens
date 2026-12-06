@@ -384,6 +384,7 @@ async def execute_background_scan(
         if settings.ADAPTIVE_REGISTRY_DIRECTORY:
             from app.adaptive.scan_bridge import analyze_scan_advisories
 
+            adaptive_cache_stats = {"hits": 0, "misses": 0}
             meta["adaptive_analysis"] = await asyncio.to_thread(
                 analyze_scan_advisories,
                 directory=settings.ADAPTIVE_REGISTRY_DIRECTORY,
@@ -396,7 +397,13 @@ async def execute_background_scan(
                 collection_vocabulary=settings.ADAPTIVE_COLLECTION_VOCABULARY,
                 multilingual_portfolio=settings.ADAPTIVE_MULTILINGUAL_PORTFOLIO_ENABLED,
                 use_semantic_cache=settings.ADAPTIVE_SEMANTIC_CACHE_ENABLED,
+                cache_stats=adaptive_cache_stats,
             )
+            meta["adaptive_semantic_cache"] = {
+                "enabled": bool(settings.ADAPTIVE_SEMANTIC_CACHE_ENABLED),
+                "hits": int(adaptive_cache_stats.get("hits", 0)),
+                "misses": int(adaptive_cache_stats.get("misses", 0)),
+            }
         # Store bounded, purely deterministic risk signals separately from the
         # confirmed finding catalog. A heuristic signal is NOT verified malware.
         supply = (evidence_store.scanner_results or {}).get("chainbrain")

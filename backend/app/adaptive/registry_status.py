@@ -6,7 +6,15 @@ authority. This view contains no private paths, raw labels, keys or receipts.
 from pathlib import Path
 import sqlite3
 
-from app.adaptive.core import LocalKnowledge, MAX_RULES, MAX_EXAMPLES, _check_hex, digest
+from app.adaptive.core import (
+    MAX_ACTIVATIONS,
+    MAX_CAPTURES,
+    MAX_EXAMPLES,
+    MAX_RULES,
+    LocalKnowledge,
+    _check_hex,
+    digest,
+)
 from app.adaptive.checkpoint import require_checkpoint
 from app.adaptive.keyring import load_history
 from app.adaptive.scan_bridge import scan_owner_scope
@@ -53,6 +61,7 @@ def registry_status(*, directory, checkpoint_directory, require_external_checkpo
         if len(rows) > MAX_RULES:
             raise ValueError("experiment budget exceeded")
         experiments = []
+        exhausted_budgets = []
         for experiment, scope in rows:
             _check_hex(experiment)
             if scope != digest(["experiment/1", owner, experiment]):
@@ -65,6 +74,8 @@ def registry_status(*, directory, checkpoint_directory, require_external_checkpo
                 if not 0 <= count <= MAX_EXAMPLES:
                     raise ValueError("observation budget exceeded")
                 counts[partition] = count
+                if count >= MAX_EXAMPLES:
+                    exhausted_budgets.append(f"{partition}:{experiment}")
             seal = db.db.execute("SELECT proposal FROM validation_seals WHERE scope=?",
                                  (scope,)).fetchone()
             qualified = False
@@ -78,14 +89,53 @@ def registry_status(*, directory, checkpoint_directory, require_external_checkpo
                         qualified = True
                     except (ValueError, KeyError, TypeError):
                         qualified = False
-            experiments.append({"experiment": experiment, "development_count": counts["development"],
-                "validation_count": counts["validation"], "sealed": seal is not None,
+            experiments.append({
+                "experiment": experiment,
+                "development_count": counts["development"],
+                "validation_count": counts["validation"],
+                "development_capacity_remaining": MAX_EXAMPLES - counts["development"],
+                "validation_capacity_remaining": MAX_EXAMPLES - counts["validation"],
+                "development_exhausted": counts["development"] >= MAX_EXAMPLES,
+                "validation_exhausted": counts["validation"] >= MAX_EXAMPLES,
+                "sealed": seal is not None,
                 "recorded_qualification_passed": qualified,
-                "current": bool(current and current[2] is not None and current[1] == scope)})
+                "current": bool(current and current[2] is not None and current[1] == scope),
+            })
+        activations_used = db.db.execute(
+            "SELECT count(*) FROM registry_versions WHERE owner=?", (owner,),
+        ).fetchone()[0]
+        if not 0 <= activations_used <= MAX_ACTIVATIONS:
+            raise ValueError("activation budget exceeded")
+        captures_used = db.db.execute(
+            "SELECT count(*) FROM captured_reports WHERE owner=?", (owner,),
+        ).fetchone()[0]
+        if not 0 <= captures_used <= MAX_CAPTURES:
+            raise ValueError("capture budget exceeded")
+        active_activations_remaining = max(0, MAX_ACTIVATIONS - 1 - activations_used)
+        if len(rows) >= MAX_RULES:
+            exhausted_budgets.append("experiments")
+        if active_activations_remaining == 0:
+            exhausted_budgets.append("active_activations")
+        if captures_used >= MAX_CAPTURES:
+            exhausted_budgets.append("captures")
+        capacity = {
+            "experiments_used": len(rows),
+            "experiments_limit": MAX_RULES,
+            "experiments_remaining": max(0, MAX_RULES - len(rows)),
+            "activations_used": activations_used,
+            "activations_limit": MAX_ACTIVATIONS,
+            "active_activations_remaining": active_activations_remaining,
+            "disable_slot_reserved": True,
+            "captures_used": captures_used,
+            "captures_limit": MAX_CAPTURES,
+            "captures_remaining": max(0, MAX_CAPTURES - captures_used),
+            "examples_per_partition_limit": MAX_EXAMPLES,
+            "exhausted_budgets": sorted(exhausted_budgets),
+        }
         return _state("available", version=version, vocabulary=vocabulary,
             active=vocabulary is not None, current_authority_verified=current is not None,
             externally_anchored=bool(checkpoint_directory), key_epoch=len(history)-1,
-            roles_enrolled=sorted(history[-1]), experiments=experiments)
+            roles_enrolled=sorted(history[-1]), capacity=capacity, experiments=experiments)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error):
         return _state("unavailable")
     finally:

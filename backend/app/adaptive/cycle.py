@@ -4,7 +4,15 @@ Acquisition, synthesis, and qualification may advance automatically. The
 reviewer labels, validation seal, and activation remain separate explicit
 authorities. A cycle never creates labels or activates a rule.
 """
-from app.adaptive.core import MAX_EXAMPLES, VOCABULARIES, _checked
+from app.adaptive.core import (
+    MAX_ACTIVATIONS,
+    MAX_CAPTURES,
+    MAX_EXAMPLES,
+    MAX_RULES,
+    VOCABULARY,
+    VOCABULARIES,
+    _checked,
+)
 from app.adaptive.keyring import load_history
 from app.adaptive.scan_bridge import scan_owner_scope
 from app.adaptive.scan_experience import import_completed_batch
@@ -32,6 +40,34 @@ def _read_state(knowledge, vocabulary):
         return development, validation, seal, current, cursor[1] if cursor else None
 
 
+def _read_capacity(knowledge, development, validation):
+    base = {
+        "development_exhausted": len(development) >= MAX_EXAMPLES,
+        "validation_exhausted": len(validation) >= MAX_EXAMPLES,
+    }
+    db = getattr(knowledge, "db", None)
+    if db is None:
+        return base
+    experiments_used = db.execute(
+        "SELECT count(*) FROM registry_experiments WHERE owner=?",
+        (knowledge.owner,),
+    ).fetchone()[0]
+    activations_used = db.execute(
+        "SELECT count(*) FROM registry_versions WHERE owner=?",
+        (knowledge.owner,),
+    ).fetchone()[0]
+    captures_used = db.execute(
+        "SELECT count(*) FROM captured_reports WHERE owner=?",
+        (knowledge.owner,),
+    ).fetchone()[0]
+    return {
+        **base,
+        "experiments_remaining": max(0, MAX_RULES - experiments_used),
+        "active_activations_remaining": max(0, MAX_ACTIVATIONS - 1 - activations_used),
+        "captures_remaining": max(0, MAX_CAPTURES - captures_used),
+    }
+
+
 def advance_learning_cycle(knowledge, session, *, owner_user_id, vocabulary, limit=8):
     """Advance at most one bounded batch and one synthesis/qualification.
 
@@ -50,7 +86,8 @@ def advance_learning_cycle(knowledge, session, *, owner_user_id, vocabulary, lim
         return {**report, "status": name, "development_count": len(development),
                 "validation_count": len(validation),
                 "development_capacity_remaining": MAX_EXAMPLES - len(development),
-                "validation_capacity_remaining": MAX_EXAMPLES - len(validation), **fields}
+                "validation_capacity_remaining": MAX_EXAMPLES - len(validation),
+                "registry_capacity": _read_capacity(knowledge, development, validation), **fields}
 
     if seal:
         if knowledge.corpus_digest(validation) != seal[1]:

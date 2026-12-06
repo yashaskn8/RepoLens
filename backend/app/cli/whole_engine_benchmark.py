@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -32,12 +33,26 @@ from pathlib import Path
 from typing import Any, Sequence
 from unittest.mock import MagicMock, patch
 
-SCHEMA = "repolens-whole-engine-benchmark/1"
+SCHEMA = "repolens-whole-engine-benchmark/2"
+CORPUS_SCHEMA = "repolens-benchmark-corpus/1"
+SYNTHETIC_TEST_OWNER_ID = "whole-engine-synthetic-test-owner"
 
 DEFAULT_CASES: tuple[tuple[str, str, str], ...] = (
     ("humanize", "python-humanize/humanize", "2ddb5903cdc1c7e6eb6b083f4f99f73db50aecd9"),
     ("weaviate", "weaviate/weaviate-python-client", "3e548f8f9936fb907566f6e7e7eede40c5274b8b"),
+    ("click", "pallets/click", "874ca2bc1c30d93a4ac6e36a15ed685eafe89097"),
+    ("pluggy", "pytest-dev/pluggy", "fd08ab5f811a9b2fa9124ae8cbbd393221151e2c"),
+    ("attrs", "python-attrs/attrs", "fbff14eeaf817e4b34e9c5727c8d546dc118a346"),
 )
+
+CASE_LICENSES = {
+    "humanize": "MIT",
+    "weaviate": "BSD-3-Clause",
+    "click": "BSD-3-Clause",
+    "pluggy": "MIT",
+    "attrs": "MIT",
+}
+LICENSE_NAMES = ("LICENSE", "LICENSE.txt", "LICENSE.md", "COPYING", "COPYING.txt")
 
 COVERAGE_KEYS = (
     "scanner_coverage",
@@ -91,6 +106,89 @@ def _git(*args: str, cwd: Path) -> str:
         ["git", "-C", str(cwd), *args],
         env=_git_env(), text=True, timeout=60,
     ).strip()
+
+
+def _git_bytes(*args: str, cwd: Path) -> bytes:
+    return subprocess.check_output(
+        ["git", "-C", str(cwd), *args], env=_git_env(), timeout=60,
+    )
+
+
+def _corpus_entry(
+    case: tuple[str, str, str], corpus_root: Path,
+) -> dict[str, Any]:
+    """Describe one pinned snapshot without executing or checking it out."""
+    name, repository, revision = case
+    source = corpus_root / name
+    head = _git("rev-parse", "HEAD", cwd=source)
+    if head != revision:
+        raise ValueError(f"corpus revision mismatch for {name}")
+    files = python_files = total_bytes = 0
+    license_path: str | None = None
+    license_names = {item.upper() for item in LICENSE_NAMES}
+    for line in _git("ls-tree", "-r", "-l", "HEAD", cwd=source).splitlines():
+        metadata, path = line.split("\t", 1)
+        fields = metadata.split()
+        files += 1
+        if path.endswith(".py"):
+            python_files += 1
+        if len(fields) >= 4 and fields[3].isdigit():
+            total_bytes += int(fields[3])
+        if "/" not in path and path.upper() in license_names:
+            license_path = path
+    entry: dict[str, Any] = {
+        "name": name,
+        "repository": f"https://github.com/{repository}",
+        "revision": revision,
+        "license": CASE_LICENSES.get(name, "UNREVIEWED"),
+        "license_file": license_path,
+        "license_sha256": (
+            hashlib.sha256(_git_bytes("show", f"HEAD:{license_path}", cwd=source)).hexdigest()
+            if license_path else None
+        ),
+        "files": files,
+        "python_files": python_files,
+        "source_bytes": total_bytes,
+    }
+    entry["snapshot_digest"] = _sha256_json(entry)
+    return entry
+
+
+def _corpus_manifest(
+    cases: Sequence[tuple[str, str, str]], corpus_root: Path,
+) -> dict[str, Any]:
+    entries = [_corpus_entry(case, corpus_root) for case in cases]
+    return {
+        "schema": CORPUS_SCHEMA,
+        "selection": (
+            "Public permissively licensed Python repositories pinned to immutable "
+            "commits. Selected for small-to-medium source size and pipeline coverage, "
+            "not as a representative or held-out sample."
+        ),
+        "cases": entries,
+        "manifest_digest": _sha256_json(entries),
+    }
+
+
+def _variability(values: Sequence[float]) -> dict[str, float | None]:
+    if not values:
+        return {
+            "mean": None, "stdev": None, "cv_pct": None,
+            "mad": None, "iqr": None, "range": None,
+        }
+    mean = statistics.fmean(values)
+    stdev = statistics.stdev(values) if len(values) > 1 else 0.0
+    median = statistics.median(values)
+    q1 = _percentile(values, 0.25)
+    q3 = _percentile(values, 0.75)
+    return {
+        "mean": round(mean, 3),
+        "stdev": round(stdev, 3),
+        "cv_pct": round(stdev / mean * 100.0, 3) if mean else None,
+        "mad": round(statistics.median([abs(value - median) for value in values]), 3),
+        "iqr": round(q3 - q1, 3) if q1 is not None and q3 is not None else None,
+        "range": round(max(values) - min(values), 3),
+    }
 
 
 def _percentile(values: Sequence[float], quantile: float) -> float | None:
@@ -203,12 +301,20 @@ def _adaptive_summary(metadata: dict[str, Any]) -> dict[str, Any] | None:
     report = value.get("report")
     if isinstance(report, dict):
         summary["report_version"] = report.get("version")
-        hypotheses = report.get("hypotheses")
-        summary["hypothesis_count"] = len(hypotheses) if isinstance(hypotheses, list) else None
+        summary["vocabulary"] = report.get("vocabulary")
+        advisories = report.get("advisories")
+        facts = report.get("facts")
+        summary["advisory_count"] = len(advisories) if isinstance(advisories, list) else 0
+        summary["hypothesis_count"] = summary["advisory_count"]
+        summary["facts_count"] = len(facts) if isinstance(facts, list) else 0
+        summary["coverage"] = report.get("coverage")
         summary["report_digest"] = _sha256_json(report)
     portfolio = value.get("portfolio")
     if isinstance(portfolio, dict):
         summary["portfolio_digest"] = _sha256_json(portfolio)
+    cache_meta = metadata.get("adaptive_semantic_cache")
+    if isinstance(cache_meta, dict):
+        summary["semantic_cache"] = dict(cache_meta)
     return summary
 
 
@@ -317,6 +423,14 @@ def _run_single_scan(
             rows = _finding_rows(findings)
             verdicts = Counter(row["verdict"] or "UNKNOWN" for row in rows)
             current_rss, peak_rss = _memory_snapshot()
+            exact_reuse = metadata.get("exact_analysis_reuse")
+            index_cov = metadata.get("index_coverage") or {}
+            analysis_scope = metadata.get("analysis_scope") or {}
+            files_analyzed = int(
+                index_cov.get("indexed_files")
+                or analysis_scope.get("files_processed")
+                or 0
+            )
             record = {
                 "schema": SCHEMA,
                 "arm": arm,
@@ -334,6 +448,12 @@ def _run_single_scan(
                 "cpu_ms": round(cpu_ms, 3),
                 "rss_bytes": current_rss,
                 "peak_rss_bytes": peak_rss,
+                "files_analyzed": files_analyzed,
+                "exact_analysis_reuse": (
+                    dict(exact_reuse)
+                    if isinstance(exact_reuse, dict)
+                    else {"reused": False, "copied_verified_findings": 0}
+                ),
                 "findings_count": len(rows),
                 "findings_digest": _sha256_json(rows),
                 "findings": rows,
@@ -341,6 +461,7 @@ def _run_single_scan(
                 "abstentions": verdicts.get("POSSIBLE", 0),
                 "coverage": {key: metadata.get(key) for key in COVERAGE_KEYS},
                 "adaptive_analysis": _adaptive_summary(metadata),
+                "adaptive_semantic_cache": metadata.get("adaptive_semantic_cache"),
                 "inference_attempts": sum(attempts.values()) - attempts_before,
                 "observer_errors": observer_errors,
                 "cloud_calls": (metadata.get("ai_cloud_budget") or {}).get("used_cloud_calls"),
@@ -420,6 +541,10 @@ def run_worker(args: argparse.Namespace) -> int:
                 email="whole_engine_benchmark@example.invalid",
                 password="WholeEngineBenchmark12345!",
             )
+            if args.owner_user_id and user.id != args.owner_user_id:
+                user.id = args.owner_user_id
+                db.commit()
+                db.refresh(user)
             auth = AuthService(db)
             raw_session, raw_csrf, _ = auth.create_session(user)
         finally:
@@ -504,6 +629,7 @@ def _prepare_arm(
     python: Path | None,
     registry: str = "",
     checkpoint: str = "",
+    owner_user_id: str = "",
     cache: bool = False,
 ) -> dict[str, Any]:
     record: dict[str, Any] = {
@@ -512,6 +638,7 @@ def _prepare_arm(
         "python": str(python) if python else None,
         "registry": str(registry or ""),
         "checkpoint": str(checkpoint or ""),
+        "owner_user_id": str(owner_user_id or ""),
         "semantic_cache": cache,
     }
     if workspace is None or not workspace.is_dir():
@@ -567,6 +694,8 @@ def _invoke_worker(
         command.extend(["--registry", str(arm["registry"])])
     if arm.get("checkpoint"):
         command.extend(["--checkpoint", str(arm["checkpoint"])])
+    if arm.get("owner_user_id"):
+        command.extend(["--owner-user-id", str(arm["owner_user_id"])])
     if arm.get("semantic_cache"):
         command.append("--cache")
     env = dict(os.environ)
@@ -643,6 +772,25 @@ def _aggregate(runs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
         rss = [int(value["peak_rss_bytes"]) for value in completed if value.get("peak_rss_bytes")]
         findings = [int(value["findings_count"]) for value in completed if value.get("findings_count") is not None]
         digests = {value.get("findings_digest") for value in completed}
+        files_vals = [int(value.get("files_analyzed") or 0) for value in completed]
+        exact_reuse_hits = sum(
+            1 for value in completed
+            if isinstance(value.get("exact_analysis_reuse"), dict)
+            and value["exact_analysis_reuse"].get("reused") is True
+        )
+        adaptive_rows = [
+            value["adaptive_analysis"] for value in completed
+            if isinstance(value.get("adaptive_analysis"), dict)
+        ]
+        adaptive_completed = sum(1 for row in adaptive_rows if row.get("status") == "completed")
+        advisories_total = sum(int(row.get("advisory_count") or 0) for row in adaptive_rows)
+        facts_total = sum(int(row.get("facts_count") or 0) for row in adaptive_rows)
+        cache_rows = [
+            value["adaptive_semantic_cache"] for value in completed
+            if isinstance(value.get("adaptive_semantic_cache"), dict)
+        ]
+        cache_hits_total = sum(int(row.get("hits") or 0) for row in cache_rows)
+        cache_misses_total = sum(int(row.get("misses") or 0) for row in cache_rows)
         p50 = _percentile(elapsed, 0.50)
         aggregates.append({
             "arm": arm,
@@ -656,10 +804,13 @@ def _aggregate(runs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
                 "p99": round(_percentile(elapsed, 0.99), 3) if elapsed else None,
                 "min": round(min(elapsed), 3) if elapsed else None,
                 "max": round(max(elapsed), 3) if elapsed else None,
+                **_variability(elapsed),
             },
             "throughput_scans_per_minute": round(60000.0 / p50, 3) if p50 else None,
             "cpu_ms_p50": round(_percentile(cpu, 0.50), 3) if cpu else None,
+            "cpu_ms": _variability(cpu),
             "peak_rss_bytes_max": max(rss) if rss else None,
+            "files_analyzed": max(files_vals) if files_vals else 0,
             "findings_min": min(findings) if findings else None,
             "findings_max": max(findings) if findings else None,
             "findings_digests": sorted(digest for digest in digests if digest),
@@ -667,8 +818,61 @@ def _aggregate(runs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
             "abstentions_total": sum(
                 int(value.get("abstentions") or 0) for value in completed
             ),
+            "exact_reuse_hits": exact_reuse_hits,
+            "adaptive_completed": adaptive_completed,
+            "adaptive_advisories_total": advisories_total,
+            "adaptive_facts_total": facts_total,
+            "semantic_cache_hits_total": cache_hits_total,
+            "semantic_cache_misses_total": cache_misses_total,
         })
     return aggregates
+
+
+def _compare_pair(
+    candidate: dict[str, Any],
+    baseline: dict[str, Any],
+    *,
+    case: str,
+    mode: str,
+    baseline_arm: str,
+) -> dict[str, Any]:
+    baseline_p50 = baseline["elapsed_ms"]["p50"]
+    candidate_p50 = candidate["elapsed_ms"]["p50"]
+    baseline_cpu = baseline["cpu_ms_p50"]
+    candidate_cpu = candidate["cpu_ms_p50"]
+    candidate_range = (
+        candidate["elapsed_ms"]["min"], candidate["elapsed_ms"]["max"]
+    )
+    baseline_range = (
+        baseline["elapsed_ms"]["min"], baseline["elapsed_ms"]["max"]
+    )
+    return {
+        "case": case,
+        "mode": mode,
+        "candidate_arm": candidate["arm"],
+        "baseline_arm": baseline_arm,
+        "elapsed_p50_delta_pct": (
+            round((candidate_p50 - baseline_p50) / baseline_p50 * 100.0, 3)
+            if baseline_p50 and candidate_p50 is not None else None
+        ),
+        "cpu_p50_delta_pct": (
+            round((candidate_cpu - baseline_cpu) / baseline_cpu * 100.0, 3)
+            if baseline_cpu and candidate_cpu is not None else None
+        ),
+        "candidate_cv_pct": candidate["elapsed_ms"]["cv_pct"],
+        "baseline_cv_pct": baseline["elapsed_ms"]["cv_pct"],
+        "elapsed_ranges_overlap": (
+            candidate_range[0] <= baseline_range[1]
+            and baseline_range[0] <= candidate_range[1]
+            if None not in candidate_range + baseline_range else None
+        ),
+        "findings_digest_match": (
+            candidate["findings_digests"] == baseline["findings_digests"]
+            if candidate["samples"] and baseline["samples"] else None
+        ),
+        "candidate_samples": candidate["samples"],
+        "baseline_samples": baseline["samples"],
+    }
 
 
 def _comparisons(aggregates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -677,35 +881,18 @@ def _comparisons(aggregates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     }
     rows = []
     for (arm, case, mode), candidate in sorted(indexed.items()):
-        if arm not in {"candidate-disabled", "candidate-cache"}:
-            continue
-        baseline = indexed.get(("original-main", case, mode))
-        if baseline is None:
-            continue
-        baseline_p50 = baseline["elapsed_ms"]["p50"]
-        candidate_p50 = candidate["elapsed_ms"]["p50"]
-        baseline_cpu = baseline["cpu_ms_p50"]
-        candidate_cpu = candidate["cpu_ms_p50"]
-        rows.append({
-            "case": case,
-            "mode": mode,
-            "candidate_arm": arm,
-            "baseline_arm": "original-main",
-            "elapsed_p50_delta_pct": (
-                round((candidate_p50 - baseline_p50) / baseline_p50 * 100.0, 3)
-                if baseline_p50 and candidate_p50 is not None else None
-            ),
-            "cpu_p50_delta_pct": (
-                round((candidate_cpu - baseline_cpu) / baseline_cpu * 100.0, 3)
-                if baseline_cpu and candidate_cpu is not None else None
-            ),
-            "findings_digest_match": (
-                candidate["findings_digests"] == baseline["findings_digests"]
-                if candidate["samples"] and baseline["samples"] else None
-            ),
-            "candidate_samples": candidate["samples"],
-            "baseline_samples": baseline["samples"],
-        })
+        if arm in {"candidate-disabled", "candidate-adaptive-test", "candidate-cache"}:
+            baseline = indexed.get(("original-main", case, mode))
+            if baseline is not None:
+                rows.append(_compare_pair(candidate, baseline, case=case, mode=mode, baseline_arm="original-main"))
+        if arm == "candidate-adaptive-test":
+            disabled = indexed.get(("candidate-disabled", case, mode))
+            if disabled is not None:
+                rows.append(_compare_pair(candidate, disabled, case=case, mode=mode, baseline_arm="candidate-disabled"))
+        if arm == "candidate-cache":
+            adaptive = indexed.get(("candidate-adaptive-test", case, mode))
+            if adaptive is not None:
+                rows.append(_compare_pair(candidate, adaptive, case=case, mode=mode, baseline_arm="candidate-adaptive-test"))
     return rows
 
 
@@ -732,33 +919,52 @@ def _write_markdown(report: dict[str, Any], path: Path) -> None:
         )
     lines.extend([
         "",
+        "## Corpus",
+        "",
+        "| Case | Repository | Pin | License | Python files | Snapshot digest |",
+        "| --- | --- | --- | --- | ---: | --- |",
+    ])
+    for entry in report["corpus_manifest"]["cases"]:
+        lines.append(
+            f"| {entry['name']} | {entry['repository']} | "
+            f"`{entry['revision'][:40]}` | {entry['license']} | "
+            f"{entry['python_files']} | `{entry['snapshot_digest'][:16]}` |"
+        )
+    lines.extend([
+        "",
         "## Measurements",
         "",
-        "| Arm | Case | Mode | n | P50 ms | P95 ms | P99 ms | CPU P50 ms | Peak RSS MB | Findings | Consistent |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| Arm | Case | Mode | n | P50 ms | P95 ms | P99 ms | CV % | CPU P50 ms | Peak RSS MB | Files | Findings | Exact Reuse | Adaptive OK | Advisories | Cache Hit/Miss |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |",
     ])
     for item in report["aggregates"]:
         rss = item["peak_rss_bytes_max"]
         lines.append(
             f"| {item['arm']} | {item['case']} | {item['mode']} | {item['samples']} | "
             f"{item['elapsed_ms']['p50']} | {item['elapsed_ms']['p95']} | "
-            f"{item['elapsed_ms']['p99']} | {item['cpu_ms_p50']} | "
+            f"{item['elapsed_ms']['p99']} | {item['elapsed_ms']['cv_pct']} | "
+            f"{item['cpu_ms_p50']} | "
             f"{round(rss / 1048576, 2) if rss else '-'} | "
+            f"{item.get('files_analyzed', 0)} | "
             f"{item['findings_min']}-{item['findings_max']} | "
-            f"{item['findings_consistent']} |"
+            f"{item.get('exact_reuse_hits', 0)} | "
+            f"{item.get('adaptive_completed', 0)} | "
+            f"{item.get('adaptive_advisories_total', 0)} | "
+            f"{item.get('semantic_cache_hits_total', 0)}/{item.get('semantic_cache_misses_total', 0)} |"
         )
     lines.extend([
         "",
-        "## Candidate vs original main",
+        "## Pairwise Comparisons",
         "",
-        "| Case | Mode | Candidate | Elapsed P50 delta | CPU P50 delta | Same findings |",
-        "| --- | --- | --- | ---: | ---: | --- |",
+        "| Case | Mode | Candidate | Baseline | Elapsed P50 delta | CPU P50 delta | Candidate CV % | Baseline CV % | Ranges overlap | Same findings |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
     ])
     for item in report["comparisons"]:
         lines.append(
-            f"| {item['case']} | {item['mode']} | {item['candidate_arm']} | "
+            f"| {item['case']} | {item['mode']} | {item['candidate_arm']} | {item['baseline_arm']} | "
             f"{item['elapsed_p50_delta_pct']}% | {item['cpu_p50_delta_pct']}% | "
-            f"{item['findings_digest_match']} |"
+            f"{item['candidate_cv_pct']} | {item['baseline_cv_pct']} | "
+            f"{item['elapsed_ranges_overlap']} | {item['findings_digest_match']} |"
         )
     lines.extend([
         "",
@@ -772,11 +978,169 @@ def _write_markdown(report: dict[str, Any], path: Path) -> None:
             lines.append(f"| {arm['arm']} | {arm.get('reason') or 'unavailable'} |")
     lines.extend(["", "## Limitations", ""])
     lines.extend(f"- {item}" for item in report["limitations"])
-    lines.extend(["", "## Raw evidence", "", f"- `{path.parent / 'benchmark_report.json'}`", ""])
+    lines.extend([
+        "", "## Raw evidence", "",
+        f"- `{path.parent / 'benchmark_report.json'}`",
+        f"- `{path.parent / 'CORPUS_MANIFEST.json'}`",
+        f"- Run records: `{path.parent / 'runs'}`",
+        f"- Worker logs: `{path.parent / 'logs'}`",
+        "",
+    ])
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def _provision_synthetic_test_registry(base_dir: Path, owner_user_id: str) -> dict[str, Any]:
+    """Provision an isolated synthetic test registry + external checkpoint (never independent accuracy)."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from app.adaptive.checkpoint import authority_checkpoint
+    from app.adaptive.core import Example, Fact, LocalKnowledge, canonical, digest
+    from app.adaptive.experience import approval_statement, review_statement
+    from app.adaptive.scan_bridge import scan_owner_scope
+    from app.ingestion.schemas import AnalysisScope, FileEntry, RepositoryManifest
+
+    if base_dir.exists():
+        shutil.rmtree(base_dir)
+    registry_dir = base_dir / "registries"
+    checkpoint_dir = base_dir / "checkpoints"
+    fixtures_dir = base_dir / "fixtures"
+    registry_dir.mkdir(parents=True)
+    checkpoint_dir.mkdir(parents=True)
+    fixtures_dir.mkdir(parents=True)
+
+    owner = scan_owner_scope(owner_user_id)
+    db = LocalKnowledge(
+        registry_dir / f"{owner}.sqlite3",
+        owner,
+        digest("whole-engine-synthetic-test-experiment"),
+    )
+    try:
+        dev_key = Ed25519PrivateKey.generate()
+        val_key = Ed25519PrivateKey.generate()
+        app_key = Ed25519PrivateKey.generate()
+        db.enroll_reviewers(
+            dev_key.public_key().public_bytes_raw().hex(),
+            val_key.public_key().public_bytes_raw().hex(),
+        )
+        db.enroll_approver(app_key.public_key().public_bytes_raw().hex())
+
+        def make_fixture(name: str, url: str):
+            root = fixtures_dir / name
+            root.mkdir()
+            bodies = {
+                "positive.py": f"# {name}\ndef f() -> int:\n    return None\n",
+                "negative.py": f"# {name}\ndef f() -> int:\n    return 1\n",
+                "ambiguous.py": f"# {name}\ndef f():\n    return None\n",
+            }
+            entries = []
+            for rel, content in bodies.items():
+                raw = content.encode("utf-8")
+                (root / rel).write_bytes(raw)
+                entries.append(FileEntry(
+                    path=rel, language="python", size_bytes=len(raw),
+                    content_sha256=hashlib.sha256(raw).hexdigest(),
+                ))
+            for cmd in (
+                ["init", "-q"],
+                ["config", "user.email", "synthetic@example.invalid"],
+                ["config", "user.name", "Synthetic Test Authority"],
+                ["config", "core.autocrlf", "false"],
+                ["add", "."],
+                ["commit", "-qm", "synthetic fixture"],
+            ):
+                subprocess.run(["git", "-C", str(root), *cmd], env=_git_env(), check=True, timeout=60)
+            rev = _git("rev-parse", "HEAD", cwd=root)
+            return root, RepositoryManifest(
+                repository_url=url, commit_hash=rev, commit_sha=rev,
+                files=entries, total_files=len(entries),
+                total_size_bytes=sum(e.size_bytes for e in entries),
+                analysis_scope=AnalysisScope(),
+            )
+
+        def label_for(fact: dict[str, Any]) -> str:
+            if fact["annotation"] == "unknown":
+                return "ambiguous"
+            return "positive" if fact["returned"] == "none" else "negative"
+
+        def sign_review(report: dict[str, Any], fact: dict[str, Any], label: str, partition: str, key) -> dict[str, Any]:
+            identity = Fact(**fact).identity
+            payload = {
+                "report": report["report_digest"], "fact": identity,
+                "label": label, "partition": partition,
+                "evidence": digest(["synthetic-bench-review", report["report_digest"], identity]),
+            }
+            stmt = review_statement(owner=db.owner, scope=db.scope, **payload)
+            return {**payload, "signature": key.sign(canonical(stmt).encode("ascii")).hex()}
+
+        for idx in range(2):
+            root, manifest = make_fixture(f"dev-{idx}", f"https://example.invalid/synthetic/dev-{idx}")
+            rep = db.capture_manifest(str(root), manifest)
+            for fact in rep["facts"]:
+                db.record_review(**sign_review(rep, fact, label_for(fact), "development", dev_key))
+        proposal = db.propose()
+        if not proposal:
+            raise RuntimeError("synthetic test registry failed to synthesize proposal")
+
+        val_args = []
+        val_examples = []
+        for idx in range(2):
+            root, manifest = make_fixture(f"val-{idx}", f"https://example.invalid/synthetic/val-{idx}")
+            rep = db.capture_manifest(str(root), manifest)
+            for fact in rep["facts"]:
+                lbl = label_for(fact)
+                args = sign_review(rep, fact, lbl, "validation", val_key)
+                stmt = review_statement(
+                    owner=db.owner, scope=db.scope,
+                    **{k: v for k, v in args.items() if k != "signature"},
+                )
+                receipt = digest({"statement": stmt, "signature": args["signature"]})
+                val_examples.append(Example(Fact(**fact), lbl, receipt, "validation"))
+                val_args.append(args)
+        db.seal_validation(proposal, db.corpus_digest(val_examples))
+        for args in val_args:
+            db.record_review(**args)
+        qual = db.validate(proposal)
+        if not qual["passed"]:
+            raise RuntimeError("synthetic validation failed")
+        ev = digest("synthetic-test-activation")
+        app_stmt = approval_statement(
+            owner=db.owner, scope=db.scope, action="activate", expected_version=None,
+            proposal=proposal, qualification=qual["qualification_digest"],
+            target_version=None, evidence=ev,
+        )
+        version = db.apply_approval(
+            action="activate", expected_version=None, proposal=proposal,
+            qualification=qual["qualification_digest"], target_version=None,
+            evidence=ev, signature=app_key.sign(canonical(app_stmt).encode("ascii")).hex(),
+        )
+        db.verify_scan_version(version)
+        with db.db:
+            db.db.execute("BEGIN")
+            checkpoint = authority_checkpoint(db)
+        (checkpoint_dir / f"{owner}.json").write_text(
+            json.dumps(checkpoint, indent=2, sort_keys=True), encoding="utf-8",
+        )
+        return {
+            "classification": "SYNTHETIC_TEST_ONLY",
+            "signing_authority": "EPHEMERAL_TEST_KEYS_NOT_PERSISTED",
+            "accuracy_measured": False,
+            "independent_validation": False,
+            "registry": str(registry_dir),
+            "checkpoint": str(checkpoint_dir),
+            "owner_user_id": owner_user_id,
+            "owner_scope": owner,
+            "version": version,
+            "proposal": proposal,
+            "qualification_digest": qual["qualification_digest"],
+        }
+    finally:
+        db.close()
+
+
 def run_orchestrator(args: argparse.Namespace) -> int:
+    if not 1 <= args.repetitions <= 10:
+        raise SystemExit("--repetitions must be between 1 and 10")
+    if not 1 <= args.warm_samples <= 5:
+        raise SystemExit("--warm-samples must be between 1 and 5")
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     script = Path(__file__).resolve()
@@ -791,17 +1155,34 @@ def run_orchestrator(args: argparse.Namespace) -> int:
         if original_workspace else None
     )
 
+    owner_id = args.adaptive_owner_id or ""
+    registry_path = args.adaptive_registry or ""
+    checkpoint_path = args.adaptive_checkpoint or ""
+    synthetic_info = None
+    if args.provision_synthetic_test_registry:
+        owner_id = owner_id or SYNTHETIC_TEST_OWNER_ID
+        synthetic_info = _provision_synthetic_test_registry(
+            output_dir / "synthetic_test_registry", owner_id,
+        )
+        registry_path = synthetic_info["registry"]
+        checkpoint_path = synthetic_info["checkpoint"]
+
+    adaptive_arm = _prepare_arm(
+        "candidate-adaptive-test", candidate_workspace, candidate_python,
+        registry=registry_path, checkpoint=checkpoint_path,
+        owner_user_id=owner_id, cache=False,
+    )
     cache_arm = _prepare_arm(
         "candidate-cache", candidate_workspace, candidate_python,
-        registry=args.adaptive_registry or "",
-        checkpoint=args.adaptive_checkpoint or "",
-        cache=True,
+        registry=registry_path, checkpoint=checkpoint_path,
+        owner_user_id=owner_id, cache=True,
     )
-    if not args.adaptive_registry:
-        cache_arm.update(
-            status="NOT_MEASURED",
-            reason="No provisioned adaptive registry with an approved version was supplied.",
-        )
+    if not registry_path:
+        for extra in (adaptive_arm, cache_arm):
+            extra.update(
+                status="NOT_MEASURED",
+                reason="No provisioned adaptive registry with an approved version was supplied.",
+            )
     arms = [
         _prepare_arm(
             "original-main", original_workspace, original_python,
@@ -809,6 +1190,7 @@ def run_orchestrator(args: argparse.Namespace) -> int:
         _prepare_arm(
             "candidate-disabled", candidate_workspace, candidate_python,
         ),
+        adaptive_arm,
         cache_arm,
         _prepare_arm(
             "qualified-learned", None, None,
@@ -856,7 +1238,7 @@ def run_orchestrator(args: argparse.Namespace) -> int:
             for arm in measured_arms:
                 payload = _invoke_worker(
                     script=script, arm=arm, case=case, output_dir=output_dir,
-                    runs=2, acquisition=args.acquisition,
+                    runs=args.warm_samples + 1, acquisition=args.acquisition,
                     timeout_seconds=args.timeout_seconds,
                     label="warm",
                 )
@@ -881,6 +1263,11 @@ def run_orchestrator(args: argparse.Namespace) -> int:
         if completed_runs and not any(arm["status"] == "FAILED" for arm in arms)
         else ("PARTIAL" if completed_runs else "FAILED")
     )
+    corpus_manifest = _corpus_manifest(validated_cases, corpus_root)
+    corpus_manifest_path = output_dir / "CORPUS_MANIFEST.json"
+    corpus_manifest_path.write_text(
+        json.dumps(corpus_manifest, indent=2, default=str) + "\n", encoding="utf-8"
+    )
     report = {
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -890,8 +1277,11 @@ def run_orchestrator(args: argparse.Namespace) -> int:
             "Scanners, local models, cloud providers and GitHub delivery are disabled; the run must observe zero inference attempts.",
             "Cold is a fresh OS process and fresh SQLite state per sample.",
             "Warm repeats the scan in the same process after one prime scan; exact-analysis reuse may apply and is reported separately.",
+            "Arms are interleaved within each repetition to limit thermal and load drift.",
             "Wall time is measured around scan execution, excluding provisioning and worker startup.",
             "CPU is process CPU time; peak memory is the process peak working set.",
+            "Variability is reported as standard deviation, coefficient of variation, median absolute deviation, IQR and range.",
+            f"Corpus snapshots are bound by one manifest digest: {corpus_manifest['manifest_digest']}.",
             "Accuracy is not measured. Findings are recorded only for output-consistency comparison.",
         ],
         "environment": {
@@ -902,15 +1292,13 @@ def run_orchestrator(args: argparse.Namespace) -> int:
             "acquisition": args.acquisition,
             "repetitions": args.repetitions,
             "warm": args.warm,
+            "warm_samples_per_arm_case": args.warm_samples if args.warm else 0,
             "database": "sqlite-in-memory (worker) with isolated per-process application database",
             "inference": "disabled",
             "scanner_binaries": "disabled",
         },
-        "cases": [
-            {"name": name, "repository": repository, "revision": revision,
-             "corpus_head": _git("rev-parse", "HEAD", cwd=corpus_root / name)}
-            for name, repository, revision in cases
-        ],
+        "corpus_manifest": corpus_manifest,
+        "synthetic_test_registry": synthetic_info,
         "arms": arms,
         "runs": runs,
         "aggregates": aggregates,
@@ -921,7 +1309,7 @@ def run_orchestrator(args: argparse.Namespace) -> int:
             "No qualified adaptive candidate, signed activation checkpoint or independent holdout was available.",
             "Warm samples may use the product's exact-analysis reuse path; they are not an external semantic-cache benchmark.",
             "No accuracy, precision or recall claim is made; these are performance and output-consistency measurements only.",
-            "The corpus is a two-repository known-regression sample, not a representative or held-out benchmark.",
+            f"The corpus is a {len(validated_cases)}-repository convenience sample selected for size and coverage, not a representative or held-out benchmark.",
         ],
     }
     report_path = output_dir / "benchmark_report.json"
@@ -949,6 +1337,7 @@ def _worker_parser() -> argparse.ArgumentParser:
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--registry", default="")
     parser.add_argument("--checkpoint", default="")
+    parser.add_argument("--owner-user-id", default="")
     parser.add_argument("--cache", action="store_true")
     parser.add_argument("--acquisition", choices=("copy", "clone"), default="copy")
     return parser
@@ -963,12 +1352,15 @@ def _orchestrator_parser() -> argparse.ArgumentParser:
     parser.add_argument("--original-workspace")
     parser.add_argument("--original-python")
     parser.add_argument("--cases", help="Comma-separated case names (default: all)")
-    parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--warm", action="store_true")
+    parser.add_argument("--warm-samples", type=int, default=3)
     parser.add_argument("--acquisition", choices=("copy", "clone"), default="copy")
     parser.add_argument("--timeout-seconds", type=int, default=2400)
     parser.add_argument("--adaptive-registry")
     parser.add_argument("--adaptive-checkpoint")
+    parser.add_argument("--adaptive-owner-id")
+    parser.add_argument("--provision-synthetic-test-registry", action="store_true")
     return parser
 
 
