@@ -1,6 +1,7 @@
 """Opt-in PostgreSQL persistence, recovery, and pgvector integration proofs."""
 
 from dataclasses import replace
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import subprocess
@@ -12,9 +13,12 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 from app.graph.persistent import PersistentRepositoryGraph
-from app.indexing.facts import select_candidates
+from app.indexing.facts import search_postings, select_candidates
 from app.indexing.persistent import IndexLimits, PersistentIndex
 from app.ingestion.git_inventory import InventoryBound
+from app.llm import workflow_contracts
+from app.models.execution import WorkAttemptModel, WorkItemModel
+from app.models.user import UserModel
 from tests.test_alembic_migrations import _get_alembic_config
 
 
@@ -44,6 +48,43 @@ def _repository(path: Path) -> tuple[str, str]:
     return str(path), sha
 
 
+def test_postgres_execution_lineage_preserves_durable_attempt_identity(monkeypatch):
+    config = _get_alembic_config(_driver_url())
+    command.upgrade(config, "head")
+    engine = create_engine(_driver_url())
+    try:
+        with engine.connect() as connection, connection.begin() as transaction:
+            tenant_id, work_id, resource_id = (str(uuid4()) for _ in range(3))
+            connection.execute(UserModel.__table__.insert().values(
+                id=tenant_id, email=f"{tenant_id}@invalid", password_hash="not-used",
+            ))
+            connection.execute(WorkItemModel.__table__.insert().values(
+                id=work_id, tenant_id=tenant_id, request_id="lineage-request", requested_by=tenant_id,
+                policy_snapshot_id="lineage-policy", work_kind="SCAN", resource_type="SCAN", resource_id=resource_id,
+                idempotency_key=resource_id, request_digest="a" * 64, resource_profile="SMALL_REPO_SCAN",
+                deadline_at=datetime(2030, 1, 1, tzinfo=timezone.utc),
+            ))
+            first, latest = str(uuid4()), str(uuid4())
+            connection.execute(WorkAttemptModel.__table__.insert(), [
+                {"id": first, "work_item_id": work_id, "attempt_number": 1,
+                 "worker_id": "worker", "policy_snapshot_id": "lineage-policy"},
+                {"id": latest, "work_item_id": work_id, "attempt_number": 2,
+                 "worker_id": "worker", "policy_snapshot_id": "lineage-policy"},
+            ])
+            monkeypatch.setattr(
+                workflow_contracts, "SessionLocal",
+                sessionmaker(bind=connection, join_transaction_mode="create_savepoint"),
+            )
+            lineage = workflow_contracts.lineage_for_scan(
+                resource_id, prompt_template_version="bug/1", output_schema_version=None, evidence={}
+            )
+            assert (lineage.tenant_id, lineage.work_item_id, lineage.attempt_id) == (tenant_id, work_id, latest)
+            assert (lineage.request_id, lineage.policy_snapshot_id) == ("lineage-request", "lineage-policy")
+            transaction.rollback()
+    finally:
+        engine.dispose()
+
+
 def test_postgres_persistent_index_pin_candidates_reader_writer_and_timeout(tmp_path):
     config = _get_alembic_config(_driver_url())
     command.upgrade(config, "head")
@@ -62,6 +103,9 @@ def test_postgres_persistent_index_pin_candidates_reader_writer_and_timeout(tmp_
                              repo_dir=repo, commit_sha=sha, limits=limits)
     reader.open_snapshot(first.snapshot_id)
     assert PersistentRepositoryGraph(reader).get_node("file:service.py") is not None
+    hits = search_postings(reader, "refresh value")
+    assert hits
+    assert all(reader.load_chunk(chunk_id).file_path == "service.py" for chunk_id, _ in hits)
     first._acquire_writer()
     try:
         contender_db = sessions()
@@ -94,4 +138,92 @@ def test_postgres_migration_round_trip_on_explicit_disposable_database():
             expected.add("code_embeddings")
         assert expected.issubset(tables)
     finally:
+        engine.dispose()
+
+
+def test_postgres_durable_execution_foreign_key_order_and_savepoint():
+    """Require real PostgreSQL FK enforcement for enqueue and lease admission."""
+    from app.models.user import UserModel
+    from tests.test_execution_platform_kernel import _assert_fk_ordered_execution
+
+    command.upgrade(_get_alembic_config(_driver_url()), "head")
+    engine = create_engine(_driver_url(), pool_pre_ping=True, pool_timeout=2)
+    session = sessionmaker(bind=engine, expire_on_commit=False)()
+    tenant_id = str(uuid4())
+    try:
+        assert session.get_bind().dialect.name == "postgresql"
+        session.add(UserModel(id=tenant_id, email=f"{tenant_id}@invalid.example",
+                              password_hash="fixture-only", role="USER"))
+        session.flush()
+        _assert_fk_ordered_execution(session, tenant_id)
+    finally:
+        # Keep the fixture's user, work, leases and capacity updates disposable.
+        session.rollback()
+        session.close()
+        engine.dispose()
+
+
+
+def test_postgres_durable_execution_concurrent_enqueue_is_idempotent():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from app.execution.engine import DurableExecutionEngine
+    from app.models.execution import RequestBudgetModel, WorkItemModel
+    from app.models.user import UserModel
+    from tests.test_execution_platform_kernel import _request
+
+    command.upgrade(_get_alembic_config(_driver_url()), "head")
+    engine = create_engine(_driver_url(), pool_pre_ping=True, pool_timeout=2,
+                           connect_args={"options": "-c statement_timeout=5000"})
+    sessions = sessionmaker(bind=engine)
+    tenant = str(uuid4())
+    request = replace(_request(f"concurrent-{tenant}", resource_id=str(uuid4())),
+                      tenant_id=tenant, requested_by=f"user:{tenant}")
+    start = Barrier(2, timeout=10)
+
+    def submit():
+        with sessions() as db:
+            start.wait()
+            return DurableExecutionEngine(db).enqueue(request)
+
+    try:
+        with sessions.begin() as db:
+            db.add(UserModel(id=tenant, email=f"{tenant}@invalid.example",
+                             password_hash="fixture-only", role="USER"))
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(submit) for _ in range(2)]
+            results = [future.result(timeout=15) for future in futures]
+        assert results[0].work_item_id == results[1].work_item_id
+        assert sorted(result.reused for result in results) == [False, True]
+        with sessions() as db:
+            assert db.query(WorkItemModel).filter_by(tenant_id=tenant).count() == 1
+            assert db.query(RequestBudgetModel).filter_by(work_item_id=results[0].work_item_id).count() == 1
+    finally:
+        with sessions.begin() as db:
+            db.query(WorkItemModel).filter_by(tenant_id=tenant).delete()
+            db.query(UserModel).filter_by(id=tenant).delete()
+        engine.dispose()
+
+
+
+def test_postgres_durable_execution_dispatch_respects_production_authority(monkeypatch):
+    from app.models.execution import WorkItemModel
+    from app.models.user import UserModel
+    from tests.test_execution_platform_kernel import _assert_production_dispatch_scope
+
+    command.upgrade(_get_alembic_config(_driver_url()), "head")
+    engine = create_engine(_driver_url(), pool_pre_ping=True, pool_timeout=2)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
+    tenant = str(uuid4())
+    try:
+        with sessions.begin() as db:
+            db.add(UserModel(id=tenant, email=f"{tenant}@invalid.example",
+                             password_hash="fixture-only", role="USER"))
+        with sessions() as db:
+            _assert_production_dispatch_scope(db, monkeypatch, sessions, tenant)
+    finally:
+        with sessions.begin() as db:
+            db.query(WorkItemModel).filter_by(tenant_id=tenant).delete()
+            db.query(UserModel).filter_by(id=tenant).delete()
         engine.dispose()

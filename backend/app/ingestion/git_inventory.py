@@ -1,6 +1,6 @@
 """Bounded passive Git object reads. No worktree programs or filters execute."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 import os
 import re
@@ -29,13 +29,12 @@ class GitInventory:
         self._batch_lock = threading.Lock()
 
     def _open(self, *args: str, input_pipe: bool = False):
-        if os.environ.get("REPOLENS_STAGING_PUBLIC_GIT") == "1":
-            from app.ingestion.clone import safe_git_environment
-            env = safe_git_environment()
-        else:
-            env = dict(os.environ)
+        # A passive object reader must never use ambient repository pointers,
+        # object alternates, or a promisor remote.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                   GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+                   GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0",
+                   GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
         return subprocess.Popen(
             ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
              "-c", "core.pager=cat", *args], cwd=self.repo_dir, env=env,
@@ -76,7 +75,7 @@ class GitInventory:
 
     def read_object(self, oid: str, *, kind: str, max_bytes: int) -> bytes:
         self.validate_oid(oid)
-        if kind not in {"blob", "tree"}:
+        if kind not in {"blob", "tree", "commit"}:
             raise InventoryBound("unsupported Git object kind")
         with self._batch_lock:
             process = self._batch_process
@@ -130,11 +129,18 @@ class GitInventory:
                 process.kill()
                 process.wait()
 
+    @staticmethod
+    def validate_path(path: str) -> str:
+        if (not path or path.startswith("/")
+                or any(part in {"", ".", ".."} for part in path.split("/"))
+                or "\\" in path or "\x00" in path):
+            raise InventoryBound("unsupported_path_identity")
+        return path
+
     def path_entry(self, tree_oid: str, path: str) -> TreeEntry | None:
         """Exact immutable lookup; no wildcard expansion or working-tree reads."""
         self.validate_oid(tree_oid)
-        if not path or path.startswith("/") or any(part in {"", ".", ".."} for part in path.split("/")) or "\\" in path or "\x00" in path:
-            raise InventoryBound("unsupported_path_identity")
+        self.validate_path(path)
         process = self._open("--literal-pathspecs", "ls-tree", "-z", tree_oid, "--", path)
         timer = threading.Timer(self.timeout, process.kill)
         timer.daemon = True
@@ -159,6 +165,71 @@ class GitInventory:
                 process.kill()
             process.wait()
             process.stdout.close()
+
+    def path_entries(self, tree_oid: str, paths: Sequence[str], *,
+                     max_batch_paths: int = 64, max_batch_chars: int = 8192) -> dict[str, TreeEntry]:
+        """Batched exact immutable path lookup using literal pathspecs only."""
+        self.validate_oid(tree_oid)
+        unique_paths: list[str] = []
+        seen: set[str] = set()
+        for path in paths:
+            self.validate_path(path)
+            if path not in seen:
+                seen.add(path)
+                unique_paths.append(path)
+        if not unique_paths:
+            return {}
+        found: dict[str, TreeEntry] = {}
+        index = 0
+        while index < len(unique_paths):
+            chunk: list[str] = []
+            chunk_chars = 0
+            while index < len(unique_paths) and len(chunk) < max_batch_paths:
+                candidate = unique_paths[index]
+                added = len(candidate) + 1
+                if chunk and (
+                    chunk_chars + added > max_batch_chars
+                    or any(
+                        candidate.startswith(existing + "/") or existing.startswith(candidate + "/")
+                        for existing in chunk
+                    )
+                ):
+                    break
+                chunk.append(candidate)
+                chunk_chars += added
+                index += 1
+            chunk_set = set(chunk)
+            max_bytes = self.max_record_bytes * len(chunk)
+            process = self._open("--literal-pathspecs", "ls-tree", "-z", tree_oid, "--", *chunk)
+            timer = threading.Timer(self.timeout, process.kill)
+            timer.daemon = True
+            timer.start()
+            try:
+                result = process.stdout.read(max_bytes + 1)
+                if len(result) > max_bytes or process.wait(timeout=self.timeout) != 0:
+                    raise InventoryBound("path_lookup_incomplete")
+                if not result:
+                    continue
+                if not result.endswith(b"\0"):
+                    raise InventoryBound("path_lookup_incomplete")
+                for record in result[:-1].split(b"\0"):
+                    if not record or len(record) > self.max_record_bytes:
+                        raise InventoryBound("ambiguous_path_lookup")
+                    header, raw_name = record.split(b"\t", 1)
+                    mode, kind, oid = header.decode("ascii").split(" ")
+                    name = raw_name.decode("utf-8", errors="strict")
+                    if name not in chunk_set:
+                        raise InventoryBound("path_lookup_mismatch")
+                    if name in found:
+                        raise InventoryBound("ambiguous_path_lookup")
+                    found[name] = TreeEntry(mode, kind, self.validate_oid(oid), name)
+            finally:
+                timer.cancel()
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+                process.stdout.close()
+        return found
 
     def entries(self, tree_oid: str) -> Iterator[TreeEntry]:
         self.validate_oid(tree_oid)

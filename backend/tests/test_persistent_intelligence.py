@@ -349,10 +349,10 @@ def indexed_repository(tmp_path):
     def git(*args):
         return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args], cwd=repo).decode().strip()
     git("init", "-q")
-    (repo / "a.py").write_text("def load(value):\n    return value\n", encoding="utf-8")
-    (repo / "b.py").write_text("async def refresh():\n    time.sleep(1)\n", encoding="utf-8")
+    (repo / "a.py").write_text("def load(value):\n    return value\n", encoding="utf-8", newline="\n")
+    (repo / "b.py").write_text("async def refresh():\n    time.sleep(1)\n", encoding="utf-8", newline="\n")
     (repo / "vendor").mkdir()
-    (repo / "vendor" / "unsafe.py").write_text("raise RuntimeError('never execute')", encoding="utf-8")
+    (repo / "vendor" / "unsafe.py").write_text("raise RuntimeError('never execute')", encoding="utf-8", newline="\n")
     git("add", ".")
     git("commit", "-qm", "fixture")
     engine = create_engine("sqlite://")
@@ -362,6 +362,150 @@ def indexed_repository(tmp_path):
             return PersistentIndex(db, tenant_id=tenant, repository_url="https://github.com/fixture/repo", repo_dir=str(repo), commit_sha=git("rev-parse", "HEAD"), limits=limits)
         yield repo, git, db, index
     engine.dispose()
+
+
+def test_verifier_attests_sealed_source_outside_manifest_without_trusting_the_worktree(indexed_repository):
+    from app.agents import verifier
+    from app.analysis.store import EvidenceStore
+    from app.ingestion.schemas import FileEntry
+
+    repo, _, _, factory = indexed_repository
+    index = factory(limits=replace(IndexLimits(), manifest_files=1))
+    try:
+        manifest = index.build_manifest()
+        assert [file.path for file in manifest.files] == ["a.py"]
+        store = EvidenceStore(manifest)
+        store.persistent_index = index
+        authority = {
+            "snapshot_id": index.snapshot_id, "tenant_id": index.tenant_id,
+            "repository_id": index.repository_id, "commit_sha": index.commit_sha,
+            "producer_digest": index.producer,
+        }
+        state = {
+            "tenant_id": index.tenant_id, "repository_url": index.repository_url,
+            "manifest_summary": {"index_authority": authority},
+        }
+        assert verifier._active_attestation_index(state, store, str(repo), index.commit_sha) is index
+        for field in authority:
+            other_authority = {**authority, field: "foreign"}
+            other_state = {**state, "manifest_summary": {"index_authority": other_authority}}
+            assert verifier._active_attestation_index(other_state, store, str(repo), index.commit_sha) is None
+        assert verifier._active_attestation_index({**state, "tenant_id": "other"}, store, str(repo), index.commit_sha) is None
+        assert verifier._active_attestation_index(state, store, str(repo), "b" * 40) is None
+
+        (repo / "b.py").unlink()
+        files = {}
+
+        def attest(path, start=1, end=2, manifest=manifest):
+            return verifier._attest_repository_evidence(
+                str(repo), path, start, end, index.commit_sha, manifest,
+                persistent_index=index, indexed_files=files,
+            )
+
+        with patch.object(index.inventory, "read_object", wraps=index.inventory.read_object) as read:
+            accepted, reason = attest("b.py")
+            assert accepted and not reason and accepted.code_snippet == "async def refresh():\n    time.sleep(1)\n"
+            assert attest("b.py", 2, 2)[0].code_snippet == "    time.sleep(1)\n"
+            assert attest("b.py", 0, 1)[0] is None
+            assert attest("b.py", 1, 3)[0] is None
+            assert read.call_count == 1
+        assert attest("vendor/unsafe.py")[0] is None
+        assert attest("../b.py")[0] is None
+        assert attest(".git/config")[0] is None
+        with patch.object(verifier, "MAX_INDEXED_ATTESTATION_FILES", len(files)):
+            assert "budget exhausted" in attest("unlisted.py")[1]
+
+        files.clear()
+        raw = b"async def refresh():\n    time.sleep(9)\n"
+        with patch.object(index.inventory, "read_object", return_value=raw):
+            assert attest("b.py")[0] is None
+        files.clear()
+        excluded = manifest.model_copy(update={"files": [
+            FileEntry(path="b.py", skipped_reason="excluded_by_manifest"),
+        ]})
+        with patch.object(index, "file_projection", side_effect=AssertionError("explicit skip must win")):
+            assert attest("b.py", manifest=excluded)[0] is None
+    finally:
+        index.close()
+
+
+@pytest.mark.asyncio
+async def test_persistent_retrieval_prioritizes_a_query_identifier_over_prose(indexed_repository):
+    from app.graph.persistent import PersistentRepositoryGraph
+    from app.retrieval.schemas import RetrievalQuery
+    from app.retrieval.service import RetrievalService
+
+    repo, git, _, factory = indexed_repository
+    decoys = "\n".join(
+        f"def archived_{i}():\n    '''{('retry_delay count ' * 16).strip()}'''\n    return 0\n"
+        for i in range(24)
+    )
+    (repo / "archive.py").write_text(decoys, encoding="utf-8")
+    (repo / "policy.py").write_text("def retry_delay(count):\n    return count * 2\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "retrieval fixture")
+    index = factory()
+    try:
+        index.build_manifest()
+        service = RetrievalService(
+            chunks=[], persistent_index=index, repository_graph=PersistentRepositoryGraph(index),
+        )
+        hits = await service.retrieve(RetrievalQuery(query="retry_delay count", top_k=10, use_reranker=False))
+        direct = await service.retrieve(RetrievalQuery(query="archive.py", top_k=1, use_reranker=False))
+    finally:
+        index.close()
+
+    assert hits[0].chunk.file_path == "policy.py"
+    assert hits[0].chunk.symbol == "retry_delay"
+    assert direct[0].chunk.file_path == "archive.py"
+
+
+def test_persistent_mixed_query_does_not_expand_a_common_identifier(indexed_repository):
+    from app.retrieval.service import RetrievalService
+
+    repo, git, _, factory = indexed_repository
+    for i in range(10):
+        (repo / f"module_{i}.py").write_text("def decode_item(value):\n    return value\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "common symbol fixture")
+    index = factory()
+    try:
+        index.build_manifest()
+        service = RetrievalService(chunks=[], persistent_index=index)
+        assert service._search_exact("decode_item value") == []
+        assert len(service._search_exact("decode_item")) == 10
+    finally:
+        index.close()
+
+
+def test_lexical_postings_hydrate_active_keys_in_one_batch(indexed_repository):
+    from sqlalchemy import event
+    from app.indexing.facts import search_postings
+
+    repo, git, db, factory = indexed_repository
+    for i in range(10):
+        (repo / f"job_{i}.py").write_text("def schedule(job):\n    return attempt(job)\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "postings scope fixture")
+    index = factory()
+    engine = db.get_bind()
+    statements = []
+
+    def count_postings(_conn, _cursor, statement, *_args):
+        if "FROM index_postings" in statement:
+            statements.append(statement)
+
+    try:
+        index.build_manifest()
+        event.listen(engine, "before_cursor_execute", count_postings)
+        hits = search_postings(index, "schedule attempt")
+    finally:
+        if event.contains(engine, "before_cursor_execute", count_postings):
+            event.remove(engine, "before_cursor_execute", count_postings)
+        index.close()
+
+    assert len(hits) == 10
+    assert len(statements) == 3
 
 
 def test_warm_projection_reuse_does_not_parse_or_read_source(indexed_repository):
@@ -723,11 +867,12 @@ async def test_persistent_retrieval_reuses_snapshot_metadata_without_changing_ev
     index = factory()
     index.build_manifest()
     query = RetrievalQuery(query="b.py", use_reranker=False, analysis_intent="bug")
-    statements = []
+    statements = {"index_entries": [], "index_projections": []}
 
     def record(_conn, _cursor, statement, _params, _context, _many):
-        if "FROM index_entries" in statement:
-            statements.append(statement)
+        for table, reads in statements.items():
+            if f"FROM {table}" in statement:
+                reads.append(statement)
 
     engine = index.db.get_bind()
     retained = RetrievalService(chunks=[], persistent_index=index, repository_graph=PersistentRepositoryGraph(index))
@@ -736,13 +881,14 @@ async def test_persistent_retrieval_reuses_snapshot_metadata_without_changing_ev
     try:
         with patch("app.retrieval.lazy_chunks.retain_snapshot_metadata", return_value=nullcontext()):
             before = await control.retrieve(query)
-        before_count = len(statements)
-        statements.clear()
+        before_count = {table: len(reads) for table, reads in statements.items()}
+        for reads in statements.values():
+            reads.clear()
         after = await retained.retrieve(query)
     finally:
         event.remove(engine, "before_cursor_execute", record)
     assert [row.model_dump() for row in after] == [row.model_dump() for row in before]
-    assert 0 < len(statements) < before_count
+    assert all(0 < len(reads) < before_count[table] for table, reads in statements.items())
 
     # Failures must also detach the temporary SQLAlchemy event listener.
     with (patch("app.retrieval.lazy_chunks.event.remove", wraps=event.remove) as removed,

@@ -3,6 +3,8 @@
 import os
 import subprocess
 import tempfile
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 import pytest
@@ -78,8 +80,6 @@ REPO_URL = "https://github.com/fastapi/fastapi"
 
 
 def test_production_comparison_fails_before_allocating_either_workspace(monkeypatch):
-    from types import SimpleNamespace
-
     from app.ingestion.acquisition_boundary import AcquisitionEnforcementUnavailable
 
     snapshot_service = RepositorySnapshotService(settings=SimpleNamespace(is_production=True))
@@ -95,6 +95,59 @@ def test_production_comparison_fails_before_allocating_either_workspace(monkeypa
             base_commit_sha=BASE_SHA,
             head_commit_sha=HEAD_SHA,
         )
+
+
+@pytest.mark.parametrize("fail_head", [False, True])
+def test_production_comparison_uses_leased_isolated_acquisition(monkeypatch, fail_head):
+    from app.execution import context, isolated_scan, worker_admission_socket
+    from app.execution.worker_contracts import IsolationBrokerError
+
+    analysis_id, tenant_id = str(uuid4()), str(uuid4())
+    settings = SimpleNamespace(
+        is_production=True, MAX_REPO_FILES=10, MAX_FILE_SIZE_BYTES=1024,
+        MAX_TOTAL_SOURCE_BYTES=4096,
+    )
+    claim_calls = []
+    acquisitions = []
+    provider = object()
+    monkeypatch.setattr(context, "assert_current_claim", lambda **scope: claim_calls.append(scope))
+    monkeypatch.setattr(worker_admission_socket, "WorkerBrokerClient", lambda _settings: provider)
+
+    class Acquisition:
+        def __init__(self, actual_settings, actual_provider, **scope):
+            assert actual_settings is settings and actual_provider is provider
+            assert scope == {
+                "scan_id": analysis_id, "tenant_id": tenant_id,
+                "repository": REPO_URL + ".git", "work_kind": "CHANGE_ANALYSIS",
+            }
+
+        def acquire(self, workspace, archive, *, commit, branch):
+            acquisitions.append((workspace, archive, commit))
+            assert branch is None and workspace.is_dir() and not archive.exists()
+            (workspace / "source.py").write_text("pass\n")
+            archive.write_bytes(b"fixture")
+            if fail_head and commit == HEAD_SHA:
+                raise IsolationBrokerError("fixture acquisition failed")
+
+    monkeypatch.setattr(isolated_scan, "IsolatedScanExecution", Acquisition)
+    snapshots = RepositorySnapshotService(settings=settings)
+    monkeypatch.setattr(snapshots, "materialize_snapshot_from_metadata",
+                        lambda **_kwargs: pytest.fail("production must never invoke local Git"))
+    service = ComparisonSnapshotService(snapshots, settings)
+    arguments = dict(repository_url=REPO_URL, base_commit_sha=BASE_SHA, head_commit_sha=HEAD_SHA,
+                     analysis_id=analysis_id, tenant_id=tenant_id)
+    if fail_head:
+        with pytest.raises(ComparisonSnapshotError, match="fixture acquisition failed"):
+            service.acquire_comparison_workspaces_from_metadata(**arguments)
+    else:
+        pair = service.acquire_comparison_workspaces_from_metadata(**arguments)
+        assert (Path(pair.base_workspace) / "source.py").is_file()
+        assert (Path(pair.head_workspace) / "source.py").is_file()
+        service.release_comparison_workspaces(pair.base_workspace, pair.head_workspace)
+    assert claim_calls == [dict(work_kind="CHANGE_ANALYSIS", resource_type="CHANGE_ANALYSIS",
+                                resource_id=analysis_id, tenant_id=tenant_id, required=True)]
+    assert [entry[2] for entry in acquisitions] == [BASE_SHA, HEAD_SHA]
+    assert all(not workspace.exists() and not archive.parent.exists() for workspace, archive, _ in acquisitions)
 
 
 def test_exact_dual_revision_reconstruction_success():

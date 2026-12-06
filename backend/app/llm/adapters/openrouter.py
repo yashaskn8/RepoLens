@@ -83,8 +83,14 @@ class OpenRouterAdapter(BaseLLMAdapter):
                 )
 
             choice = choices[0]
-            content_text = choice.get("message", {}).get("content", "")
+            content_text = choice.get("message", {}).get("content")
             finish_reason = choice.get("finish_reason")
+            if not isinstance(content_text, str):
+                raise LLMResponseValidationError(
+                    f"OpenRouter returned empty or non-text content (finish_reason={finish_reason}).",
+                    provider=self.provider,
+                    model=model,
+                )
 
             usage = data.get("usage", {})
             prompt_tokens = usage.get("prompt_tokens")

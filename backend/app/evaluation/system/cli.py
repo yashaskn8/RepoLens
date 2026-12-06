@@ -54,6 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--suite", choices=[item.value for item in SystemEvalSuite], default="ALL")
     run.add_argument("--provider", choices=[item.value for item in LLMProvider])
     run.add_argument("--model", help="Exact candidate model ID; required for live runs.")
+    run.add_argument("--verifier-provider", choices=[item.value for item in LLMProvider])
+    run.add_argument("--verifier-model", help="Optional independent verifier model ID for live full-analysis runs.")
     run.add_argument("--allow-live", action="store_true", help="Explicitly allow provider calls.")
     run.add_argument("--trials", type=int, default=DEVELOPMENT_TRIALS_PER_CASE)
     run.add_argument("--max-cases", type=int, default=3)
@@ -91,6 +93,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError("live runs require the explicit --allow-live flag")
             if mode == SystemEvalMode.LIVE and (not args.provider or not args.model):
                 raise ValueError("live runs require an exact --provider and --model")
+            if (args.verifier_provider is None) != (args.verifier_model is None):
+                raise ValueError("--verifier-provider and --verifier-model must either both be set or both omitted")
+            if args.verifier_provider is not None:
+                if mode != SystemEvalMode.LIVE or args.scope != "full-analysis":
+                    raise ValueError("--verifier-provider and --verifier-model require live full-analysis scope")
+                if args.verifier_provider == args.provider:
+                    raise ValueError("--verifier-provider must differ from --provider")
             if mode == SystemEvalMode.SCRIPTED and (args.provider or args.model or args.allow_live):
                 raise ValueError("scripted runs do not accept provider, model, or --allow-live options")
             if args.counterfactual_replay and args.scope != "full-analysis":
@@ -100,10 +109,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise ValueError("--require-full-capabilities requires live full-analysis scope")
                 from app.evaluation.campaign.preflight import run_campaign_preflight
 
-                readiness = run_campaign_preflight([
-                    ("candidate", args.provider, args.model),
-                ]).candidate_readiness[0]
-                if readiness.status != "READY":
+                preflight_targets = [("candidate", args.provider, args.model)]
+                if args.verifier_provider is not None and args.verifier_model is not None:
+                    preflight_targets.append(("verifier", args.verifier_provider, args.verifier_model))
+                preflight_report = run_campaign_preflight(preflight_targets)
+                readiness = preflight_report.candidate_readiness[0]
+                # The pinned route sends every verification request to the explicit verifier.
+                verification_delegated = (
+                    len(preflight_targets) == 2
+                    and readiness.status == "READY_WITH_CAPABILITY_WARNINGS"
+                    and readiness.capability_gaps == ["VERIFICATION"]
+                )
+                if readiness.status != "READY" and not verification_delegated:
                     print(
                         f"Full-analysis model blocked: {readiness.status}; "
                         f"capability gaps: {', '.join(readiness.capability_gaps) or 'none'}. "
@@ -111,6 +128,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                         file=sys.stderr,
                     )
                     return 2
+                if len(preflight_report.candidate_readiness) > 1:
+                    verifier_readiness = preflight_report.candidate_readiness[1]
+                    verifier_ok = (
+                        verifier_readiness.registry_enabled
+                        and verifier_readiness.structured_output
+                        and verifier_readiness.credential_configured
+                        and verifier_readiness.status in {"READY", "READY_WITH_CAPABILITY_WARNINGS"}
+                        and "VERIFICATION" not in verifier_readiness.capability_gaps
+                    )
+                    if not verifier_ok:
+                        print(
+                            f"Independent verifier blocked: {verifier_readiness.status}; "
+                            f"capability gaps: {', '.join(verifier_readiness.capability_gaps) or 'none'}. "
+                            "No graph trials or provider calls started.",
+                            file=sys.stderr,
+                        )
+                        return 2
             if args.scope == "full-analysis":
                 if args.dataset_root != DEFAULT_DATASET_ROOT:
                     raise ValueError("--dataset-root applies only to investigator scope")
@@ -126,6 +160,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     mode=mode,
                     provider=args.provider,
                     model=args.model,
+                    verifier_provider=args.verifier_provider,
+                    verifier_model=args.verifier_model,
                     trials_per_case=args.trials,
                     max_cases=args.max_cases,
                     case_ids=args.case_ids,

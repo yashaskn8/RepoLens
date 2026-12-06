@@ -6,7 +6,9 @@ import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
 from typing import List, Optional
 from uuid import UUID, uuid4
 
@@ -26,6 +28,7 @@ from app.artifacts.scan_provenance import (
     publish_finding_provenance,
     publish_graph_artifacts,
     publish_repository_revision,
+    publish_worker_snapshot,
     scan_policy_snapshot_id,
 )
 from app.api.dependencies import get_current_user, verify_csrf
@@ -140,7 +143,14 @@ def _scan_finding_counts(db: Session, scans: list[ScanModel]) -> dict[str, int]:
 def _scan_resource(db: Session, scan_model: ScanModel, *, findings_count: int | None = None) -> Scan:
     if findings_count is None:
         findings_count = _scan_finding_counts(db, [scan_model])[scan_model.id]
-    metadata = scan_model.model_metadata if isinstance(scan_model.model_metadata, dict) else {}
+    metadata = dict(scan_model.model_metadata) if isinstance(scan_model.model_metadata, dict) else {}
+    if "adaptive_analysis" in metadata:
+        from app.adaptive.presentation import adaptive_scan_view
+        metadata["adaptive_analysis"] = adaptive_scan_view(
+            metadata["adaptive_analysis"], owner_user_id=scan_model.owner_user_id,
+            repository_url=scan_model.repository_url, revision=scan_model.commit_hash,
+            completed=scan_model.status == ScanStatus.COMPLETED.value,
+        )
     requested_branch = metadata.get("requested_branch")
     resolved_branch = metadata.get("resolved_branch_or_ref")
     return Scan(
@@ -172,6 +182,7 @@ async def execute_background_scan(
     """Asynchronously execute repository cloning, intelligence analysis, and durable multi-agent workflow."""
     db: Session = SessionLocal()
     workspace_dir: Optional[str] = None
+    isolated_directory: TemporaryDirectory | None = None
     index_db = None
     persistent_index = None
 
@@ -198,7 +209,30 @@ async def execute_background_scan(
         requested_branch = branch
         resolved_branch = None
 
-        if scan_model.commit_hash and scan_model.commit_hash != "unknown" and len(scan_model.commit_hash.strip()) == 40:
+        isolated = None
+        acquired = None
+        settings = get_settings()
+        if getattr(settings, "WORKER_EXECUTION_EXCHANGE", ""):
+            from app.execution.isolated_scan import IsolatedScanExecution
+            from app.execution.worker_admission_socket import WorkerBrokerClient
+
+            isolated = IsolatedScanExecution(settings, WorkerBrokerClient(settings), scan_id=scan_id,
+                                             tenant_id=tenant_id, repository=repo_url)
+            isolated_directory = TemporaryDirectory(prefix="repolens-isolated-")
+            root = Path(isolated_directory.name)
+            isolated_path = root / "workspace"
+            isolated_path.mkdir(mode=0o700)
+            recorded_commit = scan_model.commit_hash
+            exact_commit = recorded_commit if recorded_commit and recorded_commit != "unknown" else None
+            acquired = await asyncio.to_thread(
+                isolated.acquire, isolated_path, root / "source.zip",
+                commit=exact_commit, branch=None if exact_commit is not None else branch,
+            )
+            workspace_dir, commit_sha = str(isolated_path), acquired.commit
+            resolved_branch = requested_branch or f"HEAD@{commit_sha[:8]}"
+            scan_model.commit_hash = commit_sha
+            scan_model.branch = resolved_branch
+        elif scan_model.commit_hash and scan_model.commit_hash != "unknown" and len(scan_model.commit_hash.strip()) == 40:
             workspace_dir = await asyncio.to_thread(
                 snapshot_service.materialize_snapshot_from_metadata,
                 repository_url=repo_url,
@@ -234,6 +268,11 @@ async def execute_background_scan(
         )
         revision_meta = dict(scan_model.model_metadata or {})
         revision_meta["repository_revision_artifact_id"] = revision_artifact_id
+        if acquired is not None:
+            revision_meta["source_snapshot_artifact_id"] = publish_worker_snapshot(
+                db, scan=scan_model, path=acquired.archive, commit_sha=commit_sha,
+                revision_artifact_id=revision_artifact_id, coverage=acquired.coverage,
+            )
         scan_model.model_metadata = revision_meta
         flag_modified(scan_model, "model_metadata")
         _commit_scan_execution(db, scan_id=scan_id, tenant_id=tenant_id)
@@ -268,6 +307,9 @@ async def execute_background_scan(
                 gc_rows=get_settings().INDEX_GC_ROWS,
             ),
         )
+        async def run_isolated_scanners():
+            return await asyncio.to_thread(isolated.scan, acquired)
+
         evidence_store = await service.analyze_repository(
             repo_dir=workspace_dir,
             repository_url=repo_url,
@@ -276,6 +318,7 @@ async def execute_background_scan(
             requested_branch=requested_branch,
             resolved_branch_or_ref=resolved_branch,
             persistent_index=persistent_index,
+            **({"external_scanner_run": run_isolated_scanners} if isolated is not None else {}),
         )
         if evidence_store.persistent_index is persistent_index:
             persistent_index.pin(scan_id)
@@ -329,11 +372,38 @@ async def execute_background_scan(
                 "status": result.status.value,
                 "findings_count": findings_count,
                 "failure_reason": safe_reason,
+                **({"isolated_execution": isolated.scanner_provenance[tool_name]}
+                   if isolated is not None and tool_name in isolated.scanner_provenance else {}),
             })
 
         # Update scan metadata with analysis scope and scanner coverage
         meta = dict(scan_model.model_metadata or {})
         meta["scanner_coverage"] = scanner_summary
+        # Adaptive knowledge never enters EvidenceStore or the finding verifier.
+        settings = get_settings()
+        if settings.ADAPTIVE_REGISTRY_DIRECTORY:
+            from app.adaptive.scan_bridge import analyze_scan_advisories
+
+            adaptive_cache_stats = {"hits": 0, "misses": 0}
+            meta["adaptive_analysis"] = await asyncio.to_thread(
+                analyze_scan_advisories,
+                directory=settings.ADAPTIVE_REGISTRY_DIRECTORY,
+                owner_user_id=scan_model.owner_user_id,
+                workspace=workspace_dir,
+                manifest=evidence_store.manifest,
+                previous=meta.get("adaptive_analysis"),
+                checkpoint_directory=settings.ADAPTIVE_CHECKPOINT_DIRECTORY,
+                require_external_checkpoint=settings.is_production,
+                collection_vocabulary=settings.ADAPTIVE_COLLECTION_VOCABULARY,
+                multilingual_portfolio=settings.ADAPTIVE_MULTILINGUAL_PORTFOLIO_ENABLED,
+                use_semantic_cache=settings.ADAPTIVE_SEMANTIC_CACHE_ENABLED,
+                cache_stats=adaptive_cache_stats,
+            )
+            meta["adaptive_semantic_cache"] = {
+                "enabled": bool(settings.ADAPTIVE_SEMANTIC_CACHE_ENABLED),
+                "hits": int(adaptive_cache_stats.get("hits", 0)),
+                "misses": int(adaptive_cache_stats.get("misses", 0)),
+            }
         # Store bounded, purely deterministic risk signals separately from the
         # confirmed finding catalog. A heuristic signal is NOT verified malware.
         supply = (evidence_store.scanner_results or {}).get("chainbrain")
@@ -499,7 +569,7 @@ async def execute_background_scan(
             # Carry the source's recorded architecture and verification coverage;
             # the reuse path did not run the specialists again.
             source_meta = reusable_scan.model_metadata or {}
-            for key in ("architecture_overview", "languages", "frameworks", "candidate_selection_coverage", "index_authority"):
+            for key in ("architecture_overview", "architecture_intelligence", "languages", "frameworks", "candidate_selection_coverage", "index_authority"):
                 if key in source_meta:
                     graph_meta[key] = source_meta[key]
             graph_meta["workflow_completion_status"] = "COMPLETED"
@@ -787,7 +857,7 @@ async def execute_background_scan(
             },
         })
         workflow_summary = final_state.get("manifest_summary") or {}
-        for coverage_key in ("candidate_selection_coverage", "index_authority", "graph_coverage"):
+        for coverage_key in ("candidate_selection_coverage", "index_authority", "graph_coverage", "architecture_intelligence"):
             if coverage_key in workflow_summary:
                 existing_meta[coverage_key] = workflow_summary[coverage_key]
         if persistent_index is not None:
@@ -832,6 +902,8 @@ async def execute_background_scan(
         db.rollback()
         raise
     except Exception as exc:
+        # Commit the terminal state separately from any incomplete stage writes.
+        db.rollback()
         failure = safe_failure(exc, default=GovernanceFailureCode.INTERNAL_INVARIANT_VIOLATION)
         logger.error("Scan %s failed (%s)", scan_id, failure.code.value, exc_info=True)
         try:
@@ -863,7 +935,9 @@ async def execute_background_scan(
             index_db.close()
         db.close()
         # Clean up temporary workspace directory
-        if workspace_dir and os.path.exists(workspace_dir):
+        if isolated_directory is not None:
+            isolated_directory.cleanup()
+        elif workspace_dir and os.path.exists(workspace_dir):
             shutil.rmtree(workspace_dir, ignore_errors=True)
 
 

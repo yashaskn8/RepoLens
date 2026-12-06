@@ -15,10 +15,12 @@ from app.specialist_candidates import AnalysisCandidate
 
 
 SpecialistNode = Literal["architecture", "security", "bug"]
+SpecialistCandidateSource = Literal["MAPPER", "LOCAL_BUILDER", "SOURCE_REVIEW", "NONE"]
 SpecialistCompletionReason = Literal[
     "NO_DETERMINISTIC_CANDIDATES",
     "ADMISSION_BLOCKED",
     "NO_CONTEXT_OR_CANDIDATES",
+    "NO_REVIEW_SOURCE",
     "NO_PACKED_HYPOTHESES",
     "NO_LOCATABLE_PACKED_EVIDENCE",
     "MODEL_COMPLETED",
@@ -92,7 +94,7 @@ class SpecialistOpportunityRecord(BaseModel):
     node: SpecialistNode
     scan_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     snapshot_id: str = Field(min_length=1, max_length=128)
-    candidate_source: Literal["MAPPER", "LOCAL_BUILDER", "NONE"]
+    candidate_source: SpecialistCandidateSource
     candidate_count: int = Field(ge=0, le=100_000)
     candidate_inventory_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     candidate_inventory_truncated: bool = False
@@ -129,7 +131,7 @@ def build_specialist_opportunity(
     node: SpecialistNode,
     state: dict[str, Any],
     candidates: list[AnalysisCandidate],
-    candidate_source: Literal["MAPPER", "LOCAL_BUILDER", "NONE"],
+    candidate_source: SpecialistCandidateSource,
     completion_reason: SpecialistCompletionReason,
     model_attempted: bool = False,
     model_succeeded: bool = False,

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from app.core.config import get_settings
+from app.llm.execution_mode import is_local_provider
 from app.llm.types import LLMProvider
 
 
@@ -142,8 +143,8 @@ class WorkflowCloudBudget:
         task_key: str | None = None,
         priority: int = 0,
     ) -> bool:
-        """Reserve one actual remote execution; local Ollama is never charged."""
-        if provider == LLMProvider.OLLAMA:
+        """Reserve one actual remote execution; local providers are never cloud-billed."""
+        if is_local_provider(provider):
             return True
         if self._schedule and task_key and task_key not in self._schedule:
             self._schedule[task_key] = max(0, int(priority))
@@ -173,7 +174,7 @@ class WorkflowCloudBudget:
 
     def release(self, provider: LLMProvider, *, input_tokens: int, output_tokens: int) -> None:
         """Undo a reservation when no provider invocation occurred."""
-        if provider == LLMProvider.OLLAMA:
+        if is_local_provider(provider):
             return
         self.used_cloud_calls = max(0, self.used_cloud_calls - 1)
         requested = max(0, int(input_tokens)) + max(0, int(output_tokens))

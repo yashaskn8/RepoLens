@@ -14,7 +14,7 @@ import shutil
 import time
 from uuid import uuid4
 
-from sqlalchemy import select, update, text
+from sqlalchemy import insert, select, update, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
@@ -439,13 +439,15 @@ class PersistentIndex:
             if str(exc) != "projection_fact_byte_limit":
                 raise
             return None, disposition.classification.value, "projection_fact_byte_limit", len(source)
-        projection.payload = {**payload, "facts_coverage": facts_coverage}
-        self.db.add(projection)
         # The dependent fact/posting rows and the tree entry do not expose ORM
-        # relationships, so PostgreSQL cannot rely on unit-of-work insertion
-        # order. Publish the completed projection authority first; pending
-        # dependants remain batched for the normal page commit.
-        self.db.flush([projection])
+        # relationships. Insert their parent on the same transaction before
+        # the normal page flush of dependants.
+        with self.db.no_autoflush:
+            self.db.execute(insert(IndexProjectionModel.__table__).values(
+                id=projection.id, tenant_id=projection.tenant_id, repository_id=projection.repository_id,
+                content_hash=projection.content_hash, producer_digest=projection.producer_digest,
+                payload={**payload, "facts_coverage": facts_coverage}, payload_bytes=projection.payload_bytes,
+            ))
         self.stats["parsed_files"] += 1
         return projection_id, disposition.classification.value, "indexed_partial" if facts_coverage["status"] == "PARTIAL" else "indexed", len(source)
 

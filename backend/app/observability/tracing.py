@@ -122,7 +122,7 @@ def configure_tracing(settings: Any | None = None) -> bool:
         if current_provider.__class__.__name__ == "ProxyTracerProvider":
             trace.set_tracer_provider(provider)
         _provider = provider
-        _tracer = trace.get_tracer("repolens", "1")
+        _tracer = provider.get_tracer("repolens", "1")
         _enabled = True
     except Exception:
         # Missing optional SDK or exporter must never stop RepoLens startup.

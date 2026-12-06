@@ -28,7 +28,7 @@ from app.llm.exceptions import (
 from app.llm.economy import current_workflow_cloud_budget
 from app.core.config import get_settings
 from app.llm.classifier import TaskClassifier
-from app.llm.execution_mode import execution_mode, provider_allowed, require_provider_allowed
+from app.llm.execution_mode import execution_mode, local_model_allowed, provider_allowed, require_provider_allowed
 from app.llm.execution import (
     AIExecutionRecorder,
     ExecutionProvenanceStage,
@@ -155,8 +155,7 @@ class CapabilityAIGateway:
             for item in candidates
             if provider_allowed(item.provider)
             and (execution_mode() == "HYBRID" or (
-                get_settings().LOCAL_LLM_ENABLED
-                and item.model == get_settings().OLLAMA_MODEL
+                local_model_allowed(item.provider, item.model)
                 and TaskClassifier.local_model_eligible(request)
             ))
             and item.provider not in set(request.excluded_providers)

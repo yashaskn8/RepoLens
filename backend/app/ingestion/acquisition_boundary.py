@@ -32,6 +32,14 @@ def require_acquisition_boundary(settings: Any) -> None:
 
 def acquisition_boundary_available(settings: Any) -> bool:
     """Report whether this runtime may admit new repository acquisition work."""
-    # No trusted quota/egress provider is integrated yet. Development uses the
-    # documented weaker process/object monitoring, but production must fail closed.
-    return not bool(getattr(settings, "is_production", False))
+    if not bool(getattr(settings, "is_production", False)):
+        return True
+    from app.core.production_readiness import production_isolation_blockers
+
+    return not production_isolation_blockers(settings)
+
+
+def require_local_acquisition(settings: Any) -> None:
+    """Keep remote Git out of the production application process."""
+    if bool(getattr(settings, "is_production", False)):
+        raise AcquisitionEnforcementUnavailable()

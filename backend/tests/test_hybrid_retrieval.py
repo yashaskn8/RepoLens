@@ -523,6 +523,30 @@ def test_duplicate_postings_do_not_shift_unique_rrf_ranks():
 
 
 @pytest.mark.asyncio
+async def test_exact_identifier_breaks_fusion_tie_independently_of_chunk_id():
+    chunks = [
+        CodeChunk(
+            chunk_id=identifier, commit_sha="a" * 40, file_path=f"src/{symbol}.py",
+            symbol=symbol, symbol_kind=ChunkSymbolKind.FUNCTION, start_line=1, end_line=1,
+            content=source, content_hash=content_hash(source), language="python", index_version=INDEX_VERSION,
+        )
+        for identifier, symbol, source in (
+            ("z-symbol", "activate", "def activate(key): pass"),
+            ("a-prose", "archive", "def archive(): 'activate key ' * 10"),
+        )
+    ]
+    service = RetrievalService(chunks=chunks)
+    with (
+        patch.object(service, "_search_exact", return_value=[("z-symbol", 0.8)]),
+        patch.object(service, "_search_lexical", return_value=[("a-prose", 1.0)]),
+    ):
+        results = await service.retrieve(RetrievalQuery(query="activate key", top_k=2, use_reranker=False))
+
+    assert results[0].score == results[1].score
+    assert [result.chunk_id for result in results] == ["z-symbol", "a-prose"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("text", "path_filter", "expected_ids", "rerank_calls"),
     [

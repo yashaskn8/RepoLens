@@ -12,6 +12,7 @@ import math
 import os
 from types import MappingProxyType
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 from app.llm.types import LLMProvider
 from app.execution.types import DomainOutcome, WorkKind
@@ -39,6 +40,7 @@ _WORK_STATES = frozenset({
 })
 _OUTBOX_STATES = frozenset({"PENDING", "PROCESSING", "PUBLISHED", "FAILED"})
 _RECONCILIATION_STATES = frozenset({"PENDING", "RUNNING", "COMPLETED", "FAILED", "EXPIRED"})
+_DEPENDENCIES = frozenset({"postgres", "redis", "github_egress_proxy", "llm_router"})
 
 # OpenTelemetry HTTP semantic conventions recommend these boundaries in seconds.
 # https://opentelemetry.io/docs/specs/semconv/http/http-metrics/
@@ -47,7 +49,7 @@ HTTP_DURATION_BUCKETS_SECONDS = (
     0.5, 0.75, 1, 2.5, 5, 7.5, 10,
 )
 
-METRIC_CATALOG_VERSION = "repolens-metric-catalog/1.0"
+METRIC_CATALOG_VERSION = "repolens-metric-catalog/1.1"
 METRIC_CATALOG: Mapping[str, MetricDefinition] = MappingProxyType({
     "gen_ai.client.operation.duration": MetricDefinition(
         "gen_ai.client.operation.duration", "s", "histogram",
@@ -107,6 +109,27 @@ METRIC_CATALOG: Mapping[str, MetricDefinition] = MappingProxyType({
             "repolens.provider.success": frozenset({True, False}),
         }),
     ),
+    "repolens.dependency.health": MetricDefinition(
+        "repolens.dependency.health", "{state}", "gauge",
+        MappingProxyType({
+            "repolens.dependency.name": _DEPENDENCIES,
+            "repolens.dependency.state": frozenset({"healthy", "degraded", "unavailable"}),
+        }),
+    ),
+    "repolens.dependency.duration": MetricDefinition(
+        "repolens.dependency.duration", "s", "histogram",
+        MappingProxyType({"repolens.dependency.name": _DEPENDENCIES}),
+    ),
+    "repolens.acquisition.events": MetricDefinition(
+        "repolens.acquisition.events", "{event}", "counter",
+        MappingProxyType({
+            "repolens.acquisition.outcome": frozenset({"completed", "failed", "policy_blocked", "rehydration_failed"}),
+        }),
+    ),
+    "repolens.scanner.events": MetricDefinition(
+        "repolens.scanner.events", "{event}", "counter",
+        MappingProxyType({"repolens.scanner.outcome": frozenset({"completed", "failed", "unavailable", "timed_out"})}),
+    ),
 })
 
 
@@ -131,6 +154,28 @@ _instruments: dict[str, Any] = {}
 _gauge_values: dict[str, dict[tuple[tuple[str, object], ...], tuple[float, dict[str, object]]]] = {}
 
 
+def _metrics_endpoint(settings: Any) -> str:
+    explicit = str(
+        getattr(settings, "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
+        or os.getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
+    ).strip()
+    if explicit:
+        return explicit
+    fallback = str(
+        getattr(settings, "OTEL_EXPORTER_OTLP_ENDPOINT", "") or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+    ).strip()
+    try:
+        endpoint = urlsplit(fallback)
+    except ValueError:
+        return ""
+    if endpoint.scheme not in {"http", "https"} or not endpoint.netloc or endpoint.fragment:
+        return ""
+    path = endpoint.path.rstrip("/")
+    if not path.endswith("/v1/metrics"):
+        path = path.removesuffix("/v1/traces") + "/v1/metrics"
+    return endpoint._replace(path=path).geturl()
+
+
 def configure_metrics(settings: Any | None = None, *, meter_provider: Any | None = None) -> bool:
     """Configure optional OTLP metric export without making startup depend on it."""
     global _configured, _enabled, _provider, _meter
@@ -152,12 +197,7 @@ def configure_metrics(settings: Any | None = None, *, meter_provider: Any | None
         getattr(settings, "OTEL_METRICS_ENABLED", False)
     ):
         return False
-    endpoint = str(
-        getattr(settings, "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
-        or os.getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
-        or getattr(settings, "OTEL_EXPORTER_OTLP_ENDPOINT", "")
-        or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
-    ).strip()
+    endpoint = _metrics_endpoint(settings)
     if not endpoint:
         logger.info("OTLP metric export is enabled but no endpoint is configured; metrics remain local no-ops.")
         return False
@@ -179,7 +219,7 @@ def configure_metrics(settings: Any | None = None, *, meter_provider: Any | None
             for key, value in [part.split("=", 1)]
             if key.strip()
         }
-        exporter = OTLPMetricExporter(endpoint=endpoint, headers=headers)
+        exporter = OTLPMetricExporter(endpoint=endpoint, headers=headers, timeout=10.0)
         reader = PeriodicExportingMetricReader(exporter)
         provider = MeterProvider(
             metric_readers=[reader],

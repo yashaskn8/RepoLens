@@ -138,3 +138,77 @@ async def test_candidate_route_stays_in_gateway_and_never_falls_back_to_baseline
     assert all(item.model == "candidate-model" for item in cache.requests)
     assert all(item.cache_mode == "disabled" for item in cache.requests)
     assert current_evaluation_model_route() is None
+
+
+def test_evaluation_route_supports_independent_cross_provider_verifier_and_rejects_same_provider():
+    with pytest.raises(ValueError, match="differ from the primary candidate provider"):
+        with evaluation_model_route(
+            LLMProvider.OPENROUTER,
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            verifier_provider=LLMProvider.OPENROUTER,
+            verifier_model="nvidia/nemotron-3-ultra-550b-a55b:free",
+        ):
+            pass
+
+    code_req = _request()
+    verify_req = LLMRequest(
+        messages=[LLMMessage(role="user", content="verify bounded evidence")],
+        capability=ModelCapability.VERIFICATION,
+        excluded_providers=[LLMProvider.OPENROUTER],
+        output_schema={"type": "object", "properties": {"result": {"type": "string"}}},
+        budget=AIRequestBudget(max_ai_calls=1, max_context_tokens=8_000),
+    )
+
+    with evaluation_model_route(
+        LLMProvider.OPENROUTER,
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        verifier_provider=LLMProvider.NVIDIA,
+        verifier_model="nvidia/nemotron-3-ultra-550b-a55b",
+    ):
+        routed_code = apply_evaluation_model_route(code_req)
+        routed_verify = apply_evaluation_model_route(verify_req)
+
+    assert routed_code.provider == LLMProvider.OPENROUTER
+    assert routed_code.model == "nvidia/nemotron-3-ultra-550b-a55b:free"
+    assert routed_verify.provider == LLMProvider.NVIDIA
+    assert routed_verify.model == "nvidia/nemotron-3-ultra-550b-a55b"
+    assert routed_verify.excluded_providers == [LLMProvider.OPENROUTER]
+    assert routed_verify.cache_mode == "disabled"
+    assert not routed_verify.allow_escalation
+    assert current_evaluation_model_route() is None
+
+
+@pytest.mark.asyncio
+async def test_evaluation_route_keeps_excluded_provider_blocking_when_no_verifier_override():
+    candidate = MagicMock(spec=BaseLLMAdapter)
+    candidate.generate = AsyncMock(return_value=_response(LLMProvider.OPENROUTER, "candidate-model"))
+    adapters = {LLMProvider.OPENROUTER: candidate}
+    registry = ModelCapabilityRegistry((
+        ModelCapabilitySpec(
+            provider=LLMProvider.OPENROUTER,
+            model="candidate-model",
+            capabilities=frozenset({ModelCapability.CODE_REASONING, ModelCapability.VERIFICATION}),
+            cost_tier=ModelCostTier.CHEAP,
+            quality_rank=10,
+            context_window_tokens=32_768,
+            max_output_tokens=4_096,
+        ),
+    ))
+    gateway = CapabilityAIGateway(adapters, registry=registry, max_retries=0)
+    router = LLMRouter(adapters=adapters, capability_gateway=gateway, response_cache=_NoReuseCache())  # type: ignore[arg-type]
+
+    verify_req = LLMRequest(
+        messages=[LLMMessage(role="user", content="verify bounded evidence")],
+        capability=ModelCapability.VERIFICATION,
+        excluded_providers=[LLMProvider.OPENROUTER],
+        output_schema={"type": "object", "properties": {"result": {"type": "string"}}},
+        budget=AIRequestBudget(max_ai_calls=1, max_context_tokens=8_000),
+    )
+
+    from app.llm.exceptions import LLMContextLimitError
+
+    with evaluation_model_route(LLMProvider.OPENROUTER, "candidate-model"):
+        with pytest.raises(LLMContextLimitError, match="within the request budget"):
+            await router.generate(verify_req)
+
+    assert candidate.generate.await_count == 0

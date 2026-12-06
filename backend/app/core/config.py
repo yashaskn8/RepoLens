@@ -161,6 +161,16 @@ class Settings(BaseSettings):
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
 
     # Optional operator-managed, loopback-only local generation
+    # Optional server-owned read-only adaptive registry mount. Empty disables it.
+    ADAPTIVE_REGISTRY_DIRECTORY: str = ""
+    # Separately managed read-only authority checkpoints; required for new
+    # adaptive evaluation in production when the registry is enabled.
+    ADAPTIVE_CHECKPOINT_DIRECTORY: str = ""
+    # Observation-only profile while a signed disabled version is current.
+    ADAPTIVE_COLLECTION_VOCABULARY: str = ""
+    # Requires an independently provisioned checkpoint and signed portfolio.
+    ADAPTIVE_MULTILINGUAL_PORTFOLIO_ENABLED: bool = False
+    ADAPTIVE_SEMANTIC_CACHE_ENABLED: bool = False
     AI_EXECUTION_MODE: Literal["HYBRID", "LOCAL_ONLY", "DETERMINISTIC"] = "DETERMINISTIC"
     LOCAL_LLM_ENABLED: bool = False
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
@@ -367,6 +377,12 @@ class Settings(BaseSettings):
     MAX_LARGE_REPOSITORY_JOBS: int = 1
     MAX_ACTIVE_JOBS_PER_USER: int = 3
     MAX_OUTBOX_ATTEMPTS: int = 10
+
+    # Trusted Linux peer-authenticated worker admission broker (fails closed unless live)
+    WORKER_ADMISSION_SOCKET_PATH: str = Field(default="", max_length=100)
+    WORKER_ADMISSION_BROKER_UID: Optional[int] = Field(default=None, gt=0, lt=2**32 - 1)
+    WORKER_EXECUTION_EXCHANGE: str = Field(default="", max_length=240)
+    WORKER_EXECUTION_AUTHORITY_KEY: str = Field(default="", max_length=64)
 
     # Canonical artifact authority and lifecycle defaults
     ARTIFACT_STORAGE_BACKEND: Literal["local", "blob"] = "local"

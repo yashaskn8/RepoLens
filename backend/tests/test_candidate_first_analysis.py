@@ -475,6 +475,95 @@ async def test_bug_agent_reasons_over_candidate_slice_not_generic_discovery():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["defect", "clean", "unknown_citation", "truncated", "large", "test_only"])
+async def test_bounded_bug_review_keeps_citations_and_admission_enforced(case):
+    comparator = ">" if case == "clean" else ">="
+    source = (
+        "def reserve(requested, available):\n"
+        '    """Reserve any nonnegative request up to the available capacity."""\n'
+        f"    if requested < 0 or requested {comparator} available:\n"
+        "        return False\n"
+        "    return True\n"
+    )
+    file_path = "tests/test_reservation.py" if case == "test_only" else "capacity.py"
+    chunk = _chunk("capacity-reserve", source, file_path=file_path, symbol="reserve")
+    assert not build_bug_candidates([chunk])
+    retrieval = RetrievalService(chunks=[chunk], embedding_provider=AsyncMock(), reranker=AsyncMock())
+    context_engine = ContextEngine(
+        EvidenceStore(RepositoryManifest(repository_url="https://github.com/fixture/inventory", commit_hash="a" * 40)),
+        retrieval_service=retrieval,
+    )
+    router = AsyncMock()
+    runtime = SimpleNamespace(context=SimpleNamespace(context_engine=context_engine, llm_router=router))
+
+    async def scripted_response(request):
+        assert request.max_tokens == 880
+        assert request.budget.max_ai_calls == 1
+        evidence = json.loads(request.messages[1].content.split("<UNTRUSTED_REPOSITORY_DATA>")[1].split(
+            "</UNTRUSTED_REPOSITORY_DATA>",
+        )[0])
+        assert len(evidence["hypotheses"]) == 1
+        candidate = evidence["hypotheses"][0]
+        assert "No fault is assumed" in candidate["deterministic_reason"]
+        findings = [] if case == "clean" else [{
+            "candidate_id": candidate["candidate_id"],
+            "title": "Exact-capacity reservation is rejected",
+            "description": "The upper bound incorrectly excludes equality.",
+            "severity": "LOW",
+            "category": "correctness",
+            "evidence_refs": ["chunk:unavailable" if case == "unknown_citation" else f"chunk:{chunk.chunk_id}"],
+            "source_behavior": "The comparison rejects equality.",
+            "trigger_condition": "The nonnegative request equals the available capacity.",
+            "failure_mechanism": "The greater-or-equal guard returns False.",
+            "impact_claim": "An allowed exact-capacity request fails.",
+            "counter_evidence_considered": ["The separate negative-request guard does not apply."],
+            "mitigation_guidance": "Use a strict upper-bound check.",
+        }]
+        return LLMResponse(
+            content=json.dumps({"confidence": 0.9, "findings": findings}),
+            model="structured-test",
+            provider=LLMProvider.NVIDIA,
+            metadata=ModelExecutionMetadata(model_name="structured-test", provider="nvidia"),
+        )
+
+    router.generate.side_effect = scripted_response
+    result = await run_bug_agent({
+        "scan_id": str(uuid4()),
+        "commit_hash": "a" * 40,
+        "source_evidence_available": True,
+        "manifest_summary": {
+            "total_files": 1,
+            "index_authority": {"snapshot_id": "test"},
+            "index_coverage": {
+                "indexed_files": 65 if case == "large" else 1,
+                "inventory_complete": True,
+                "manifest_truncated": case == "truncated",
+            },
+        },
+        "deterministic_correctness_candidates": [],
+    }, runtime)
+
+    retrieval.embedding_provider.embed.assert_not_awaited()
+    retrieval.reranker.rerank.assert_not_awaited()
+    if case in {"truncated", "large", "test_only"}:
+        router.generate.assert_not_awaited()
+    else:
+        router.generate.assert_awaited_once()
+        assert result["specialist_opportunity"]["candidate_source"] == "SOURCE_REVIEW"
+        assert result["specialist_opportunity"]["completion_reason"] == (
+            "MODEL_INVALID_OUTPUT" if case == "unknown_citation" else "MODEL_COMPLETED"
+        )
+
+    if case == "defect":
+        finding, = result["candidate_findings"]
+        assert finding.evidences[0].file_path == file_path
+        assert finding.evidences[0].start_line == 1
+        assert finding.verification_verdict is None
+    else:
+        assert result["candidate_findings"] == []
+
+
+@pytest.mark.asyncio
 async def test_security_agent_passes_possible_flow_and_guard_to_specialist():
     source = "def download(path):\n    safe = resolve_safe_path(root, path)\n    return open(safe)"
     chunk = _chunk("chunk:download", source, symbol="download")

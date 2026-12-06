@@ -25,7 +25,6 @@ PRODUCTION_REQUIRED_MODULES = (
     "tree_sitter_typescript",
     "langchain_core",
     "langgraph",
-    "langgraph.checkpoint.sqlite.aio",
     "langgraph.checkpoint.postgres.aio",
     "aiosqlite",
     "psycopg",

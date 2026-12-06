@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter
 from app.api.routes import (
+    adaptive,
     auth,
     change_analysis,
     deliveries,
@@ -21,6 +22,7 @@ api_router = APIRouter()
 # Include health and auth routes under /api/v1
 api_router.include_router(health.router)
 api_router.include_router(auth.router)
+api_router.include_router(adaptive.router)
 api_router.include_router(scans.router)
 api_router.include_router(jobs.router)
 api_router.include_router(reports.router)

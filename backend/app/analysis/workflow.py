@@ -108,6 +108,8 @@ async def execute_background_change_analysis(
             base_ref=analysis_model.base_ref,
             head_ref=analysis_model.head_ref,
             installation_token=installation_token,
+            analysis_id=analysis_id,
+            tenant_id=analysis_model.owner_user_id,
         ) as (base_ws, head_ws):
             installation_token = None
 

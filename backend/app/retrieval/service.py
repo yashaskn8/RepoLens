@@ -1,5 +1,7 @@
 """Hybrid repository retrieval service fusing exact, lexical, dense, and graph channels."""
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from functools import lru_cache
 import math
 import re
@@ -82,6 +84,7 @@ class RetrievalService:
         repository_graph: Optional[RepositoryGraph] = None,
         reranker: Optional[Any] = None,
         persistent_index=None,
+        prepare_dense: Callable[[], Awaitable[tuple[VectorIndex, EmbeddingProvider | None]]] | None = None,
     ):
         settings = get_settings()
         self.persistent_index = persistent_index
@@ -105,6 +108,8 @@ class RetrievalService:
                 if len(token) > 1:
                     self._token_postings.setdefault(token, set()).add(chunk.chunk_id)
         self.vector_index = vector_index or InMemoryVectorIndex()
+        self._prepare_dense = prepare_dense
+        self._dense_setup_lock = asyncio.Lock() if prepare_dense else None
         self._token_postings = {token: tuple(sorted(ids)) for token, ids in self._token_postings.items()}
 
         if embedding_provider is None:
@@ -158,16 +163,32 @@ class RetrievalService:
             if index.file_entry(query.strip()):
                 return [(chunk_id(index, row.projection_id, row.fact_id), 1.0)
                     for row in index.file_facts(query.strip(), "CHUNK", limit=64)]
-            paths = index.query_rows(select(IndexFactModel.path).where(
-                IndexFactModel.tenant_id == index.tenant_id,
-                IndexFactModel.repository_id == index.repository_id,
-                IndexFactModel.kind == "CHUNK", IndexFactModel.lookup == q_clean,
-            ).distinct().order_by(IndexFactModel.path).limit(32), scalars=True)
+            # A leading identifier can name the symbol even when the rest of the query describes it.
+            leading = q_clean.split(maxsplit=1)[0]
+            lookups = (q_clean, leading) if leading != q_clean and leading.isidentifier() else (q_clean,)
+            whole_query = (IndexFactModel.lookup == q_clean).label("whole_query")
+            paths = index.query_rows(
+                select(IndexFactModel.path, IndexFactModel.lookup, whole_query)
+                .where(
+                    IndexFactModel.tenant_id == index.tenant_id,
+                    IndexFactModel.repository_id == index.repository_id,
+                    IndexFactModel.kind == "CHUNK",
+                    IndexFactModel.lookup.in_(lookups),
+                )
+                .distinct()
+                .order_by(whole_query.desc(), IndexFactModel.path)
+                .limit(32)
+            )
+            # A common prefix is lexical evidence and should not fan out the exact channel.
+            expand_prefix = sum(not row.whole_query for row in paths) <= self.MAX_GRAPH_SEEDS
             results = []
-            for path in paths:
-                for fact in index.file_facts(path, "CHUNK", limit=128):
-                    if fact.lookup == q_clean:
-                        results.append((chunk_id(index, fact.projection_id, fact.fact_id), 1.0))
+            for row in paths:
+                if not row.whole_query and not expand_prefix:
+                    continue
+                for fact in index.file_facts(row.path, "CHUNK", limit=128):
+                    if fact.lookup == row.lookup:
+                        score = 1.0 if row.whole_query else 0.8
+                        results.append((chunk_id(index, fact.projection_id, fact.fact_id), score))
                         if len(results) >= 64:
                             return results
             return results
@@ -246,10 +267,14 @@ class RetrievalService:
     # =========================================================================
     async def _search_dense(self, query: str, top_k: int) -> List[Tuple[str, float]]:
         """Query vector index using neural query embedding."""
-        if not self.embedding_provider or self.vector_index.count() == 0:
-            return []
-
         try:
+            if self._prepare_dense is not None:
+                async with self._dense_setup_lock:
+                    if self._prepare_dense is not None:
+                        self.vector_index, self.embedding_provider = await self._prepare_dense()
+                        self._prepare_dense = None
+            if not self.embedding_provider or self.vector_index.count() == 0:
+                return []
             req = EmbeddingRequest(
                 texts=[query],
                 input_type="query",
@@ -425,10 +450,22 @@ class RetrievalService:
             channel_rankings[RetrievalChannel.LEXICAL] = lexical_results
 
         # 3. Dense semantic retrieval channel
-        dense_results = await self._search_dense(
-            query.query,
-            top_k=min(self.MAX_RERANK_CANDIDATES, query.top_k * 2),
-        )
+        requested_path = query.query.strip()
+        exact_file = exact_symbol = False
+        for chunk_id, _ in exact_results:
+            chunk = self.chunks_by_id.get(chunk_id)
+            if (chunk is None or (query.file_path_filter and query.file_path_filter not in chunk.file_path)
+                or (query.symbol_kind_filter and chunk.symbol_kind.value != query.symbol_kind_filter)):
+                continue
+            exact_file |= chunk.file_path == requested_path
+            exact_symbol |= chunk.symbol.casefold() == requested_path.casefold()
+        single_symbol = query.top_k == 1 and len(exact_results) == 1 and requested_path.isidentifier() and exact_symbol
+        dense_results = []
+        if query.use_dense and not exact_file and not single_symbol:
+            dense_results = await self._search_dense(
+                query.query,
+                top_k=min(self.MAX_RERANK_CANDIDATES, query.top_k * 2),
+            )
         if dense_results:
             channel_rankings[RetrievalChannel.DENSE] = dense_results
 
@@ -470,7 +507,6 @@ class RetrievalService:
             filtered_fused.append((chunk, rrf_score, channels))
         self.last_query_coverage["source_bytes_loaded"] = source_bytes
 
-        requested_path = query.query.strip()
         direct_file = any(
             chunk.file_path == requested_path and RetrievalChannel.EXACT in channels
             for chunk, _, channels in filtered_fused
@@ -478,6 +514,8 @@ class RetrievalService:
         if direct_file:
             # Keep fused ordering within the requested file and related results.
             filtered_fused.sort(key=lambda entry: entry[0].file_path != requested_path)
+        if single_symbol:
+            filtered_fused.sort(key=lambda entry: entry[0].chunk_id != exact_results[0][0])
 
         rerank_pool_size = min(
             len(filtered_fused),
@@ -492,7 +530,7 @@ class RetrievalService:
 
         # Optional Neural Reranking with Qwen3-Reranker
         rerank_map: Dict[str, Optional[float]] = {}
-        if query.use_reranker and self.reranker and not direct_file:
+        if query.use_reranker and self.reranker and not direct_file and not single_symbol:
             rerank_candidates = [
                 RerankCandidate(
                     chunk_id=chunk.chunk_id,
@@ -539,7 +577,9 @@ class RetrievalService:
                 "language": chunk.language,
                 "content_hash": chunk.content_hash,
                 "reranked_from_position": initial_position,
-                "ranking_method": "explicit_path" if direct_file else ("neural" if rerank_map else "rrf"),
+                "ranking_method": (
+                    "explicit_path" if direct_file else "exact_symbol" if single_symbol else "neural" if rerank_map else "rrf"
+                ),
             }
             provenance.update(graph_provenance.get(chunk.chunk_id, {}))
             provenance["retrieval_coverage"] = dict(self.last_query_coverage)

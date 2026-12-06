@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from enum import Enum
-from typing import Any, AsyncIterator, Literal, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Optional
 
 import aiosqlite
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from sqlalchemy.engine import URL, make_url
+
+if TYPE_CHECKING:
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from app.core.config import Settings, get_settings
 
@@ -42,6 +45,7 @@ class LeaseFencedPostgresSaver(BaseCheckpointSaver):
     def __init__(self, delegate: object) -> None:
         super().__init__(serde=getattr(delegate, "serde", None))
         self._delegate = delegate
+        self._write_lock = asyncio.Lock()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._delegate, name)
@@ -69,32 +73,35 @@ class LeaseFencedPostgresSaver(BaseCheckpointSaver):
         if claim is None and not required:
             return await getattr(self._delegate, method_name)(*args, **kwargs)
 
-        session = new_execution_session()
-        try:
-            validated_claim = assert_current_claim(required=required, db=session)
-            if validated_claim is not None and validated_claim.resource_type in {
-                "SCAN",
-                "CHANGE_ANALYSIS",
-            }:
-                config = args[0] if args else kwargs.get("config")
-                configurable = config.get("configurable") if isinstance(config, dict) else None
-                thread_id = configurable.get("thread_id") if isinstance(configurable, dict) else None
-                expected_thread_id = (
-                    validated_claim.resource_id
-                    if validated_claim.resource_type == "SCAN"
-                    else f"change-analysis:{validated_claim.resource_id}"
-                )
-                if thread_id != expected_thread_id:
-                    raise LeaseLost("checkpoint thread does not match the current execution resource")
-            result = await getattr(self._delegate, method_name)(*args, **kwargs)
-            # The SQL lease lock remains held while LangGraph durably writes.
-            session.commit()
-            return result
-        except Exception:
-            session.rollback()
-            raise
-        finally:
-            session.close()
+        # LangGraph may start checkpoints and pending writes concurrently.
+        # Wait asynchronously before attempting to lock the same SQL lease.
+        async with self._write_lock:
+            session = new_execution_session()
+            try:
+                validated_claim = assert_current_claim(required=required, db=session)
+                if validated_claim is not None and validated_claim.resource_type in {
+                    "SCAN",
+                    "CHANGE_ANALYSIS",
+                }:
+                    config = args[0] if args else kwargs.get("config")
+                    configurable = config.get("configurable") if isinstance(config, dict) else None
+                    thread_id = configurable.get("thread_id") if isinstance(configurable, dict) else None
+                    expected_thread_id = (
+                        validated_claim.resource_id
+                        if validated_claim.resource_type == "SCAN"
+                        else f"change-analysis:{validated_claim.resource_id}"
+                    )
+                    if thread_id != expected_thread_id:
+                        raise LeaseLost("checkpoint thread does not match the current execution resource")
+                result = await getattr(self._delegate, method_name)(*args, **kwargs)
+                # The SQL lease lock remains held while LangGraph durably writes.
+                session.commit()
+                return result
+            except (Exception, asyncio.CancelledError):
+                session.rollback()
+                raise
+            finally:
+                session.close()
 
 
 def normalize_postgres_checkpoint_url(value: str) -> str:
@@ -252,6 +259,12 @@ async def get_analysis_checkpointer(
     serde = _strict_serializer(state_profile)
 
     if selected == CheckpointBackend.SQLITE:
+        try:
+            from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+        except ImportError:
+            raise CheckpointerConfigurationError(
+                "SQLite checkpointing requires the optional 'local-sqlite' or 'dev' dependencies."
+            ) from None
         target_path = db_path if db_path is not None else settings.CHECKPOINT_DB_FILE
         # sqlite3.connect("") succeeds but creates a temporary database that
         # disappears when closed. A blank configured path must never silently

@@ -23,6 +23,7 @@ import re
 import shutil
 import stat
 import tempfile
+from pathlib import Path
 from typing import AsyncIterator, Iterator, List, Optional, Set, Tuple
 from uuid import UUID
 
@@ -212,6 +213,9 @@ class ComparisonSnapshotService:
         base_ref: Optional[str] = None,
         head_ref: Optional[str] = None,
         installation_token: Optional[str] = None,
+        *,
+        analysis_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> ComparisonWorkspacePair:
         """Safely materialize isolated base and head workspaces directly from repository metadata.
         
@@ -265,6 +269,33 @@ class ComparisonSnapshotService:
         head_workspace: Optional[str] = None
 
         try:
+            if self.settings.is_production:
+                from app.execution.context import assert_current_claim
+                from app.execution.isolated_scan import IsolatedScanExecution
+                from app.execution.worker_admission_socket import WorkerBrokerClient
+
+                if installation_token is not None or not analysis_id or not tenant_id:
+                    raise AcquisitionEnforcementUnavailable()
+                assert_current_claim(
+                    work_kind="CHANGE_ANALYSIS", resource_type="CHANGE_ANALYSIS",
+                    resource_id=analysis_id, tenant_id=tenant_id, required=True,
+                )
+                isolated = IsolatedScanExecution(
+                    self.settings, WorkerBrokerClient(self.settings), scan_id=analysis_id,
+                    tenant_id=tenant_id, repository=normalized_url, work_kind="CHANGE_ANALYSIS",
+                )
+                with tempfile.TemporaryDirectory(prefix="repolens-comparison-download-") as download:
+                    base_workspace = tempfile.mkdtemp(prefix="repolens-comparison-base-")
+                    isolated.acquire(Path(base_workspace), Path(download) / "base.zip", commit=base_sha_clean, branch=None)
+                    validate_workspace_safety(base_workspace, self.settings)
+                    head_workspace = tempfile.mkdtemp(prefix="repolens-comparison-head-")
+                    isolated.acquire(Path(head_workspace), Path(download) / "head.zip", commit=head_sha_clean, branch=None)
+                    validate_workspace_safety(head_workspace, self.settings)
+                return ComparisonWorkspacePair(
+                    base_workspace=base_workspace, head_workspace=head_workspace, base_commit_sha=base_sha_clean,
+                    head_commit_sha=head_sha_clean, repository_url=normalized_url, base_ref=base_ref, head_ref=head_ref,
+                )
+
             # 4. Materialize base workspace
             logger.info(f"Materializing base workspace for {normalized_url} at commit {base_sha_clean}")
             base_args = dict(
@@ -343,6 +374,8 @@ class ComparisonSnapshotService:
                 head_commit_sha=analysis.head_commit_sha,
                 base_ref=analysis.base_ref,
                 head_ref=analysis.head_ref,
+                analysis_id=analysis_id_str,
+                tenant_id=analysis.owner_user_id,
             )
 
             # 3. Emit CHANGE_REVISIONS_ACQUIRED event
@@ -469,6 +502,9 @@ class ComparisonSnapshotService:
         base_ref: Optional[str] = None,
         head_ref: Optional[str] = None,
         installation_token: Optional[str] = None,
+        *,
+        analysis_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> AsyncIterator[ComparisonWorkspacePair]:
         """Asynchronous metadata context manager guaranteeing dual workspace cleanup."""
         import asyncio
@@ -480,6 +516,8 @@ class ComparisonSnapshotService:
             base_ref,
             head_ref,
             installation_token,
+            analysis_id=analysis_id,
+            tenant_id=tenant_id,
         )
         installation_token = None
         try:

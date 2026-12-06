@@ -26,6 +26,11 @@ permission to edit sandbox security policies.
   (a maintained runtime such as NsJail is one candidate), seccomp, a
   strict read-only runtime filesystem, separate unprivileged UID,
   PID namespace and per-job cgroup v2 for CPU, memory and pids.
+- Verify swap enforcement for the actual runtime and all its backing
+  processes. Use dedicated worker nodes with host swap disabled and the
+  kubelet set to reject active swap, or demonstrate an effective zero-swap
+  limit for the entire worker cgroup. Verify below-, near- and above-limit
+  committed memory, including an exact cgroup OOM event above the limit.
 - **Disk quota must be enforced by the kernel, not after-the-fact Python
   polling**: create a distinct quota-provisioned per-job filesystem,
   project-quota mount or bounded tmpfs that remains accessible to all

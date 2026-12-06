@@ -30,21 +30,16 @@ def production_isolation_blockers(settings: Settings) -> tuple[str, ...]:
     if not settings.is_production:
         return ()
 
-    from app.analysis.base import external_scanner_execution_allowed
-    from app.ingestion.acquisition_boundary import acquisition_boundary_available
+    from app.execution.isolated_scan import production_worker_profiles
 
-    checks = (
-        ("ACQUISITION_HARD_QUOTA_EGRESS_UNAVAILABLE", acquisition_boundary_available),
-        ("EXTERNAL_SCANNER_ISOLATION_UNAVAILABLE", external_scanner_execution_allowed),
-    )
+    profiles = production_worker_profiles(settings)
     blocked = []
-    for code, check in checks:
-        try:
-            available = check(settings) is True
-        except Exception:
-            available = False
-        if not available:
-            blocked.append(code)
+    if ("acquisition", None) not in profiles:
+        blocked.append("ACQUISITION_HARD_QUOTA_EGRESS_UNAVAILABLE")
+    if not all((("scanner", tool) in profiles and getattr(settings, setting, False) is True) for tool, setting in (
+        ("semgrep", "SEMGREP_ENABLED"), ("trivy", "TRIVY_ENABLED"), ("osv", "OSV_SCANNER_ENABLED"),
+    )):
+        blocked.append("EXTERNAL_SCANNER_ISOLATION_UNAVAILABLE")
     return tuple(blocked)
 
 

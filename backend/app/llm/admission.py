@@ -142,6 +142,23 @@ def _output_budget(evidence_count: int) -> int:
     return min(2_400, 640 + max(1, evidence_count) * 240)
 
 
+def bounded_correctness_review_allowed(state: Mapping[str, Any]) -> bool:
+    """Allow a small source sample when a complete indexed inventory has no rule candidate."""
+    manifest = state.get("manifest_summary") or {}
+    index_coverage = manifest.get("index_coverage") or {}
+    indexed_files = index_coverage.get("indexed_files")
+    return (
+        state.get("correctness_candidates", state.get("deterministic_correctness_candidates")) == []
+        and not state.get("deterministic_correctness_candidates")
+        and state.get("bug_unresolved") is not False
+        and bool(state.get("source_evidence_available", manifest.get("source_evidence_available")))
+        and bool(manifest.get("index_authority"))
+        and index_coverage.get("inventory_complete") is True
+        and index_coverage.get("manifest_truncated") is False
+        and type(indexed_files) is int and 0 < indexed_files <= 64
+    )
+
+
 def _restrict_execution_mode(plan: AIAdmissionPlan) -> AIAdmissionPlan:
     """Keep unresolved evidence visible without admitting inference in deterministic mode."""
     if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC" and plan.decision in {
@@ -276,6 +293,12 @@ def build_admission_plan(state: Mapping[str, Any], specialist: str) -> AIAdmissi
     correctness_key_present = "correctness_candidates" in state or "deterministic_correctness_candidates" in state
     correctness_candidates = state.get("correctness_candidates", state.get("deterministic_correctness_candidates"))
     if specialist == "bug" and correctness_key_present and correctness_candidates is not None and not correctness_candidates:
+        if bounded_correctness_review_allowed(state):
+            return _restrict_execution_mode(AIAdmissionPlan(
+                specialist=specialist, decision=AdmissionDecision.CLOUD_REQUIRED,
+                reason="A small indexed inventory supports a bounded correctness review beyond the rule set.",
+                evidence_count=1, priority=60, max_output_tokens=880,
+            ))
         return AIAdmissionPlan(
             specialist=specialist,
             decision=AdmissionDecision.SKIP,

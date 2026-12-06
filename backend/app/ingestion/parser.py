@@ -433,16 +433,51 @@ def _extract_python_symbols_and_calls(
                 start_l = func_def_node.start_point[0] + 1
                 end_l = func_def_node.end_point[0] + 1
 
+                _non_route_receivers = frozenset({
+                    "mock", "unittest", "mocker", "monkeypatch", "pytest", "patch",
+                    "cache", "lru_cache", "functools", "os", "sys", "dict",
+                    "config", "settings", "logger", "logging", "click",
+                })
+                _web_framework_imports = frozenset({
+                    "fastapi", "starlette", "flask", "quart", "sanic",
+                    "litestar", "aiohttp", "bottle", "falcon",
+                })
+                has_web_import = False
+                for _stmt in tree.body:
+                    if isinstance(_stmt, ast.Import):
+                        if any((alias.name or "").split(".", 1)[0].lower() in _web_framework_imports for alias in _stmt.names):
+                            has_web_import = True
+                            break
+                    elif isinstance(_stmt, ast.ImportFrom):
+                        if (_stmt.module or "").split(".", 1)[0].lower() in _web_framework_imports:
+                            has_web_import = True
+                            break
+
                 for dec in decorators:
                     for method in ("get", "post", "put", "delete", "patch", "options", "head", "api_route"):
                         if f".{method}(" in dec or f".{method} " in dec:
+                            raw_receiver = dec.lstrip("@").split("(", 1)[0].rsplit(".", 1)[0].strip()
+                            receiver_parts = {p.lower() for p in raw_receiver.split(".") if p}
+                            if receiver_parts & _non_route_receivers:
+                                continue
                             path = "unknown"
+                            explicit_quoted_path = False
                             if "(" in dec:
                                 inside = dec[dec.index("(") + 1:].split(")")[0]
                                 parts = inside.split(",")
                                 if parts and parts[0]:
-                                    path = parts[0].strip().strip("\"'")
+                                    first_arg = parts[0].strip()
+                                    if first_arg.startswith("path="):
+                                        first_arg = first_arg[5:].strip()
+                                    if len(first_arg) >= 2 and first_arg[0] in ("'", '"') and first_arg[-1] == first_arg[0]:
+                                        explicit_quoted_path = True
+                                    path = first_arg.strip("\"'")
                             router_name = dec.lstrip("@").split(".", 1)[0].strip()
+                            is_route_path = path.startswith("/") or (
+                                explicit_quoted_path and path == "" and (router_name in router_prefixes or has_web_import)
+                            )
+                            if not is_route_path and not has_web_import:
+                                continue
                             path = _join_route_paths(router_prefixes.get(router_name, ""), path)
                             contract = handler_contracts.get(func_name, {})
                             symbols.append(

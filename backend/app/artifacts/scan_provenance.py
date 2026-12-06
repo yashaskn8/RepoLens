@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 from typing import Any, Iterable
 
 from sqlalchemy.orm import Session
@@ -80,6 +81,26 @@ def publish_repository_revision(
         request_id=request_id,
     )
     return registration.artifact.artifact_id
+
+
+def publish_worker_snapshot(
+    db: Session, *, scan: ScanModel, path: Path, commit_sha: str, revision_artifact_id: str, coverage: str,
+) -> str:
+    registered = CanonicalArtifactService(db).publish_file(
+        path=path, media_type="application/zip", tenant_id=_tenant_id(scan),
+        repository_id=repository_identity(scan.repository_url), revision_id=commit_sha,
+        artifact_type=ArtifactType.REPOSITORY_REVISION, producer="repolens-isolated-acquisition",
+        producer_version="2.0", policy_snapshot_id=scan_policy_snapshot_id(db, scan),
+        lineage=[(LineageRelation.DERIVED_FROM, revision_artifact_id)],
+        coverage=ArtifactCoverage(
+            status=CoverageStatus.TRUNCATED if coverage == "PARTIAL" else CoverageStatus.SUCCESSFULLY_ANALYZED,
+            explanation="Only regular tracked Git blobs were materialized." if coverage == "PARTIAL" else None,
+        ),
+        sensitivity=ArtifactSensitivity.RESTRICTED,
+        retention_class=RetentionClass.EPHEMERAL_REPOSITORY_SNAPSHOT,
+        referrer=("SCAN", scan.id), actor_id=scan.owner_user_id,
+    )
+    return registered.artifact.artifact_id
 
 
 def publish_analysis_artifacts(

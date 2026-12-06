@@ -1,8 +1,14 @@
 from types import SimpleNamespace
 import hashlib
+from uuid import uuid4
+
+import pytest
 
 from app.agents import verifier
 from app.ingestion.schemas import FileEntry, RepositoryManifest
+from app.schemas.enums import Severity
+from app.schemas.evidence import Evidence
+from app.schemas.finding import Finding
 
 
 def _manifest(file_path: str, source: bytes, *, commit: str = "a" * 40) -> RepositoryManifest:
@@ -104,3 +110,42 @@ def test_verifier_rejects_overwide_evidence_range(tmp_path):
 
     assert result is None
     assert "line attestation limit" in error
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tenant, expected", [("tenant-a", "tenant-a"), (None, "")])
+async def test_run_verifier_threads_tenant_into_evidence_attestation(
+    tmp_path, monkeypatch, tenant, expected
+):
+    """The production verifier closure must not drop tenant authority.
+
+    Dropping it would silently bypass the tenant-scoped sealed-projection
+    resolver and fall back to indexed bytes alone.
+    """
+    captured = {}
+
+    def fake_attest(repo_dir, path, start_line, end_line, commit, manifest, **kwargs):
+        captured.update(kwargs)
+        return None, "captured for regression assertion"
+
+    monkeypatch.setattr(verifier, "_attest_repository_evidence", fake_attest)
+    monkeypatch.setattr(verifier, "get_scan_runtime", lambda _scan_id: None)
+    finding = Finding(
+        scan_id=uuid4(),
+        title="Fixture finding",
+        description="Fixture description",
+        severity=Severity.HIGH,
+        evidences=[Evidence(file_path="main.py", start_line=1, end_line=1)],
+    )
+    state = {
+        "scan_id": str(uuid4()),
+        "commit_hash": "a" * 40,
+        "repo_dir": str(tmp_path),
+        "candidate_findings": [finding],
+    }
+    if tenant is not None:
+        state["tenant_id"] = tenant
+
+    result = await verifier.run_verifier_agent(state)
+
+    assert captured["tenant_id"] == expected
+    assert result["rejected_findings"][0]["reason"] == "captured for regression assertion"
