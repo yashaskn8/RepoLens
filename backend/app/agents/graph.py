@@ -967,10 +967,16 @@ async def run_analysis_workflow(
                 runtime.repository_graph,
                 runtime.chunks,
             )
+        from app.graph.architecture_summary import summarize_repository_architecture
+        architecture_intelligence = summarize_repository_architecture(
+            evidence_store.manifest,
+            graph_coverage=graph_coverage,
+        )
         summary = {
             **summary,
             "index_authority": index_authority,
             "graph_coverage": graph_coverage,
+            "architecture_intelligence": architecture_intelligence,
             "unresolved_graph_relationships": graph_coverage.get("unresolved_graph_relationships", 0),
             "route_contract_coverage": contract_coverage,
             "source_evidence_available": bool(evidence_store.manifest.files),

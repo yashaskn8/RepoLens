@@ -569,7 +569,7 @@ async def execute_background_scan(
             # Carry the source's recorded architecture and verification coverage;
             # the reuse path did not run the specialists again.
             source_meta = reusable_scan.model_metadata or {}
-            for key in ("architecture_overview", "languages", "frameworks", "candidate_selection_coverage", "index_authority"):
+            for key in ("architecture_overview", "architecture_intelligence", "languages", "frameworks", "candidate_selection_coverage", "index_authority"):
                 if key in source_meta:
                     graph_meta[key] = source_meta[key]
             graph_meta["workflow_completion_status"] = "COMPLETED"
@@ -857,7 +857,7 @@ async def execute_background_scan(
             },
         })
         workflow_summary = final_state.get("manifest_summary") or {}
-        for coverage_key in ("candidate_selection_coverage", "index_authority", "graph_coverage"):
+        for coverage_key in ("candidate_selection_coverage", "index_authority", "graph_coverage", "architecture_intelligence"):
             if coverage_key in workflow_summary:
                 existing_meta[coverage_key] = workflow_summary[coverage_key]
         if persistent_index is not None:

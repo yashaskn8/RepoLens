@@ -197,6 +197,77 @@ def python_correctness_findings(path: str, tree: ast.Module) -> Iterator[StaticF
             functions.extend(member for member in statement.body if isinstance(member, _FUNCTIONS))
     for function in functions:
         local = _function_scope(function)
+        # Detect provably mutated mutable default arguments (list/dict/set literal
+        # default that is mutated in the reachable body before any rebinding).
+        pos_args = [*function.args.posonlyargs, *function.args.args]
+        mutable_defaults: dict[str, tuple[int, str]] = {}
+        defaults_offset = len(pos_args) - len(function.args.defaults)
+        for idx, default in enumerate(function.args.defaults):
+            arg = pos_args[defaults_offset + idx]
+            if isinstance(default, ast.List):
+                mutable_defaults[arg.arg] = (default.lineno, "list")
+            elif isinstance(default, ast.Dict):
+                mutable_defaults[arg.arg] = (default.lineno, "dict")
+            elif isinstance(default, ast.Set) or (
+                isinstance(default, ast.Call) and isinstance(default.func, ast.Name)
+                and default.func.id in {"list", "dict", "set"} and not default.args and not default.keywords
+                and stable(default.func.id, 0)
+            ):
+                kind_name = default.func.id if isinstance(default, ast.Call) else "set"
+                mutable_defaults[arg.arg] = (default.lineno, kind_name)
+        for arg, default in zip(function.args.kwonlyargs, function.args.kw_defaults):
+            if default is None:
+                continue
+            if isinstance(default, ast.List):
+                mutable_defaults[arg.arg] = (default.lineno, "list")
+            elif isinstance(default, ast.Dict):
+                mutable_defaults[arg.arg] = (default.lineno, "dict")
+            elif isinstance(default, ast.Set):
+                mutable_defaults[arg.arg] = (default.lineno, "set")
+        if mutable_defaults:
+            _MUTATING_METHODS = frozenset({
+                "append", "extend", "insert", "pop", "remove", "clear",
+                "update", "add", "discard", "setdefault", "sort", "reverse",
+            })
+            rebound_params: set[str] = set()
+            for node in _body_nodes(function.body):
+                if isinstance(node, ast.Assign):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id in mutable_defaults:
+                            rebound_params.add(tgt.id)
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                    if node.target.id in mutable_defaults:
+                        rebound_params.add(node.target.id)
+            reported_mutable: set[str] = set()
+            for node in _body_nodes(function.body):
+                mutated_name: str | None = None
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.attr in _MUTATING_METHODS
+                        and node.func.value.id in mutable_defaults):
+                    mutated_name = node.func.value.id
+                elif isinstance(node, ast.Assign):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name) and tgt.value.id in mutable_defaults:
+                            mutated_name = tgt.value.id
+                            break
+                elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id in mutable_defaults:
+                    mutated_name = node.target.id
+                if mutated_name and mutated_name not in rebound_params and mutated_name not in reported_mutable:
+                    reported_mutable.add(mutated_name)
+                    _, kind_name = mutable_defaults[mutated_name]
+                    yield _finding(
+                        path, function, "MUTABLE_DEFAULT_MUTATION",
+                        f"Mutable default argument '{mutated_name}' is mutated across calls",
+                        (
+                            f"Parameter '{mutated_name}' defaults to a mutable {kind_name} in '{function.name}' "
+                            f"and is mutated at line {node.lineno}, leaking state across separate invocations."
+                        ),
+                        (
+                            f"Use '{mutated_name}: {kind_name} | None = None' and initialize "
+                            f"'{mutated_name} = {kind_name}() if {mutated_name} is None else {mutated_name}' inside the function body."
+                        ),
+                    )
         for node in _body_nodes(function.body):
             if isinstance(node, ast.Try) and any(isinstance(child, (ast.Call, ast.Raise))
                                                 for child in _body_nodes(node.body)):

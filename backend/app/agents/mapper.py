@@ -62,6 +62,22 @@ async def run_repository_mapper(state: AnalysisState) -> Dict[str, Any]:
         f"frameworks: {', '.join(sorted(frameworks)) or 'none detected'}; "
         f"routes: {len(routes)}; frontend requests: {len(frontend_calls)}."
     )
+    arch_intel = manifest_summary.get("architecture_intelligence")
+    if isinstance(arch_intel, dict):
+        extras: list[str] = []
+        top_mods = arch_intel.get("top_modules") or []
+        if top_mods:
+            mod_text = ", ".join(f"{m['module']} ({m['files']} files)" for m in top_mods[:4])
+            extras.append(f"Core modules: {mod_text}")
+        hubs = arch_intel.get("dependency_hubs") or []
+        if hubs:
+            hub_text = ", ".join(f"{h['file_path']} ({h['imported_by_count']} dependents)" for h in hubs[:3])
+            extras.append(f"Key dependency hubs: {hub_text}")
+        cycle_count = int(arch_intel.get("dependency_cycle_count") or 0)
+        if cycle_count > 0:
+            extras.append(f"Internal dependency cycles detected: {cycle_count}")
+        if extras:
+            overview = f"{overview} {'; '.join(extras)}."
 
     return {
         "architecture_overview": overview,

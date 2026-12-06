@@ -60,8 +60,8 @@ def _select_verifier_policy(creator_provider: Optional[str]) -> TaskPolicy:
         return TaskPolicy.VERIFICATION       # NVIDIA
     elif "groq" in prov:
         return TaskPolicy.VERIFICATION       # NVIDIA
-    elif "huggingface" in prov or "qwen" in prov:
-        return TaskPolicy.VERIFICATION       # NVIDIA
+    elif "huggingface" in prov:
+        return TaskPolicy.VERIFICATION       # Cross-provider verification
     return TaskPolicy.VERIFICATION
 
 
