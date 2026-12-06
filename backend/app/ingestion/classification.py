@@ -5,7 +5,7 @@ from enum import Enum
 from pathlib import PurePosixPath
 
 
-CLASSIFICATION_VERSION = "classification/2"
+CLASSIFICATION_VERSION = "classification/3"
 
 
 class FileClass(str, Enum):
@@ -61,6 +61,8 @@ def classify_file(path: str, *, language: str | None, sample: bytes = b"", mode:
         "requirements.txt", "dockerfile", ".env.example", "makefile", ".gitignore", ".dockerignore",
     }:
         return Disposition(FileClass.CONFIG, True, "bounded_configuration")
+    if name.startswith("requirements") and name.endswith(".txt"):
+        return Disposition(FileClass.CONFIG, True, "bounded_dependency_configuration")
     if name.endswith((".md", ".rst", ".txt")) or name in {"readme", "license", "notice"}:
         return Disposition(FileClass.DOC, False, "documentation_not_behavior_authority")
     return Disposition(FileClass.UNKNOWN, False, "unsupported_source")

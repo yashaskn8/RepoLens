@@ -166,7 +166,8 @@ async def _budgeted_node(fn: Any, state: AnalysisState, runtime: Any = None) -> 
     if production:
         if not state.get("scan_id") or not state.get("tenant_id"):
             raise LeaseLost("durable scan identity is missing")
-        assert_current_claim(
+        await asyncio.to_thread(
+            assert_current_claim,
             work_kind="SCAN",
             resource_type="SCAN",
             resource_id=state["scan_id"],
@@ -213,7 +214,8 @@ async def _budgeted_node(fn: Any, state: AnalysisState, runtime: Any = None) -> 
             if inspect.isawaitable(result):
                 result = await result
             if production:
-                assert_current_claim(
+                await asyncio.to_thread(
+                    assert_current_claim,
                     work_kind="SCAN",
                     resource_type="SCAN",
                     resource_id=state["scan_id"],

@@ -1,0 +1,331 @@
+name: Local inference candidate qualification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/local-inference-candidate.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: local-inference-candidate
+  cancel-in-progress: false
+
+jobs:
+  focused-regressions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CANDIDATE_SHA: 87a57d831925f1aa4d1dc3e7d6a787c70281ab3f
+      TESTING: "true"
+      ENVIRONMENT: "development"
+      GITHUB_DELIVERY_ENABLED: "false"
+      GITHUB_PR_REVIEW_WRITE_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: 0.12.10
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Install locked dependencies and migrate
+        working-directory: backend
+        run: |
+          uv sync --locked --extra dev --extra observability
+          uv run --locked --extra dev --extra observability alembic upgrade head
+      - name: Verify restricted execution and existing routing regressions
+        working-directory: backend
+        run: |
+          uv run --locked --extra dev --extra observability python -m compileall -q app
+          uv run --locked --extra dev --extra observability python -m pytest -q tests/test_ai_execution_mode.py tests/test_llm_router.py tests/test_multi_provider_router.py tests/test_capability_ai_gateway.py tests/test_ollama_adapter.py tests/test_ai_admission_economy.py tests/test_local_embeddings.py tests/test_hybrid_retrieval.py tests/test_full_analysis_evaluation.py tests/test_verifier_rigor.py tests/test_verifier_attestation_bounds.py tests/test_deterministic_core_contracts.py tests/test_python_numeric_witness.py tests/test_request_body_limit.py tests/test_offline_scanner_qualification.py tests/test_chainbrain_supply_chain.py tests/test_scanner_adapters.py tests/test_scanner_completeness.py tests/test_candidate_first_analysis.py tests/test_evidence_investigator.py tests/test_local_investigator_planner.py tests/test_persistent_intelligence.py --junitxml=../local-inference.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: local-inference-candidate-results
+          path: local-inference.xml
+          retention-days: 14
+          if-no-files-found: warn
+
+  complete-candidate-ci:
+    needs: focused-regressions
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      candidate_sha: 87a57d831925f1aa4d1dc3e7d6a787c70281ab3f
+
+  offline-public-scans:
+    needs: focused-regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CANDIDATE_SHA: 87a57d831925f1aa4d1dc3e7d6a787c70281ab3f
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate revision
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: 0.12.10
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Install locked dependencies
+        working-directory: backend
+        run: uv sync --locked --extra dev --extra observability
+      - name: Provision exact public Git snapshots without executing source
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          mkdir -p "$RUNNER_TEMP/repolens-corpus" "$RUNNER_TEMP/repolens-offline-reports"
+          provision() {
+            local name="$1" url="$2" revision="$3"
+            git init -q "$RUNNER_TEMP/repolens-corpus/$name"
+            git -C "$RUNNER_TEMP/repolens-corpus/$name" fetch --no-tags --depth=1 "$url" "$revision"
+            git -C "$RUNNER_TEMP/repolens-corpus/$name" -c core.autocrlf=false checkout --detach FETCH_HEAD
+            test "$(git -C "$RUNNER_TEMP/repolens-corpus/$name" rev-parse HEAD)" = "$revision"
+          }
+          provision humanize https://github.com/python-humanize/humanize.git 2ddb5903cdc1c7e6eb6b083f4f99f73db50aecd9
+          provision weaviate https://github.com/weaviate/weaviate-python-client.git 3e548f8f9936fb907566f6e7e7eede40c5274b8b
+      - name: Execute authenticated product scans with network isolated
+        working-directory: backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -euc '
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            test -z "$(ip route show)"
+            exec runuser -u "$1" -- env -i HOME="$2" PATH="/usr/bin:/bin" TESTING=true ENVIRONMENT=development \
+              AI_EXECUTION_MODE=DETERMINISTIC LOCAL_LLM_ENABLED=false LOCAL_EMBEDDING_ENABLED=false \
+              SEMGREP_ENABLED=false TRIVY_ENABLED=false OSV_SCANNER_ENABLED=false \
+              GITHUB_DELIVERY_ENABLED=false GITHUB_PR_REVIEW_WRITE_ENABLED=false AGENT_INVESTIGATOR_ENABLED=true \
+              REPOLENS_OFFLINE_CORPUS="$3" REPOLENS_OFFLINE_REPORT_DIR="$4" \
+              "$5" -m pytest -q tests/test_offline_public_repository_scans.py --junitxml="$4/results.xml"
+          ' bash "$USER" "$HOME" "$RUNNER_TEMP/repolens-corpus" "$RUNNER_TEMP/repolens-offline-reports" "$PWD/.venv/bin/python"
+      - name: Require the known correctness regressions to remain resolved
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "repolens-offline-reports"
+          for name, rule in (("humanize", "ROUNDING_UNIT_BOUNDARY"), ("weaviate", "ASYNC_BLOCKING_CALL")):
+              report = json.loads((root / f"{name}.json").read_text())
+              assert any(f["rule_id"] == rule and f["verdict"] == "CONFIRMED"
+                         for f in report["findings"]), (name, rule)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: offline-public-scan-evidence
+          path: ${{ runner.temp }}/repolens-offline-reports
+          retention-days: 14
+          if-no-files-found: warn
+
+  offline-external-scans:
+    needs: focused-regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CANDIDATE_SHA: 87a57d831925f1aa4d1dc3e7d6a787c70281ab3f
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate revision
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: 0.12.10
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Install locked dependencies
+        working-directory: backend
+        run: uv sync --locked --extra dev --extra observability
+      - name: Provision versioned scanner tools and database snapshots
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/repolens-scanners"
+          mkdir -p "$root/bin" "$root/trivy-cache" "$root/osv-cache/osv-scalibr" "$RUNNER_TEMP/repolens-offline-reports"
+          curl -fL --retry 2 --max-time 180 https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o "$root/trivy.tar.gz"
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $root/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "$root/trivy.tar.gz" -C "$root/bin" trivy
+          curl -fL --retry 2 --max-time 180 https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 -o "$root/bin/osv-scanner"
+          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  $root/bin/osv-scanner" | sha256sum -c -
+          chmod 755 "$root/bin/osv-scanner"
+          uv venv --python 3.12 "$root/semgrep-env"
+          printf 'semgrep==1.188.0\n' > "$root/semgrep.in"
+          uv pip compile --python-version 3.12 --generate-hashes "$root/semgrep.in" -o "$RUNNER_TEMP/repolens-offline-reports/semgrep-resolved.txt"
+          uv pip sync --python "$root/semgrep-env/bin/python" --require-hashes "$RUNNER_TEMP/repolens-offline-reports/semgrep-resolved.txt"
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          git init -q "$root/rules"
+          git -C "$root/rules" fetch --depth=1 --no-tags https://github.com/semgrep/semgrep-rules.git a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2
+          git -C "$root/rules" checkout --detach FETCH_HEAD
+          test "$(git -C "$root/rules" rev-parse HEAD)" = a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2
+          "$root/bin/trivy" fs --cache-dir "$root/trivy-cache" --download-db-only
+          for ecosystem in PyPI GitHub%20Actions; do
+            name="${ecosystem//%20/ }"
+            mkdir -p "$root/osv-cache/osv-scalibr/$name"
+            curl -fL --retry 2 --max-time 240 "https://osv-vulnerabilities.storage.googleapis.com/$ecosystem/all.zip" -o "$root/osv-cache/osv-scalibr/$name/all.zip"
+          done
+          { "$root/bin/trivy" --version; "$root/bin/osv-scanner" --version; "$root/semgrep-env/bin/semgrep" --version; } > "$RUNNER_TEMP/repolens-offline-reports/scanner-versions.txt"
+          find "$root/trivy-cache" "$root/osv-cache" -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/repolens-offline-reports/scanner-database-digests.txt"
+      - name: Provision exact public Git snapshots without executing source
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          mkdir -p "$RUNNER_TEMP/repolens-corpus" "$RUNNER_TEMP/repolens-offline-reports"
+          provision() {
+            local name="$1" url="$2" revision="$3"
+            git init -q "$RUNNER_TEMP/repolens-corpus/$name"
+            git -C "$RUNNER_TEMP/repolens-corpus/$name" fetch --no-tags --depth=1 "$url" "$revision"
+            git -C "$RUNNER_TEMP/repolens-corpus/$name" -c core.autocrlf=false checkout --detach FETCH_HEAD
+            test "$(git -C "$RUNNER_TEMP/repolens-corpus/$name" rev-parse HEAD)" = "$revision"
+          }
+          provision humanize https://github.com/python-humanize/humanize.git 2ddb5903cdc1c7e6eb6b083f4f99f73db50aecd9
+          provision weaviate https://github.com/weaviate/weaviate-python-client.git 3e548f8f9936fb907566f6e7e7eede40c5274b8b
+      - name: Execute authenticated product scans with network isolated
+        working-directory: backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -euc '
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            test -z "$(ip route show)"
+            exec runuser -u "$1" -- env -i HOME="$2" PATH="/usr/bin:/bin" TESTING=true ENVIRONMENT=development \
+              AI_EXECUTION_MODE=DETERMINISTIC LOCAL_LLM_ENABLED=false LOCAL_EMBEDDING_ENABLED=false \
+              SCANNER_OFFLINE=true SEMGREP_ENABLED=true TRIVY_ENABLED=true OSV_SCANNER_ENABLED=true \
+              SEMGREP_PATH="$6/semgrep-env/bin/semgrep" SEMGREP_CONFIG_PATH="$6/rules/python" \
+              TRIVY_PATH="$6/bin/trivy" TRIVY_CACHE_DIR="$6/trivy-cache" \
+              OSV_SCANNER_PATH="$6/bin/osv-scanner" OSV_OFFLINE_CACHE_DIR="$6/osv-cache" SCANNER_TIMEOUT_SECONDS=180 \
+              GITHUB_DELIVERY_ENABLED=false GITHUB_PR_REVIEW_WRITE_ENABLED=false AGENT_INVESTIGATOR_ENABLED=true \
+              REPOLENS_OFFLINE_CORPUS="$3" REPOLENS_OFFLINE_REPORT_DIR="$4" \
+              "$5" -m pytest -q tests/test_offline_public_repository_scans.py --junitxml="$4/results.xml"
+          ' bash "$USER" "$HOME" "$RUNNER_TEMP/repolens-corpus" "$RUNNER_TEMP/repolens-offline-reports" "$PWD/.venv/bin/python" "$RUNNER_TEMP/repolens-scanners"
+      - name: Require the known correctness regressions to remain resolved
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "repolens-offline-reports"
+          for name, rule in (("humanize", "ROUNDING_UNIT_BOUNDARY"), ("weaviate", "ASYNC_BLOCKING_CALL")):
+              report = json.loads((root / f"{name}.json").read_text())
+              assert any(f["rule_id"] == rule and f["verdict"] == "CONFIRMED"
+                         for f in report["findings"]), (name, rule)
+              coverage = {row["tool"]: row["status"] for row in report["scanner_coverage"]}
+              for tool in ("semgrep", "trivy", "osv-scanner", "chainbrain"):
+                  assert coverage.get(tool) == "COMPLETED", (name, tool, coverage.get(tool))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: offline-external-scan-evidence
+          path: ${{ runner.temp }}/repolens-offline-reports
+          retention-days: 14
+          if-no-files-found: warn
+
+  local-semantic-probe:
+    needs: focused-regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CANDIDATE_SHA: 87a57d831925f1aa4d1dc3e7d6a787c70281ab3f
+      LOCAL_MODEL: "qwen2.5-coder:1.5b-instruct"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate revision
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: 0.12.10
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Install locked dependencies
+        working-directory: backend
+        run: uv sync --locked --extra dev --extra observability
+      - name: Provision pinned Ollama release and local model
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ollama-runtime" "$RUNNER_TEMP/ollama-models" "$RUNNER_TEMP/repolens-local-results"
+          archive="$RUNNER_TEMP/ollama.tar.zst"
+          curl -fL --retry 2 --max-time 600 https://github.com/ollama/ollama/releases/download/v0.40.21/ollama-linux-amd64.tar.zst -o "$archive"
+          echo "cd138f8e33433ad7d5c227859e7dc04f6333e69fb1ad1729da5d972602064d7b  $archive" | sha256sum -c -
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP/ollama-runtime"
+          export OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NO_CLOUD=1 OLLAMA_MODELS="$RUNNER_TEMP/ollama-models"
+          ollama="$RUNNER_TEMP/ollama-runtime/bin/ollama"
+          "$ollama" serve > "$RUNNER_TEMP/repolens-local-results/provision.log" 2>&1 &
+          daemon=$!
+          trap 'kill "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then break; fi
+            sleep 1
+          done
+          timeout 600 "$ollama" pull "$LOCAL_MODEL"
+          curl -fsS http://127.0.0.1:11434/api/tags > "$RUNNER_TEMP/repolens-local-results/provisioned-model.json"
+          python -c 'import json,sys; items=json.load(open(sys.argv[1]))["models"]; assert any(m["name"]==sys.argv[2] and m["digest"]=="d7372fd828518a4d38b1eb196c673c31a85f2ed302b3d1e406c4c2d1b64a0668" for m in items)' "$RUNNER_TEMP/repolens-local-results/provisioned-model.json" "$LOCAL_MODEL"
+      - name: Run actual loopback inference with no external network
+        shell: bash
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -euc '
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            test -z "$(ip route show)"
+            exec runuser -u "$1" -- env -i HOME="$2" PATH="/usr/bin:/bin" OLLAMA_HOST=127.0.0.1:11434 \
+              OLLAMA_NO_CLOUD=1 OLLAMA_MODELS="$3" OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1 \
+              AI_EXECUTION_MODE=LOCAL_ONLY LOCAL_LLM_ENABLED=true OLLAMA_MODEL="$4" OLLAMA_TIMEOUT=120 \
+              TESTING=true ENVIRONMENT=development GITHUB_DELIVERY_ENABLED=false GITHUB_PR_REVIEW_WRITE_ENABLED=false \
+              bash -euc '"'"'
+                "$1" serve > "$3/offline-runtime.log" 2>&1 &
+                daemon=$!
+                trap "kill $daemon 2>/dev/null || true; wait $daemon 2>/dev/null || true" EXIT
+                for attempt in $(seq 1 45); do
+                  if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then break; fi
+                  sleep 1
+                done
+                "$2" -m app.evaluation.campaign local-smoke --model "$OLLAMA_MODEL" --allow-live > "$3/structured-smoke.json"
+                "$2" -m app.evaluation.campaign.local_code_probe --model "$OLLAMA_MODEL" --allow-live > "$3/code-probe.json"
+                "$2" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"model_identity_stable\"]; print(d[\"correct\"],d[\"count\"])" "$3/code-probe.json"
+                "$2" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"status\"] == \"PASSED\"" "$3/structured-smoke.json"
+              '"'"' bash "$5" "$6" "$7"
+          ' bash "$USER" "$HOME" "$RUNNER_TEMP/ollama-models" "$LOCAL_MODEL" "$RUNNER_TEMP/ollama-runtime/bin/ollama" "$PWD/.venv/bin/python" "$RUNNER_TEMP/repolens-local-results"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: offline-local-model-evidence
+          path: ${{ runner.temp }}/repolens-local-results
+          retention-days: 14
+          if-no-files-found: warn

@@ -312,3 +312,132 @@ async def test_scan_domain_runs_off_dispatcher_event_loop(monkeypatch):
 
     assert result.outcome == DomainOutcome.COMPLETE
     assert observed["thread"] != dispatcher_thread
+
+
+def _assert_fk_ordered_execution(session, tenant_id):
+    """Exercise actual FK-enforced inserts and savepoint rollback."""
+    from dataclasses import replace
+    from sqlalchemy import event
+    from app.models.execution import WorkAttemptModel, ResourceReservationModel
+
+    service = DurableExecutionEngine(session, auto_commit=False)
+    request = replace(_request(f"fk-{uuid4()}", resource_id=str(uuid4())),
+                      tenant_id=tenant_id, requested_by=f"user:{tenant_id}")
+    enqueued = service.enqueue(request)
+    assert not enqueued.reused
+    assert service.enqueue(request).reused
+    assert session.get(WorkItemModel, enqueued.work_item_id) is not None
+    assert session.query(RequestBudgetModel).filter_by(work_item_id=enqueued.work_item_id).count() == 1
+
+    # The dependent insert must fail within the same savepoint as its parent.
+    failing = replace(request, idempotency_key=f"failed-{uuid4()}")
+    def reject_budget(mapper, connection, target):
+        raise RuntimeError("fixture budget insert failure")
+    event.listen(RequestBudgetModel, "before_insert", reject_budget)
+    try:
+        with pytest.raises(RuntimeError, match="fixture budget insert failure"):
+            service.enqueue(failing)
+    finally:
+        event.remove(RequestBudgetModel, "before_insert", reject_budget)
+    assert session.query(WorkItemModel).filter_by(
+        tenant_id=tenant_id, idempotency_key=failing.idempotency_key).count() == 0
+    assert session.query(RequestBudgetModel).filter_by(work_item_id=enqueued.work_item_id).count() == 1
+
+    reserved_before = {pool.id: pool.reserved_units for pool in session.query(ResourcePoolModel)}
+
+    def reject_reservation(mapper, connection, target):
+        raise RuntimeError("fixture reservation insert failure")
+
+    event.listen(ResourceReservationModel, "before_insert", reject_reservation)
+    try:
+        with pytest.raises(RuntimeError, match="fixture reservation insert failure"):
+            service.claim_specific(enqueued.work_item_id, "fk-regression-worker")
+    finally:
+        event.remove(ResourceReservationModel, "before_insert", reject_reservation)
+    session.expire_all()
+    assert not session.query(WorkAttemptModel).filter_by(work_item_id=enqueued.work_item_id).count()
+    assert not session.query(WorkLeaseModel).filter_by(work_item_id=enqueued.work_item_id).count()
+    assert not session.query(ResourceReservationModel).filter_by(work_item_id=enqueued.work_item_id).count()
+    assert all(pool.reserved_units == reserved_before.get(pool.id, 0)
+               for pool in session.query(ResourcePoolModel))
+
+    claim = service.claim_specific(enqueued.work_item_id, "fk-regression-worker")
+    assert claim is not None and claim.work_item_id == enqueued.work_item_id
+    attempt = session.get(WorkAttemptModel, claim.attempt_id)
+    lease = session.query(WorkLeaseModel).filter_by(attempt_id=claim.attempt_id).one()
+    assert attempt.work_item_id == lease.work_item_id == enqueued.work_item_id
+    assert session.query(ResourceReservationModel).filter_by(lease_id=lease.id).count() > 0
+    service.start(claim.work_item_id, claim.lease_token)
+    service.complete(claim.work_item_id, claim.lease_token,
+                     outcome=DomainOutcome.COMPLETE, coverage_summary={})
+    session.expire_all()
+    assert session.get(WorkItemModel, claim.work_item_id).state == ExecutionState.SUCCEEDED.value
+    assert session.get(WorkLeaseModel, lease.id).state == "RELEASED"
+    assert session.query(ResourceReservationModel).filter_by(lease_id=lease.id, state="ACTIVE").count() == 0
+
+
+def test_enqueue_and_claim_with_foreign_keys_enabled():
+    from sqlalchemy import event, text
+    engine = create_engine("sqlite:///:memory:", poolclass=StaticPool)
+
+    @event.listens_for(engine, "connect")
+    def enable_foreign_keys(connection, record):
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, expire_on_commit=False)()
+    try:
+        assert session.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
+        tenant_id = str(uuid4())
+        session.add(UserModel(id=tenant_id, email=f"{tenant_id}@invalid.example",
+                              password_hash="fixture-only", role="USER"))
+        session.commit()
+        _assert_fk_ordered_execution(session, tenant_id)
+    finally:
+        session.rollback()
+        session.close()
+        engine.dispose()
+
+
+
+@pytest.mark.parametrize("autoflush", [True, False])
+def test_production_dispatch_leaves_acquisition_for_an_authorized_replica(execution_db, monkeypatch, autoflush):
+    sessions = sessionmaker(bind=execution_db.get_bind(), expire_on_commit=False, autoflush=autoflush)
+    _assert_production_dispatch_scope(execution_db, monkeypatch, sessions, "tenant-1")
+
+
+def _assert_production_dispatch_scope(execution_db, monkeypatch, sessions, tenant):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from app.execution import dispatcher
+    from app.ingestion import acquisition_boundary
+    from app.models.execution import ResourceReservationModel
+
+    monkeypatch.setattr(dispatcher, "SessionLocal", sessions)
+    monkeypatch.setattr(dispatcher, "get_settings", lambda: SimpleNamespace(
+        is_production=True, EXECUTION_LEASE_SECONDS=300,
+    ))
+    allowed = False
+    monkeypatch.setattr(acquisition_boundary, "acquisition_boundary_available", lambda settings: allowed)
+    engine = DurableExecutionEngine(execution_db)
+    scan = engine.enqueue(replace(_request("pending-scan", resource_id=str(uuid4())), priority=100,
+                                  tenant_id=tenant, requested_by=f"user:{tenant}"))
+    report = engine.enqueue(replace(_request("report", resource_id=str(uuid4())),
+                                   work_kind=WorkKind.REPORT_GENERATION, tenant_id=tenant,
+                                   requested_by=f"user:{tenant}", resource_type="REPORT",
+                                   resource_profile=ResourceProfile.REPORT_RENDER))
+
+    claim = DurableWorkDispatcher._recover_and_claim(False)
+    assert claim is not None and claim.work_item_id == report.work_item_id
+    execution_db.expire_all()
+    assert execution_db.get(WorkItemModel, scan.work_item_id).state == ExecutionState.QUEUED.value
+    assert execution_db.query(ResourceReservationModel).filter_by(work_item_id=scan.work_item_id).count() == 0
+
+    engine.start(claim.work_item_id, claim.lease_token)
+    engine.complete(claim.work_item_id, claim.lease_token, outcome=DomainOutcome.COMPLETE, coverage_summary={})
+    allowed = True
+    claim = DurableWorkDispatcher._recover_and_claim(False)
+    assert claim is not None and claim.work_item_id == scan.work_item_id
+    engine.start(claim.work_item_id, claim.lease_token)
+    engine.complete(claim.work_item_id, claim.lease_token, outcome=DomainOutcome.COMPLETE, coverage_summary={})

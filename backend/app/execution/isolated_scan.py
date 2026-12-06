@@ -56,45 +56,67 @@ def production_worker_profiles(settings: Settings) -> frozenset[tuple[str, str |
     """Require a live peer and fresh readiness evidence from the operator authority."""
     from app.execution.worker_admission_socket import WorkerBrokerClient, probe_admission_capabilities
 
+    import logging
+
+    def blocked(code):
+        logging.getLogger(__name__).warning("REPOLENS_WORKER_READINESS_BLOCKED %s", code)
+        return frozenset()
+
+    stage = "platform"
     try:
         if os.name != "posix":
-            return frozenset()
+            return blocked(stage)
+        stage = "exchange_directory"
         location = Path(settings.WORKER_EXECUTION_EXCHANGE)
         if not location.is_absolute() or ".." in location.parts:
-            return frozenset()
+            return blocked(stage)
         root = location.lstat()
         if not stat.S_ISDIR(root.st_mode) or root.st_uid != 0 or root.st_mode & 0o022:
-            return frozenset()
+            return blocked(stage)
+        stage = "authority_key"
         require_digest(settings.WORKER_EXECUTION_AUTHORITY_KEY)
         key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(settings.WORKER_EXECUTION_AUTHORITY_KEY))
+        stage = "proof_file"
         frame = json.loads(_bounded_file(location / "readiness.json", _ENVELOPE_BYTES, root_owned=True),
                            object_pairs_hook=_unique_object)
         if frame.keys() != {"payload", "signature"}:
-            return frozenset()
+            return blocked(stage)
         payload = bytes.fromhex(frame["payload"])
+        stage = "signature"
         key.verify(bytes.fromhex(frame["signature"]), payload)
         if not payload.startswith(_READINESS_DOMAIN):
-            return frozenset()
+            return blocked(stage)
+        stage = "proof_schema"
         proof = json.loads(payload[len(_READINESS_DOMAIN):], object_pairs_hook=_unique_object)
         if proof.keys() != {"broker", "issued_at", "expires_at", "profiles"}:
-            return frozenset()
+            return blocked(stage)
+        stage = "proof_freshness"
         issued, expires = proof["issued_at"], proof["expires_at"]
         now = time()
         if (type(issued) is not int or type(expires) is not int
                 or not 0 < expires - issued <= 20 or not issued <= now < expires):
-            return frozenset()
+            return blocked(stage)
+        stage = "broker_identity"
         broker = WorkerBrokerClient(settings)
         endpoint = broker.socket_path.lstat()
         if (not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != broker.broker_uid
                 or proof["broker"] != [endpoint.st_dev, endpoint.st_ino, endpoint.st_uid]):
-            return frozenset()
+            return blocked(stage)
+        stage = "proof_profiles"
         certified = frozenset(tuple(profile) for profile in proof["profiles"])
         if certified != _REQUIRED_PRODUCTION_PROFILES:
-            return frozenset()
+            return blocked(stage)
+        stage = "broker_capabilities"
         available = probe_admission_capabilities(broker.socket_path, broker.broker_uid, require_live_controls=True)
-        return certified & available if time() < expires else frozenset()
+        if time() >= expires:
+            return blocked("proof_expired_during_broker_probe")
+        if available != certified:
+            logging.getLogger(__name__).warning(
+                "REPOLENS_WORKER_READINESS_BLOCKED broker_profiles_incomplete"
+            )
+        return certified & available
     except (AttributeError, InvalidSignature, IsolationBrokerError, OSError, TypeError, ValueError, RecursionError):
-        return frozenset()
+        return blocked(stage)
 
 
 @dataclass(frozen=True)
@@ -165,14 +187,14 @@ class IsolatedScanExecution:
         outbound = self._root / "requests"
         inbound = self._root / "delivery" / request.run_id
         assert_current_claim(**self._lease_scope)
-        with NamedTemporaryFile(dir=outbound, prefix=".pending-", delete=False) as pending:
-            path = Path(pending.name)
-            try:
+        pending = NamedTemporaryFile(dir=outbound, prefix=".pending-", delete=False)
+        path = Path(pending.name)
+        try:
+            with pending:
                 pending.write(_canonical(request.model_dump()))
-                pending.flush()
-                os.link(path, outbound / (request.run_id + ".json"))
-            finally:
-                path.unlink(missing_ok=True)
+            os.link(path, outbound / (request.run_id + ".json"))
+        finally:
+            path.unlink(missing_ok=True)
 
         try:
             frame = json.loads(self._wait(inbound / "admission.json", _ENVELOPE_BYTES), object_pairs_hook=_unique_object)

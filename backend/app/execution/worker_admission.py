@@ -101,6 +101,12 @@ class WorkerAdmission:
                 db.execute("INSERT INTO worker_job_handles (run_id, binding_sha256, uid) VALUES (?, ?, ?)",
                            (request.run_id, _binding_digest(request), created.uid))
         except sqlite3.Error:
+            # The scheduler returned the exact owned UID. Request deletion with
+            # that UID before returning a failure with no recoverable handle.
+            try:
+                self._scheduler.cancel(created)
+            except IsolationBrokerError:
+                raise IsolationBrokerError("Admitted worker handle could not be recorded and deletion was not confirmed") from None
             raise IsolationBrokerError("Admitted worker handle could not be recorded") from None
         return created
 

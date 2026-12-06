@@ -324,6 +324,7 @@ def _attest_repository_evidence(
     *,
     persistent_index=None,
     indexed_files: dict[str, tuple[FileEntry, bytes] | None] | None = None,
+    tenant_id: str = "",
 ) -> Tuple[Optional[_SourceAttestation], str]:
     """Validate a locator and bind it to exact bytes from the checked repository."""
     if not repo_dir or not rel_path or manifest is None:
@@ -351,14 +352,35 @@ def _attest_repository_evidence(
     )
     max_file_bytes = int(get_settings().MAX_FILE_SIZE_BYTES)
     source_bytes = None
-    if file_entry is None and persistent_index is not None and indexed_files is not None and rel_path == canonical_path:
-        if canonical_path not in indexed_files:
-            if len(indexed_files) >= MAX_INDEXED_ATTESTATION_FILES:
-                return None, "Indexed evidence file attestation budget exhausted."
-            indexed_files[canonical_path] = _read_indexed_attestation_file(persistent_index, canonical_path, max_file_bytes)
-        indexed = indexed_files[canonical_path]
-        if indexed is not None:
-            file_entry, source_bytes = indexed
+    if file_entry is None and persistent_index is not None:
+        if tenant_id:
+            # Tenant-scoped callers must prove the worktree still matches the
+            # sealed projection; they never fall back to indexed bytes alone.
+            from app.indexing.evidence_authority import resolve_indexed_evidence_file
+
+            if rel_path != canonical_path:
+                return None, "Noncanonical indexed evidence path."
+            file_entry = resolve_indexed_evidence_file(
+                persistent_index, manifest, canonical_path,
+                repo_dir=repo_dir, commit_sha=commit_hash, tenant_id=tenant_id,
+            )
+            if file_entry is None:
+                return None, (
+                    f"Unauthorized evidence file: '{canonical_path}' is not present in "
+                    "the repository manifest or authorized index."
+                )
+        elif indexed_files is not None and rel_path == canonical_path:
+            # The verifier binds to the state-attested sealed snapshot and does
+            # not trust mutable worktree bytes when the manifest omits a file.
+            if canonical_path not in indexed_files:
+                if len(indexed_files) >= MAX_INDEXED_ATTESTATION_FILES:
+                    return None, "Indexed evidence file attestation budget exhausted."
+                indexed_files[canonical_path] = _read_indexed_attestation_file(
+                    persistent_index, canonical_path, max_file_bytes,
+                )
+            indexed = indexed_files[canonical_path]
+            if indexed is not None:
+                file_entry, source_bytes = indexed
     if file_entry is None:
         if not os.path.isfile(abs_path) and persistent_index is None:
             return None, f"Fabricated file: '{rel_path}' does not exist in repository workspace."
@@ -653,6 +675,7 @@ async def run_verifier_agent(
             persistent_index=persistent_index, indexed_files=indexed_files,
         )
 
+    unresolved_without_model = False
     seen_signatures: Set[Tuple[str, Optional[str], Optional[int]]] = set()
     attested_candidate_ids: Set[str] = set()
     candidates_for_llm: List[Tuple[Finding, str, TaskPolicy, str, str]] = []
@@ -718,6 +741,18 @@ async def run_verifier_agent(
             verified_findings.append(candidate)
             continue
 
+        if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+            # An exact source locator is not a semantic proof. Preserve the
+            # diagnostic without retrieval, generation, or autonomous revision.
+            unresolved_without_model = True
+            reason = "Deterministic verification lacks a supported proof; the claim remains unconfirmed."
+            candidate.verification_verdict = VerificationVerdict.POSSIBLE
+            candidate.verification_reason = reason
+            rejected_findings.append(_rejection_record(
+                candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason,
+            ))
+            continue
+
         code_slice = _bounded_text(evidence.code_snippet, 5_000)
 
         # 4. Independent Supporting Evidence Retrieval
@@ -772,7 +807,7 @@ async def run_verifier_agent(
             "model_executions": model_executions,
             "errors": errors,
             "status": "VERIFIED",
-            "verification_decision": "verified",
+            "verification_decision": "uncertain" if unresolved_without_model else "verified",
             "revision_target_ids": [],
         }
 

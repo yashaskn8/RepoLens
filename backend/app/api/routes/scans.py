@@ -19,6 +19,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.agents.checkpointer import get_analysis_checkpointer
 from app.agents.graph import run_analysis_workflow
 from app.analysis.service import get_intelligence_service
+from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR
 from app.analysis.chainbrain_explanations import explain_with_ai
 from app.analysis.authority import compatibility_digest, runtime_authorities
 from app.analysis.reuse import exact_reuse_key
@@ -142,7 +143,14 @@ def _scan_finding_counts(db: Session, scans: list[ScanModel]) -> dict[str, int]:
 def _scan_resource(db: Session, scan_model: ScanModel, *, findings_count: int | None = None) -> Scan:
     if findings_count is None:
         findings_count = _scan_finding_counts(db, [scan_model])[scan_model.id]
-    metadata = scan_model.model_metadata if isinstance(scan_model.model_metadata, dict) else {}
+    metadata = dict(scan_model.model_metadata) if isinstance(scan_model.model_metadata, dict) else {}
+    if "adaptive_analysis" in metadata:
+        from app.adaptive.presentation import adaptive_scan_view
+        metadata["adaptive_analysis"] = adaptive_scan_view(
+            metadata["adaptive_analysis"], owner_user_id=scan_model.owner_user_id,
+            repository_url=scan_model.repository_url, revision=scan_model.commit_hash,
+            completed=scan_model.status == ScanStatus.COMPLETED.value,
+        )
     requested_branch = metadata.get("requested_branch")
     resolved_branch = metadata.get("resolved_branch_or_ref")
     return Scan(
@@ -371,6 +379,24 @@ async def execute_background_scan(
         # Update scan metadata with analysis scope and scanner coverage
         meta = dict(scan_model.model_metadata or {})
         meta["scanner_coverage"] = scanner_summary
+        # Adaptive knowledge never enters EvidenceStore or the finding verifier.
+        settings = get_settings()
+        if settings.ADAPTIVE_REGISTRY_DIRECTORY:
+            from app.adaptive.scan_bridge import analyze_scan_advisories
+
+            meta["adaptive_analysis"] = await asyncio.to_thread(
+                analyze_scan_advisories,
+                directory=settings.ADAPTIVE_REGISTRY_DIRECTORY,
+                owner_user_id=scan_model.owner_user_id,
+                workspace=workspace_dir,
+                manifest=evidence_store.manifest,
+                previous=meta.get("adaptive_analysis"),
+                checkpoint_directory=settings.ADAPTIVE_CHECKPOINT_DIRECTORY,
+                require_external_checkpoint=settings.is_production,
+                collection_vocabulary=settings.ADAPTIVE_COLLECTION_VOCABULARY,
+                multilingual_portfolio=settings.ADAPTIVE_MULTILINGUAL_PORTFOLIO_ENABLED,
+                use_semantic_cache=settings.ADAPTIVE_SEMANTIC_CACHE_ENABLED,
+            )
         # Store bounded, purely deterministic risk signals separately from the
         # confirmed finding catalog. A heuristic signal is NOT verified malware.
         supply = (evidence_store.scanner_results or {}).get("chainbrain")
@@ -654,6 +680,8 @@ async def execute_background_scan(
                     commit_sha=commit_sha,
                     manifest=evidence_store.manifest,
                     evidences=f.evidences,
+                    persistent_index=persistent_index,
+                    tenant_id=tenant_id,
                 )
             except (TypeError, ValueError, OSError):
                 candidate_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
@@ -664,6 +692,12 @@ async def execute_background_scan(
             # explicit CONFIRMED verdict with source re-read from the exact
             # repository snapshot can enter canonical persistence.
             if str(verdict or "").upper() != VerificationVerdict.CONFIRMED.value or not canonical_evidences:
+                excluded_candidate_keys.add(str(f.id))
+                continue
+            if f.detector_id == CROSS_FILE_COROUTINE_DETECTOR and (
+                len(canonical_evidences) != len(f.evidences)
+                or len({ev.file_path for ev in canonical_evidences}) < 2
+            ):
                 excluded_candidate_keys.add(str(f.id))
                 continue
             f.evidences = canonical_evidences
@@ -861,6 +895,8 @@ async def execute_background_scan(
         db.rollback()
         raise
     except Exception as exc:
+        # Commit the terminal state separately from any incomplete stage writes.
+        db.rollback()
         failure = safe_failure(exc, default=GovernanceFailureCode.INTERNAL_INVARIANT_VIOLATION)
         logger.error("Scan %s failed (%s)", scan_id, failure.code.value, exc_info=True)
         try:

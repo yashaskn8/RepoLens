@@ -62,6 +62,8 @@ def canonicalize_repository_evidences(
     commit_sha: str,
     manifest: RepositoryManifest,
     evidences: Iterable[Any],
+    persistent_index=None,
+    tenant_id: str = "",
 ) -> list[Evidence]:
     """Rebuild proposed evidences from an exact repository snapshot.
 
@@ -109,6 +111,13 @@ def canonicalize_repository_evidences(
             continue
 
         manifest_entry = admitted_files.get(relative_path)
+        if manifest_entry is None and persistent_index is not None and raw_path == relative_path:
+            from app.indexing.evidence_authority import resolve_indexed_evidence_file
+
+            manifest_entry = resolve_indexed_evidence_file(
+                persistent_index, manifest, relative_path,
+                repo_dir=repo_dir, commit_sha=commit_sha, tenant_id=tenant_id,
+            )
         if (
             manifest_entry is None
             or manifest_entry.skipped_reason is not None
@@ -133,6 +142,9 @@ def canonicalize_repository_evidences(
                 continue
             file_bytes_by_path[relative_path] = file_bytes
         if b"\x00" in file_bytes:
+            continue
+        expected_digest = manifest_entry.content_sha256
+        if expected_digest and hashlib.sha256(file_bytes).hexdigest() != expected_digest:
             continue
 
         source_lines = file_bytes.decode("utf-8", errors="replace").splitlines()

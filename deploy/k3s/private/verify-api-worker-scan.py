@@ -6,7 +6,6 @@ from base64 import b64decode
 from hashlib import sha256
 from pathlib import Path
 from runpy import run_path
-import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -18,7 +17,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import httpx
 import psycopg
 
-from app.execution.isolated_scan import _bounded_file, _READINESS_DOMAIN, delivery_payload
+from broker_socket import broker_socket_identity
+from worker_image import verify_manifest, verify_runtime_image
+
+from app.execution.isolated_scan import _READINESS_DOMAIN, delivery_payload
 from app.execution.kubernetes_isolation import NAMESPACE, job_name, probe_job
 from app.execution.snapshot_handoff import MAX_BUNDLE_BYTES, MAX_MANIFEST_BYTES
 from app.execution.worker_admission import WorkerRequest, receipt_payload
@@ -39,6 +41,18 @@ def run(*command, data=None, timeout=30):
 
 def root_command(*command, data=None, timeout=30):
     return run("sudo", *command, data=data, timeout=timeout)
+
+
+def read_worker_request(path):
+    # The API atomically publishes owner-only request files.
+    payload = root_command(
+        "setpriv", f"--reuid={API_UID}", f"--regid={API_UID}", "--clear-groups", "--no-new-privs",
+        sys.executable, "-I", "-B", "-c",
+        "import sys; from pathlib import Path; from app.execution.isolated_scan import _bounded_file; "
+        "sys.stdout.buffer.write(_bounded_file(Path(sys.argv[1]), 8192))",
+        str(path), timeout=8,
+    )
+    return WorkerRequest.model_validate_json(payload)
 
 
 def write(path, payload):
@@ -129,7 +143,7 @@ class Provisioner:
             self.release(name)
         signed(inbound / "cleanup.json", self.key, delivery_payload(request, uid, "cleanup", verified=True))
 
-    def grant_execution(self, job, profile, policy_digest, scratch):
+    def grant_execution(self, job, profile, policy_digest, scratch, *, before_grant=None):
         def waiting_worker():
             pods = json.loads(self.kubectl("-n", NAMESPACE, "get", "pods", "-l", "job-name=" + job, "-o", "json"))["items"]
             if len(pods) != 1:
@@ -161,6 +175,8 @@ class Provisioner:
         assert len(Path("/proc/swaps").read_text().splitlines()) == 1
         assert network_policy_digest(self.kubectl) == policy_digest
         controls["network_policy_sha256"] = policy_digest
+        if before_grant is not None:
+            before_grant()
         pending = scratch / ".repolens-host-grant.pending"
         root_command("install", "-m", "0444", "/dev/null", str(pending))
         root_command("mv", "-T", str(pending), str(scratch / ".repolens-host-grant"))
@@ -199,17 +215,21 @@ class Provisioner:
         profiles = [list(profile) for profile in self.options]
         while not stop.is_set():
             try:
+                stage = "network_policy"
                 assert network_policy_digest(self.kubectl) == policy_digest
+                stage = "runtime_class"
                 runtime = json.loads(self.kubectl("get", "runtimeclass", "repolens-sandbox", "-o", "json"))
                 assert runtime["handler"] == "runsc"
+                stage = "host_swap"
                 assert len(Path("/proc/swaps").read_text().splitlines()) == 1
-                endpoint = socket.lstat()
-                assert stat.S_ISSOCK(endpoint.st_mode) and endpoint.st_uid == BROKER_UID
+                stage = "broker_socket"
+                endpoint = broker_socket_identity(socket, API_UID, BROKER_UID)
                 now = int(time())
                 payload = _READINESS_DOMAIN + _canonical({
-                    "broker": [endpoint.st_dev, endpoint.st_ino, endpoint.st_uid],
+                    "broker": endpoint,
                     "issued_at": now, "expires_at": now + 15, "profiles": profiles,
                 })
+                stage = "publish_signed_proof"
                 pending = proof.with_suffix(".pending")
                 root_command(
                     sys.executable, "-I", "-B", "-c",
@@ -220,11 +240,12 @@ class Provisioner:
                     data=json.dumps({"payload": payload.hex(), "signature": self.key.sign(payload).hex()}).encode(),
                 )
             except (OSError, KeyError, ValueError, AssertionError, subprocess.SubprocessError):
+                print("REPOLENS_AUTHORITY_REFRESH_BLOCKED " + stage, flush=True)
                 root_command("rm", "-f", str(proof))
             stop.wait(3)
         root_command("rm", "-f", str(proof))
 
-    def phase(self, request, *, last, expect_failure=False):
+    def phase(self, request, *, last, expect_failure=False, before_grant=None):
         from uuid import UUID
 
         profile = (request.profile, request.scanner)
@@ -252,7 +273,9 @@ class Provisioner:
         now = int(time())
         signed(inbound / "admission.json", self.key,
                receipt_payload(request, item["options"], item["controls"], now, now + 55))
-        live_controls = self.grant_execution(job, request.profile, item["controls"], scratch)
+        live_controls = self.grant_execution(
+            job, request.profile, item["controls"], scratch, before_grant=before_grant,
+        )
 
         def completed():
             raw = self.kubectl("-n", NAMESPACE, "get", "job/" + job, "--ignore-not-found", "-o", "json")
@@ -269,17 +292,21 @@ class Provisioner:
         assert any(ref["uid"] == uid for ref in pod["metadata"]["ownerReferences"])
         assert pod["spec"]["runtimeClassName"] == "repolens-sandbox"
         status, = pod["status"]["containerStatuses"]
-        assert status["imageID"] == item["config_image_id"]
+        container, = pod["spec"]["containers"]
+        verify_runtime_image(container["image"], status["imageID"],
+                             item["options"]["image"], item["config_image_id"])
         exit_code = status["state"]["terminated"]["exitCode"]
         if expect_failure:
             assert exit_code != 0
             root_command("test", "!", "-e", str(worker_path / filename))
+        if exit_code != 0:
             signed(inbound / "result.json", self.key,
                    delivery_payload(request, uid, "result", failed=True, host_controls=live_controls))
+            # There can be no later scanner to release the retained acquisition.
             self.verify_cleanup(request, uid, job, [*names, source_name], inbound)
+            assert expect_failure, f"Private worker failed for profile {request.profile}"
             return {"job_uid": uid, "exit_code": exit_code, "cleanup_verified": True,
                     "host_controls": live_controls}
-        assert exit_code == 0, f"Private worker failed for profile {request.profile}"
         raw = root_command(sys.executable, "-c",
                            "import os,stat,sys; f=os.fdopen(os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb'); "
                            "assert stat.S_ISREG(os.fstat(f.fileno()).st_mode); sys.stdout.buffer.write(f.read(int(sys.argv[2])+1))",
@@ -309,11 +336,13 @@ class Provisioner:
                 "host_controls": live_controls}
 
 
-def pinned_local_image(name):
+def pinned_local_image(name, config_digest):
     output = root_command("k3s", "ctr", "images", "ls", "name==" + name).decode().splitlines()
     _, record = output
     digest = record.split()[2]
-    assert digest.startswith("sha256:")
+    assert len(digest) == 71 and digest.startswith("sha256:")
+    manifest = root_command("k3s", "ctr", "content", "get", digest)
+    verify_manifest(digest, manifest, config_digest)
     pinned = name.rsplit(":", 1)[0] + "@" + digest
     root_command("k3s", "ctr", "images", "tag", name, pinned)
     return pinned
@@ -335,13 +364,17 @@ def main(out):
     controls = network_policy_digest(kubectl)
     key = Ed25519PrivateKey.generate()
     options = {}
-    images = {worker: pinned_local_image("docker.io/library/repolens-" + worker + ":local")
-              for worker in ("acquisition", "trivy-worker")}
+    images = {}
+    for worker in ("acquisition", "trivy-worker"):
+        build_id, architecture = (out / (worker + "-image.txt")).read_text().split()
+        assert architecture == "arm64"
+        name = "docker.io/library/repolens-" + worker + ":local"
+        images[worker] = (pinned_local_image(name, build_id), build_id)
     profiles = [("acquisition", None, "acquisition"),
                 *(("scanner", scanner, "trivy-worker") for scanner in SCANNERS)]
     for profile, scanner, worker in profiles:
-        build_id = (out / (worker + "-image.txt")).read_text().split()[0]
-        settings = {"image": images[worker], "require_live_controls": True}
+        image, build_id = images[worker]
+        settings = {"image": image, "require_live_controls": True}
         if scanner:
             settings.update(json.loads((out / (scanner + "-worker-assets.json")).read_bytes()))
         else:
@@ -406,6 +439,7 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out, uri)
         "-keyout", str(tls_key), "-out", str(cert))
     adopt(tls_key, API_UID, API_UID, "0400")
     env = {"ENVIRONMENT": "production", "DATABASE_URL": uri, "CHECKPOINT_BACKEND": "POSTGRES",
+           "AI_EXECUTION_MODE": "DETERMINISTIC", "LOCAL_EMBEDDING_ALLOW_DOWNLOAD": "false",
            "AUTH_COOKIE_SECURE": "true", "CORS_ORIGINS": "https://repolens.invalid",
            "TRUSTED_HOSTS": "repolens.invalid,127.0.0.1",
            "ARTIFACT_DEPLOYMENT_MODE": "single_persistent_local",
@@ -445,6 +479,10 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out, uri)
                  "--ssl-certfile", str(cert), "--ssl-keyfile", str(tls_key))
     controller = Provisioner(work, kubectl, options, key)
     owned_jobs = []
+    def record(stage, **evidence):
+        with (out / "api-worker-stages.jsonl").open("a", encoding="utf-8") as ledger:
+            ledger.write(json.dumps({"stage": stage, **evidence}) + "\n")
+
     stop = Event()
     readiness_authority = Thread(target=controller.keep_readiness_current, args=(socket, stop), daemon=True)
     try:
@@ -460,26 +498,76 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out, uri)
                     return False
             wait_for(lambda: reaches("/health/live", 200), 40, "Production API did not start")
             assert reaches("/health/ready", 503)
-            canary = controller.controls_canary()
-            readiness_authority.start()
-            wait_for(lambda: reaches("/health/ready", 200), 40, "Production API never became ready")
             auth = {"email": "worker-qualification@example.com", "password": "Disposable worker trial 43!"}
             assert client.post("/api/v1/auth/register", json=auth).status_code == 201
             assert client.post("/api/v1/auth/login", json=auth).status_code == 200
             headers = {"X-CSRF-Token": client.cookies["repolens_csrf"], "Idempotency-Key": "private-worker-smoke"}
+            unavailable = client.post(
+                "/api/v1/scans", json={"repository_url": URL},
+                headers={**headers, "Idempotency-Key": "private-worker-authority-not-yet-available"},
+            )
+            assert unavailable.status_code == 503
+            record("A", live=200, ready=503, unavailable_admission=503)
+            canary = controller.controls_canary()
+            readiness_authority.start()
+            wait_for(lambda: reaches("/health/ready", 200), 40, "Production API never became ready")
+            record("B", verified_profiles=sorted(scanner for scanner in SCANNERS), acquisition=True, host_controls=canary)
+            record("C", ready=200)
             response = client.post("/api/v1/scans", json={"repository_url": URL}, headers=headers)
             assert response.status_code == 202
             scan_id = response.json()["id"]
+            record("scan_admitted", http=202, scan_id=scan_id)
             seen, evidence = set(), []
-            for scanner in (None, *SCANNERS):
+
+            def dispatch_state(resource_id):
+                with psycopg.connect(uri, connect_timeout=3) as db:
+                    row = db.execute(
+                        "SELECT s.status, w.state, w.attempt_count, a.worker_id "
+                        "FROM scans s JOIN execution_work_items w ON w.resource_id=s.id AND w.tenant_id=s.owner_user_id "
+                        "LEFT JOIN execution_attempts a ON a.work_item_id=w.id AND a.attempt_number=w.attempt_count "
+                        "WHERE s.id=%s AND w.work_kind='SCAN'",
+                        (resource_id,),
+                    ).fetchone()
+                if row is None:
+                    raise RuntimeError("The accepted scan has no owned durable work item")
+                scan_state, work_state, attempts, worker = row
+                owner = ("qualification_host" if worker.split(":", 1)[0] == os.uname().nodename
+                         else "other_replica") if worker else "unclaimed"
+                return dict(scan_state=scan_state, work_state=work_state, attempts=attempts, dispatcher=owner)
+
+            def wait_for_request(resource_id, label):
+                next_check = 0.0
+
                 def new_request():
+                    nonlocal next_check
                     files = [file for file in (work / "exchange/requests").glob("*.json") if file not in seen]
-                    return files[0] if len(files) == 1 else None
-                file = wait_for(new_request, 180, "The scan never requested its next worker")
+                    if len(files) == 1:
+                        return files[0]
+                    if files:
+                        raise RuntimeError("Unexpected concurrent worker requests for the fixture")
+                    if monotonic() >= next_check:
+                        next_check = monotonic() + 2
+                        state = dispatch_state(resource_id)
+                        if (state["scan_state"] == "FAILED" or
+                                state["work_state"] in {"FAILED", "CANCELLED", "TIMED_OUT"}):
+                            raise RuntimeError("The durable scan stopped before the next worker request")
+                    return None
+
+                try:
+                    return wait_for(new_request, 180, "The scan never requested its next worker")
+                except RuntimeError:
+                    record("dispatch_stopped", phase=label, **dispatch_state(resource_id))
+                    raise
+
+            for scanner in (None, *SCANNERS):
+                file = wait_for_request(scan_id, scanner or "acquisition")
                 seen.add(file)
-                request = WorkerRequest.model_validate_json(_bounded_file(file, 8192))
+                request = read_worker_request(file)
                 assert (request.profile, request.scanner) == ("acquisition" if scanner is None else "scanner", scanner)
                 owned_jobs.append(job_name(request.profile, request.run_id))
+                state = dispatch_state(scan_id)
+                assert state["dispatcher"] == "qualification_host" and state["work_state"] == "RUNNING"
+                record("worker_requested", profile=request.profile, scanner=scanner, **state)
                 evidence.append(controller.phase(request, last=(scanner == SCANNERS[-1])))
 
             def completed():
@@ -489,6 +577,7 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out, uri)
                 return result if result["status"] == "COMPLETED" else None
             result = wait_for(completed, 200, "The canonical scan did not complete")
             assert result["commit_hash"] and not controller.active
+            record("D", scan_id=scan_id, state=result["status"])
             metadata = result["model_metadata"]
             snapshot_id = metadata["source_snapshot_artifact_id"]
             tools = {"semgrep", "trivy", "osv-scanner"}
@@ -505,20 +594,40 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out, uri)
             # Verify the actual canonical SQL rows and persisted snapshot, in
             # addition to the API response and the provisioner's file evidence.
             with psycopg.connect(uri, connect_timeout=3) as db:
+                tenant, = db.execute("SELECT owner_user_id FROM scans WHERE id=%s", (scan_id,)).fetchone()
                 artifact = db.execute(
-                    "SELECT content_digest,revision_id,media_type FROM artifacts WHERE artifact_id=%s", (snapshot_id,),
+                    "SELECT content_digest,revision_id,media_type,payload_locator,payload_size_bytes "
+                    "FROM artifacts WHERE id=%s AND tenant_id=%s", (snapshot_id, tenant),
                 ).fetchone()
-                assert artifact == (evidence[0]["sha256"], result["commit_hash"], "application/zip")
+                assert artifact[:3] == (evidence[0]["sha256"], result["commit_hash"], "application/zip")
                 results = db.execute(
-                    "SELECT revision_id,artifact_type FROM artifacts WHERE artifact_id=ANY(%s)",
-                    (list(scanner_artifacts.values()),),
+                    "SELECT revision_id,artifact_type FROM artifacts WHERE id=ANY(%s) AND tenant_id=%s",
+                    (list(scanner_artifacts.values()), tenant),
                 ).fetchall()
                 assert results == [(result["commit_hash"], "SCANNER")] * 3
                 sealed, = db.execute(
-                    "SELECT count(*) FROM index_snapshots WHERE commit_sha=%s AND status='SEALED'",
-                    (result["commit_hash"],),
+                    "SELECT count(*) FROM index_snapshots s JOIN index_pins p ON p.snapshot_id=s.id "
+                    "AND p.tenant_id=s.tenant_id WHERE s.commit_sha=%s AND s.status='SEALED' "
+                    "AND s.tenant_id=%s AND p.referrer_id=%s",
+                    (result["commit_hash"], tenant, "scan:" + scan_id),
                 ).fetchone()
                 assert sealed > 0
+            # Inspect the persisted object with the same OS identity that owns
+            # its store and the existing root-confined locator implementation.
+            locator, size = artifact[3:]
+            assert 0 < size <= MAX_BUNDLE_BYTES
+            persisted = root_command(
+                "setpriv", f"--reuid={API_UID}", f"--regid={API_UID}", "--clear-groups", "--no-new-privs",
+                sys.executable, "-I", "-B", "-c",
+                "import hashlib,sys; from pathlib import Path; from app.artifacts.store import LocalArtifactStore; "
+                "s=LocalArtifactStore(Path(sys.argv[1])); f=s.get(sys.argv[2]); "
+                "b=f.read(int(sys.argv[3])+1); f.close(); assert len(b)==int(sys.argv[3]); "
+                "print(hashlib.sha256(b).hexdigest())",
+                str(work / "app/artifacts"), locator, str(size),
+            ).decode().strip()
+            assert persisted == evidence[0]["sha256"]
+            record("E", source_artifact=snapshot_id, scanner_artifacts=scanner_artifacts,
+                   sealed_snapshot_count=sealed, worker_cleanup=True)
             from uuid import uuid4
 
             missing_branch = "repolens-qualification-missing-" + uuid4().hex
@@ -528,23 +637,60 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out, uri)
             )
             assert response.status_code == 202
             failed_scan = response.json()["id"]
-            failure_file = wait_for(new_request, 180, "The failing scan never requested its worker")
-            failure_request = WorkerRequest.model_validate_json(_bounded_file(failure_file, 8192))
+            failure_file = wait_for_request(failed_scan, "controlled_failure")
+            failure_request = read_worker_request(failure_file)
             assert failure_request.profile == "acquisition" and failure_request.branch == missing_branch
             owned_jobs.append(job_name(failure_request.profile, failure_request.run_id))
-            failure = controller.phase(failure_request, last=True, expect_failure=True)
+            def admission_counts():
+                with psycopg.connect(uri, connect_timeout=3) as db:
+                    return db.execute(
+                        "SELECT count(DISTINCT w.id), count(r.id) FROM execution_work_items w "
+                        "LEFT JOIN execution_resource_reservations r ON r.work_item_id=w.id "
+                        "WHERE w.tenant_id=(SELECT id FROM users WHERE email=%s)",
+                        (auth["email"],),
+                    ).fetchone()
+
+            def withdraw_authority():
+                with psycopg.connect(uri, connect_timeout=3) as db:
+                    state, active = db.execute(
+                        "SELECT w.state, count(r.id) FROM execution_work_items w "
+                        "LEFT JOIN execution_resource_reservations r ON r.work_item_id=w.id AND r.state='ACTIVE' "
+                        "WHERE w.resource_id=%s GROUP BY w.state",
+                        (failed_scan,),
+                    ).fetchone()
+                assert state == "RUNNING" and active > 0
+                stop.set()
+                readiness_authority.join(35)
+                assert not readiness_authority.is_alive()
+                assert not (work / "exchange/readiness.json").exists()
+                record("F", in_flight_work_state=state, active_reservations=active)
+                assert reaches("/health/live", 200) and reaches("/health/ready", 503)
+                record("G", live=200, ready=503)
+                before = admission_counts()
+                unavailable = client.post(
+                    "/api/v1/scans", json={"repository_url": URL},
+                    headers={**headers, "Idempotency-Key": "private-worker-authority-unavailable"},
+                )
+                assert unavailable.status_code == 503
+                assert admission_counts() == before
+
+            failure = controller.phase(failure_request, last=True, expect_failure=True,
+                                       before_grant=withdraw_authority)
             wait_for(lambda: client.get("/api/v1/scans/" + failed_scan).json()["status"] == "FAILED",
                      45, "A failed worker did not fail the canonical scan")
-            assert not controller.active
-            stop.set()
-            readiness_authority.join(35)
-            assert not readiness_authority.is_alive()
-            assert reaches("/health/live", 200) and reaches("/health/ready", 503)
-            unavailable = client.post(
-                "/api/v1/scans", json={"repository_url": URL},
-                headers={**headers, "Idempotency-Key": "private-worker-authority-unavailable"},
-            )
-            assert unavailable.status_code == 503
+            assert not controller.active and failure["cleanup_verified"]
+            def failed_work_released():
+                with psycopg.connect(uri, connect_timeout=3) as db:
+                    state, active = db.execute(
+                        "SELECT w.state, count(r.id) FROM execution_work_items w "
+                        "LEFT JOIN execution_resource_reservations r ON r.work_item_id=w.id AND r.state='ACTIVE' "
+                        "WHERE w.resource_id=%s GROUP BY w.state",
+                        (failed_scan,),
+                    ).fetchone()
+                    return state == "FAILED" and active == 0
+            wait_for(failed_work_released, 30, "Failed in-flight work did not release its reservations")
+            record("H", admission_http=503, existing_work_state="FAILED", remaining_reservations=0,
+                   worker_cleanup=True)
             state = {"scope": SCOPE, "production_certification": False, "scan_state": result["status"],
                      "scan_id": scan_id, "commit": result["commit_hash"], "jobs": evidence,
                      "source_artifact": snapshot_id, "scanner_artifacts": scanner_artifacts,
@@ -553,6 +699,9 @@ def boot(work, kubectl, options, key, public_key, socket, policy_path, out, uri)
                      "readiness_http_sequence": [503, 200, 503], "unavailable_admission_http": 503,
                      "canary": canary}
             (out / "api-worker-scan.json").write_text(json.dumps(state, indent=2))
+    except Exception as error:
+        record("stopped", error_type=type(error).__name__)
+        raise
     finally:
         stop.set()
         if readiness_authority.ident is not None:

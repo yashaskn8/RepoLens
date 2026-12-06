@@ -37,6 +37,7 @@ from app.analysis.evidence_ids import (
 )
 from app.analysis.review_verifier import ChangeReviewVerifier, get_review_verifier
 from app.graph.repository_graph import RepositoryGraph
+from app.core.config import get_settings
 from app.llm.exceptions import LLMError
 from app.llm.budgets import CHANGE_REVIEW_BUDGET
 from app.llm.router import LLMRouter, get_llm_router
@@ -93,6 +94,54 @@ OUTPUT SCHEMA (JSON):
   ]
 }
 """
+
+
+def _deterministic_review_candidates(diff: StructuralDiffResult) -> list[ChangeReviewFinding]:
+    """Project explicit contract changes, without asserting runtime breakage."""
+    candidates: list[ChangeReviewFinding] = []
+    seen: set[str] = set()
+    for delta in diff.route_deltas:
+        if delta.change_type not in {"METHOD_CHANGED", "PATH_CHANGED", "REMOVED", "ROUTE_DELETED"}:
+            continue
+        ref = make_route_delta_evidence_id(
+            delta.file_path, delta.base_http_method, delta.base_path,
+            delta.head_http_method, delta.head_path,
+        )
+        if ref in seen:
+            continue
+        seen.add(ref)
+        candidates.append(ChangeReviewFinding(
+            title="API contract changed",
+            risk_type="API_CONTRACT_BREAK",
+            severity=Severity.MEDIUM,
+            reasoning_summary=(
+                "The structural diff records a removed or changed API contract. "
+                "Consumers relying on the previous contract may require updates."
+            ),
+            evidence_refs=[ref], affected_files=[delta.file_path],
+            assumptions=["An existing consumer depends on the previous contract."],
+        ))
+    for delta in diff.schema_deltas:
+        if delta.change_type not in {"REMOVED_FIELD", "MODIFIED_TYPE", "CONSTRAINT_CHANGED"}:
+            continue
+        ref = make_schema_delta_evidence_id(
+            delta.file_path, delta.model_name, delta.field_name, delta.change_type,
+        )
+        if ref in seen:
+            continue
+        seen.add(ref)
+        candidates.append(ChangeReviewFinding(
+            title="Schema contract changed",
+            risk_type="SCHEMA_INCOMPATIBILITY",
+            severity=Severity.MEDIUM,
+            reasoning_summary=(
+                "The structural diff records a removed field, changed type, or changed constraint. "
+                "Compatibility with existing consumers has not been established."
+            ),
+            evidence_refs=[ref], affected_files=[delta.file_path],
+            assumptions=["A consumer depends on the previous schema contract."],
+        ))
+    return candidates
 
 
 class ChangeReviewAgent:
@@ -289,6 +338,27 @@ class ChangeReviewAgent:
         head_workspace: Optional[str] = None,
     ) -> ChangeReviewReport:
         """Perform grounded AI change review and return deterministically verified report."""
+        if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+            candidates = _deterministic_review_candidates(diff_result)
+            report = ChangeReviewReport(
+                analysis_id=analysis_id,
+                findings=candidates,
+                total_findings=len(candidates),
+                overall_risk_level=blast_radius.overall_risk_level,
+                summary=(
+                    f"Deterministic review: {len(diff_result.changed_files)} changed-file records, "
+                    f"{len(blast_radius.impacts)} recorded impacts, "
+                    f"{len(candidates)} contract-change candidates. "
+                    "Runtime behavior and unsupported semantic questions remain unverified. "
+                    + ("Impact traversal was truncated." if blast_radius.is_truncated else "")
+                ),
+            )
+            return self.verifier.verify_report(
+                report=report, diff_result=diff_result, blast_radius=blast_radius,
+                base_graph=base_graph, head_graph=head_graph,
+                base_workspace=base_workspace, head_workspace=head_workspace,
+            )
+
         bounded_context = self._build_bounded_context(diff_result, blast_radius)
 
         # Fenced user prompt isolating untrusted repository data

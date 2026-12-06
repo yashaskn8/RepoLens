@@ -177,6 +177,10 @@ jobs:
             backend/ci-integration.xml
 
       - name: Run zero-key scripted Evidence Investigator regression gate
+        # Historical scripted-model gate intentionally tests the hybrid graph.
+        # This does not change product defaults or use any live inference.
+        env:
+          AI_EXECUTION_MODE: HYBRID
         run: |
           cd backend
           uv run --locked --extra dev --extra observability python -m app.evaluation.agent \

@@ -6,6 +6,7 @@ import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { downloadScanDataReport } from '@/lib/api';
+import { AdaptiveAnalysisPanel } from './AdaptiveAnalysisPanel';
 
 export interface ScanOverviewProps {
   scan: Scan;
@@ -73,6 +74,8 @@ export const ScanOverview: React.FC<ScanOverviewProps> = ({ scan }) => {
   }
 
   return (
+    <>
+    <AdaptiveAnalysisPanel analysis={details.adaptive_analysis} />
     <Card title="Repository Intelligence & Architecture" badge={<Badge variant="tag">Mapper Analysis</Badge>} style={{ marginBottom: '1rem' }}>
       {archOverview && <p style={{ color: 'var(--text-secondary)' }}>{archOverview}</p>}
       {!archOverview && !languages.length && !frameworks.length && (
@@ -88,5 +91,6 @@ export const ScanOverview: React.FC<ScanOverviewProps> = ({ scan }) => {
       </div>
       {error && <p role="alert" style={{ color: 'var(--error-text)', marginTop: '0.75rem' }}>{error}</p>}
     </Card>
+    </>
   );
 };

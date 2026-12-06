@@ -729,3 +729,24 @@ def test_review_verifier_rejects_nul_bearing_source(tmp_path):
     source = tmp_path / "binary.py"
     source.write_bytes(b"before\n\x00after\n")
     assert _read_file_lines_safe(str(tmp_path), "binary.py") is None
+
+
+@pytest.mark.asyncio
+async def test_model_free_change_review_projects_contract_risk_without_generation(
+    base_sample_diff, base_sample_blast_radius, monkeypatch,
+):
+    from unittest.mock import AsyncMock
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "AI_EXECUTION_MODE", "DETERMINISTIC")
+    router = AsyncMock()
+    reviewer = ChangeReviewAgent(router=router)
+    result = await reviewer.review_changes(
+        analysis_id=base_sample_blast_radius.analysis_id,
+        diff_result=base_sample_diff, blast_radius=base_sample_blast_radius,
+    )
+    router.generate.assert_not_awaited()
+    assert result.model_metadata is None
+    assert any(f.risk_type == "API_CONTRACT_BREAK" for f in result.findings)
+    assert all(f.verdict == ChangeReviewVerdict.SUPPORTED_INFERENCE for f in result.findings)
+    assert "Runtime behavior" in result.summary

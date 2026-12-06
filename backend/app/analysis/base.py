@@ -463,6 +463,12 @@ class BaseScannerAdapter(ABC):
                     f"Failed to parse {self.tool_name} output: "
                     + ("Invalid JSON" if "Invalid JSON" in exc.reason
                        else "Malformed result entry" if "Malformed result entry" in exc.reason
+                       else "Result target is not a repository file" if exc.reason in {
+                           "Invalid scanner evidence path", "Scanner evidence path escapes repository"}
+                       else "Results array absent or invalid" if exc.reason == "Expected 'Results' to be a JSON array"
+                       else "Scanner reported errors" if exc.reason == "Trivy reported scan errors; coverage may be incomplete"
+                       else "Unexpected output structure" if exc.reason == "Expected JSON object or array"
+                       else "Scanner output exceeded limit" if exc.reason == "child output exceeded the configured byte limit"
                        else "Invalid structured scanner output")
                 ),
                 execution_time_ms=execution_time_ms,

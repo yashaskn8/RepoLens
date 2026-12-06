@@ -372,3 +372,83 @@ def test_scan_findings_paginate_only_canonically_grounded_rows(client, db_sessio
     assert third.json() == []
     scan = client.get(f"/api/v1/scans/{scan_id}").json()
     assert scan["findings_count"] == 2
+
+
+def test_adaptive_scan_presentation_is_owner_bound_and_advisory_only(client, db_session):
+    from app.adaptive.core import Fact, digest
+    from app.adaptive.scan_bridge import scan_owner_scope
+    # The authenticated test client owns this scan; use the same persisted identity.
+    owner = client.get("/api/v1/auth/me").json()["id"]
+    repository_url = "https://github.com/org/adaptive.git"
+    revision = "a" * 40
+    fact = Fact(digest(repository_url), revision, digest("source"), digest("path"), 2,
+                "int", "none", "sync")
+    from app.adaptive.core import fact_payload
+    report = {"repository": digest(repository_url), "revision": revision, "version": 1,
+        "proposal": digest("rule"), "advisories": [{"fact": fact.identity, "line": 2,
+        "status": "ADVISORY_ONLY"}], "facts": [fact_payload(fact)],
+        "coverage": {"python_files": 1, "examined": 1, "analyzed": 1, "unavailable": 0,
+        "source_bytes": 10, "stop_reason": None, "complete": True},
+        "classification": "ADVISORY_ONLY", "policy": "manifest-advisory/1"}
+    report["report_digest"] = digest(report)
+    envelope = {"status": "completed", "classification": "ADVISORY_ONLY",
+        "policy": "scan-advisory/1", "owner": scan_owner_scope(owner), "report": report}
+    scan = ScanModel(id=str(uuid4()), owner_user_id=owner, repository_url=repository_url,
+                     commit_hash=revision, status=ScanStatus.COMPLETED.value,
+                     model_metadata={"adaptive_analysis": envelope})
+    db_session.add(scan)
+    db_session.commit()
+    result = client.get(f"/api/v1/scans/{scan.id}")
+    assert result.status_code == 200
+    data = result.json()
+    view = data["model_metadata"]["adaptive_analysis"]
+    assert data["findings_count"] == 0
+    assert view["classification"] == "ADVISORY_ONLY" and view["status"] == "completed"
+    assert view["advisories"] == [{"fact": fact.identity, "path_digest": fact.path_digest,
+        "line": 2, "declared_type": "int", "returned_type": "none", "supporting_files": 0}]
+    assert "owner" not in view and "report" not in view
+    assert db_session.get(ScanModel, scan.id).model_metadata["adaptive_analysis"] == envelope
+    scan.model_metadata = {"adaptive_analysis": {**envelope, "owner": digest("another owner")}}
+    db_session.commit()
+    assert client.get(f"/api/v1/scans/{scan.id}").json()["model_metadata"]["adaptive_analysis"] == {
+        "status": "unavailable", "classification": "ADVISORY_ONLY"}
+    scan.model_metadata = {"adaptive_analysis": {**envelope, "report": {**report, "version": 2}}}
+    db_session.commit()
+    assert client.get(f"/api/v1/scans/{scan.id}").json()["model_metadata"]["adaptive_analysis"]["status"] == "unavailable"
+
+
+def test_adaptive_registry_status_is_read_only_and_owner_scoped(client, tmp_path, monkeypatch):
+    from app.adaptive.core import LocalKnowledge, digest
+    from app.adaptive.scan_bridge import scan_owner_scope
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    owner_id = client.get("/api/v1/auth/me").json()["id"]
+    owner = scan_owner_scope(owner_id)
+    settings = SimpleNamespace(ADAPTIVE_REGISTRY_DIRECTORY=str(tmp_path),
+        ADAPTIVE_CHECKPOINT_DIRECTORY="", is_production=False)
+    monkeypatch.setattr("app.api.routes.adaptive.get_settings", lambda: settings)
+    # An unrelated provisioned registry must never appear for this session.
+    other = LocalKnowledge(tmp_path / (digest("other") + ".sqlite3"), digest("other"), digest("exp"))
+    other.close()
+    url = "/api/v1/adaptive/registry"
+    assert client.get(url).json()["status"] == "unavailable"
+    path = tmp_path / (owner + ".sqlite3")
+    db = LocalKnowledge(path, owner, digest("experiment"))
+    keys = [Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex() for _ in range(3)]
+    db.enroll_reviewers(keys[0], keys[1])
+    db.enroll_approver(keys[2])
+    db.close()
+    before = path.read_bytes()
+    response = client.get(url)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    view = response.json()
+    assert view["status"] == "available" and not view["active"]
+    assert view["administration"] == "operator_signed_cli"
+    assert view["roles_enrolled"] == ["approval", "development", "validation"]
+    assert all(key not in response.text for key in keys)
+    assert str(path) not in response.text and owner not in response.text
+    assert path.read_bytes() == before
+    settings.is_production = True
+    assert client.get(url).json()["status"] == "unavailable"
+    assert client.post(url, json={}).status_code == 405
+    client.cookies.clear()
+    assert client.get(url).status_code == 401

@@ -17,10 +17,45 @@ _SCOPE_BOUNDARIES = (*_FUNCTIONS, ast.ClassDef, ast.Lambda, ast.GeneratorExp,
                      ast.ListComp, ast.SetComp, ast.DictComp)
 
 
+def _suite_terminates(nodes: Iterable[ast.AST]) -> bool:
+    # Restrict this proof to simple, structured branches. In particular,
+    # try/finally and loop exits require separate control-flow reasoning.
+    for node in nodes:
+        if isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            return True
+        if isinstance(node, ast.If):
+            if isinstance(node.test, ast.Constant):
+                if _suite_terminates(node.body if node.test.value else node.orelse):
+                    return True
+            elif node.orelse and _suite_terminates(node.body) and _suite_terminates(node.orelse):
+                return True
+    return False
+
+
+def _contains_own_yield(function: ast.AsyncFunctionDef) -> bool:
+    """Classify the lexical function, not nested function bodies.
+
+    Unreachable yield still changes coroutine classification at compile time.
+    Definition-time defaults and decorators belong to the containing scope.
+    """
+    pending = list(function.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.Yield, ast.YieldFrom)):
+            return True
+        if isinstance(node, (*_FUNCTIONS, ast.ClassDef)):
+            pending.extend(child for child in ast.iter_child_nodes(node) if not isinstance(child, ast.stmt))
+        elif isinstance(node, ast.Lambda):
+            pending.append(node.args)
+        else:
+            pending.extend(ast.iter_child_nodes(node))
+    return False
+
+
 def _reachable(nodes: Iterable[ast.AST]) -> Iterator[ast.AST]:
     for node in nodes:
         yield node
-        if isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+        if _suite_terminates((node,)):
             break
 
 
@@ -30,10 +65,34 @@ def _body_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
         node = pending.pop()
         if not isinstance(node, _SCOPE_BOUNDARIES):
             yield node
-            if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
+            if isinstance(node, ast.BoolOp):
+                # Only literal short-circuit conditions are decided here.
+                # Unknown operands retain both possible evaluation paths.
+                operands = []
+                for operand in node.values:
+                    operands.append(operand)
+                    if isinstance(operand, ast.Constant):
+                        if ((isinstance(node.op, ast.And) and not operand.value)
+                            or (isinstance(node.op, ast.Or) and operand.value)):
+                            break
+                pending.extend(reversed(operands))
+            elif isinstance(node, ast.IfExp) and isinstance(node.test, ast.Constant):
+                pending.append(node.body if node.test.value else node.orelse)
+            elif isinstance(node, ast.Assert) and isinstance(node.test, ast.Constant) and node.test.value:
+                pass
+            elif isinstance(node, (ast.If, ast.While)) and isinstance(node.test, ast.Constant):
                 pending.extend(reversed(list(_reachable(node.body if node.test.value else node.orelse))))
             else:
-                pending.extend(reversed(list(ast.iter_child_nodes(node))))
+                children = []
+                for _, value in ast.iter_fields(node):
+                    if isinstance(value, list):
+                        # Statement suites have independent control flow. A
+                        # terminating statement cannot make later statements
+                        # in the same suite reachable.
+                        children.extend(_reachable(item for item in value if isinstance(item, ast.AST)))
+                    elif isinstance(value, ast.AST):
+                        children.append(value)
+                pending.extend(reversed(children))
 
 
 def _signature(args: ast.arguments) -> Signature:
@@ -123,15 +182,20 @@ def python_correctness_findings(path: str, tree: ast.Module) -> Iterator[StaticF
                     sleep_imports[(name, "")] = statement.end_lineno
         elif (isinstance(statement, ast.AsyncFunctionDef) and stable(statement.name, 1)
               and not statement.decorator_list
-              and not any(isinstance(node, ast.Yield) for node in ast.walk(statement))):
+              and not _contains_own_yield(statement)):
             try:
                 coroutines[statement.name] = (statement.lineno, _signature(statement.args))
             except ValueError:
                 continue
 
-    for function in tree.body:
-        if not isinstance(function, _FUNCTIONS):
-            continue
+    functions = [statement for statement in tree.body if isinstance(statement, _FUNCTIONS)]
+    # A method body in a module-level class resolves nonlocals against the
+    # module rather than the class namespace. Do not descend into nested
+    # functions or classes, whose lexical bindings need additional proof.
+    for statement in tree.body:
+        if isinstance(statement, ast.ClassDef):
+            functions.extend(member for member in statement.body if isinstance(member, _FUNCTIONS))
+    for function in functions:
         local = _function_scope(function)
         for node in _body_nodes(function.body):
             if isinstance(node, ast.Try) and any(isinstance(child, (ast.Call, ast.Raise))
@@ -172,3 +236,20 @@ def python_correctness_findings(path: str, tree: ast.Module) -> Iterator[StaticF
                     yield _finding(path, node, "UNAWAITED_ASYNC_CALL", "Coroutine result is discarded",
                                    "The standalone call creates a coroutine and discards it without awaiting or scheduling it.",
                                    "Await the coroutine in async code or schedule it with a task owner.")
+
+    # This proof reports the observed representation condition, without claiming
+    # the application promised a normalized unit convention.
+    from app.analysis.python_numeric_witness import rounded_unit_witnesses
+    for line, value, rendered, unit, radix in rounded_unit_witnesses(tree):
+        yield StaticFinding(
+            tool=PYTHON_CORRECTNESS_SOURCE, source_tool=PYTHON_CORRECTNESS_SOURCE,
+            rule_id="ROUNDING_UNIT_BOUNDARY", detector_id="ROUNDING_UNIT_BOUNDARY",
+            detector_kind="static_scanner", title="Rounded quantity reaches its unit boundary",
+            description=(f"For input {value:g} with the declared defaults, the formatted quantity "
+                         f"{rendered} reaches base {radix} while retaining unit {unit!r}; "
+                         "a higher unit exists in the same source table."),
+            severity=Severity.LOW, category="correctness",
+            evidence=Evidence(file_path=path, start_line=line, end_line=line),
+            mitigation="If normalized output is required, carry the rounded quantity into the next unit.",
+            confidence="HIGH",
+        )

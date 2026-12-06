@@ -727,6 +727,54 @@ class PersistentIndex:
             tree_id = entry.child_tree_id
         return None
 
+    def attested_file_entry(
+        self, path: str, *, tenant_id: str, repository_url: str, commit_sha: str,
+    ) -> FileEntry | None:
+        """Resolve one omitted manifest entry from the current sealed Git inventory."""
+        if (
+            not tenant_id or self.tenant_id != tenant_id
+            or self.repository_url != repository_url or self.commit_sha != commit_sha
+            or self.building or not path or "\\" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+            or len(path.encode("utf-8")) > self.limits.max_path_bytes
+        ):
+            return None
+        snapshot = self.snapshot()
+        if (
+            snapshot.status != "SEALED" or snapshot.commit_sha != commit_sha
+            or snapshot.policy_digest != self.producer
+        ):
+            return None
+        entry = self.file_entry(path)
+        if (
+            entry is None or entry.path != path or not entry.projection_id
+            or entry.mode not in {"100644", "100755"}
+            or not 0 < entry.size_bytes <= self.limits.max_file_bytes
+        ):
+            return None
+        projection = self.file_projection(path)
+        if projection is None:
+            return None
+        payload = dict(projection.payload["file"])
+        payload.setdefault("content_sha256", projection.payload.get("source_sha256"))
+        file = FileEntry.model_validate(payload)
+        if (
+            file.path != path or file.is_binary or file.skipped_reason
+            or file.size_bytes != entry.size_bytes
+            or file.content_sha256 != projection.content_hash
+            or projection.payload.get("source_sha256") != projection.content_hash
+        ):
+            return None
+        try:
+            source = self.inventory.read_object(
+                entry.object_id, kind="blob", max_bytes=self.limits.max_file_bytes,
+            )
+        finally:
+            self.inventory.close()
+        if len(source) != file.size_bytes or hashlib.sha256(source).hexdigest() != projection.content_hash:
+            return None
+        return file
+
     def load_chunks(self, path: str) -> list[CodeChunk]:
         entry = self.file_entry(path)
         if entry is None or not entry.projection_id:

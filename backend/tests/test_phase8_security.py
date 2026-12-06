@@ -698,28 +698,30 @@ async def test_github_pr_missing_repo_metadata_fails_closed():
 # 10. Database Hashing & Token Exposure Defense
 # =========================================================================
 
-def test_session_and_csrf_tokens_never_persisted_raw(db_session: Session):
-    """Raw session tokens and CSRF tokens must never be written to database in plaintext."""
-    client = TestClient(app)
+def test_session_and_csrf_tokens_never_persisted_raw(client, db_session: Session):
+    """The exact newly issued credentials must be hashed in the same test database."""
+    import hashlib
+
     email = f"hash_test_{uuid4().hex[:8]}@example.com"
-    client.post("/api/v1/auth/register", json={"email": email, "password": "SecurePassword123!"})
+    registration = client.post("/api/v1/auth/register", json={"email": email, "password": "SecurePassword123!"})
+    assert registration.status_code == 201
     login_resp = client.post("/api/v1/auth/login", json={"email": email, "password": "SecurePassword123!"})
-    
+    assert login_resp.status_code == 200
+
     raw_session = login_resp.cookies["repolens_session"]
     raw_csrf = login_resp.cookies["repolens_csrf"]
+    expected_session = hashlib.sha256(raw_session.encode("utf-8")).hexdigest()
+    expected_csrf = hashlib.sha256(raw_csrf.encode("utf-8")).hexdigest()
 
-    user_session = db_session.query(UserSessionModel).all()
-    
-    for s in user_session:
-        assert s.token_hash != raw_session, "Raw session token found in database token_hash!"
-        assert s.csrf_token_hash != raw_csrf, "Raw CSRF token found in database csrf_token_hash!"
-        assert len(s.token_hash) == 64, "token_hash should be 64-char SHA256 hex string"
-        assert len(s.csrf_token_hash) == 64, "csrf_token_hash should be 64-char SHA256 hex string"
+    sessions = db_session.query(UserSessionModel).all()
+    matching = [row for row in sessions if row.token_hash == expected_session]
+    assert len(matching) == 1, "The new session must be present in the test database"
+    assert matching[0].csrf_token_hash == expected_csrf
+    assert all(row.token_hash != raw_session and row.csrf_token_hash != raw_csrf for row in sessions)
 
 
-def test_auth_errors_contain_no_secrets():
+def test_auth_errors_contain_no_secrets(client):
     """Authentication errors must never reflect passwords or internal hashes."""
-    client = TestClient(app)
     resp = client.post("/api/v1/auth/login", json={"email": "nonexistent@example.com", "password": "SecretInputPassword123!"})
     assert resp.status_code == 401
     assert "SecretInputPassword123!" not in resp.text

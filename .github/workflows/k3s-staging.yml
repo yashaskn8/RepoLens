@@ -1,4 +1,4 @@
-name: ARM64 K3s private deployment
+﻿name: ARM64 K3s private deployment
 on:
   push:
     branches: [main]
@@ -241,6 +241,12 @@ jobs:
             git checkout --detach "$QUALIFY_REVISION"
           fi
           test "$(git rev-parse HEAD)" = "$QUALIFY_REVISION"
+      - name: Verify broker socket identity under the restricted service account
+        if: ${{ inputs.verify_api_worker_scan }}
+        run: |
+          set -euo pipefail
+          mkdir -p k3s-evidence
+          python3 deploy/k3s/private/verify-broker-socket.py | tee k3s-evidence/broker-socket.json
       - *build_images
       - *verify_checkpoint
       - *start_k3s

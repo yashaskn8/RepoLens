@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "repolens-backend"
 version = "1.0.1"
-description = "RepoLens AI-powered repository intelligence backend"
+description = "RepoLens repository intelligence backend"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -35,6 +35,7 @@ dependencies = [
     "pypdf>=6.0.0,<7.0.0",
     "redis>=5.2.0",
     "opentelemetry-api>=1.27.0,<2.0.0",
+    "langgraph-checkpoint-sqlite>=3.0.0,<4.0.0",
 ]
 
 [project.optional-dependencies]

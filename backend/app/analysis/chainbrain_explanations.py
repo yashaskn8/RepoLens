@@ -9,6 +9,7 @@ import json
 import re
 from typing import Any
 
+from app.core.config import get_settings
 from app.llm.router import get_llm_router
 from app.llm.types import (
     AIExecutionLineage, AIRequestBudget, LLMMessage,
@@ -53,6 +54,8 @@ async def explain_with_ai(
 ) -> dict[str, Any]:
     """Request one model narrative, preserving deterministic policy authority."""
     result = deterministic_explanation(signal)
+    if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+        return result
     trusted = {
         "rule_id": result["rule_id"],
         "package": result["package"],

@@ -349,10 +349,10 @@ def indexed_repository(tmp_path):
     def git(*args):
         return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args], cwd=repo).decode().strip()
     git("init", "-q")
-    (repo / "a.py").write_text("def load(value):\n    return value\n", encoding="utf-8")
-    (repo / "b.py").write_text("async def refresh():\n    time.sleep(1)\n", encoding="utf-8")
+    (repo / "a.py").write_text("def load(value):\n    return value\n", encoding="utf-8", newline="\n")
+    (repo / "b.py").write_text("async def refresh():\n    time.sleep(1)\n", encoding="utf-8", newline="\n")
     (repo / "vendor").mkdir()
-    (repo / "vendor" / "unsafe.py").write_text("raise RuntimeError('never execute')", encoding="utf-8")
+    (repo / "vendor" / "unsafe.py").write_text("raise RuntimeError('never execute')", encoding="utf-8", newline="\n")
     git("add", ".")
     git("commit", "-qm", "fixture")
     engine = create_engine("sqlite://")
@@ -1327,3 +1327,61 @@ def test_projection_facts_reject_invalid_utf8_instead_of_indexing_changed_text()
     entry = FileEntry(path="src/main.py", language="python", size_bytes=1, lines_count=1)
     with pytest.raises(InventoryBound, match="projection_source_encoding_invalid"):
         persist_facts(indexed, projection, entry, bytes([255]))
+
+
+def test_omitted_index_evidence_requires_sealed_authority_and_unchanged_bytes(indexed_repository):
+    from app.agents.verifier import _attest_repository_evidence
+    from app.services.finding_grounding import canonicalize_repository_evidences
+
+    repo, _, _, factory = indexed_repository
+    index = factory(limits=replace(IndexLimits(), manifest_bytes=1))
+    manifest = index.build_manifest()
+    assert not manifest.files
+    path = "a.py"
+    commit = index.commit_sha
+
+    def attest(tenant):
+        return _attest_repository_evidence(
+            str(repo), path, 1, 2, commit, manifest,
+            persistent_index=index, tenant_id=tenant,
+        )[0]
+
+    def publish(tenant):
+        return canonicalize_repository_evidences(
+            repo_dir=str(repo), commit_sha=commit, manifest=manifest,
+            evidences=[{"file_path": path, "start_line": 1, "end_line": 2}],
+            persistent_index=index, tenant_id=tenant,
+        )
+
+    assert attest("tenant-a") is not None
+    assert len(publish("tenant-a")) == 1
+    assert attest("tenant-b") is None
+    assert not publish("tenant-b")
+    (repo / path).write_bytes(b"def load(value):\n    return False\n")
+    assert attest("tenant-a") is None
+    assert not publish("tenant-a")
+
+
+def test_omitted_python_correctness_retains_digest_bound_method_proofs(indexed_repository):
+    from app.analysis.indexed_correctness import analyze_omitted_python
+
+    repo, git, _, factory = indexed_repository
+    (repo / "worker.py").write_bytes(
+        b"import time\nclass Worker:\n    async def poll(self):\n        time.sleep(1)\n"
+    )
+    git("add", "worker.py")
+    git("commit", "-qm", "add worker")
+    index = factory(limits=replace(IndexLimits(), manifest_bytes=1))
+    manifest = index.build_manifest()
+    assert not manifest.files
+    findings = analyze_omitted_python(index, manifest)
+    assert any(
+        f.rule_id == "ASYNC_BLOCKING_CALL" and f.evidence.file_path == "worker.py"
+        for f in findings
+    )
+    assert index.stats["omitted_python_correctness"]["analyzed"] == 3
+    (repo / "worker.py").write_bytes(b"pass\n")
+    findings = analyze_omitted_python(index, manifest)
+    assert not any(f.evidence.file_path == "worker.py" for f in findings)
+    assert index.stats["omitted_python_correctness"]["unavailable"] == 1
+    assert not index.stats["omitted_python_correctness"]["complete"]

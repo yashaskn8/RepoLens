@@ -94,6 +94,8 @@ def runtime_authorities(
     changed.  If a source authority cannot be read, callers receive a cache
     miss rather than a guessed compatibility value.
     """
+    from app.core.config import get_settings
+
     root = Path(__file__).resolve().parents[1]
     authority_files = {
         "ingestion": root / "ingestion" / "manifest.py",
@@ -107,6 +109,9 @@ def runtime_authorities(
     scanner_sources = [
         root / "analysis" / "service.py",
         root / "analysis" / "core.py",
+        root / "analysis" / "python_correctness.py",
+        root / "analysis" / "indexed_correctness.py",
+        root / "analysis" / "python_coroutine_flow.py",
         root / "analysis" / "chainbrain.py",
         root / "analysis" / "workflow_security.py",
         root / "analysis" / "base.py",
@@ -136,7 +141,12 @@ def runtime_authorities(
         "repository": hashlib.sha256(repository_url.encode("utf-8")).hexdigest(),
         "commit": commit_sha,
         "tenant": tenant_id,
-        "analysis_policy": source_fingerprint(str(root / "llm" / "admission.py")),
+        # Restricted modes must not reuse prior cloud-assisted findings.
+        # Re-enable reuse only once local model/policy provenance is qualified.
+        "analysis_policy": (
+            source_fingerprint(str(root / "llm" / "admission.py"))
+            if get_settings().AI_EXECUTION_MODE == "HYBRID" else None
+        ),
         "runtime_policy": policy_snapshot_id,
         # Scanner results are runtime observations and must not become an
         # authority version: findings naturally differ between commits.  The
@@ -151,7 +161,7 @@ def runtime_authorities(
     # Changes to specialist orchestration and verification must invalidate exact reuse.
     values["verifier"] = source_fingerprint(*(str(root / "agents" / name) for name in (
         "verifier.py", "graph.py", "state.py", "grounding.py", "revision.py", "investigator.py",
-    )))
+    )), str(root / "agent_runtime" / "local_planner.py"))
     values["detectors"] = source_fingerprint(*(str(root / "agents" / name) for name in (
         "deterministic.py", "architecture.py", "integration.py", "security.py", "bug.py", "mapper.py",
     )))

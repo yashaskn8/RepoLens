@@ -10,7 +10,7 @@ from sqlalchemy import select, tuple_
 
 from app.analysis.store import EvidenceStore
 from app.graph.builder import build_repository_graph
-from app.indexing.chunker import chunk_file
+from app.indexing.chunker import chunk_file, unique_chunkable_symbols
 from app.models.intelligence import IndexFactModel, IndexPostingModel, IndexSignalModel
 from app.ingestion.schemas import RepositoryManifest
 from app.retrieval.tokens import lexical_tokens
@@ -62,8 +62,7 @@ def persist_facts(index, projection, file, source: bytes, *, redactor=None) -> d
     source_text = decode_indexed_source(source)
     chunks = chunk_file(file, ZERO_REVISION, source_text,
         max_chunks=MAX_FILE_CHUNKS + 1, max_content_bytes=index.limits.max_projection_bytes)
-    from app.indexing.chunker import _CHUNKABLE_KINDS
-    truncated = len(chunks) > MAX_FILE_CHUNKS or sum(s.kind in _CHUNKABLE_KINDS for s in file.symbols) > len(chunks)
+    truncated = len(chunks) > MAX_FILE_CHUNKS or len(unique_chunkable_symbols(file)) > len(chunks)
     retained_chunks = [chunk for chunk in chunks[:MAX_FILE_CHUNKS] if len(chunk.symbol.encode("utf-8")) <= 512]
     truncated |= len(retained_chunks) < len(chunks)
     chunks = retained_chunks

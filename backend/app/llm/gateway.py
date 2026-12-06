@@ -26,6 +26,9 @@ from app.llm.exceptions import (
     ProviderFailureCode,
 )
 from app.llm.economy import current_workflow_cloud_budget
+from app.core.config import get_settings
+from app.llm.classifier import TaskClassifier
+from app.llm.execution_mode import execution_mode, provider_allowed, require_provider_allowed
 from app.llm.execution import (
     AIExecutionRecorder,
     ExecutionProvenanceStage,
@@ -111,8 +114,10 @@ class CapabilityAIGateway:
         registry and operational provider/model policy, including the active
         policy when a request has no durable policy snapshot.
         """
+        if not provider_allowed(response.provider):
+            return False
         if request.capability is None:
-            return True
+            return execution_mode() == "HYBRID"
         estimate = self.validate_request_context(request)
         runtime_limits = await self._resolve_routing_limits(request)
         return any(
@@ -148,7 +153,13 @@ class CapabilityAIGateway:
         candidates = tuple(
             item
             for item in candidates
-            if item.provider not in set(request.excluded_providers)
+            if provider_allowed(item.provider)
+            and (execution_mode() == "HYBRID" or (
+                get_settings().LOCAL_LLM_ENABLED
+                and item.model == get_settings().OLLAMA_MODEL
+                and TaskClassifier.local_model_eligible(request)
+            ))
+            and item.provider not in set(request.excluded_providers)
             and item.provider not in runtime_limits.disabled_providers
             and item.model not in set(request.excluded_models)
             and item.model not in runtime_limits.disabled_models
@@ -335,10 +346,19 @@ class CapabilityAIGateway:
                         )
                         async with endpoint_lock:
                             started = time.monotonic()
+                            require_provider_allowed(candidate.provider)
                             response = await adapter.generate(attempt_request)
                     else:
                         started = time.monotonic()
+                        require_provider_allowed(candidate.provider)
                         response = await adapter.generate(attempt_request)
+                    if execution_mode() == "LOCAL_ONLY" and (
+                        response.provider != candidate.provider or response.model != candidate.model
+                    ):
+                        raise LLMResponseValidationError(
+                            "Local response identity does not match the admitted route.",
+                            provider=candidate.provider, model=candidate.model,
+                        )
                     latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
                     observe_execution_stage(
                         ExecutionProvenanceStage.PROVIDER_ATTEMPT_RETURNED,

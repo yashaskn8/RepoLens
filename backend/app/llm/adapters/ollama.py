@@ -13,12 +13,14 @@ import httpx
 
 from app.core.config import get_settings
 from app.llm.base import BaseLLMAdapter
+from app.llm.execution_mode import execution_mode, require_provider_allowed
+from app.llm.classifier import TaskClassifier
 from app.llm.exceptions import (
     LLMError,
     LLMResponseValidationError,
     ProviderFailureCode,
 )
-from app.llm.types import LLMProvider, LLMRequest, LLMResponse
+from app.llm.types import LLMProvider, LLMRequest, LLMResponse, ModelCapability
 
 
 def _loopback_base_url(value: str) -> str:
@@ -99,7 +101,20 @@ class OllamaAdapter(BaseLLMAdapter):
         return max(0.0, self._cooldown_until - time.monotonic())
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
+        require_provider_allowed(self.provider)
         model = request.model or self.model
+        settings = get_settings()
+        if execution_mode() == "LOCAL_ONLY" and (
+            not settings.LOCAL_LLM_ENABLED
+            or model != settings.OLLAMA_MODEL
+            or not TaskClassifier.local_model_eligible(request)
+            or request.capability not in {
+                None, ModelCapability.CLASSIFICATION, ModelCapability.STRUCTURED_EXTRACTION,
+            }
+            or LLMProvider.OLLAMA in request.excluded_providers
+            or model in request.excluded_models
+        ):
+            raise self._unavailable("Local model is not admitted by the execution mode.", model)
         if not self.enabled:
             raise self._unavailable("Local Ollama execution is disabled.", model)
         if self.cooldown_remaining_seconds > 0:
@@ -118,7 +133,7 @@ class OllamaAdapter(BaseLLMAdapter):
             request.max_tokens if request.max_tokens is not None else request.budget.max_output_tokens
         )
         if request.json_mode:
-            payload["format"] = "json"
+            payload["format"] = request.output_schema if request.output_schema is not None else "json"
             # Disable hidden chain-of-thought preamble on thinking-capable local
             # models so structured JSON occupies message.content within num_predict.
             payload["think"] = False
@@ -154,6 +169,10 @@ class OllamaAdapter(BaseLLMAdapter):
             data = response.json()
             if not isinstance(data, dict) or ("done" in data and data["done"] is not True):
                 raise ValueError("incomplete chat response")
+            if execution_mode() == "LOCAL_ONLY" and (
+                data.get("model") != model or data.get("done") is not True
+            ):
+                raise ValueError("local response must explicitly attest model and completion")
             content = data.get("message", {}).get("content")
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("missing message content")

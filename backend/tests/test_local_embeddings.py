@@ -734,3 +734,20 @@ def test_malformed_local_embedding_vector_is_rejected(vector, message):
     service._dimensions = 2
     with pytest.raises(LocalEmbeddingError, match=message):
         service._validate_vector(vector)
+
+
+def test_retired_local_loader_cannot_import_pretrained_packages(monkeypatch):
+    import builtins
+    from app.embeddings.service import _load_sentence_transformer
+
+    attempted = []
+    original = builtins.__import__
+    def observe(name, *args, **kwargs):
+        if name.split(".")[0] in {"sentence_transformers", "torch", "transformers"}:
+            attempted.append(name)
+            raise AssertionError("retired model import")
+        return original(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, "__import__", observe)
+    with pytest.raises(LocalEmbeddingError, match="support has been removed"):
+        _load_sentence_transformer("unused", "cpu", True)
+    assert not attempted
