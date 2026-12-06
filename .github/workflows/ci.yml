@@ -7,6 +7,11 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
     inputs:
+      candidate_sha:
+        description: Exact application revision to qualify without promotion (empty uses the selected ref)
+        required: false
+        type: string
+        default: ""
       native_arm64_tests:
         description: Verify Linux filesystem and broker boundaries on a native ARM64 runner
         type: boolean
