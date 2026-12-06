@@ -18,6 +18,30 @@ MAX_BYTES = 4 * 1024 * 1024
 MAX_MANIFEST_FILES = 4096
 DEADLINE_SECONDS = 10.0
 
+_TEST_DIRS = frozenset({
+    "test", "tests", "testing", "integration", "integration_tests",
+    "mock_tests", "proto_test", "e2e", "fixtures", "fixture", "__tests__",
+})
+_DOC_DIRS = frozenset({"docs", "doc", "examples", "example", "samples", "sample"})
+_TOOL_DIRS = frozenset({"scripts", "script", "tools", "benchmarks", "benchmark", "profiling"})
+_TOOL_FILES = frozenset({"setup.py", "noxfile.py", "fabfile.py"})
+
+
+def _source_priority_tier(path: str) -> int:
+    """Deterministic production-first tier used only when candidates exceed MAX_FILES."""
+    parts = [part.lower() for part in path.split("/")]
+    name = parts[-1]
+    dirs = parts[:-1]
+    if (any(d in _TEST_DIRS or d.startswith(("test_", "integration_")) or d.endswith(("_test", "_tests")) for d in dirs)
+            or name.startswith("test_") or name.endswith(("_test.py", ".test.js", ".test.ts", ".spec.js", ".spec.ts"))
+            or name == "conftest.py"):
+        return 3
+    if any(d in _DOC_DIRS for d in dirs):
+        return 2
+    if any(d in _TOOL_DIRS for d in dirs) or name in _TOOL_FILES:
+        return 1
+    return 0
+
 
 def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, version=None, vocabulary=None,
                      deadline_seconds=DEADLINE_SECONDS, semantic_cache=None, cache_stats=None):
@@ -66,6 +90,10 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
         coverage.update(unsupported_functions=0, unknown_facts=0)
     candidates = sorted((entry for entry in manifest.files
                          if entry.path.lower().endswith(source_suffixes(vocabulary))), key=lambda entry: entry.path)
+    if len(candidates) > MAX_FILES:
+        # Preserve exact lexicographic replay for <=MAX_FILES snapshots; when
+        # bounded by MAX_FILES, prioritize production source ahead of tests/docs.
+        candidates.sort(key=lambda entry: (_source_priority_tier(entry.path), entry.path))
     coverage[file_key] = len(candidates)
     if not 0 < deadline_seconds <= DEADLINE_SECONDS:
         raise ValueError("invalid analysis deadline")
@@ -73,6 +101,22 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
     inventory = GitInventory(repo_dir, timeout=min(2.0, deadline_seconds))
     try:
         tree = inventory.root_tree(revision)
+        batch_paths = []
+        for entry in candidates[:MAX_FILES]:
+            if (entry.is_binary or entry.skipped_reason or not entry.content_sha256
+                    or entry.size_bytes > MAX_SOURCE):
+                continue
+            try:
+                GitInventory.validate_path(entry.path)
+            except InventoryBound:
+                continue
+            batch_paths.append(entry.path)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            resolved_entries = {}
+        else:
+            inventory.timeout = min(2.0, remaining)
+            resolved_entries = inventory.path_entries(tree, batch_paths)
         for entry in candidates:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -90,8 +134,8 @@ def analyze_manifest(knowledge, repo_dir: str, manifest: RepositoryManifest, *, 
                 coverage["stop_reason"] = "byte_limit"
                 break
             try:
-                inventory.timeout = min(2.0, remaining)
-                item = inventory.path_entry(tree, entry.path)
+                GitInventory.validate_path(entry.path)
+                item = resolved_entries.get(entry.path)
                 if item is None or item.kind != "blob" or item.mode not in {"100644", "100755"}:
                     raise ValueError("manifest path not a regular immutable blob")
                 remaining = deadline - time.monotonic()

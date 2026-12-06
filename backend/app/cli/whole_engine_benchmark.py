@@ -396,6 +396,21 @@ def _run_single_scan(
 
     attempts_before = sum(attempts.values())
     api_started = time.perf_counter()
+    git_counts: Counter[str] = Counter()
+    orig_popen = subprocess.Popen
+
+    def _counted_popen(args, *popen_args, **popen_kwargs):
+        seq = list(args) if isinstance(args, (list, tuple)) else str(args).split()
+        exe = Path(str(seq[0])).stem.lower() if seq else ""
+        if exe == "git":
+            sub = next(
+                (str(tok) for tok in seq[1:] if str(tok) in ("ls-tree", "cat-file", "rev-parse", "status", "ls-files", "checkout", "clone")),
+                "other",
+            )
+            git_counts["total"] += 1
+            git_counts[sub] += 1
+        return orig_popen(args, *popen_args, **popen_kwargs)
+
     try:
         with patch.object(scans_module, "clone_repository", side_effect=acquire):
             created = client.post("/api/v1/scans", json={"repository_url": repo_url})
@@ -406,12 +421,13 @@ def _run_single_scan(
             scan_id = created.json()["id"]
             cpu_started = time.process_time()
             scan_started = time.perf_counter()
-            asyncio.run(execute_background_scan(
-                scan_id=scan_id,
-                repo_url=repo_url,
-                branch=None,
-                checkpoint_db_path=str(checkpoint_db),
-            ))
+            with patch.object(subprocess, "Popen", side_effect=_counted_popen):
+                asyncio.run(execute_background_scan(
+                    scan_id=scan_id,
+                    repo_url=repo_url,
+                    branch=None,
+                    checkpoint_db_path=str(checkpoint_db),
+                ))
             elapsed_ms = (time.perf_counter() - scan_started) * 1000.0
             cpu_ms = (time.process_time() - cpu_started) * 1000.0
             end_to_end_ms = (time.perf_counter() - api_started) * 1000.0
@@ -465,6 +481,7 @@ def _run_single_scan(
                 "coverage": {key: metadata.get(key) for key in COVERAGE_KEYS},
                 "adaptive_analysis": _adaptive_summary(metadata),
                 "adaptive_semantic_cache": metadata.get("adaptive_semantic_cache"),
+                "git_subprocesses": dict(sorted(git_counts.items())),
                 "inference_attempts": sum(attempts.values()) - attempts_before,
                 "observer_errors": observer_errors,
                 "cloud_calls": (metadata.get("ai_cloud_budget") or {}).get("used_cloud_calls"),
@@ -794,6 +811,16 @@ def _aggregate(runs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
         ]
         cache_hits_total = sum(int(row.get("hits") or 0) for row in cache_rows)
         cache_misses_total = sum(int(row.get("misses") or 0) for row in cache_rows)
+        git_total_vals = [
+            int(value["git_subprocesses"].get("total", 0))
+            for value in completed
+            if isinstance(value.get("git_subprocesses"), dict)
+        ]
+        git_lstree_vals = [
+            int(value["git_subprocesses"].get("ls-tree", 0))
+            for value in completed
+            if isinstance(value.get("git_subprocesses"), dict)
+        ]
         p50 = _percentile(elapsed, 0.50)
         aggregates.append({
             "arm": arm,
@@ -827,6 +854,8 @@ def _aggregate(runs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
             "adaptive_facts_total": facts_total,
             "semantic_cache_hits_total": cache_hits_total,
             "semantic_cache_misses_total": cache_misses_total,
+            "git_subprocesses_p50": _percentile(git_total_vals, 0.50) if git_total_vals else None,
+            "git_ls_tree_p50": _percentile(git_lstree_vals, 0.50) if git_lstree_vals else None,
         })
     return aggregates
 
@@ -937,11 +966,14 @@ def _write_markdown(report: dict[str, Any], path: Path) -> None:
         "",
         "## Measurements",
         "",
-        "| Arm | Case | Mode | n | P50 ms | P95 ms | P99 ms | CV % | CPU P50 ms | Peak RSS MB | Files | Findings | Exact Reuse | Adaptive OK | Advisories | Cache Hit/Miss |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |",
+        "| Arm | Case | Mode | n | P50 ms | P95 ms | P99 ms | CV % | CPU P50 ms | Peak RSS MB | Files | Findings | Exact Reuse | Adaptive OK | Advisories | Cache Hit/Miss | Git Spawns (ls-tree) |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | --- |",
     ])
     for item in report["aggregates"]:
         rss = item["peak_rss_bytes_max"]
+        git_tot = item.get("git_subprocesses_p50")
+        git_lt = item.get("git_ls_tree_p50")
+        git_col = f"{int(git_tot)} ({int(git_lt or 0)})" if git_tot is not None else "-"
         lines.append(
             f"| {item['arm']} | {item['case']} | {item['mode']} | {item['samples']} | "
             f"{item['elapsed_ms']['p50']} | {item['elapsed_ms']['p95']} | "
@@ -953,7 +985,8 @@ def _write_markdown(report: dict[str, Any], path: Path) -> None:
             f"{item.get('exact_reuse_hits', 0)} | "
             f"{item.get('adaptive_completed', 0)} | "
             f"{item.get('adaptive_advisories_total', 0)} | "
-            f"{item.get('semantic_cache_hits_total', 0)}/{item.get('semantic_cache_misses_total', 0)} |"
+            f"{item.get('semantic_cache_hits_total', 0)}/{item.get('semantic_cache_misses_total', 0)} | "
+            f"{git_col} |"
         )
     lines.extend([
         "",
