@@ -2,12 +2,15 @@
 
 ## Engineering evidence
 
-Qualified application revision: `0ee108fc28923242fef73d698990c5dfd4348145`. [Focused run](https://github.com/yashaskn8/RepoLens/actions/runs/47534677096), [native full run](https://github.com/yashaskn8/RepoLens/actions/runs/47534677101). Both focused matrices passed 107 tests. Backend: 3003 passed, 18 skipped, 171 warnings. Native integration: 11 passed. Scripted gate: 32 passed, zero failed. Frontend and Windows security passed. The six-file performance sample demonstrated exact report equivalence and median uncached/warm times of 25.54/19.93 ms over three pairs. These are regression and sample performance measurements, not independently measured accuracy. No production eligibility or main promotion is asserted.
+Locally qualified integration application revision: `3b361de862e4e32cd2fe3e0e68c7e3cace7a6f80` (merge `ec737227cc9a85823f7d2488204fd5917a3d7d7d` reconciling local `main` `42c67c3` and `adaptive-deterministic-core` `016ea4c`). Local Windows/SQLite qualification passed: focused adaptive suite 127/127; full backend 3025 passed, 42 skipped (Windows symlinks, PostgreSQL/pgvector, Linux `SO_PEERCRED`, cloud keys, Redis, external corpus), 0 failed; Alembic reversible migrations (`24b9e0a8c1d2`), reachability audits, offline release gate (1/1), Windows observability/cold-import (25/25), Windows reparse-point (2 passed, 2 skipped), scripted agent evaluation gate (32/32, 0 unsafe tool executions), and frontend reachability/type-check/lint/unit (269/269)/production build all passed. Five-repository, four-arm whole-engine benchmark (`humanize`, `weaviate`, `click`, `pluggy`, `attrs`) completed 140/140 runs with 0 inference attempts, exact finding invariance across all 4 arms, dormant parity vs `original-main`, active signed-registry execution, and 100% warm semantic cache hit rate (663/0) using explicitly labeled `SYNTHETIC_TEST_ONLY` ephemeral keys.
+
+Exact-candidate remote Linux CI (with native PostgreSQL 16 + pgvector + Redis) is `BLOCKED` pending explicit release-owner push authorization per `docs/adaptive-ci-qualification-runbook.md`. Prior remote CI baseline on pre-merge adaptive revision `0ee108fc28923242fef73d698990c5dfd4348145`: [Focused run](https://github.com/yashaskn8/RepoLens/actions/runs/47534677096) (107/107 Linux & Windows), [native full run](https://github.com/yashaskn8/RepoLens/actions/runs/47534677101) (3003 passed, 18 skipped; 11 native integration passed; 32/32 scripted; frontend & Windows passed). These are regression and performance measurements, not independently measured accuracy. No production eligibility or main promotion is asserted.
 
 ## Acceptance owners and necessary external inputs
 
 | Gate | Responsible external party | Evidence required | Current status |
 | --- | --- | --- | --- |
+| Exact-candidate remote Linux CI | Authorized maintainer / release operator | Push authorization for `3b361de862e4e32cd2fe3e0e68c7e3cace7a6f80` and green Linux + native PG/pgvector + Redis CI run | BLOCKED (push not authorized) |
 | Real remediation feedback | Authorized maintainer and distinct verification/review roles | Original captured fact, exact immutable source and candidate digests, actual independent verification record, signed outcome and explicit development label | Not supplied |
 | Adaptive generalization | Separate custodian with independent dataset control | Fresh repository-family-disjoint source snapshots and reviewed exact-fact labels; signed commitment before disclosure; attested frozen runtime | Not supplied |
 | Canonical private final holdout | Authorized benchmark custodian and release operator | Governance-compliant sealed dataset, authenticated execution authority, transactional one-shot claim and independently attested runner | NOT_CONFIGURED |
@@ -28,7 +31,7 @@ The commands below are for the independent custodian's authorized environment, n
 python -m app.cli.adaptive_learning --db "$REGISTRY" --scope "$OWNER" --experiment "$EXPERIMENT" enroll-holdout-custodian "$CUSTODIAN_PUBLIC_KEY"
 python -m app.cli.adaptive_learning --db "$REGISTRY" --scope "$OWNER" --experiment "$EXPERIMENT" snapshot-holdout-digest snapshots.json
 python -m app.cli.adaptive_learning --db "$REGISTRY" --scope "$OWNER" --experiment "$EXPERIMENT" commit-final-holdout signed-commitment.json
-python -m app.cli.adaptive_learning --db "$REGISTRY" --scope "$OWNER" --experiment "$EXPERIMENT" evaluate-final-holdout "$COMMITMENT" examples.json --engine-revision 0ee108fc28923242fef73d698990c5dfd4348145 --snapshots snapshots.json
+python -m app.cli.adaptive_learning --db "$REGISTRY" --scope "$OWNER" --experiment "$EXPERIMENT" evaluate-final-holdout "$COMMITMENT" examples.json --engine-revision 3b361de862e4e32cd2fe3e0e68c7e3cace7a6f80 --snapshots snapshots.json
 python -m app.cli.adaptive_learning --db "$REGISTRY" --scope "$OWNER" --experiment "$EXPERIMENT" read-final-holdout "$COMMITMENT"
 ```
 
