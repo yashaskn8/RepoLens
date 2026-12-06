@@ -1002,7 +1002,11 @@ def _provision_synthetic_test_registry(base_dir: Path, owner_user_id: str) -> di
     from app.ingestion.schemas import AnalysisScope, FileEntry, RepositoryManifest
 
     if base_dir.exists():
-        shutil.rmtree(base_dir)
+        def _clear_readonly(func, path, _exc_info):
+            os.chmod(path, 0o700)
+            func(path)
+
+        shutil.rmtree(base_dir, onexc=_clear_readonly)
     registry_dir = base_dir / "registries"
     checkpoint_dir = base_dir / "checkpoints"
     fixtures_dir = base_dir / "fixtures"
