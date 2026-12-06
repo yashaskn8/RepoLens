@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from functools import wraps
@@ -35,7 +36,9 @@ from unittest.mock import MagicMock, patch
 
 SCHEMA = "repolens-whole-engine-benchmark/2"
 CORPUS_SCHEMA = "repolens-benchmark-corpus/1"
-SYNTHETIC_TEST_OWNER_ID = "whole-engine-synthetic-test-owner"
+SYNTHETIC_TEST_OWNER_ID = str(
+    uuid.uuid5(uuid.NAMESPACE_DNS, "repolens.whole-engine-synthetic-test-owner")
+)
 
 DEFAULT_CASES: tuple[tuple[str, str, str], ...] = (
     ("humanize", "python-humanize/humanize", "2ddb5903cdc1c7e6eb6b083f4f99f73db50aecd9"),
