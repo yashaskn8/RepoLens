@@ -830,7 +830,7 @@ def test_batched_git_path_entries_and_production_first_coverage(tmp_path):
                 rep = analyze_manifest(db, str(repo_dir), manifest, version=seeded["version"])
         assert rep["coverage"]["analyzed"] == 20
         assert rep["coverage"]["complete"] is True
-        assert ls_tree_calls == 1
+        assert ls_tree_calls == 0
     finally:
         db.close()
 

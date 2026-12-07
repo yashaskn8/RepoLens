@@ -159,6 +159,60 @@ def _clock(metrics: dict, key: str):
     metrics[key] = round(time.perf_counter() - started, 6)
 
 
+def _sqlite_disk_usage(database: Path) -> dict[str, int]:
+    """Measure SQLite main DB plus WAL and SHM auxiliary files truthfully."""
+    main_bytes = database.stat().st_size if database.exists() else 0
+    wal_path = Path(str(database) + "-wal")
+    shm_path = Path(str(database) + "-shm")
+    wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+    shm_bytes = shm_path.stat().st_size if shm_path.exists() else 0
+    return {
+        "database_main_bytes": main_bytes,
+        "database_wal_bytes": wal_bytes,
+        "database_shm_bytes": shm_bytes,
+        "database_total_disk_bytes": main_bytes + wal_bytes + shm_bytes,
+    }
+
+
+def _process_peak_rss_bytes() -> int:
+    import sys
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        counters = _PMC()
+        counters.cb = ctypes.sizeof(counters)
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        hproc = kernel32.GetCurrentProcess()
+        fn = getattr(kernel32, "K32GetProcessMemoryInfo", None) or ctypes.windll.psapi.GetProcessMemoryInfo
+        fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+        fn.restype = wintypes.BOOL
+        if fn(hproc, ctypes.byref(counters), counters.cb):
+            return int(counters.PeakWorkingSetSize)
+        return 0
+    try:
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return int(rss * (1 if sys.platform == "darwin" else 1024))
+    except Exception:
+        return 0
+
+
 def run_scale_benchmark(*, file_count: int, symbols_per_file: int = 1,
                         vendor_ratio: float = 0.0, fanout: int = 0,
                         scc_size: int = 0, workspace_depth: int = 0,
@@ -180,9 +234,12 @@ def run_scale_benchmark(*, file_count: int, symbols_per_file: int = 1,
                 vendor_ratio=vendor_ratio, fanout=fanout, scc_size=scc_size, workspace_depth=workspace_depth)
         metrics["inventory"] = shape
         inventory = GitInventory(str(repo))
-        with _clock(metrics, "discovery_seconds"):
-            changes, discovery = changed_objects(inventory, inventory, base, head,
-                max_files=512, max_entries=max(20_000, min(file_count + 1024, 250_000)), seconds=120)
+        try:
+            with _clock(metrics, "discovery_seconds"):
+                changes, discovery = changed_objects(inventory, inventory, base, head,
+                    max_files=512, max_entries=max(20_000, min(file_count + 1024, 250_000)), seconds=120)
+        finally:
+            inventory.close()
         metrics["discovery"] = {**discovery, "materialized_change_records": len(changes)}
         engine = create_engine("sqlite:///" + database.as_posix())
         from app.models import Base
@@ -196,7 +253,7 @@ def run_scale_benchmark(*, file_count: int, symbols_per_file: int = 1,
                                repo_dir=str(repo), commit_sha=base, limits=limits)
         with _clock(metrics, "cold_index_seconds"):
             cold.build_manifest()
-        metrics["cold_index"] = dict(cold.stats)
+        metrics["cold_index"] = {**dict(cold.stats), **_sqlite_disk_usage(database)}
         unchanged = PersistentIndex(session, tenant_id="benchmark", repository_url="benchmark://fixture",
                                     repo_dir=str(repo), commit_sha=base, limits=limits)
         with _clock(metrics, "unchanged_warm_index_seconds"):
@@ -205,7 +262,7 @@ def run_scale_benchmark(*, file_count: int, symbols_per_file: int = 1,
         # Backward-compatible keys now truthfully mean an unchanged warm pass.
         metrics["warm_index_seconds"] = metrics["unchanged_warm_index_seconds"]
         metrics["warm_index"] = dict(unchanged.stats)
-        before_size = database.stat().st_size
+        before_size = _sqlite_disk_usage(database)["database_total_disk_bytes"]
         interrupted = PersistentIndex(session, tenant_id="benchmark", repository_url="benchmark://fixture",
                                       repo_dir=str(repo), commit_sha=head,
                                       limits=replace(limits, max_files=1))
@@ -235,7 +292,10 @@ def run_scale_benchmark(*, file_count: int, symbols_per_file: int = 1,
         with _clock(metrics, "snapshot_reopen_seconds"):
             reopened.open_snapshot(resumed.snapshot_id)
         metrics["resume_status"] = "EXECUTED"
-        metrics["persistent_storage_growth_bytes"] = max(0, database.stat().st_size - before_size)
+        metrics["persistent_storage_growth_bytes"] = max(
+            0, _sqlite_disk_usage(database)["database_total_disk_bytes"] - before_size
+        )
+        metrics["final_storage_disk"] = _sqlite_disk_usage(database)
         warm = resumed
         latencies = []
         for query in ("unresolved candidate", "shared value", "duplicate") * 7:
@@ -302,6 +362,9 @@ def run_scale_benchmark(*, file_count: int, symbols_per_file: int = 1,
         metrics["scale_invariant"] = assert_inventory_independent_ai_work(100_000, max(100_001, file_count * 2), ids)
         _, peak = tracemalloc.get_traced_memory()
         metrics["peak_python_allocation_bytes"] = peak
+        metrics["peak_rss_bytes"] = _process_peak_rss_bytes()
+        warm.close()
+        reopened.close()
         session.close()
         engine.dispose()
         return metrics

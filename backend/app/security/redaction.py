@@ -39,12 +39,21 @@ _HOST_PATH_PATTERNS = [
     (re.compile(r"/home/[^\s/:]+"), r"/home/[HOST_USER]"),
 ]
 
+_SECRET_PREFILTER = re.compile(
+    r"(?i)bearer\s|sk-|gsk_|hf_|nvapi-|aiza|gh[psur]_|github_pat_|eyj|cfut_|cohere_|api[_-]?key|secret|password|auth[_-]?token"
+)
+_REDACT_PREFILTER = re.compile(
+    r"(?i)bearer\s|sk-|gsk_|hf_|nvapi-|aiza|gh[psur]_|github_pat_|eyj|cfut_|cohere_|api[_-]?key|secret|password|auth[_-]?token|:[\\/]users\\|/home/"
+)
+
 
 def redact_secrets(text: Optional[str]) -> str:
     """Mask raw API credentials, JWTs, secret keys, and private host paths from text."""
     if not text:
         return ""
     result = str(text)
+    if _REDACT_PREFILTER.search(result) is None:
+        return result
     for pattern, replacement in _SECRET_PATTERNS:
         result = pattern.sub(replacement, result)
     for pattern, replacement in _HOST_PATH_PATTERNS:
@@ -57,6 +66,8 @@ def contains_secrets(text: Optional[str]) -> bool:
     if not text:
         return False
     text_str = str(text)
+    if _SECRET_PREFILTER.search(text_str) is None:
+        return False
     for pattern, _ in _SECRET_PATTERNS:
         if pattern.search(text_str):
             return True

@@ -21,6 +21,7 @@ from app.indexing.embeddings import (
     NvidiaEmbeddingAdapter,
 )
 from app.indexing.schemas import CodeChunk, EmbeddingRequest
+from app.ingestion.attestation import match_attested_bytes
 from app.ingestion.schemas import RepositoryManifest
 from app.retrieval.reranker import QwenReranker
 from app.retrieval.service import RetrievalService
@@ -136,13 +137,18 @@ def _read_file_contents_from_workspace(manifest: RepositoryManifest, repo_dir: s
                 opened = os.fstat(source_file.fileno())
                 if not stat.S_ISREG(opened.st_mode) or opened.st_size > maximum:
                     continue
-                if file_entry.content_sha256 and opened.st_size != file_entry.size_bytes:
-                    continue
                 raw = source_file.read(maximum + 1)
             if len(raw) > maximum or len(raw) != opened.st_size:
                 continue
-            if file_entry.content_sha256 and hashlib.sha256(raw).hexdigest() != file_entry.content_sha256:
-                continue
+            if file_entry.content_sha256:
+                matched = match_attested_bytes(
+                    raw,
+                    expected_size=file_entry.size_bytes,
+                    expected_sha256=file_entry.content_sha256,
+                )
+                if matched is None:
+                    continue
+                raw = matched
             if b"\x00" in raw:
                 continue
             content = raw.decode("utf-8")

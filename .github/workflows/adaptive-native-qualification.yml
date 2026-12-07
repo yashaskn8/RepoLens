@@ -2,7 +2,7 @@ name: Adaptive native full qualification
 
 on:
   push:
-    branches: [adaptive-deterministic-core]
+    branches: [main]
   workflow_dispatch:
 
 permissions:

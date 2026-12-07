@@ -451,6 +451,9 @@ def build_security_flow_candidates(
     for chunk in sorted(chunk_list, key=lambda item: item.chunk_id):
         if str(chunk.language or "").lower() not in {"python", "py"}:
             continue
+        content_lower = chunk.content.lower()
+        if "execute" not in content_lower and "set_cookie" not in content_lower:
+            continue
         try:
             tree = ast.parse(textwrap.dedent(chunk.content))
         except (SyntaxError, ValueError, TypeError):

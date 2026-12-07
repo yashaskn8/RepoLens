@@ -993,8 +993,18 @@ async def run_analysis_workflow(
             "languages": evidence_store.manifest.languages,
             "frameworks": [fw.name for fw in evidence_store.manifest.frameworks],
             "architecture_overview": None,
-            "routes": [r.model_dump() for r in evidence_store.get_routes()],
-            "frontend_calls": [c.model_dump() for c in evidence_store.get_http_calls()],
+            "routes": [
+                {**s.model_dump(), "file_path": f.path}
+                for f in evidence_store.manifest.files
+                for s in f.symbols
+                if s.kind.value in ("FASTAPI_ROUTE", "EXPRESS_ROUTE")
+            ],
+            "frontend_calls": [
+                {**s.model_dump(), "file_path": f.path}
+                for f in evidence_store.manifest.files
+                for s in f.symbols
+                if s.kind.value in ("FETCH_CALL", "AXIOS_CALL")
+            ],
             "static_findings": [f.model_dump() for f in evidence_store.all_findings],
             "graph_coverage": graph_coverage,
             "deterministic_correctness_candidates": [

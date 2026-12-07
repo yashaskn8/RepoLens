@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import re
+import tomllib
 from typing import Dict, List, Optional
 from app.ingestion.schemas import FrameworkDetected
 
@@ -148,17 +149,20 @@ def detect_frameworks(
                 all_deps.update(data["devDependencies"])
 
             for dep_name, version in all_deps.items():
-                lower_dep = dep_name.lower()
-                for sig_key, framework_name in JS_FRAMEWORK_SIGNATURES.items():
-                    if sig_key in lower_dep and framework_name not in seen:
-                        seen.add(framework_name)
-                        detected.append(
-                            FrameworkDetected(
-                                name=framework_name,
-                                version=str(version) if version else None,
-                                evidence=f"Declared '{dep_name}' in package.json",
-                            )
+                lower_dep = dep_name.strip().lower()
+                framework_name = JS_FRAMEWORK_SIGNATURES.get(lower_dep)
+                if framework_name is None and lower_dep.startswith("@"):
+                    # Match scoped packages explicitly (e.g. @nestjs/core), never loose substrings.
+                    framework_name = JS_FRAMEWORK_SIGNATURES.get(lower_dep)
+                if framework_name and framework_name not in seen:
+                    seen.add(framework_name)
+                    detected.append(
+                        FrameworkDetected(
+                            name=framework_name,
+                            version=str(version) if version else None,
+                            evidence=f"Declared '{dep_name}' in package.json",
                         )
+                    )
         except (TypeError, ValueError, UnicodeError):
             pass
 
@@ -179,22 +183,23 @@ def detect_frameworks(
                 # Match package name before operators like ==, >=, <=, ~=, <, >
                 match = re.match(r"^([a-zA-Z0-9_\-\.]+)(?:[>=<~!\s]+(.*))?$", line)
                 if match:
-                    pkg = match.group(1).lower()
+                    pkg = match.group(1).lower().replace("_", "-")
                     ver = match.group(2) if match.group(2) else None
-                    for sig_key, framework_name in PYTHON_FRAMEWORK_SIGNATURES.items():
-                        if sig_key == pkg and framework_name not in seen:
-                            seen.add(framework_name)
-                            detected.append(
-                                FrameworkDetected(
-                                    name=framework_name,
-                                    version=ver.strip() if ver else None,
-                                    evidence=f"Declared '{line}' in requirements.txt",
-                                )
+                    framework_name = PYTHON_FRAMEWORK_SIGNATURES.get(pkg)
+                    if framework_name and framework_name not in seen:
+                        seen.add(framework_name)
+                        detected.append(
+                            FrameworkDetected(
+                                name=framework_name,
+                                version=ver.strip() if ver else None,
+                                evidence=f"Declared '{line}' in requirements.txt",
                             )
+                        )
         except (TypeError, ValueError, UnicodeError):
             pass
 
-    # 3. Check pyproject.toml
+    # 3. Check pyproject.toml using structured TOML parsing (runtime dependencies only;
+    #    never match comments, tool sections, or unrelated substrings).
     pyproject_bytes = _bounded_manifest_bytes(
         repo_dir,
         "pyproject.toml",
@@ -203,15 +208,34 @@ def detect_frameworks(
     )
     if pyproject_bytes is not None:
         try:
-            content = pyproject_bytes.decode("utf-8", errors="ignore")
-            for sig_key, framework_name in PYTHON_FRAMEWORK_SIGNATURES.items():
-                if sig_key in content.lower() and framework_name not in seen:
+            doc = tomllib.loads(pyproject_bytes.decode("utf-8", errors="ignore"))
+            dep_specs: list[tuple[str, str | None]] = []
+            project = doc.get("project")
+            if isinstance(project, dict):
+                raw_deps = project.get("dependencies")
+                if isinstance(raw_deps, list):
+                    for item in raw_deps:
+                        if isinstance(item, str):
+                            m = re.match(r"^\s*([a-zA-Z0-9_\-\.]+)(?:\[[^\]]*\])?(.*)$", item)
+                            if m:
+                                dep_specs.append((m.group(1).lower().replace("_", "-"), m.group(2).strip() or None))
+            tool = doc.get("tool")
+            if isinstance(tool, dict):
+                poetry = tool.get("poetry")
+                if isinstance(poetry, dict) and isinstance(poetry.get("dependencies"), dict):
+                    for pkg_name, spec in poetry["dependencies"].items():
+                        if isinstance(pkg_name, str) and pkg_name.lower() != "python":
+                            ver = spec if isinstance(spec, str) else None
+                            dep_specs.append((pkg_name.lower().replace("_", "-"), ver))
+            for pkg, ver in dep_specs:
+                framework_name = PYTHON_FRAMEWORK_SIGNATURES.get(pkg)
+                if framework_name and framework_name not in seen:
                     seen.add(framework_name)
                     detected.append(
                         FrameworkDetected(
                             name=framework_name,
-                            version=None,
-                            evidence=f"Referenced '{sig_key}' in pyproject.toml",
+                            version=ver,
+                            evidence=f"Declared dependency '{pkg}' in pyproject.toml",
                         )
                     )
         except (TypeError, ValueError, UnicodeError):

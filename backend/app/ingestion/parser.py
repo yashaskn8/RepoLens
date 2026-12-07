@@ -156,13 +156,20 @@ def _python_contract_metadata(tree: ast.Module) -> tuple[dict[str, str], dict[st
                 fields[statement.target.id] = {"type": annotation, "required": required}
             schemas[node.name] = fields
 
-    # Enrich nested list item contracts after every schema has been collected.
+    # Enrich nested list item contracts using acyclic flat copies so self-referential
+    # or mutually recursive Pydantic models never create circular dict references.
+    base_schemas = {
+        schema_name: {fname: dict(fspec) for fname, fspec in flds.items()}
+        for schema_name, flds in schemas.items()
+    }
     for fields in schemas.values():
         for field in fields.values():
-            match = re.search(r"(?:list|List)\s*\[\s*([A-Za-z_][A-Za-z0-9_]*)", field["type"])
-            if match and match.group(1) in schemas:
+            match = re.search(r"(?:list|List)\s*\[\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", field["type"])
+            if match and match.group(1) in base_schemas:
                 field["item_schema"] = match.group(1)
-                field["item_fields"] = schemas[match.group(1)]
+                field["item_fields"] = {
+                    fname: dict(fspec) for fname, fspec in base_schemas[match.group(1)].items()
+                }
 
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -416,6 +423,42 @@ def _extract_python_symbols_and_calls(
                 if statement.name in unique_bindings:
                     unique_async_definitions.add((statement.lineno, statement.name))
 
+    _non_route_receivers = frozenset({
+        "mock", "unittest", "mocker", "monkeypatch", "pytest", "patch",
+        "cache", "lru_cache", "functools", "os", "sys", "dict",
+        "config", "settings", "logger", "logging", "click",
+        "respx", "responses", "httpx_mock", "aioresponses", "requests_mock",
+        "httpretty", "vcr", "session", "client", "http", "requests",
+        "httpx", "urllib", "aiohttp",
+    })
+    _web_route_receivers = frozenset({
+        "app", "router", "api", "api_router", "blueprint", "bp",
+        "web", "server", "routes", "v1", "v2",
+    })
+    _web_framework_imports = frozenset({
+        "fastapi", "starlette", "flask", "quart", "sanic",
+        "litestar", "bottle", "falcon", "tornado",
+    })
+    has_web_import = False
+    for _stmt in tree.body:
+        if isinstance(_stmt, ast.Import):
+            for alias in _stmt.names:
+                name = (alias.name or "").lower()
+                if name.split(".", 1)[0] in _web_framework_imports or name == "aiohttp.web":
+                    has_web_import = True
+                    break
+        elif isinstance(_stmt, ast.ImportFrom):
+            mod = (_stmt.module or "").lower()
+            if (
+                mod.split(".", 1)[0] in _web_framework_imports
+                or mod == "aiohttp.web"
+                or (mod == "aiohttp" and any(a.name == "web" for a in _stmt.names))
+            ):
+                has_web_import = True
+                break
+        if has_web_import:
+            break
+
     def visit(node: Node, caller_ctx: Optional[Dict[str, Any]] = None):
         # 1. Decorated definitions (FastAPI / Flask routes)
         if node.type == "decorated_definition":
@@ -432,26 +475,6 @@ def _extract_python_symbols_and_calls(
                 func_name = _node_text(name_node, source_bytes) if name_node else "unknown"
                 start_l = func_def_node.start_point[0] + 1
                 end_l = func_def_node.end_point[0] + 1
-
-                _non_route_receivers = frozenset({
-                    "mock", "unittest", "mocker", "monkeypatch", "pytest", "patch",
-                    "cache", "lru_cache", "functools", "os", "sys", "dict",
-                    "config", "settings", "logger", "logging", "click",
-                })
-                _web_framework_imports = frozenset({
-                    "fastapi", "starlette", "flask", "quart", "sanic",
-                    "litestar", "aiohttp", "bottle", "falcon",
-                })
-                has_web_import = False
-                for _stmt in tree.body:
-                    if isinstance(_stmt, ast.Import):
-                        if any((alias.name or "").split(".", 1)[0].lower() in _web_framework_imports for alias in _stmt.names):
-                            has_web_import = True
-                            break
-                    elif isinstance(_stmt, ast.ImportFrom):
-                        if (_stmt.module or "").split(".", 1)[0].lower() in _web_framework_imports:
-                            has_web_import = True
-                            break
 
                 for dec in decorators:
                     for method in ("get", "post", "put", "delete", "patch", "options", "head", "api_route"):
@@ -473,10 +496,16 @@ def _extract_python_symbols_and_calls(
                                         explicit_quoted_path = True
                                     path = first_arg.strip("\"'")
                             router_name = dec.lstrip("@").split(".", 1)[0].strip()
+                            leaf_receiver = raw_receiver.rsplit(".", 1)[-1].lower()
                             is_route_path = path.startswith("/") or (
                                 explicit_quoted_path and path == "" and (router_name in router_prefixes or has_web_import)
                             )
-                            if not is_route_path and not has_web_import:
+                            receiver_is_web = (
+                                has_web_import
+                                or router_name in router_prefixes
+                                or leaf_receiver in _web_route_receivers
+                            )
+                            if not is_route_path or not receiver_is_web:
                                 continue
                             path = _join_route_paths(router_prefixes.get(router_name, ""), path)
                             contract = handler_contracts.get(func_name, {})
@@ -644,21 +673,9 @@ def _extract_python_symbols_and_calls(
         # 5. Call expressions
         elif node.type == "call":
             fn_node = node.child_by_field_name("function")
-            call_text = _node_text(node, source_bytes)
 
-            # Special case for fetch/requests HTTP client symbols
-            if any(call_text.startswith(pkg) for pkg in ("requests.", "httpx.", "client.get", "client.post")):
-                fn_name = _node_text(fn_node, source_bytes) if fn_node else "http_call"
-                symbols.append(
-                    ParsedSymbol(
-                        name=fn_name,
-                        kind=SymbolKind.FETCH_CALL,
-                        start_line=node.start_point[0] + 1,
-                        end_line=node.end_point[0] + 1,
-                        details={"snippet": call_text.splitlines()[0] if call_text else ""},
-                    )
-                )
-
+            # Python server/client HTTP calls (requests/httpx/client.*) are recorded
+            # as ParsedCall sites below, never as browser-side FETCH_CALL symbols.
             # Extract general function/method call
             if fn_node:
                 if fn_node.type == "identifier":

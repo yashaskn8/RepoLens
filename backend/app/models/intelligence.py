@@ -1,6 +1,6 @@
 """Tenant-scoped durable tree inventory and immutable extraction projections."""
 
-from sqlalchemy import Boolean, Column, Float, ForeignKey, Index, Integer, JSON, String
+from sqlalchemy import Boolean, Column, Float, ForeignKey, Index, Integer, JSON, String, text
 import time
 
 from app.models.base import Base
@@ -95,7 +95,17 @@ class IndexFactModel(Base):
     payload = Column(JSON, nullable=False)
     __table_args__ = (
         Index("ix_index_fact_lookup", "tenant_id", "repository_id", "kind", "lookup", "path", "fact_id"),
-        Index("ix_index_fact_target", "tenant_id", "repository_id", "kind", "target", "path", "fact_id"),
+        Index(
+            "ix_index_fact_target",
+            "tenant_id",
+            "repository_id",
+            "kind",
+            "target",
+            "path",
+            "fact_id",
+            sqlite_where=text("target != ''"),
+            postgresql_where=text("target != ''"),
+        ),
     )
 
 

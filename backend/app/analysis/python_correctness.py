@@ -278,7 +278,7 @@ def python_correctness_findings(path: str, tree: ast.Module) -> Iterator[StaticF
                         and stable(handler.type.id, 0)
                         and not local[handler.type.id]
                     )
-                    if broad and all(isinstance(statement, ast.Pass) for statement in handler.body):
+                    if broad and not node.orelse and all(isinstance(statement, ast.Pass) for statement in handler.body):
                         yield _finding(path, handler, "BROAD_EXCEPTION_SWALLOW", "Broad exception handler discards errors",
                                        "The broad handler only executes pass when protected operations raise a caught exception.",
                                        "Handle the expected exception explicitly, or propagate it to the caller.")

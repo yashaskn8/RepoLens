@@ -209,8 +209,25 @@ def summarize_repository_architecture(
             if isinstance(details.get("module"), str) and details["module"]:
                 level = int(details.get("relative_level") or details.get("level") or 0)
                 prefix = "." * level if level > 0 and not details["module"].startswith(".") else ""
-                raw_modules.append(prefix + details["module"])
-            for mod_item in details.get("modules") or details.get("imported_modules") or []:
+                base_mod = prefix + details["module"]
+                imported_names = details.get("imported_names")
+                sub_resolved = False
+                if isinstance(imported_names, dict):
+                    for src_name in imported_names.values():
+                        if isinstance(src_name, str) and src_name and src_name != "*":
+                            sub_mod = (base_mod + src_name) if base_mod.endswith(".") else f"{base_mod}.{src_name}"
+                            sub_target = _resolve_internal_target(entry, sub_mod, py_index, all_paths)
+                            if sub_target:
+                                targets.add(sub_target)
+                                sub_resolved = True
+                if not sub_resolved:
+                    raw_modules.append(base_mod)
+            raw_mods_field = details.get("modules")
+            if isinstance(raw_mods_field, dict):
+                mod_iterable = raw_mods_field.values()
+            else:
+                mod_iterable = raw_mods_field or details.get("imported_modules") or []
+            for mod_item in mod_iterable:
                 if isinstance(mod_item, str) and mod_item:
                     raw_modules.append(mod_item)
             if not raw_modules and sym.name:

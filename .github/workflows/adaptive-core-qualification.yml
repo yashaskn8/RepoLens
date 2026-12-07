@@ -1,7 +1,7 @@
 name: Adaptive core focused qualification
 on:
   push:
-    branches: [adaptive-deterministic-core]
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,7 +35,7 @@ jobs:
       - run: uv lock --check
       - run: uv sync --locked --extra dev --extra observability
       - run: uv run --no-sync python -m compileall -q app/adaptive app/cli/adaptive_learning.py
-      - run: uv run --no-sync python -m pytest -q tests/test_adaptive_core.py
+      - run: uv run --no-sync python -m pytest -q tests/test_adaptive_core.py tests/test_adaptive_integration_assurance.py tests/test_product_quality_intelligence.py tests/test_llm_independence_ablation.py
       - run: uv run --no-sync python -m app.cli.adaptive_learning --help
       - name: Immutable RepoLens source sample performance
         if: runner.os == 'Linux'

@@ -68,38 +68,42 @@ def changed_objects(base, head, base_sha, head_sha, *, max_files=512, max_entrie
 @contextmanager
 def changed_workspaces(base_path, head_path, base_sha, head_sha, *, max_files, max_file_bytes, max_bytes):
     base, head = GitInventory(base_path), GitInventory(head_path)
-    changes, coverage = changed_objects(base, head, base_sha, head_sha, max_files=max_files)
-    with tempfile.TemporaryDirectory(prefix="repolens-diff-") as directory:
-        roots = [Path(directory) / "base", Path(directory) / "head"]
-        for root in roots:
-            root.mkdir()
-        consumed, skipped = 0, []
-        for path, a, b in changes:
-            contents = []
-            try:
-                for inventory, entry in ((base, a), (head, b)):
-                    if entry is None:
-                        contents.append(None)
-                        continue
-                    if entry.kind != "blob" or entry.mode not in {"100644", "100755"}:
-                        raise InventoryBound("changed_non_regular_object")
-                    if not classify_file(path, language=detect_language(path), mode=entry.mode).eligible:
-                        raise InventoryBound("changed_excluded_file")
-                    allowance = min(max_file_bytes, max_bytes - consumed)
-                    if allowance <= 0:
-                        raise InventoryBound("changed_source_byte_budget")
-                    payload = inventory.read_object(entry.object_id, kind="blob", max_bytes=allowance)
-                    consumed += len(payload)
-                    contents.append(payload)
-                # Publish both sides together; a missing read is never a deletion.
-                for root, content in zip(roots, contents):
-                    if content is not None:
-                        destination = root.joinpath(*path.split("/"))
-                        if not destination.resolve().is_relative_to(root.resolve()):
-                            raise InventoryBound("changed_path_out_of_scope")
-                        destination.parent.mkdir(parents=True, exist_ok=True)
-                        destination.write_bytes(content)
-            except InventoryBound as exc:
-                skipped.append({"path": path, "reason": str(exc)})
-        coverage.update(source_bytes=consumed, skipped=skipped, complete=coverage["complete"] and not skipped)
-        yield str(roots[0]), str(roots[1]), coverage
+    try:
+        changes, coverage = changed_objects(base, head, base_sha, head_sha, max_files=max_files)
+        with tempfile.TemporaryDirectory(prefix="repolens-diff-") as directory:
+            roots = [Path(directory) / "base", Path(directory) / "head"]
+            for root in roots:
+                root.mkdir()
+            consumed, skipped = 0, []
+            for path, a, b in changes:
+                contents = []
+                try:
+                    for inventory, entry in ((base, a), (head, b)):
+                        if entry is None:
+                            contents.append(None)
+                            continue
+                        if entry.kind != "blob" or entry.mode not in {"100644", "100755"}:
+                            raise InventoryBound("changed_non_regular_object")
+                        if not classify_file(path, language=detect_language(path), mode=entry.mode).eligible:
+                            raise InventoryBound("changed_excluded_file")
+                        allowance = min(max_file_bytes, max_bytes - consumed)
+                        if allowance <= 0:
+                            raise InventoryBound("changed_source_byte_budget")
+                        payload = inventory.read_object(entry.object_id, kind="blob", max_bytes=allowance)
+                        consumed += len(payload)
+                        contents.append(payload)
+                    # Publish both sides together; a missing read is never a deletion.
+                    for root, content in zip(roots, contents):
+                        if content is not None:
+                            destination = root.joinpath(*path.split("/"))
+                            if not destination.resolve().is_relative_to(root.resolve()):
+                                raise InventoryBound("changed_path_out_of_scope")
+                            destination.parent.mkdir(parents=True, exist_ok=True)
+                            destination.write_bytes(content)
+                except InventoryBound as exc:
+                    skipped.append({"path": path, "reason": str(exc)})
+            coverage.update(source_bytes=consumed, skipped=skipped, complete=coverage["complete"] and not skipped)
+            yield str(roots[0]), str(roots[1]), coverage
+    finally:
+        base.close()
+        head.close()

@@ -17,7 +17,8 @@ from app.retrieval.tokens import lexical_tokens
 
 FACT_VERSION = "projection-facts/1"
 MAX_FILE_CHUNKS = 128
-MAX_FILE_POSTINGS = 8192
+MAX_FILE_POSTINGS = 2048
+MAX_CHUNK_POSTINGS = 128
 MAX_FILE_FACTS = 2048
 ZERO_REVISION = "0" * 40
 
@@ -26,40 +27,140 @@ def _digest(*values):
     return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _short_digest(*values):
+    if all(isinstance(v, (str, int)) for v in values):
+        return hashlib.sha256("\x1f".join(str(v) for v in values).encode("utf-8")).hexdigest()[:32]
+    return _digest(*values)[:32]
+
+
+_VOLATILE_BEHAVIOR_KEYS = frozenset({
+    "fact_id", "evidence_id", "content_hash", "commit_sha", "start_line", "end_line",
+    "start_column", "end_column", "line_number", "column_number", "source_sha256",
+    "size_bytes", "lines_count",
+})
+_SYMBOL_LINE_SUFFIX_RE = re.compile(r":\d+$")
+
+
 def _behavior_value(value):
     """Drop source-location/provenance churn while preserving semantic facts."""
-    volatile = {"fact_id", "evidence_id", "content_hash", "commit_sha", "start_line", "end_line",
-        "start_column", "end_column", "line_number", "column_number", "source_sha256"}
-    volatile.update({"size_bytes", "lines_count"})
     if isinstance(value, dict):
-        result = {key: _behavior_value(item) for key, item in sorted(value.items()) if key not in volatile}
-        if isinstance(result.get("symbol"), str):
-            result["symbol"] = re.sub(r":\d+$", "", result["symbol"])
+        result = {
+            key: _behavior_value(item)
+            for key, item in sorted(value.items())
+            if key not in _VOLATILE_BEHAVIOR_KEYS
+        }
+        sym = result.get("symbol")
+        if isinstance(sym, str) and ":" in sym:
+            result["symbol"] = _SYMBOL_LINE_SUFFIX_RE.sub("", sym)
         return result
     if isinstance(value, list):
         return [_behavior_value(item) for item in value]
     return value
 
 
-def persist_facts(index, projection, file, source: bytes, *, redactor=None) -> dict:
+def _approx_json_bytes(value) -> int:
+    """Fast UTF-8 byte estimate for JSON-serializable payloads without allocating JSON strings."""
+    if isinstance(value, str):
+        return len(value) + 2
+    if isinstance(value, dict):
+        total = 2
+        for k, v in value.items():
+            total += len(k) + 4 + _approx_json_bytes(v)
+        return total
+    if isinstance(value, list):
+        total = 2
+        for item in value:
+            total += _approx_json_bytes(item) + 1
+        return total
+    return 6
+
+
+def _compact_semantic_summary(semantic_payload: dict) -> dict:
+    """Strip per-item projection boilerplate while retaining all semantic facts."""
+    drop = {"commit_sha", "content_hash", "file_path", "language", "evidence_id", "certainty"}
+    summary = {}
+    for key, value in semantic_payload.items():
+        if isinstance(value, list):
+            if not value:
+                continue
+            compact_items = []
+            for item in value:
+                if isinstance(item, dict):
+                    cleaned = {
+                        k: v for k, v in item.items()
+                        if k not in drop and v not in (None, "", [], {}, False)
+                    }
+                    compact_items.append(cleaned)
+                else:
+                    compact_items.append(item)
+            summary[key] = compact_items
+        elif value not in (None, "", [], {}, False):
+            summary[key] = value
+    return summary
+
+
+def persist_facts(
+    index, projection, file, source: bytes, *,
+    redactor=None, source_text: str | None = None, needs_redaction: bool | None = None,
+) -> dict:
     """Runs once per compatible projection, with bounded amplification."""
     from app.specialist_candidates import build_bug_candidates, build_security_flow_candidates
     from app.indexing.persistent import ProjectionRedactionMemo, redact_projection, decode_indexed_source
     from app.ingestion.git_inventory import InventoryBound
-    redactor = redactor or ProjectionRedactionMemo()
-    redact = redactor.redact_text
+    from app.security.redaction import redact_secrets
+    if source_text is None:
+        source_text = decode_indexed_source(source)
+    if needs_redaction is None:
+        needs_redaction = redact_secrets(source_text) != source_text or redact_secrets(file.path) != file.path
+    if needs_redaction:
+        redactor = redactor or ProjectionRedactionMemo()
+        redact = redactor.redact_text
+        redact_obj = lambda obj: redact_projection(obj, redactor)
+    else:
+        redact = lambda value: value
+        redact_obj = lambda obj: obj
     stored_bytes = 0
-    rows = []
+    max_fact_bytes = index.limits.max_projection_bytes * 3
+    fact_rows: list[dict] = []
+    posting_rows: list[dict] = []
+    signal_rows: list[dict] = []
+    # Account for per-row column and secondary B-tree index amplification.
+    base_meta_bytes = len(projection.id) + len(index.tenant_id) + len(index.repository_id) + len(file.path.encode("utf-8")) + 240
 
-    def add(row):
+    def _charge(size: int) -> None:
         nonlocal stored_bytes
-        values = {column.name: getattr(row, column.name) for column in row.__table__.columns}
-        stored_bytes += len(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode())
-        if stored_bytes > index.limits.max_projection_bytes * 3:
+        stored_bytes += size
+        if stored_bytes > max_fact_bytes:
             raise InventoryBound("projection_fact_byte_limit")
-        rows.append(row)
+
+    def add_fact(*, fact_id: str, kind: str, lookup: str, target: str, payload: dict, payload_bytes: int | None = None) -> None:
+        pbytes = payload_bytes if payload_bytes is not None else _approx_json_bytes(payload)
+        _charge(base_meta_bytes + len(fact_id) + len(kind) + len(lookup) + len(target) + pbytes)
+        fact_rows.append({
+            "projection_id": projection.id, "tenant_id": index.tenant_id,
+            "repository_id": index.repository_id, "path": file.path,
+            "fact_id": fact_id, "kind": kind, "lookup": lookup, "target": target, "payload": payload,
+        })
+
+    def add_posting(*, token: str, chunk_key: str, component: str, frequency: int) -> None:
+        _charge(base_meta_bytes + len(token.encode("utf-8")) + len(chunk_key) + len(component) + 12)
+        posting_rows.append({
+            "projection_id": projection.id, "tenant_id": index.tenant_id,
+            "repository_id": index.repository_id, "path": file.path,
+            "token": token, "chunk_key": chunk_key, "component": component, "frequency": frequency,
+        })
+
+    def add_signal(*, issue_id: str, intent: str, component: str, priority: int, payload: dict) -> None:
+        pbytes = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        _charge(base_meta_bytes + len(issue_id) + len(intent) + len(component) + pbytes + 16)
+        signal_rows.append({
+            "projection_id": projection.id, "tenant_id": index.tenant_id,
+            "repository_id": index.repository_id, "path": file.path,
+            "issue_id": issue_id, "intent": intent, "component": component,
+            "priority": priority, "payload": payload,
+        })
+
     manifest = RepositoryManifest(repository_url=index.repository_url, commit_hash=ZERO_REVISION, files=[file])
-    source_text = decode_indexed_source(source)
     chunks = chunk_file(file, ZERO_REVISION, source_text,
         max_chunks=MAX_FILE_CHUNKS + 1, max_content_bytes=index.limits.max_projection_bytes)
     truncated = len(chunks) > MAX_FILE_CHUNKS or len(unique_chunkable_symbols(file)) > len(chunks)
@@ -68,16 +169,14 @@ def persist_facts(index, projection, file, source: bytes, *, redactor=None) -> d
     chunks = retained_chunks
     from app.semantics import build_semantic_program
     semantic_program = build_semantic_program(manifest, chunks)
-    semantic_payload = redact_projection(semantic_program.model_dump(mode="json"), redactor)
-    if len(json.dumps(semantic_payload).encode()) <= index.limits.max_projection_bytes:
-        add(IndexFactModel(projection_id=projection.id, tenant_id=index.tenant_id,
-            repository_id=index.repository_id, path=file.path, fact_id="semantic-summary",
-            kind="SEMANTIC", lookup=file.path, target="", payload=semantic_payload))
-    else:
-        truncated = True
+    semantic_payload = redact_obj(semantic_program.model_dump(mode="json"))
+    compact_semantic = _compact_semantic_summary(semantic_payload)
+    semantic_counts = {
+        key: len(value)
+        for key, value in compact_semantic.items()
+        if isinstance(value, list) and value
+    }
     component = projection.payload["component"]["component_id"]
-    common = dict(projection_id=projection.id, tenant_id=index.tenant_id,
-                  repository_id=index.repository_id, path=file.path)
     from app.graph.imports import import_paths
     from app.indexing.schemas import CodeChunk, ChunkSymbolKind, content_hash
     from app.ingestion.schemas import SymbolKind
@@ -100,40 +199,75 @@ def persist_facts(index, projection, file, source: bytes, *, redactor=None) -> d
         if span in import_spans:
             continue
         import_spans.add(span)
-        identifier = _digest("import-span", file.path, symbol.start_line, symbol.end_line)
+        identifier = _short_digest("import-span", file.path, symbol.start_line, symbol.end_line)
         chunks.append(CodeChunk(chunk_id=identifier, commit_sha=ZERO_REVISION,
             file_path=file.path, language=file.language, symbol=name, symbol_kind=ChunkSymbolKind.FILE,
             start_line=symbol.start_line, end_line=symbol.end_line, content=snippet, content_hash=content_hash(snippet)))
     truncated |= len(imports) > 16
+    # Precompute method line ranges so CLASS chunks do not double-index lines
+    # already indexed by enclosed METHOD chunks.
+    method_spans = [
+        (c.start_line, c.end_line) for c in chunks if c.symbol_kind == ChunkSymbolKind.METHOD
+    ]
     evidence_keys = {}
     postings = 0
     for chunk in chunks:
-        key = _digest(chunk.symbol, chunk.symbol_kind.value, chunk.start_line, chunk.end_line)
+        key = _short_digest(chunk.symbol, chunk.symbol_kind.value, chunk.start_line, chunk.end_line)[:16]
         evidence_keys[f"chunk:{chunk.chunk_id}"] = key
-        payload = chunk.model_dump(mode="json", exclude={"content", "commit_sha", "chunk_id"})
+        payload = chunk.model_dump(mode="json", exclude={"content", "commit_sha", "chunk_id"}, exclude_defaults=True)
+        payload.setdefault("file_path", chunk.file_path)
+        payload.setdefault("symbol", chunk.symbol)
+        payload.setdefault("symbol_kind", chunk.symbol_kind.value)
+        payload.setdefault("start_line", chunk.start_line)
+        payload.setdefault("end_line", chunk.end_line)
+        payload.setdefault("content_hash", chunk.content_hash)
         if chunk.symbol in import_targets:
             payload["import_targets"] = import_targets[chunk.symbol]
             import_symbol = next((item for item in imports if f"import:{item.start_line}" == chunk.symbol), None)
             if import_symbol and isinstance(import_symbol.details.get("source"), str):
                 payload["import_specifier"] = import_symbol.details["source"]
-        add(IndexFactModel(**common, fact_id=key, kind="CHUNK", lookup=redact(chunk.symbol.lower()),
-            target="", payload=redact_projection(payload, redactor)))
-        for token, frequency in lexical_tokens(redact(chunk.symbol + " " + chunk.content)).items():
+        add_fact(fact_id=key, kind="CHUNK", lookup=redact(chunk.symbol.lower()),
+                 target="", payload=redact_obj(payload))
+        token_source = chunk.content
+        if chunk.symbol_kind == ChunkSymbolKind.CLASS and method_spans:
+            enclosed = [
+                (ms, me) for ms, me in method_spans
+                if ms >= chunk.start_line and me <= chunk.end_line
+            ]
+            if enclosed:
+                chunk_lines = chunk.content.split("\n")
+                kept = []
+                for idx_offset, line_text in enumerate(chunk_lines):
+                    ln = chunk.start_line + idx_offset
+                    if not any(ms <= ln <= me for ms, me in enclosed):
+                        kept.append(line_text)
+                token_source = "\n".join(kept)
+        raw_tokens = lexical_tokens(redact(chunk.symbol + " " + token_source))
+        if len(raw_tokens) > MAX_CHUNK_POSTINGS:
+            sym_tokens = set(lexical_tokens(redact(chunk.symbol)))
+            ordered_tokens = sorted(
+                raw_tokens.items(),
+                key=lambda kv: (0 if kv[0] in sym_tokens else 1, -kv[1], -len(kv[0]), kv[0]),
+            )[:MAX_CHUNK_POSTINGS]
+            truncated = True
+        else:
+            ordered_tokens = raw_tokens.items()
+        for token, frequency in ordered_tokens:
             if postings >= MAX_FILE_POSTINGS:
                 truncated = True
                 break
-            add(IndexPostingModel(**common, token=token, chunk_key=key,
-                component=component, frequency=frequency))
+            add_posting(token=token, chunk_key=key, component=component, frequency=frequency)
             postings += 1
     graph = build_repository_graph(manifest, EvidenceStore(manifest))
     for target in import_paths(file):
-        add(IndexFactModel(**common, fact_id=_digest("import", target), kind="IMPORT_REF",
-            lookup=file.path, target=redact(target), payload=redact_projection({"source_path": file.path, "target_path": target}, redactor)))
+        add_fact(fact_id=_short_digest("import", target), kind="IMPORT_REF",
+                 lookup=file.path, target=redact(target),
+                 payload=redact_obj({"source_path": file.path, "target_path": target}))
     from app.graph.module_resolution import import_specifiers
     for specifier in import_specifiers(file):
-        add(IndexFactModel(**common, fact_id=_digest("import-spec", specifier), kind="IMPORT_SPEC",
-            lookup=file.path, target=redact(specifier),
-            payload=redact_projection({"source_path": file.path, "specifier": specifier}, redactor)))
+        add_fact(fact_id=_short_digest("import-spec", specifier), kind="IMPORT_SPEC",
+                 lookup=file.path, target=redact(specifier),
+                 payload=redact_obj({"source_path": file.path, "specifier": specifier}))
     nodes = graph.get_nodes()
     edges = graph.get_edges()
     # Identical endpoint strings in different services are distinct authorities.
@@ -145,25 +279,30 @@ def persist_facts(index, projection, file, source: bytes, *, redactor=None) -> d
         if len(node.id.encode("utf-8")) > 1024:
             truncated = True
             continue
-        add(IndexFactModel(**common, fact_id=_digest("node", node.id), kind="NODE", lookup=redact(node.id),
-            target=node.kind.value, payload=redact_projection(node.model_dump(mode="json"), redactor)))
+        add_fact(fact_id=_short_digest("node", node.id), kind="NODE", lookup=redact(node.id),
+                 target=node.kind.value,
+                 payload=redact_obj(node.model_dump(mode="json", exclude_defaults=True)))
     for edge in edges[:MAX_FILE_FACTS]:
         if max(len(edge.source.encode("utf-8")), len(edge.target.encode("utf-8"))) > 1024:
             truncated = True
             continue
-        add(IndexFactModel(**common, fact_id=_digest("edge", edge.source, edge.target, edge.kind.value),
-            kind="EDGE", lookup=redact(edge.source), target=redact(edge.target), payload=redact_projection(edge.model_dump(mode="json"), redactor)))
+        add_fact(fact_id=_short_digest("edge", edge.source, edge.target, edge.kind.value),
+                 kind="EDGE", lookup=redact(edge.source), target=redact(edge.target),
+                 payload=redact_obj(edge.model_dump(mode="json", exclude_defaults=True)))
     truncated |= len(nodes) > MAX_FILE_FACTS or len(edges) > MAX_FILE_FACTS
     behavior_nodes = {node.id: {"kind": node.kind.value, "label": node.label,
         "file_path": node.file_path, "metadata": _behavior_value(node.metadata)} for node in nodes[:MAX_FILE_FACTS]}
     behavior_edges = [{"source": behavior_nodes.get(edge.source, edge.source),
         "target": behavior_nodes.get(edge.target, edge.target), "kind": edge.kind.value,
         "metadata": _behavior_value(edge.metadata)} for edge in edges[:MAX_FILE_FACTS]]
+    dumped_file = projection.payload.get("file") if isinstance(projection.payload, dict) else None
+    raw_symbols = dumped_file.get("symbols") if isinstance(dumped_file, dict) and isinstance(dumped_file.get("symbols"), list) else None
+    raw_calls = dumped_file.get("calls") if isinstance(dumped_file, dict) and isinstance(dumped_file.get("calls"), list) else None
     behavior_authority = {
         "analyzer": index.producer,
-        "symbols": [_behavior_value(symbol.model_dump(mode="json")) for symbol in file.symbols],
-        "calls": [_behavior_value(call.model_dump(mode="json")) for call in file.calls],
-        "semantic": _behavior_value(semantic_payload),
+        "symbols": [_behavior_value(s) for s in raw_symbols] if raw_symbols is not None else [_behavior_value(symbol.model_dump(mode="json", exclude_defaults=True)) for symbol in file.symbols],
+        "calls": [_behavior_value(c) for c in raw_calls] if raw_calls is not None else [_behavior_value(call.model_dump(mode="json", exclude_defaults=True)) for call in file.calls],
+        "semantic": _behavior_value(compact_semantic),
         "imports": sorted(import_paths(file)),
         "graph_nodes": list(behavior_nodes.values()),
         "graph_edges": behavior_edges,
@@ -171,8 +310,8 @@ def persist_facts(index, projection, file, source: bytes, *, redactor=None) -> d
             "projection_bytes": index.limits.max_projection_bytes},
         "coverage": "PARTIAL" if truncated else "FILE_LOCAL",
     }
-    behavior_digest = _digest(behavior_authority)
     behavior_sections = {key: _digest(value) for key, value in behavior_authority.items()}
+    behavior_digest = _digest(behavior_sections)
     counts = {}
     for intent, candidates in (
         ("bug", build_bug_candidates(chunks, manifest=manifest, limit=64, semantic_program=semantic_program)),
@@ -185,7 +324,7 @@ def persist_facts(index, projection, file, source: bytes, *, redactor=None) -> d
                 continue
             issue = _digest(candidate.candidate_kind, file.path, candidate.related_symbol,
                 candidate.metadata.get("source_line"), candidate.metadata.get("sink"), candidate.metadata.get("callee"))
-            payload = redact_projection(candidate.model_dump(mode="json"), redactor)
+            payload = redact_obj(candidate.model_dump(mode="json"))
             payload["metadata"]["issue_fingerprint"] = issue
             payload["metadata"]["projection_id"] = projection.id
             payload["metadata"]["evidence_keys"] = keys
@@ -198,17 +337,28 @@ def persist_facts(index, projection, file, source: bytes, *, redactor=None) -> d
             }
             unique[issue] = payload
         for issue, payload in unique.items():
-            add(IndexSignalModel(**common, issue_id=issue, intent=intent, component=component,
-                priority=100 if payload["strength"] == "STRONG" else 50, payload=payload))
+            add_signal(issue_id=issue, intent=intent, component=component,
+                       priority=100 if payload["strength"] == "STRONG" else 50, payload=payload)
         counts[intent] = len(unique)
-    # Publish only a fully constructed, byte-bounded projection. Keeping rows
-    # detached until this point preserves per-projection rollback while letting
-    # the index page commit batch homogeneous inserts across multiple files.
-    index.db.add_all(rows)
-    return {"status": "PARTIAL" if truncated else "FILE_LOCAL", "postings": postings, "stored_fact_bytes": stored_bytes,
+    # Publish only a fully constructed, byte-bounded projection into the index
+    # page buffers for homogeneous Core bulk inserts on commit.
+    if hasattr(index, "_pending_facts"):
+        index._pending_facts.extend(fact_rows)
+        index._pending_postings.extend(posting_rows)
+        index._pending_signals.extend(signal_rows)
+    else:
+        index.db.add_all(
+            [IndexFactModel(**row) for row in fact_rows]
+            + [IndexPostingModel(**row) for row in posting_rows]
+            + [IndexSignalModel(**row) for row in signal_rows]
+        )
+    result = {"status": "PARTIAL" if truncated else "FILE_LOCAL", "postings": postings, "stored_fact_bytes": stored_bytes,
             "behavior_digest": behavior_digest, "behavior_scope": behavior_authority["bounds"],
             "behavior_sections": behavior_sections,
             "chunks": len(chunks), "signals": counts, "cross_file_resolution": "UNKNOWN"}
+    if semantic_counts:
+        result["semantic_counts"] = semantic_counts
+    return result
 
 
 def _current(index, row) -> bool:
@@ -272,11 +422,6 @@ def search_postings(index, query: str, *, limit: int = 64, examined_limit: int =
     tokens = list(lexical_tokens(query))[:12]
     scores = defaultdict(float)
 
-    @cache
-    def current_projection_id(path):
-        projection = index.file_projection(path)
-        return projection.id if projection else None
-
     # Seed exact identifiers before common prose can consume the per-token posting cap.
     symbols = []
     if tokens and examined_limit > 0:
@@ -292,13 +437,9 @@ def search_postings(index, query: str, *, limit: int = 64, examined_limit: int =
             .order_by(IndexFactModel.lookup, IndexFactModel.path, IndexFactModel.fact_id)
             .limit(min(32, examined_limit))
         )
-    for symbol in symbols:
-        projection_id = current_projection_id(symbol.path)
-        row = index.db.get(IndexFactModel, (projection_id, symbol.fact_id)) if projection_id else None
-        if row is not None and row.kind == "CHUNK" and row.lookup == symbol.lookup:
-            scores[chunk_id(index, row.projection_id, row.fact_id)] = 2.0
     examined = len(symbols)
-    active_postings = []
+    token_rows: list[tuple[str, list]] = []
+    candidate_paths: list[str] = [symbol.path for symbol in symbols]
     for token in tokens:
         allowance = min(64, examined_limit - examined)
         if allowance <= 0:
@@ -309,8 +450,45 @@ def search_postings(index, query: str, *, limit: int = 64, examined_limit: int =
             IndexPostingModel.token == token,
         ).distinct().order_by(IndexPostingModel.component, IndexPostingModel.path, IndexPostingModel.chunk_key).limit(allowance))
         examined += len(rows)
+        token_rows.append((token, rows))
+        candidate_paths.extend(logical.path for logical in rows)
+
+    if hasattr(index, "current_projection_ids"):
+        proj_ids = index.current_projection_ids(candidate_paths)
+    else:
+        proj_ids = {}
+        for path in set(candidate_paths):
+            projection = index.file_projection(path)
+            proj_ids[path] = projection.id if projection else None
+
+    if symbols:
+        sym_keys = []
+        for symbol in symbols:
+            pid = proj_ids.get(symbol.path)
+            if pid:
+                sym_keys.append((pid, symbol.fact_id, symbol.lookup))
+        if sym_keys:
+            pair_keys = [(pid, fid) for pid, fid, _ in sym_keys]
+            fact_key = (IndexFactModel.projection_id, IndexFactModel.fact_id)
+            verified = {
+                (row.projection_id, row.fact_id): row.lookup
+                for row in index.query_rows(
+                    select(*fact_key, IndexFactModel.lookup).where(
+                        IndexFactModel.tenant_id == index.tenant_id,
+                        IndexFactModel.repository_id == index.repository_id,
+                        IndexFactModel.kind == "CHUNK",
+                        tuple_(*fact_key).in_(pair_keys),
+                    )
+                )
+            }
+            for pid, fid, expected_lookup in sym_keys:
+                if verified.get((pid, fid)) == expected_lookup:
+                    scores[chunk_id(index, pid, fid)] = 2.0
+
+    active_postings = []
+    for token, rows in token_rows:
         for logical in rows:
-            projection_id = current_projection_id(logical.path)
+            projection_id = proj_ids.get(logical.path)
             if projection_id:
                 active_postings.append((projection_id, token, logical.chunk_key))
     if active_postings:

@@ -43,7 +43,7 @@ class ComponentResolver:
             current = posixpath.dirname(current)
         if result is None:
             result = {"root": directory or ".", "boundary": None, "kind": "DIRECTORY_FALLBACK"}
-        result["component_id"] = "component:" + hashlib.sha256(json.dumps([result["kind"], result["root"]]).encode()).hexdigest()[:32]
+        result["component_id"] = "component:" + hashlib.sha256(json.dumps([result["kind"], result["root"]]).encode()).hexdigest()[:16]
         # Only membership/absence matters for component ownership, not manifest
         # version strings or unrelated dependencies within the same package.
         result["boundary_certificate"] = [(name, oid is not None) for name, oid in inspected]

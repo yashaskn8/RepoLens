@@ -10,6 +10,7 @@ from pathlib import Path
 from app.analysis.python_correctness import python_correctness_findings
 from app.analysis.python_coroutine_flow import cross_file_coroutine_findings
 from app.analysis.schemas import ScannerResult, StaticFinding, ToolStatus
+from app.ingestion.attestation import match_attested_bytes
 from app.ingestion.schemas import RepositoryManifest
 from app.schemas.enums import Severity
 from app.schemas.evidence import Evidence
@@ -145,17 +146,66 @@ def _authorization_header_findings(path: str, text: str, tree: ast.Module, *, ga
     return findings
 
 
+_PATH_REFERENCE_SUFFIXES = (
+    ".json", ".pem", ".key", ".crt", ".cer", ".p12", ".pfx", ".pub",
+    ".yaml", ".yml", ".toml", ".ini", ".conf", ".env", ".txt",
+)
+_NON_PROD_CONFIG_RE = re.compile(
+    r"(?:^|/)(?:tests?|testing|docs?|doc|examples?|fixtures?|benchmarks?|\.github/workflows|docker-compose[^/]*)(?:/|$)",
+    re.IGNORECASE,
+)
+_REAL_SECRET_PREFIXES = ("ghp_", "github_pat_", "akia", "asia", "sk_live_", "aiza", "xoxb-", "xoxp-", "-----begin")
+
+
+def _looks_like_real_secret(value: str) -> bool:
+    """Return True if value resembles a high-entropy or provider-issued secret (not a dev/CI word)."""
+    low = value.lower()
+    if any(low.startswith(prefix) for prefix in _REAL_SECRET_PREFIXES):
+        return True
+    if any(marker in low for marker in ("test", "ci-", "ci_", "localhost", "example", "not-a-secret", "not_a_secret")):
+        return False
+    classes = (
+        any("a" <= ch <= "z" for ch in value)
+        + any("A" <= ch <= "Z" for ch in value)
+        + any("0" <= ch <= "9" for ch in value)
+        + any(not ch.isalnum() for ch in value)
+    )
+    return len(value) >= 16 and classes >= 3
+
+
 def _is_obvious_reference_or_placeholder(value: str) -> bool:
     normalized = value.strip().lower()
-    return (
-        not normalized
+    if not normalized:
+        return True
+    # Shell command substitutions, env-var references, template expressions, or runtime lookups
+    if (
+        "$(" in normalized
+        or "`" in normalized
+        or normalized.startswith("$")
         or any(marker in normalized for marker in (
             "${", "{{", "var.", "local.", "module.", "secretkeyref",
-            "valuefrom", "getenv", "secret_string", ".result",
+            "valuefrom", "getenv", "env(", "os.environ", "quote(",
+            "secret_string", ".result", "secrets.", "ssm:", "kms:", "vault:",
         ))
-        or normalized.startswith(("data.", "aws_", "azurerm_", "google_", "random_", "vault_"))
-        or normalized in {"postgres", "password", "secret", "admin", "root", "localhost"}
-        or normalized.startswith(("<", "your_", "your-", "example", "placeholder", "changeme", "change-me", "dummy", "test_", "dev_", "dev-"))
+    ):
+        return True
+    # Filesystem paths to key/credential files are path references, not embedded secret material
+    if normalized.startswith(("~/", "/", "./", "../")) or (
+        ("/" in normalized or "\\" in normalized) and normalized.endswith(_PATH_REFERENCE_SUFFIXES)
+    ):
+        return True
+    return (
+        normalized.startswith(("data.", "aws_", "azurerm_", "google_", "random_", "vault_"))
+        or normalized in {
+            "postgres", "password", "secret", "admin", "root", "localhost",
+            "not-a-secret", "not_a_secret", "notasecret", "no-secret",
+            "adminpass", "testpass", "changeme", "change-me", "insecure",
+        }
+        or normalized.startswith((
+            "<", "your_", "your-", "example", "placeholder", "changeme",
+            "change-me", "dummy", "test_", "dev_", "dev-", "fake_", "fake-",
+            "mock_", "mock-", "sample_", "sample-", "not-a-secret", "not_a_secret",
+        ))
         or set(normalized) <= {"x", "*", "-", "_"}
     )
 
@@ -192,6 +242,8 @@ def _hardcoded_credential_findings(path: str, text: str) -> list[StaticFinding]:
     if Path(path).suffix.lower() not in _CONFIG_SUFFIXES:
         return []
     findings: list[StaticFinding] = []
+    normalized_path = path.lower().replace("\\", "/")
+    is_non_prod = bool(_NON_PROD_CONFIG_RE.search(normalized_path))
     for line_number, line in enumerate(text.splitlines(), 1):
         match = _SENSITIVE_ASSIGNMENT.match(line)
         if not match:
@@ -200,11 +252,7 @@ def _hardcoded_credential_findings(path: str, text: str) -> list[StaticFinding]:
         value = _literal_assignment_value(match.group("value"))
         if not _is_sensitive_assignment_key(key) or value is None or _is_obvious_reference_or_placeholder(value):
             continue
-        normalized_path = path.lower().replace("\\", "/")
-        normalized_value = value.lower()
-        if normalized_path.startswith(".github/workflows/") and any(
-            marker in normalized_value for marker in ("test", "ci-", "ci_", "localhost")
-        ):
+        if is_non_prod and not _looks_like_real_secret(value):
             continue
         detector_id = f"iac.security.hardcoded-{key.lower().replace('-', '_')}"
         findings.append(
@@ -247,12 +295,80 @@ _SHELL_COMMAND_SINKS = frozenset({
 })
 _DIRECT_SHELL_SINKS = frozenset({"os.system", "os.popen"})
 _SQL_EXECUTE_NAMES = frozenset({"execute", "executemany", "executescript"})
+_SQL_KEYWORD_RE = re.compile(
+    r"\b(?:SELECT|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|SET|PRAGMA|WITH|MERGE|TRUNCATE|GRANT|REVOKE|REPLACE)\b",
+    re.IGNORECASE,
+)
+_DB_RECEIVER_MARKERS = (
+    "cursor", "cur", "conn", "connection", "db", "session", "engine",
+    "tx", "txn", "sqlite", "psycopg", "mysql", "postgres", "pg", "sql",
+)
+_NON_DB_RECEIVER_MARKERS = (
+    "executor", "pool", "thread", "process", "task", "job", "cmd",
+    "command", "cli", "runner", "workflow", "pipeline", "action", "hook", "step",
+)
+
+
+def _string_literals_in(node: ast.AST | None) -> str:
+    if node is None:
+        return ""
+    parts = [
+        item.value
+        for item in ast.walk(node)
+        if isinstance(item, ast.Constant) and isinstance(item.value, str)
+    ]
+    return " ".join(parts)
+
+
+def _looks_like_sql_sink(callee: str, query_arg: ast.AST | None, sql_vars: set[str]) -> bool:
+    if query_arg is not None and _SQL_KEYWORD_RE.search(_string_literals_in(query_arg)):
+        return True
+    if isinstance(query_arg, ast.Name) and query_arg.id in sql_vars:
+        return True
+    receiver = callee.rsplit(".", 1)[0] if "." in callee else ""
+    if any(bad in receiver for bad in _NON_DB_RECEIVER_MARKERS):
+        return False
+    return any(marker in receiver for marker in _DB_RECEIVER_MARKERS)
+
+
+def _allowlist_guarded_names(stmt: ast.stmt) -> set[str]:
+    """Identify parameters validated by an explicit membership/allowlist guard that raises or returns."""
+    guarded: set[str] = set()
+    if isinstance(stmt, ast.Assert) and isinstance(stmt.test, ast.Compare):
+        if (
+            isinstance(stmt.test.left, ast.Name)
+            and len(stmt.test.ops) == 1
+            and isinstance(stmt.test.ops[0], ast.In)
+        ):
+            guarded.add(stmt.test.left.id)
+    elif isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Compare):
+        if (
+            isinstance(stmt.test.left, ast.Name)
+            and len(stmt.test.ops) == 1
+            and isinstance(stmt.test.ops[0], ast.NotIn)
+            and any(isinstance(s, (ast.Raise, ast.Return)) for s in stmt.body)
+        ):
+            guarded.add(stmt.test.left.id)
+    return guarded
 
 
 def _referenced_names(node: ast.AST | None) -> set[str]:
+    """Collect data-flowing Name references, excluding control-only ternary conditions."""
     if node is None:
         return set()
-    return {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}
+    names: set[str] = set()
+    stack: list[ast.AST] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Name):
+            names.add(cur.id)
+        elif isinstance(cur, ast.IfExp):
+            # In `A if cond else B`, only `A` and `B` contribute value data.
+            stack.append(cur.body)
+            stack.append(cur.orelse)
+        else:
+            stack.extend(ast.iter_child_nodes(cur))
+    return names
 
 
 def _is_dynamic_string_expr(node: ast.AST | None) -> bool:
@@ -327,15 +443,25 @@ def _python_taint_flow_findings(path: str, tree: ast.Module) -> list[StaticFindi
         if not tainted:
             continue
         dynamic_tainted: set[str] = set()
+        sql_vars: set[str] = set()
+        seen_calls: set[tuple[int, int, str]] = set()
 
         for stmt in _function_statements(function):
+            for guarded_name in _allowlist_guarded_names(stmt):
+                tainted.discard(guarded_name)
+                dynamic_tainted.discard(guarded_name)
             if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
                 targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
                 target_names = [target.id for target in targets if isinstance(target, ast.Name)]
                 if target_names:
                     propagates = _is_unsanitized_taint_rhs(stmt.value, tainted)
                     is_dynamic = propagates and _is_dynamic_string_expr(stmt.value)
+                    has_sql_kw = bool(_SQL_KEYWORD_RE.search(_string_literals_in(stmt.value)))
                     for name in target_names:
+                        if has_sql_kw or (isinstance(stmt.value, ast.Name) and stmt.value.id in sql_vars):
+                            sql_vars.add(name)
+                        else:
+                            sql_vars.discard(name)
                         if propagates:
                             tainted.add(name)
                             if is_dynamic:
@@ -348,109 +474,136 @@ def _python_taint_flow_findings(path: str, tree: ast.Module) -> list[StaticFindi
                             tainted.discard(name)
                             dynamic_tainted.discard(name)
 
-            for node in ast.walk(stmt):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node is not stmt:
-                    continue
-                if not isinstance(node, ast.Call):
-                    continue
-                callee = _call_name(node).lower()
-                short_callee = callee.rsplit(".", 1)[-1]
-                end_line = getattr(node, "end_lineno", node.lineno)
+            # Inspect only expressions directly owned by this statement (not nested
+            # compound statement bodies, which are visited in their own iterations).
+            if isinstance(stmt, (ast.If, ast.While, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.Try)):
+                expr_roots = []
+                if isinstance(stmt, (ast.If, ast.While)):
+                    expr_roots.append(stmt.test)
+                elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    expr_roots.append(stmt.iter)
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    expr_roots.extend(item.context_expr for item in stmt.items)
+            else:
+                expr_roots = [stmt]
 
-                # 1. Shell command injection
-                if callee in _SHELL_COMMAND_SINKS or callee in _DIRECT_SHELL_SINKS:
-                    cmd_arg = node.args[0] if node.args else next(
-                        (kw.value for kw in node.keywords if kw.arg == "args"), None
-                    )
-                    shell_true = callee in _DIRECT_SHELL_SINKS or any(
-                        kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
-                        for kw in node.keywords
-                    )
-                    if (
-                        shell_true
-                        and cmd_arg is not None
-                        and not isinstance(cmd_arg, (ast.List, ast.Tuple))
-                        and _is_unsanitized_taint_rhs(cmd_arg, tainted)
-                    ):
-                        detector_id = "python.security.command-injection-shell"
-                        findings.append(
-                            StaticFinding(
-                                tool="repolens-core",
-                                rule_id=detector_id,
-                                title="Unsanitized input reaches shell command execution",
-                                description=(
-                                    f"Function {function.name!r} passes untrusted input into shell command sink "
-                                    f"{callee!r} with shell execution enabled."
-                                ),
-                                severity=Severity.HIGH,
-                                category="security",
-                                evidence=Evidence(
-                                    file_path=path,
-                                    start_line=node.lineno,
-                                    end_line=max(node.lineno, end_line),
-                                    context_notes=(
-                                        f"function={function.name}; sink={callee}; "
-                                        "sink_kind=INPUT_TO_COMMAND; flow_required=true"
-                                    ),
-                                ),
-                                mitigation="Pass an explicit argument list without shell=True.",
-                                confidence="HIGH",
-                                source_tool="repolens-core",
-                                detector_id=detector_id,
-                                detector_kind="static_scanner",
-                                raw_details={
-                                    "function": function.name,
-                                    "sink": callee,
-                                    "sink_kind": "INPUT_TO_COMMAND",
-                                    "flow_required": True,
-                                },
-                            )
-                        )
+            for root_expr in expr_roots:
+                for node in ast.walk(root_expr):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node is not root_expr:
+                        continue
+                    if not isinstance(node, ast.Call):
+                        continue
+                    callee = _call_name(node).lower()
+                    short_callee = callee.rsplit(".", 1)[-1]
+                    end_line = getattr(node, "end_lineno", node.lineno)
+                    col = getattr(node, "col_offset", 0)
 
-                # 2. Dynamic SQL injection
-                if callee in _SQL_EXECUTE_NAMES or short_callee in _SQL_EXECUTE_NAMES:
-                    query_arg = node.args[0] if node.args else next(
-                        (kw.value for kw in node.keywords if kw.arg in {"sql", "query"}), None
-                    )
-                    is_tainted_dynamic = query_arg is not None and (
-                        (_is_dynamic_string_expr(query_arg) and _is_unsanitized_taint_rhs(query_arg, tainted))
-                        or (isinstance(query_arg, ast.Name) and query_arg.id in dynamic_tainted)
-                    )
-                    if is_tainted_dynamic:
-                        detector_id = "python.security.sql-injection-dynamic"
-                        findings.append(
-                            StaticFinding(
-                                tool="repolens-core",
-                                rule_id=detector_id,
-                                title="Dynamic SQL query constructed from untrusted input",
-                                description=(
-                                    f"Function {function.name!r} executes a dynamically formatted SQL query "
-                                    f"in {callee!r} using untrusted input without parameterization."
-                                ),
-                                severity=Severity.HIGH,
-                                category="security",
-                                evidence=Evidence(
-                                    file_path=path,
-                                    start_line=node.lineno,
-                                    end_line=max(node.lineno, end_line),
-                                    context_notes=(
-                                        f"function={function.name}; sink={callee}; "
-                                        "sink_kind=INPUT_TO_DATABASE; flow_required=true"
-                                    ),
-                                ),
-                                mitigation="Use parameterized SQL placeholders instead of formatting input into the query string.",
-                                confidence="HIGH",
-                                source_tool="repolens-core",
-                                detector_id=detector_id,
-                                detector_kind="static_scanner",
-                                raw_details={
-                                    "function": function.name,
-                                    "sink": callee,
-                                    "sink_kind": "INPUT_TO_DATABASE",
-                                    "flow_required": True,
-                                },
-                            )
+                    # 1. Shell command injection
+                    if callee in _SHELL_COMMAND_SINKS or callee in _DIRECT_SHELL_SINKS:
+                        cmd_arg = node.args[0] if node.args else next(
+                            (kw.value for kw in node.keywords if kw.arg == "args"), None
                         )
+                        shell_true = callee in _DIRECT_SHELL_SINKS or any(
+                            kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                            for kw in node.keywords
+                        )
+                        if (
+                            shell_true
+                            and cmd_arg is not None
+                            and not isinstance(cmd_arg, (ast.List, ast.Tuple))
+                            and _is_unsanitized_taint_rhs(cmd_arg, tainted)
+                        ):
+                            detector_id = "python.security.command-injection-shell"
+                            call_key = (node.lineno, col, detector_id)
+                            if call_key in seen_calls:
+                                continue
+                            seen_calls.add(call_key)
+                            findings.append(
+                                StaticFinding(
+                                    tool="repolens-core",
+                                    rule_id=detector_id,
+                                    title="Unsanitized input reaches shell command execution",
+                                    description=(
+                                        f"Function {function.name!r} passes untrusted input into shell command sink "
+                                        f"{callee!r} with shell execution enabled."
+                                    ),
+                                    severity=Severity.HIGH,
+                                    category="security",
+                                    evidence=Evidence(
+                                        file_path=path,
+                                        start_line=node.lineno,
+                                        end_line=max(node.lineno, end_line),
+                                        context_notes=(
+                                            f"function={function.name}; sink={callee}; "
+                                            "sink_kind=INPUT_TO_COMMAND; flow_required=true"
+                                        ),
+                                    ),
+                                    mitigation="Pass an explicit argument list without shell=True.",
+                                    confidence="HIGH",
+                                    source_tool="repolens-core",
+                                    detector_id=detector_id,
+                                    detector_kind="static_scanner",
+                                    raw_details={
+                                        "function": function.name,
+                                        "sink": callee,
+                                        "sink_kind": "INPUT_TO_COMMAND",
+                                        "flow_required": True,
+                                    },
+                                )
+                            )
+
+                    # 2. Dynamic SQL injection
+                    if callee in _SQL_EXECUTE_NAMES or short_callee in _SQL_EXECUTE_NAMES:
+                        query_arg = node.args[0] if node.args else next(
+                            (kw.value for kw in node.keywords if kw.arg in {"sql", "query"}), None
+                        )
+                        is_tainted_dynamic = (
+                            query_arg is not None
+                            and (
+                                (_is_dynamic_string_expr(query_arg) and _is_unsanitized_taint_rhs(query_arg, tainted))
+                                or (isinstance(query_arg, ast.Name) and query_arg.id in dynamic_tainted)
+                            )
+                            and _looks_like_sql_sink(callee, query_arg, sql_vars)
+                        )
+                        if is_tainted_dynamic:
+                            detector_id = "python.security.sql-injection-dynamic"
+                            call_key = (node.lineno, col, detector_id)
+                            if call_key in seen_calls:
+                                continue
+                            seen_calls.add(call_key)
+                            findings.append(
+                                StaticFinding(
+                                    tool="repolens-core",
+                                    rule_id=detector_id,
+                                    title="Dynamic SQL query constructed from untrusted input",
+                                    description=(
+                                        f"Function {function.name!r} executes a dynamically formatted SQL query "
+                                        f"in {callee!r} using untrusted input without parameterization."
+                                    ),
+                                    severity=Severity.HIGH,
+                                    category="security",
+                                    evidence=Evidence(
+                                        file_path=path,
+                                        start_line=node.lineno,
+                                        end_line=max(node.lineno, end_line),
+                                        context_notes=(
+                                            f"function={function.name}; sink={callee}; "
+                                            "sink_kind=INPUT_TO_DATABASE; flow_required=true"
+                                        ),
+                                    ),
+                                    mitigation="Use parameterized SQL placeholders instead of formatting input into the query string.",
+                                    confidence="HIGH",
+                                    source_tool="repolens-core",
+                                    detector_id=detector_id,
+                                    detector_kind="static_scanner",
+                                    raw_details={
+                                        "function": function.name,
+                                        "sink": callee,
+                                        "sink_kind": "INPUT_TO_DATABASE",
+                                        "flow_required": True,
+                                    },
+                                )
+                            )
     return findings
 
 
@@ -471,12 +624,17 @@ def analyze_core_repository(repo_dir: str, manifest: RepositoryManifest) -> Scan
             continue
         if len(data) > _MAX_CORE_FILE_BYTES:
             continue
-        text = data.decode("utf-8", errors="ignore")
+        attested_bytes = match_attested_bytes(
+            data,
+            expected_size=entry.size_bytes,
+            expected_sha256=entry.content_sha256,
+        )
+        effective_bytes = attested_bytes if attested_bytes is not None else data
+        text = effective_bytes.decode("utf-8", errors="ignore")
         source_is_attested = (
-            candidate.suffix.lower() == ".py" and entry.content_sha256
-            and len(data) == entry.size_bytes
-            and hashlib.sha256(data).hexdigest() == entry.content_sha256
-            and text.encode("utf-8") == data
+            candidate.suffix.lower() == ".py"
+            and attested_bytes is not None
+            and text.encode("utf-8") == attested_bytes
         )
         contents.append((entry.path.replace("\\", "/"), text, bool(source_is_attested)))
 

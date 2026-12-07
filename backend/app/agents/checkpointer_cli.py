@@ -3,6 +3,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import selectors
+import sys
+
+
+def _run_event_loop(coro) -> None:
+    if sys.platform == "win32":
+        if sys.version_info >= (3, 12):
+            asyncio.run(
+                coro,
+                loop_factory=lambda: asyncio.SelectorEventLoop(selectors.SelectSelector()),
+            )
+            return
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    asyncio.run(coro)
 
 
 async def _run(command: str) -> None:
@@ -19,7 +33,7 @@ def main() -> int:
     parser.add_argument("command", choices=("setup",))
     args = parser.parse_args()
     try:
-        asyncio.run(_run(args.command))
+        _run_event_loop(_run(args.command))
     except Exception as exc:
         # The migration supervisor reports only this exit code. No database
         # connection string, server message or traceback is emitted.

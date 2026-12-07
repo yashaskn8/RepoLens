@@ -12,6 +12,7 @@ from app.agents.helpers import extract_json_block
 from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR, PYTHON_CORRECTNESS_SOURCE
 from app.agent_runtime.prompt_overlay import resolve_agent_prompt, resolve_agent_prompt_version
 from app.evaluation.context_tool.overlay import evidence_ids_from_payload, record_model_presentation
+from app.ingestion.attestation import match_attested_bytes
 from app.ingestion.git_inventory import InventoryBound
 from app.ingestion.schemas import FileEntry
 from app.agents.state import AnalysisState
@@ -404,11 +405,17 @@ def _attest_repository_evidence(
             return None, f"Unreadable evidence file: '{rel_path}' ({exc.__class__.__name__})."
     if len(source_bytes) > max_file_bytes:
         return None, f"Evidence file exceeds the configured {max_file_bytes}-byte attestation limit."
-    if len(source_bytes) != file_entry.size_bytes:
-        return None, f"Evidence file '{canonical_path}' changed after the active manifest was created."
-    file_digest = hashlib.sha256(source_bytes).hexdigest()
-    if not hmac.compare_digest(file_digest, expected_file_digest):
+    attested = match_attested_bytes(
+        source_bytes,
+        expected_size=file_entry.size_bytes,
+        expected_sha256=expected_file_digest,
+    )
+    if attested is None:
+        if len(source_bytes) != file_entry.size_bytes:
+            return None, f"Evidence file '{canonical_path}' changed after the active manifest was created."
         return None, f"Evidence file '{canonical_path}' no longer matches the active repository snapshot."
+    source_bytes = attested
+    file_digest = expected_file_digest
 
     source_lines = source_bytes.splitlines(keepends=True)
     total_lines = len(source_lines)

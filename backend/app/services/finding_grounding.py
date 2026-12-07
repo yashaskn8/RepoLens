@@ -16,6 +16,7 @@ import re
 from typing import Any, Iterable
 
 from app.core.config import get_settings
+from app.ingestion.attestation import match_attested_bytes
 from app.ingestion.schemas import RepositoryManifest
 from app.schemas.evidence import Evidence
 
@@ -129,22 +130,32 @@ def canonicalize_repository_evidences(
         file_bytes = file_bytes_by_path.get(relative_path)
         if file_bytes is None:
             try:
-                if resolved.stat().st_size != manifest_entry.size_bytes:
+                disk_size = resolved.stat().st_size
+                if disk_size > max_file_bytes:
+                    continue
+                if not manifest_entry.content_sha256 and disk_size != manifest_entry.size_bytes:
                     continue
                 with resolved.open("rb") as source:
-                    file_bytes = source.read(max_file_bytes + 1)
-                if (
-                    len(file_bytes) > max_file_bytes
-                    or len(file_bytes) != manifest_entry.size_bytes
-                ):
+                    raw_bytes = source.read(max_file_bytes + 1)
+                if len(raw_bytes) > max_file_bytes:
                     continue
+                if manifest_entry.content_sha256:
+                    matched = match_attested_bytes(
+                        raw_bytes,
+                        expected_size=manifest_entry.size_bytes,
+                        expected_sha256=manifest_entry.content_sha256,
+                    )
+                    if matched is None:
+                        continue
+                    file_bytes = matched
+                else:
+                    if len(raw_bytes) != manifest_entry.size_bytes:
+                        continue
+                    file_bytes = raw_bytes
             except OSError:
                 continue
             file_bytes_by_path[relative_path] = file_bytes
         if b"\x00" in file_bytes:
-            continue
-        expected_digest = manifest_entry.content_sha256
-        if expected_digest and hashlib.sha256(file_bytes).hexdigest() != expected_digest:
             continue
 
         source_lines = file_bytes.decode("utf-8", errors="replace").splitlines()

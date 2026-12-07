@@ -1,18 +1,20 @@
 """Bounded passive Git object reads. No worktree programs or filters execute."""
 
+from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 import os
 import re
 import subprocess
 import threading
+import time
 
 
 class InventoryBound(RuntimeError):
     pass
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TreeEntry:
     mode: str
     kind: str
@@ -21,12 +23,40 @@ class TreeEntry:
 
 
 class GitInventory:
+    _MAX_TREE_CACHE = 256
+    _MAX_TREE_CACHE_ENTRIES = 4096
+    _MAX_TREE_OBJECT_BYTES = 32 * 1024 * 1024
+
     def __init__(self, repo_dir: str, *, timeout: float = 20, max_record_bytes: int = 8192):
         self.repo_dir = repo_dir
         self.timeout = timeout
         self.max_record_bytes = max_record_bytes
         self._batch_process = None
         self._batch_lock = threading.Lock()
+        self._op_deadline: float | None = None
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+        self._tree_cache: OrderedDict[str, tuple[tuple[TreeEntry, ...], dict[str, TreeEntry]]] = OrderedDict()
+        self._tree_cache_entries = 0
+
+    def _ensure_watchdog_locked(self) -> None:
+        if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+            return
+        self._watchdog_stop.clear()
+
+        def _watch() -> None:
+            while not self._watchdog_stop.wait(0.25):
+                deadline = self._op_deadline
+                proc = self._batch_process
+                if deadline is not None and proc is not None and time.monotonic() >= deadline:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+        thread = threading.Thread(target=_watch, name="git-inventory-watchdog", daemon=True)
+        thread.start()
+        self._watchdog_thread = thread
 
     def _open(self, *args: str, input_pipe: bool = False):
         # A passive object reader must never use ambient repository pointers,
@@ -43,6 +73,7 @@ class GitInventory:
         )
 
     def _close_batch_locked(self) -> None:
+        self._op_deadline = None
         process, self._batch_process = self._batch_process, None
         if process is None:
             return
@@ -58,8 +89,14 @@ class GitInventory:
                 process.stdout.close()
 
     def close(self) -> None:
+        self._watchdog_stop.set()
         with self._batch_lock:
             self._close_batch_locked()
+            self._tree_cache.clear()
+            self._tree_cache_entries = 0
+        thread, self._watchdog_thread = self._watchdog_thread, None
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=0.5)
 
     def __del__(self):
         try:
@@ -73,7 +110,7 @@ class GitInventory:
             raise InventoryBound("invalid immutable Git object identity")
         return value
 
-    def read_object(self, oid: str, *, kind: str, max_bytes: int) -> bytes:
+    def _read_object_raw(self, oid: str, *, kind: str, max_bytes: int) -> bytes:
         self.validate_oid(oid)
         if kind not in {"blob", "tree", "commit"}:
             raise InventoryBound("unsupported Git object kind")
@@ -83,9 +120,8 @@ class GitInventory:
                 self._close_batch_locked()
                 process = self._open("cat-file", "--batch", input_pipe=True)
                 self._batch_process = process
-            timer = threading.Timer(self.timeout, process.kill)
-            timer.daemon = True
-            timer.start()
+                self._ensure_watchdog_locked()
+            self._op_deadline = time.monotonic() + self.timeout
             try:
                 process.stdin.write((oid + "\n").encode("ascii"))
                 process.stdin.flush()
@@ -114,10 +150,69 @@ class GitInventory:
                 self._close_batch_locked()
                 raise
             finally:
-                timer.cancel()
+                self._op_deadline = None
+
+    def read_object(self, oid: str, *, kind: str, max_bytes: int) -> bytes:
+        return self._read_object_raw(oid, kind=kind, max_bytes=max_bytes)
+
+    def _load_tree(self, tree_oid: str) -> tuple[tuple[TreeEntry, ...], dict[str, TreeEntry]]:
+        self.validate_oid(tree_oid)
+        cached = self._tree_cache.get(tree_oid)
+        if cached is not None:
+            self._tree_cache.move_to_end(tree_oid)
+            return cached
+        raw = self._read_object_raw(tree_oid, kind="tree", max_bytes=self._MAX_TREE_OBJECT_BYTES)
+        oid_bytes = len(tree_oid) // 2
+        entries_list: list[TreeEntry] = []
+        entry_map: dict[str, TreeEntry] = {}
+        pos = 0
+        total = len(raw)
+        while pos < total:
+            space = raw.find(b" ", pos)
+            if space < 0:
+                raise InventoryBound("inventory_incomplete_or_timeout")
+            nul = raw.find(b"\0", space + 1)
+            if nul < 0 or nul + 1 + oid_bytes > total:
+                raise InventoryBound("inventory_incomplete_or_timeout")
+            if nul - pos > self.max_record_bytes:
+                raise InventoryBound("inventory_record_limit")
+            mode_str = raw[pos:space].decode("ascii")
+            if len(mode_str) == 5:
+                mode_str = "0" + mode_str
+            if mode_str == "040000":
+                kind = "tree"
+            elif mode_str == "160000":
+                kind = "commit"
+            else:
+                kind = "blob"
+            name = raw[space + 1:nul].decode("utf-8", errors="strict")
+            if not name or name in {".", ".."} or any(c in name for c in "/\\\x00") or len(name) > 1024:
+                raise InventoryBound("unsupported_path_identity")
+            child_oid = self.validate_oid(raw[nul + 1:nul + 1 + oid_bytes].hex())
+            item = TreeEntry(mode_str, kind, child_oid, name)
+            entries_list.append(item)
+            entry_map[name] = item
+            pos = nul + 1 + oid_bytes
+        result = (tuple(entries_list), entry_map)
+        self._tree_cache[tree_oid] = result
+        self._tree_cache_entries += len(entries_list)
+        while len(self._tree_cache) > 1 and (
+            len(self._tree_cache) > self._MAX_TREE_CACHE
+            or self._tree_cache_entries > self._MAX_TREE_CACHE_ENTRIES
+        ):
+            _, evicted = self._tree_cache.popitem(last=False)
+            self._tree_cache_entries = max(0, self._tree_cache_entries - len(evicted[0]))
+        return result
 
     def root_tree(self, commit_sha: str) -> str:
         self.validate_oid(commit_sha)
+        try:
+            raw = self._read_object_raw(commit_sha, kind="commit", max_bytes=262_144)
+            first_line = raw.split(b"\n", 1)[0]
+            if first_line.startswith(b"tree "):
+                return self.validate_oid(first_line[5:].decode("ascii").strip())
+        except (InventoryBound, UnicodeError):
+            pass
         process = self._open("rev-parse", "--verify", commit_sha + "^{tree}")
         try:
             out, _ = process.communicate(timeout=self.timeout)
@@ -138,135 +233,39 @@ class GitInventory:
         return path
 
     def path_entry(self, tree_oid: str, path: str) -> TreeEntry | None:
-        """Exact immutable lookup; no wildcard expansion or working-tree reads."""
+        """Exact immutable lookup over cached Git tree objects; zero ls-tree spawns."""
         self.validate_oid(tree_oid)
         self.validate_path(path)
-        process = self._open("--literal-pathspecs", "ls-tree", "-z", tree_oid, "--", path)
-        timer = threading.Timer(self.timeout, process.kill)
-        timer.daemon = True
-        timer.start()
-        try:
-            result = process.stdout.read(self.max_record_bytes + 1)
-            if len(result) > self.max_record_bytes or process.wait(timeout=self.timeout) != 0:
-                raise InventoryBound("path_lookup_incomplete")
-            if not result:
+        parts = path.split("/")
+        current_oid = tree_oid
+        for idx, part in enumerate(parts):
+            _, entry_map = self._load_tree(current_oid)
+            item = entry_map.get(part)
+            if item is None:
                 return None
-            records = result.split(b"\0")
-            if len(records) != 2 or records[-1]:
-                raise InventoryBound("ambiguous_path_lookup")
-            header, name = records[0].split(b"\t", 1)
-            mode, kind, oid = header.decode("ascii").split(" ")
-            if name.decode("utf-8") != path:
-                raise InventoryBound("path_lookup_mismatch")
-            return TreeEntry(mode, kind, self.validate_oid(oid), path)
-        finally:
-            timer.cancel()
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-            process.stdout.close()
+            if idx == len(parts) - 1:
+                return TreeEntry(item.mode, item.kind, item.object_id, path)
+            if item.kind != "tree":
+                return None
+            current_oid = item.object_id
+        return None
 
     def path_entries(self, tree_oid: str, paths: Sequence[str], *,
                      max_batch_paths: int = 64, max_batch_chars: int = 8192) -> dict[str, TreeEntry]:
-        """Batched exact immutable path lookup using literal pathspecs only."""
+        """Exact immutable path lookup over cached Git tree objects; zero ls-tree spawns."""
         self.validate_oid(tree_oid)
-        unique_paths: list[str] = []
+        found: dict[str, TreeEntry] = {}
         seen: set[str] = set()
         for path in paths:
             self.validate_path(path)
-            if path not in seen:
-                seen.add(path)
-                unique_paths.append(path)
-        if not unique_paths:
-            return {}
-        found: dict[str, TreeEntry] = {}
-        index = 0
-        while index < len(unique_paths):
-            chunk: list[str] = []
-            chunk_chars = 0
-            while index < len(unique_paths) and len(chunk) < max_batch_paths:
-                candidate = unique_paths[index]
-                added = len(candidate) + 1
-                if chunk and (
-                    chunk_chars + added > max_batch_chars
-                    or any(
-                        candidate.startswith(existing + "/") or existing.startswith(candidate + "/")
-                        for existing in chunk
-                    )
-                ):
-                    break
-                chunk.append(candidate)
-                chunk_chars += added
-                index += 1
-            chunk_set = set(chunk)
-            max_bytes = self.max_record_bytes * len(chunk)
-            process = self._open("--literal-pathspecs", "ls-tree", "-z", tree_oid, "--", *chunk)
-            timer = threading.Timer(self.timeout, process.kill)
-            timer.daemon = True
-            timer.start()
-            try:
-                result = process.stdout.read(max_bytes + 1)
-                if len(result) > max_bytes or process.wait(timeout=self.timeout) != 0:
-                    raise InventoryBound("path_lookup_incomplete")
-                if not result:
-                    continue
-                if not result.endswith(b"\0"):
-                    raise InventoryBound("path_lookup_incomplete")
-                for record in result[:-1].split(b"\0"):
-                    if not record or len(record) > self.max_record_bytes:
-                        raise InventoryBound("ambiguous_path_lookup")
-                    header, raw_name = record.split(b"\t", 1)
-                    mode, kind, oid = header.decode("ascii").split(" ")
-                    name = raw_name.decode("utf-8", errors="strict")
-                    if name not in chunk_set:
-                        raise InventoryBound("path_lookup_mismatch")
-                    if name in found:
-                        raise InventoryBound("ambiguous_path_lookup")
-                    found[name] = TreeEntry(mode, kind, self.validate_oid(oid), name)
-            finally:
-                timer.cancel()
-                if process.poll() is None:
-                    process.kill()
-                process.wait()
-                process.stdout.close()
+            if path in seen:
+                continue
+            seen.add(path)
+            item = self.path_entry(tree_oid, path)
+            if item is not None:
+                found[path] = item
         return found
 
     def entries(self, tree_oid: str) -> Iterator[TreeEntry]:
-        self.validate_oid(tree_oid)
-        process = self._open("ls-tree", "-z", tree_oid)
-        timer = None
-        pending = bytearray()
-        try:
-            while True:
-                # Extraction can take time between yields; only Git I/O owns
-                # this timeout. The index has a separate whole-stage deadline.
-                timer = threading.Timer(self.timeout, process.kill)
-                timer.daemon = True
-                timer.start()
-                block = process.stdout.read(4096)
-                timer.cancel()
-                if not block:
-                    break
-                pending.extend(block)
-                while (end := pending.find(b"\0")) >= 0:
-                    record = bytes(pending[:end])
-                    del pending[:end + 1]
-                    if len(record) > self.max_record_bytes:
-                        raise InventoryBound("inventory_record_limit")
-                    header, raw_name = record.split(b"\t", 1)
-                    mode, kind, oid = header.decode("ascii").split(" ")
-                    name = raw_name.decode("utf-8", errors="strict")
-                    if not name or name in {".", ".."} or any(c in name for c in "/\\\x00") or len(name) > 1024:
-                        raise InventoryBound("unsupported_path_identity")
-                    yield TreeEntry(mode, kind, self.validate_oid(oid), name)
-                if len(pending) > self.max_record_bytes:
-                    raise InventoryBound("inventory_record_limit")
-            if pending or process.wait(timeout=self.timeout) != 0:
-                raise InventoryBound("inventory_incomplete_or_timeout")
-        finally:
-            if timer is not None:
-                timer.cancel()
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-            process.stdout.close()
+        items, _ = self._load_tree(tree_oid)
+        yield from items
