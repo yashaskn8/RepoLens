@@ -97,7 +97,7 @@ For complete threat evaluations and defense-in-depth matrices, see [Security & T
 - **Static Analysis**: Tree-sitter AST parsers (Python, JS, TS, TSX, JSX), NetworkX graph engine, optional CLI adapters for Semgrep, Trivy, and OSV-Scanner.
 - **Agent Orchestration**: LangGraph workflows use official SQLite checkpointing for local development and PostgreSQL checkpointing for production durable execution.
 - **LLM Abstraction**: One `LLMRouter` owns capability policy, cheap-first selection, bounded retry/fallback, evidence-scoped caching, and optional low-risk Ollama execution across configured providers.
-- **Integrations**: GitHub Git Data API & REST API, Model Context Protocol (MCP) stdio adapters.
+- **Integrations**: GitHub Git Data API & REST API, Model Context Protocol (MCP) adapters, and Agent2Agent (A2A) v1.0 interoperability ([A2A Guide](docs/a2a.md)).
 
 ---
 

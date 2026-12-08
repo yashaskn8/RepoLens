@@ -529,7 +529,7 @@ def test_publication_intent_migration_allows_downgrade_without_unresolved_intent
         with engine.connect() as connection:
             revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
             assert "artifact_publication_intents" in inspect(connection).get_table_names()
-        assert revision == "24b9e0a8c1d2"
+        assert revision == "25c8f1a2b3c4"
     finally:
         engine.dispose()
 
@@ -880,5 +880,31 @@ def test_alembic_008_change_analysis_domain_orm_read_write():
             assert persisted_event.change_analysis_id is None
 
             db.close()
+        finally:
+            engine.dispose()
+
+
+def test_a2a_tasks_migration_upgrade_downgrade_cycle():
+    """Verify reversible 25c8f1a2b3c4 migration creates and removes a2a_tasks cleanly."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = os.path.join(tmpdir, "test_a2a_migration.db")
+        db_url = f"sqlite:///{db_path}"
+        alembic_cfg = _get_alembic_config(db_url)
+        engine = create_engine(db_url)
+        try:
+            command.upgrade(alembic_cfg, "head")
+            inspector = inspect(engine)
+            assert "a2a_tasks" in inspector.get_table_names()
+            cols = {c["name"] for c in inspector.get_columns("a2a_tasks")}
+            assert {"id", "tenant_id", "context_id", "skill_id", "state", "work_item_id", "task_payload_json"}.issubset(cols)
+            idx_names = {i["name"] for i in inspector.get_indexes("a2a_tasks")}
+            assert "ix_a2a_tasks_tenant_context_updated" in idx_names
+            assert "ix_a2a_tasks_tenant_state_updated" in idx_names
+
+            command.downgrade(alembic_cfg, "24b9e0a8c1d2")
+            assert "a2a_tasks" not in inspect(engine).get_table_names()
+
+            command.upgrade(alembic_cfg, "25c8f1a2b3c4")
+            assert "a2a_tasks" in inspect(engine).get_table_names()
         finally:
             engine.dispose()

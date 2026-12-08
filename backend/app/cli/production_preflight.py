@@ -38,6 +38,7 @@ PRODUCTION_REQUIRED_MODULES = (
     "pypdf",
     "redis.asyncio",
     "opentelemetry",
+    "a2a",
 )
 
 

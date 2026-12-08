@@ -298,6 +298,15 @@ class Settings(BaseSettings):
     REDIS_DEFAULT_CACHE_TTL_SECONDS: int = 3600
     REDIS_ENABLED: bool = True
 
+    # Agent2Agent (A2A) Interoperability Protocol
+    A2A_ENABLED: bool = True
+    A2A_PUBLIC_BASE_URL: str = Field(default="", max_length=512)
+    A2A_V03_COMPAT_ENABLED: bool = True
+    A2A_TASK_WAIT_TIMEOUT_SECONDS: int = Field(default=300, ge=5, le=1800)
+    A2A_CLIENT_TIMEOUT_SECONDS: float = Field(default=30.0, ge=1.0, le=300.0)
+    A2A_MAX_REMOTE_PAYLOAD_BYTES: int = Field(default=1_048_576, ge=4096, le=10_485_760)
+    A2A_ALLOW_LOOPBACK_PEERS: bool = False
+
     # Evidence-scoped AI response reuse and bounded in-process coalescing
     AI_EXACT_CACHE_TTL_SECONDS: int = 1800
     AI_SEMANTIC_CACHE_ENABLED: bool = True
@@ -672,6 +681,18 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Cross-host production frontends require CSRF_COOKIE_DOMAIN covering frontend and backend hosts."
                 )
+
+            if self.A2A_PUBLIC_BASE_URL:
+                a2a_origin = urlparse(self.A2A_PUBLIC_BASE_URL.strip())
+                if (
+                    a2a_origin.scheme != "https"
+                    or not a2a_origin.netloc
+                    or a2a_origin.username is not None
+                    or a2a_origin.password is not None
+                    or a2a_origin.query
+                    or a2a_origin.fragment
+                ):
+                    raise ValueError("Production A2A_PUBLIC_BASE_URL must be an HTTPS origin without credentials.")
 
         return self
 

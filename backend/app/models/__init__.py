@@ -1,6 +1,7 @@
 """SQLAlchemy ORM models package."""
 
 from app.models.base import Base
+from app.models.a2a import A2ATaskModel
 from app.models.ai_execution import (
     AIExecutionModel,
     AIProviderHealthModel,
@@ -55,6 +56,7 @@ from app.models.intelligence import IndexEntryModel, IndexPinModel, IndexProject
 
 __all__ = [
     "Base",
+    "A2ATaskModel",
     "ArtifactModel",
     "ArtifactPublicationIntentModel",
     "ArtifactLineageModel",

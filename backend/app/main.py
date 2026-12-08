@@ -367,6 +367,10 @@ if settings.CORS_ORIGINS:
 app.include_router(health.router)
 app.include_router(api_router, prefix=settings.API_V1_STR)
 
+from app.a2a.routes import mount_a2a_routes
+
+mount_a2a_routes(app, settings=settings)
+
 
 @app.get("/", tags=["Root"])
 def root_redirect():

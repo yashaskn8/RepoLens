@@ -1,7 +1,7 @@
 """Pydantic schemas for authentication request/response contracts."""
 
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, EmailStr, field_validator
 
 from app.schemas.enums import UserRole
@@ -61,3 +61,12 @@ def get_user_id(current_user: Any) -> Optional[str]:
         if current_user.__class__.__name__ == "UserModel" and hasattr(current_user, "id") and isinstance(current_user.id, str):
             return current_user.id
     return None
+
+
+class A2ATokenResponse(BaseModel):
+    """Bearer token response for programmatic A2A protocol clients."""
+
+    access_token: str
+    token_type: Literal["Bearer"] = "Bearer"
+    expires_in: int
+    user: UserResponse

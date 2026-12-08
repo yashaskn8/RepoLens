@@ -130,6 +130,39 @@ METRIC_CATALOG: Mapping[str, MetricDefinition] = MappingProxyType({
         "repolens.scanner.events", "{event}", "counter",
         MappingProxyType({"repolens.scanner.outcome": frozenset({"completed", "failed", "unavailable", "timed_out"})}),
     ),
+    "repolens.a2a.requests": MetricDefinition(
+        "repolens.a2a.requests", "{request}", "counter",
+        MappingProxyType({
+            "repolens.a2a.binding": frozenset({"JSONRPC", "HTTP+JSON", "AGENT_CARD"}),
+            "repolens.a2a.operation": frozenset({
+                "send_message", "send_streaming_message", "get_task",
+                "list_tasks", "cancel_task", "subscribe_to_task",
+                "get_extended_card", "get_agent_card", "discover",
+            }),
+            "repolens.a2a.status": frozenset({"ok", "error", "unauthorized", "rejected"}),
+        }),
+    ),
+    "repolens.a2a.request.duration": MetricDefinition(
+        "repolens.a2a.request.duration", "s", "histogram",
+        MappingProxyType({
+            "repolens.a2a.operation": frozenset({
+                "send_message", "send_streaming_message", "get_task",
+                "list_tasks", "cancel_task", "subscribe_to_task",
+                "get_extended_card", "get_agent_card", "discover",
+            }),
+        }),
+    ),
+    "repolens.a2a.client.calls": MetricDefinition(
+        "repolens.a2a.client.calls", "{call}", "counter",
+        MappingProxyType({
+            "repolens.a2a.operation": frozenset({
+                "send_message", "send_streaming_message", "get_task",
+                "list_tasks", "cancel_task", "subscribe_to_task",
+                "get_extended_card", "get_agent_card", "discover",
+            }),
+            "repolens.a2a.status": frozenset({"ok", "error", "blocked", "timeout"}),
+        }),
+    ),
 })
 
 
