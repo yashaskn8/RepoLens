@@ -5,7 +5,7 @@ from enum import Enum
 from pathlib import PurePosixPath
 
 
-CLASSIFICATION_VERSION = "classification/3"
+CLASSIFICATION_VERSION = "classification/4"
 
 
 class FileClass(str, Enum):
@@ -45,10 +45,17 @@ def classify_file(path: str, *, language: str | None, sample: bytes = b"", mode:
         return Disposition(FileClass.BUILD_ARTIFACT, False, "build_directory")
     if name.endswith((".min.js", ".min.css", ".map")):
         return Disposition(FileClass.MINIFIED, False, "minified_or_source_map")
-    if b"\x00" in sample or name.endswith((".png", ".jpg", ".zip", ".pdf", ".exe", ".dll", ".db", ".sqlite", ".woff", ".pyc")):
+    if b"\x00" in sample or name.endswith((
+        ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp",
+        ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z",
+        ".pdf", ".exe", ".dll", ".db", ".sqlite", ".woff", ".woff2", ".pyc", ".wasm",
+        ".mp3", ".mp4", ".wav", ".ogg",
+    )):
         return Disposition(FileClass.BINARY, False, "binary_file")
     if name in {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "uv.lock", "poetry.lock", "cargo.lock", "go.sum", "requirements.lock"}:
         return Disposition(FileClass.LOCKFILE, False, "dependency_scanner_only")
+    if name.endswith((".ambr", ".snap")):
+        return Disposition(FileClass.GENERATED, False, "generated_snapshot")
     if name.endswith((".generated.ts", "_pb2.py", ".g.cs")) or b"@generated" in sample[:2048].lower():
         return Disposition(FileClass.GENERATED, False, "generated_source")
     if directories & {"tests", "test", "__tests__"} or name.startswith("test_") or any(marker in name for marker in (".test.", ".spec.", "_test.")):

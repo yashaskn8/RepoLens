@@ -323,6 +323,11 @@ class RepositorySnapshotService:
                     f"Scan '{scan_id_str}' has no recorded commit SHA (value: '{scan.commit_hash}')."
                 )
 
+            if self.settings.is_production:
+                workspace_path = self._materialize_production_snapshot(session=session, scan=scan)
+                if workspace_path is not None:
+                    return workspace_path
+
             return self.materialize_snapshot_from_metadata(
                 repository_url=scan.repository_url,
                 commit_hash=scan.commit_hash,
@@ -331,6 +336,117 @@ class RepositorySnapshotService:
         finally:
             if owns_db:
                 session.close()
+
+    def _materialize_production_snapshot(self, *, session: Session, scan: ScanModel) -> Optional[str]:
+        """Materialize a scan snapshot in production exclusively via verified canonical
+        artifact storage or the isolated acquisition broker — never via local Git fetch.
+        """
+        from pathlib import Path
+        from app.artifacts.registry import ArtifactRegistry
+        from app.artifacts.service import get_artifact_store
+        from app.execution.context import current_claim
+        from app.execution.snapshot_handoff import MAX_BUNDLE_BYTES, identity, materialize_snapshot as extract_handoff
+        from app.models.execution import WorkAttemptModel, WorkItemModel
+
+        metadata = scan.model_metadata if isinstance(scan.model_metadata, dict) else {}
+        artifact_id = metadata.get("source_snapshot_artifact_id")
+        tenant_id = str(scan.owner_user_id or "")
+        normalized_url = validate_github_url(scan.repository_url)
+        cleaned_sha = (scan.commit_hash or "").strip()
+
+        # 1. Offline canonical artifact rehydration (zero network egress, digest & binding verified)
+        if artifact_id and tenant_id:
+            try:
+                store = get_artifact_store(self.settings)
+                registry = ArtifactRegistry(session, store=store)
+                record = registry.get(
+                    tenant_id=tenant_id,
+                    artifact_id=str(artifact_id),
+                    include_tombstoned=False,
+                )
+                if (
+                    record.revision_id == cleaned_sha
+                    and store.verify_digest(record.payload_locator, record.content_digest)
+                ):
+                    work_item = (
+                        session.query(WorkItemModel)
+                        .filter(WorkItemModel.work_kind == "SCAN", WorkItemModel.resource_id == scan.id)
+                        .order_by(WorkItemModel.created_at.desc())
+                        .first()
+                    )
+                    attempt = (
+                        session.query(WorkAttemptModel)
+                        .filter(WorkAttemptModel.work_item_id == work_item.id)
+                        .order_by(WorkAttemptModel.attempt_number.desc())
+                        .first()
+                        if work_item is not None
+                        else None
+                    )
+                    if attempt is not None:
+                        workspace_path = tempfile.mkdtemp(prefix="repolens_snapshot_artifact_")
+                        archive_dir = tempfile.mkdtemp(prefix="repolens_snapshot_zip_")
+                        try:
+                            archive_path = Path(archive_dir) / "source.zip"
+                            with store.get(record.payload_locator) as stream:
+                                raw = stream.read(MAX_BUNDLE_BYTES + 1)
+                            if len(raw) > MAX_BUNDLE_BYTES:
+                                raise SnapshotRehydrationError("Canonical source archive exceeds size bound.")
+                            archive_path.write_bytes(raw)
+                            expected_binding = identity(
+                                tenant=tenant_id,
+                                job=str(attempt.id),
+                                repository=normalized_url,
+                                commit=cleaned_sha,
+                            )
+                            extract_handoff(
+                                archive_path,
+                                record.content_digest,
+                                expected_binding,
+                                Path(workspace_path),
+                                restore_git=True,
+                            )
+                            return workspace_path
+                        except Exception:
+                            self.release_snapshot(workspace_path)
+                            raise
+                        finally:
+                            shutil.rmtree(archive_dir, ignore_errors=True)
+            except Exception as exc:
+                logger.warning("Canonical snapshot artifact rehydration unavailable (%s)", type(exc).__name__)
+
+        # 2. Isolated worker acquisition fallback when a live broker exchange and active lease exist
+        if getattr(self.settings, "WORKER_EXECUTION_EXCHANGE", ""):
+            claim = current_claim()
+            if claim is not None:
+                from app.execution.isolated_scan import IsolatedScanExecution
+                from app.execution.worker_admission_socket import WorkerBrokerClient
+
+                isolated = IsolatedScanExecution(
+                    self.settings,
+                    WorkerBrokerClient(self.settings),
+                    scan_id=claim.resource_id,
+                    tenant_id=claim.tenant_id,
+                    repository=normalized_url,
+                    work_kind=claim.work_kind,
+                )
+                workspace_path = tempfile.mkdtemp(prefix="repolens_snapshot_isolated_")
+                archive_dir = tempfile.mkdtemp(prefix="repolens_snapshot_dl_")
+                try:
+                    isolated.acquire(
+                        Path(workspace_path),
+                        Path(archive_dir) / "source.zip",
+                        commit=cleaned_sha,
+                        branch=None,
+                    )
+                    return workspace_path
+                except Exception:
+                    self.release_snapshot(workspace_path)
+                    raise
+                finally:
+                    shutil.rmtree(archive_dir, ignore_errors=True)
+
+        # 3. No verified production path -> fall through to require_local_acquisition() (fails closed)
+        return None
 
     def release_snapshot(self, workspace_path: Optional[str]) -> None:
         """Guaranteed cleanup of temporary workspace."""

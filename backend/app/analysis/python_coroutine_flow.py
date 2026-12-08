@@ -1,7 +1,8 @@
 """Prove coroutine-producing calls through exact, bounded Python module bindings."""
 
 import ast
-from collections.abc import Iterator
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Iterator
 from functools import cached_property
 
 from app.analysis.python_correctness import (
@@ -14,6 +15,7 @@ from app.schemas.static_finding import StaticFinding
 
 _MAX_BINDING_HOPS = 6
 _MAX_CROSS_FILE_FINDINGS = 128
+_DEFAULT_MAX_LOADED_MODULES = 256
 
 
 class _Module:
@@ -71,17 +73,54 @@ def _locator(path: str, node: ast.stmt) -> dict:
 
 
 class _CoroutineFlow:
-    def __init__(self, trees: dict[str, ast.Module], manifest_paths: set[str]):
-        self.modules = {path: _Module(tree) for path, tree in trees.items()}
+    def __init__(
+        self,
+        trees: dict[str, ast.Module],
+        manifest_paths: set[str],
+        *,
+        module_loader: Callable[[str], ast.Module | None] | None = None,
+        max_loaded_modules: int = _DEFAULT_MAX_LOADED_MODULES,
+    ):
         self.manifest_paths = manifest_paths
+        self._module_loader = module_loader
+        self._max_loaded_modules = max(16, max_loaded_modules)
+        self._cache: OrderedDict[str, _Module | None] = OrderedDict()
+        for path, tree in trees.items():
+            self._put_cache(path, _Module(tree))
+        self.external_loads = 0
+
+    def _put_cache(self, path: str, mod: _Module | None) -> None:
+        if path in self._cache:
+            self._cache.move_to_end(path)
+            self._cache[path] = mod
+            return
+        self._cache[path] = mod
+        while len(self._cache) > self._max_loaded_modules:
+            self._cache.popitem(last=False)
+
+    def get_module(self, path: str) -> _Module | None:
+        if path in self._cache:
+            self._cache.move_to_end(path)
+            return self._cache[path]
+        if self._module_loader is None:
+            return None
+        tree = self._module_loader(path)
+        mod = _Module(tree) if tree is not None else None
+        if mod is not None:
+            self.external_loads += 1
+        self._put_cache(path, mod)
+        return mod
 
     def resolve(self, path, call, function, local, visited=()):
         callee = call.func
         member = None
+        caller_mod = self.get_module(path)
+        if caller_mod is None:
+            return None
         if isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
             member = callee.attr
             name = callee.value.id
-            if member in self.modules[path].attribute_rebindings:
+            if member in caller_mod.attribute_rebindings:
                 return None
         elif isinstance(callee, ast.Name):
             name = callee.id
@@ -95,7 +134,10 @@ class _CoroutineFlow:
         key = (path, name, member)
         if len(visited) >= _MAX_BINDING_HOPS or key in visited:
             return None
-        binding = self.modules[path].binding(name)
+        mod = self.get_module(path)
+        if mod is None:
+            return None
+        binding = mod.binding(name)
         if binding is None:
             return None
         node, imported_module, imported_symbol = binding
@@ -107,7 +149,7 @@ class _CoroutineFlow:
             if (member is None) != bool(imported_symbol):
                 return None
             target = resolve_exact_python_module(imported_module, path, self.manifest_paths)
-            if target not in self.modules:
+            if target is None or self.get_module(target) is None:
                 return None
             tail = self._follow(target, member or imported_symbol, None, call, None, visited)
             return [anchor, *tail] if tail else None
@@ -135,10 +177,28 @@ class _CoroutineFlow:
         return [anchor, *tail] if tail else None
 
 
-def cross_file_coroutine_findings(trees: dict[str, ast.Module], manifest_paths: set[str]) -> Iterator[StaticFinding]:
-    flow = _CoroutineFlow(trees, manifest_paths)
+def cross_file_coroutine_findings(
+    trees: dict[str, ast.Module],
+    manifest_paths: set[str],
+    *,
+    module_loader: Callable[[str], ast.Module | None] | None = None,
+    caller_paths: Iterable[str] | None = None,
+    max_loaded_modules: int = _DEFAULT_MAX_LOADED_MODULES,
+) -> Iterator[StaticFinding]:
+    """Prove cross-file discarded coroutines using a bounded LRU AST cache."""
+    flow = _CoroutineFlow(
+        trees,
+        manifest_paths,
+        module_loader=module_loader,
+        max_loaded_modules=max_loaded_modules,
+    )
+    ordered_callers = sorted(caller_paths) if caller_paths is not None else sorted(trees)
     count = 0
-    for path, tree in trees.items():
+    for path in ordered_callers:
+        mod = flow.get_module(path)
+        if mod is None:
+            continue
+        tree = mod.tree
         for function in tree.body:
             if not isinstance(function, _FUNCTIONS):
                 continue

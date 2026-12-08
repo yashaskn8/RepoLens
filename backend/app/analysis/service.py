@@ -81,7 +81,9 @@ class RepositoryIntelligenceService:
         # RepoLens-owned checks are always available and do not depend on an
         # external scanner executable or model provider.
         try:
-            core_result = await asyncio.to_thread(analyze_core_repository, repo_dir, manifest)
+            core_result = await asyncio.to_thread(
+                analyze_core_repository, repo_dir, manifest, persistent_index=persistent_index,
+            )
         except Exception as exc:
             logger.error("RepoLens core deterministic analysis failed", exc_info=exc)
             core_result = ScannerResult(
@@ -97,9 +99,18 @@ class RepositoryIntelligenceService:
 
             try:
                 omitted = await asyncio.to_thread(analyze_omitted_python, persistent_index, manifest)
+                omitted_cov = persistent_index.stats.get("omitted_python_correctness") or {}
+                partial_note = None
+                if omitted_cov.get("partial") or not omitted_cov.get("complete"):
+                    partial_note = (
+                        f"Partial omitted-file analysis: analyzed={omitted_cov.get('analyzed', 0)}, "
+                        f"stop_reason={omitted_cov.get('stop_reason')}, "
+                        f"deterministic_boundary={omitted_cov.get('deterministic_boundary')}, "
+                        f"resume_cursor={omitted_cov.get('resume_cursor')}."
+                    )
                 scanner_results["repolens-indexed-correctness"] = ScannerResult(
                     tool="repolens-indexed-correctness", status=ToolStatus.COMPLETED,
-                    findings=omitted,
+                    findings=omitted, error_message=partial_note,
                 )
             except Exception:
                 logger.warning("Indexed correctness coverage unavailable")

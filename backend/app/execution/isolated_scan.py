@@ -132,7 +132,7 @@ class IsolatedScanExecution:
 
     def __init__(self, settings: Settings, provider: WorkerExecutionProvider, *,
                  scan_id: str, tenant_id: str, repository: str,
-                 work_kind: Literal["SCAN", "CHANGE_ANALYSIS"] = "SCAN"):
+                 work_kind: Literal["SCAN", "CHANGE_ANALYSIS", "FIX_PLAN", "PATCH_GENERATION", "RESEARCH", "DELIVERY"] = "SCAN"):
         location = settings.WORKER_EXECUTION_EXCHANGE
         key = settings.WORKER_EXECUTION_AUTHORITY_KEY
         require_digest(key)
@@ -218,6 +218,15 @@ class IsolatedScanExecution:
                     value = controls.get(field)
                     if type(value) is not int or not 0 < value <= limit:
                         raise IsolationBrokerError("Worker resource evidence is invalid")
+                for opt_field, opt_limit in (
+                    ("fs_byte_limit", 4 * 1024**3),
+                    ("fs_inode_limit", 262_144),
+                    ("wall_clock_limit", 3600),
+                ):
+                    if opt_field in controls:
+                        opt_val = controls[opt_field]
+                        if type(opt_val) is not int or not 0 < opt_val <= opt_limit:
+                            raise IsolationBrokerError(f"Worker {opt_field} evidence is invalid")
                 quota, period = controls.get("cpu_quota"), controls.get("cpu_period")
                 if type(quota) is not int or type(period) is not int or not 0 < quota <= period:
                     raise IsolationBrokerError("Worker CPU evidence is invalid")

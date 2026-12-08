@@ -16,8 +16,11 @@ from app.schemas.enums import Severity
 from app.schemas.evidence import Evidence
 
 _MAX_CORE_FILE_BYTES = 1_048_576
-_MAX_CROSS_FILE_MODULES = 128
-_MAX_CROSS_FILE_SOURCE_BYTES = 8_388_608
+_CROSS_FILE_LRU_CAPACITY = 256
+_GATEWAY_AUTH_RE = re.compile(
+    r"(?:konghq\.com/plugins:.*(?:jwt|openid|oauth|auth[-_])|auth-url:|forwardauth|oauth2-proxy)",
+    re.IGNORECASE,
+)
 _SENSITIVE_HEADER_PARTS = ("tenant", "role", "user-id", "user_id", "identity")
 _VERIFIED_IDENTITY_MARKERS = (
     "decode_token(", "jwt.decode(", "verify_jwt(", "verify_token(",
@@ -607,11 +610,78 @@ def _python_taint_flow_findings(path: str, tree: ast.Module) -> list[StaticFindi
     return findings
 
 
-def analyze_core_repository(repo_dir: str, manifest: RepositoryManifest) -> ScannerResult:
-    """Analyze bounded, manifest-authorized source/configuration files without execution."""
+def _load_attested_python_ast(
+    root: Path,
+    rel_path: str,
+    *,
+    expected_size: int | None,
+    expected_sha256: str | None,
+    raw_override: bytes | None = None,
+) -> ast.Module | None:
+    """Read, attest, and parse a single Python module on demand without holding repo-wide ASTs."""
+    candidate = (root / rel_path).resolve()
+    if raw_override is not None:
+        raw = raw_override
+        if len(raw) > _MAX_CORE_FILE_BYTES:
+            return None
+        if candidate.is_relative_to(root) and candidate.is_file():
+            try:
+                read_cap = min(_MAX_CORE_FILE_BYTES, max(len(raw) * 2, len(raw)))
+                with candidate.open("rb") as stream:
+                    disk_raw = stream.read(read_cap + 1)
+            except OSError:
+                return None
+            if disk_raw != raw:
+                blob_sha = hashlib.sha256(raw).hexdigest()
+                if match_attested_bytes(disk_raw, expected_size=len(raw), expected_sha256=blob_sha) is None:
+                    return None
+        attested_bytes = raw
+    else:
+        if not candidate.is_relative_to(root) or not candidate.is_file():
+            return None
+        try:
+            with candidate.open("rb") as stream:
+                data = stream.read(_MAX_CORE_FILE_BYTES + 1)
+        except OSError:
+            return None
+        if len(data) > _MAX_CORE_FILE_BYTES:
+            return None
+        attested_bytes = match_attested_bytes(
+            data,
+            expected_size=expected_size,
+            expected_sha256=expected_sha256,
+        )
+        if attested_bytes is None:
+            return None
+    try:
+        text = attested_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if text.encode("utf-8") != attested_bytes:
+        return None
+    try:
+        return ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+
+def analyze_core_repository(
+    repo_dir: str,
+    manifest: RepositoryManifest,
+    *,
+    persistent_index=None,
+) -> ScannerResult:
+    """Analyze bounded, manifest-authorized source/configuration files without execution.
+
+    When ``persistent_index`` is supplied with complete inventory, cross-file module
+    resolution and gateway-auth config discovery extend on demand beyond the active
+    manifest while keeping AST memory strictly bounded via an LRU cache.
+    """
     root = Path(repo_dir).resolve()
     contents: list[tuple[str, str, bool]] = []
+    manifest_entries_by_path: dict[str, tuple[int | None, str | None]] = {}
     for entry in sorted(manifest.files, key=lambda item: item.path):
+        norm_path = entry.path.replace("\\", "/")
         if entry.is_binary or entry.skipped_reason or entry.size_bytes > _MAX_CORE_FILE_BYTES:
             continue
         candidate = (root / entry.path).resolve()
@@ -636,19 +706,44 @@ def analyze_core_repository(repo_dir: str, manifest: RepositoryManifest) -> Scan
             and attested_bytes is not None
             and text.encode("utf-8") == attested_bytes
         )
-        contents.append((entry.path.replace("\\", "/"), text, bool(source_is_attested)))
+        if source_is_attested:
+            manifest_entries_by_path[norm_path] = (entry.size_bytes, entry.content_sha256)
+        contents.append((norm_path, text, bool(source_is_attested)))
 
     config_text = "\n".join(
         text for path, text, _ in contents if Path(path).suffix.lower() in _CONFIG_SUFFIXES
-    ).lower()
-    gateway_auth_visible = bool(re.search(
-        r"(?:konghq\.com/plugins:.*(?:jwt|openid|oauth|auth[-_])|auth-url:|forwardauth|oauth2-proxy)",
-        config_text,
-    ))
+    )
+    gateway_auth_visible = bool(_GATEWAY_AUTH_RE.search(config_text))
+    manifest_truncated = bool(manifest.analysis_scope and manifest.analysis_scope.truncated)
+
+    # Demand-driven config discovery outside a truncated active manifest
+    if not gateway_auth_visible and manifest_truncated and persistent_index is not None:
+        try:
+            from app.indexing.facts import search_postings
+
+            hits = search_postings(
+                persistent_index,
+                "konghq forwardauth oauth2-proxy auth-url",
+                limit=8,
+                examined_limit=64,
+            )
+            checked_paths: set[str] = set()
+            for chunk_ref, _ in hits:
+                chunk = persistent_index.load_chunk(chunk_ref)
+                if chunk is None or chunk.file_path in checked_paths:
+                    continue
+                checked_paths.add(chunk.file_path)
+                if Path(chunk.file_path).suffix.lower() not in _CONFIG_SUFFIXES:
+                    continue
+                if _GATEWAY_AUTH_RE.search(chunk.content or ""):
+                    gateway_auth_visible = True
+                    break
+        except Exception:
+            pass
+
     findings: list[StaticFinding] = []
-    cross_file_trees: dict[str, ast.Module] = {}
-    cross_file_bytes = 0
-    cross_file_available = len(contents) > 1 and not (manifest.analysis_scope and manifest.analysis_scope.truncated)
+    attested_py_paths: list[str] = []
+    seed_trees: dict[str, ast.Module] = {}
     for path, text, source_is_attested in contents:
         if Path(path).suffix.lower() == ".py":
             try:
@@ -660,16 +755,68 @@ def analyze_core_repository(repo_dir: str, manifest: RepositoryManifest) -> Scan
                 findings.extend(_python_taint_flow_findings(path, tree))
                 if source_is_attested:
                     findings.extend(python_correctness_findings(path, tree))
-                    if cross_file_available and len(cross_file_trees) < _MAX_CROSS_FILE_MODULES:
-                        size = len(text.encode("utf-8"))
-                        if cross_file_bytes + size <= _MAX_CROSS_FILE_SOURCE_BYTES:
-                            cross_file_trees[path] = tree
-                            cross_file_bytes += size
+                    attested_py_paths.append(path)
+                    if len(seed_trees) < _CROSS_FILE_LRU_CAPACITY:
+                        seed_trees[path] = tree
         findings.extend(_hardcoded_credential_findings(path, text))
-    if len(cross_file_trees) > 1:
-        findings.extend(cross_file_coroutine_findings(
-            cross_file_trees, {entry.path.replace("\\", "/") for entry in manifest.files},
-        ))
+
+    # Cross-file resolution: sound whenever full path visibility exists (untruncated manifest
+    # OR complete PersistentIndex inventory). Uses bounded LRU AST loading so >128 modules
+    # and cross-manifest targets resolve without unbounded memory.
+    index_complete = bool(
+        persistent_index is not None
+        and getattr(persistent_index, "stats", {}).get("inventory_complete") is True
+    )
+    cross_file_known_paths: set[str] | None = None
+    indexed_py_blobs: dict[str, tuple[str, int]] = {}
+    if not manifest_truncated:
+        cross_file_known_paths = {entry.path.replace("\\", "/") for entry in manifest.files}
+    elif index_complete:
+        cross_file_known_paths = set()
+        try:
+            for idx_entry in persistent_index.iter_files():
+                norm = idx_entry.path.replace("\\", "/")
+                cross_file_known_paths.add(norm)
+                if (
+                    idx_entry.projection_id
+                    and norm.endswith(".py")
+                    and norm not in manifest_entries_by_path
+                    and idx_entry.size_bytes <= _MAX_CORE_FILE_BYTES
+                ):
+                    indexed_py_blobs[norm] = (idx_entry.object_id, idx_entry.size_bytes)
+        except Exception:
+            cross_file_known_paths = None
+
+    if cross_file_known_paths is not None and len(cross_file_known_paths) > 1 and attested_py_paths:
+        def _demand_load_module(rel_path: str) -> ast.Module | None:
+            if rel_path in manifest_entries_by_path:
+                exp_size, exp_sha = manifest_entries_by_path[rel_path]
+                return _load_attested_python_ast(
+                    root, rel_path, expected_size=exp_size, expected_sha256=exp_sha,
+                )
+            blob_info = indexed_py_blobs.get(rel_path)
+            if blob_info is not None and persistent_index is not None:
+                oid, exp_size = blob_info
+                try:
+                    raw = persistent_index.inventory.read_object(oid, kind="blob", max_bytes=_MAX_CORE_FILE_BYTES)
+                except Exception:
+                    return None
+                if len(raw) != exp_size:
+                    return None
+                return _load_attested_python_ast(
+                    root, rel_path, expected_size=exp_size, expected_sha256=None, raw_override=raw,
+                )
+            return None
+
+        findings.extend(
+            cross_file_coroutine_findings(
+                seed_trees,
+                cross_file_known_paths,
+                module_loader=_demand_load_module,
+                caller_paths=attested_py_paths,
+                max_loaded_modules=_CROSS_FILE_LRU_CAPACITY,
+            )
+        )
     deduplicated = {
         (finding.detector_id, finding.evidence.file_path, finding.evidence.start_line): finding
         for finding in findings

@@ -167,15 +167,21 @@ def persist_facts(
     retained_chunks = [chunk for chunk in chunks[:MAX_FILE_CHUNKS] if len(chunk.symbol.encode("utf-8")) <= 512]
     truncated |= len(retained_chunks) < len(chunks)
     chunks = retained_chunks
-    from app.semantics import build_semantic_program
-    semantic_program = build_semantic_program(manifest, chunks)
-    semantic_payload = redact_obj(semantic_program.model_dump(mode="json"))
-    compact_semantic = _compact_semantic_summary(semantic_payload)
-    semantic_counts = {
-        key: len(value)
-        for key, value in compact_semantic.items()
-        if isinstance(value, list) and value
-    }
+    if str(file.language or "").lower() in {"python", "javascript", "typescript", "tsx"}:
+        from app.semantics import build_semantic_program
+        semantic_program = build_semantic_program(manifest, chunks)
+        semantic_payload = redact_obj(semantic_program.model_dump(mode="json"))
+        compact_semantic = _compact_semantic_summary(semantic_payload)
+        semantic_counts = {
+            key: len(value)
+            for key, value in compact_semantic.items()
+            if isinstance(value, list) and value
+        }
+    else:
+        semantic_program = None
+        semantic_payload = {}
+        compact_semantic = {}
+        semantic_counts = {}
     component = projection.payload["component"]["component_id"]
     from app.graph.imports import import_paths
     from app.indexing.schemas import CodeChunk, ChunkSymbolKind, content_hash
@@ -470,15 +476,24 @@ def search_postings(index, query: str, *, limit: int = 64, examined_limit: int =
         if sym_keys:
             pair_keys = [(pid, fid) for pid, fid, _ in sym_keys]
             fact_key = (IndexFactModel.projection_id, IndexFactModel.fact_id)
+            # Query strictly by primary key (projection_id, fact_id) so SQLite/PostgreSQL
+            # execute O(log N) PK lookups rather than scanning ix_index_fact_lookup across
+            # all CHUNK rows in the repository, then verify tenant/repository/kind on each row.
             verified = {
                 (row.projection_id, row.fact_id): row.lookup
                 for row in index.query_rows(
-                    select(*fact_key, IndexFactModel.lookup).where(
-                        IndexFactModel.tenant_id == index.tenant_id,
-                        IndexFactModel.repository_id == index.repository_id,
-                        IndexFactModel.kind == "CHUNK",
-                        tuple_(*fact_key).in_(pair_keys),
-                    )
+                    select(
+                        *fact_key,
+                        IndexFactModel.lookup,
+                        IndexFactModel.tenant_id,
+                        IndexFactModel.repository_id,
+                        IndexFactModel.kind,
+                    ).where(tuple_(*fact_key).in_(pair_keys))
+                )
+                if (
+                    row.tenant_id == index.tenant_id
+                    and row.repository_id == index.repository_id
+                    and row.kind == "CHUNK"
                 )
             }
             for pid, fid, expected_lookup in sym_keys:
@@ -493,15 +508,20 @@ def search_postings(index, query: str, *, limit: int = 64, examined_limit: int =
                 active_postings.append((projection_id, token, logical.chunk_key))
     if active_postings:
         posting_key = (IndexPostingModel.projection_id, IndexPostingModel.token, IndexPostingModel.chunk_key)
+        # Query strictly by primary key (projection_id, token, chunk_key) so SQLite/PostgreSQL
+        # perform exact PK lookups rather than scanning ix_index_posting_seek across high-cardinality
+        # tokens, then verify tenant/repository isolation on every returned row.
         frequencies = {
             (row.projection_id, row.token, row.chunk_key): row.frequency
             for row in index.query_rows(
-                select(*posting_key, IndexPostingModel.frequency).where(
-                    IndexPostingModel.tenant_id == index.tenant_id,
-                    IndexPostingModel.repository_id == index.repository_id,
-                    tuple_(*posting_key).in_(active_postings),
-                )
+                select(
+                    *posting_key,
+                    IndexPostingModel.frequency,
+                    IndexPostingModel.tenant_id,
+                    IndexPostingModel.repository_id,
+                ).where(tuple_(*posting_key).in_(active_postings))
             )
+            if row.tenant_id == index.tenant_id and row.repository_id == index.repository_id
         }
         # Preserve the original accumulation order so tie-breaking does not depend on database row order.
         for projection_id, token, key in active_postings:
