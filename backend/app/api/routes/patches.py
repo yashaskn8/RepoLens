@@ -353,11 +353,18 @@ async def request_patch_revision(
             return existing_child
         raise HTTPException(status_code=400, detail="A revision child has already been created for this patch proposal.")
 
-    if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
-        raise HTTPException(status_code=503, detail={
-            "error_code": "MODEL_FREE_CAPABILITY_UNAVAILABLE",
-            "message": "Automated patch revision has no qualified deterministic implementation.",
-        })
+    deterministic = get_settings().AI_EXECUTION_MODE == "DETERMINISTIC"
+    if deterministic:
+        from app.patching.model_free import REVISION_COMMAND, supports_model_free_revision
+        from app.services.domain_mapping import finding_model_to_schema
+        fm = db.query(FindingModel).filter_by(id=patch_model.finding_id, scan_id=patch_model.scan_id).one_or_none()
+        if (fm is None or not supports_model_free_revision(finding_model_to_schema(fm))
+                or payload.user_feedback.strip() != REVISION_COMMAND
+                or not patch_model.result_artifact_id):
+            raise HTTPException(status_code=503, detail={
+                "error_code": "MODEL_FREE_CAPABILITY_UNAVAILABLE",
+                "message": "Only the structured preserve-explicit-none revision is supported for an eligible mutable-default patch.",
+            })
     feedback_digest = hashlib.sha256(payload.user_feedback.encode("utf-8")).hexdigest()
     client_identity = idempotency_identity(
         "patch-revision",
@@ -380,11 +387,11 @@ async def request_patch_revision(
             resource_profile=ResourceProfile.PATCH_GENERATION,
             budget=RequestBudget(
                 max_wall_clock_seconds=get_settings().MAX_SCAN_DURATION_SECONDS,
-                max_ai_calls=10,
-                max_input_tokens=250_000,
-                max_output_tokens=50_000,
-                max_escalation_tier=2,
-                max_retrieval_context_tokens=125_000,
+                max_ai_calls=0 if deterministic else 10,
+                max_input_tokens=0 if deterministic else 250_000,
+                max_output_tokens=0 if deterministic else 50_000,
+                max_escalation_tier=0 if deterministic else 2,
+                max_retrieval_context_tokens=0 if deterministic else 125_000,
             ),
             input_artifact_id=patch_model.result_artifact_id,
         )

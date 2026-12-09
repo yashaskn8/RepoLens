@@ -1,6 +1,7 @@
 'use client';
 
 import React from 'react';
+import Link from 'next/link';
 import { WorkspaceMode } from '@/components/layout/WorkspaceNav';
 
 export interface FeatureItem {
@@ -11,12 +12,13 @@ export interface FeatureItem {
   tags: string[];
   targetMode: WorkspaceMode;
   actionText: string;
+  href?: string;
 }
 
 export const FEATURES_DATA: FeatureItem[] = [
   {
     icon: '🌳',
-    title: 'Tree-sitter Concrete AST Parsing',
+    title: 'Tree-sitter Syntax Parsing',
     badge: 'Deterministic',
     description:
       'Extracts syntax trees, symbols, routes and relationships for supported languages, with explicit partial-coverage reporting.',
@@ -30,7 +32,7 @@ export const FEATURES_DATA: FeatureItem[] = [
     badge: 'Evidence Verification',
     description:
       'Specialist workflows analyze source-derived evidence and separate verification checks limit unsupported claims.',
-    tags: ['Parallel LLMs', 'Cross-Verification', 'Grounded Evidence'],
+    tags: ['Source Analysis', 'Independent Checks', 'Coverage Limits'],
     targetMode: 'ARCHITECTURE',
     actionText: 'View Verification Workflow →',
   },
@@ -39,27 +41,28 @@ export const FEATURES_DATA: FeatureItem[] = [
     title: 'PR Impact & Contract Deltas',
     badge: 'PR Analysis',
     description:
-      'Computes semantic diffs between Git commits, uncovering breaking API schema shifts, altered route signatures, and downstream affected callers before you merge.',
-    tags: ['Semantic Diff', 'Contract Checks', 'Downstream Callers'],
+      'Compares pinned base and head snapshots for supported structural contract changes and recorded downstream impacts. Coverage is bounded; this may differ from GitHub’s merge-base diff.',
+    tags: ['Structural Diff', 'Contract Checks', 'Recorded Impacts'],
     targetMode: 'CHANGE_ANALYSIS',
     actionText: 'Analyze PR Impact →',
   },
   {
     icon: '🛠️',
-    title: '6-Step Verifiable Remediation',
+    title: 'Evidence-Gated Remediation',
     badge: 'Automated Patches',
     description:
-      'Rigorous 6-step lifecycle: Context discovery, hypothesis synthesis, unified patch generation, deterministic patch checks, source parsing, and operator sign-off.',
+      'Confirmed findings can receive recorded guidance and supported patch candidates. Static checks and human review do not establish universal behavioral correctness.',
     tags: ['Patch Diff', 'Deterministic Checks', 'Human-in-the-Loop'],
     targetMode: 'SCAN',
-    actionText: 'Generate Verified Patches →',
+    actionText: 'Browse Suggested Fixes →',
+    href: '/findings',
   },
   {
     icon: '🛡️',
-    title: 'Static Toolchain Synergy',
+    title: 'Static Scanner Coverage',
     badge: 'Static Triangulation',
     description:
-      'Combines Semgrep AST pattern rules, Trivy CVE container vulnerability scans, and OSV-Scanner dependency feeds into a unified, deduplicated risk matrix.',
+      'Records available Semgrep, Trivy and OSV-Scanner observations and coverage; missing tools and incomplete analysis are not clean results.',
     tags: ['Semgrep', 'Trivy', 'OSV-Scanner'],
     targetMode: 'ARCHITECTURE',
     actionText: 'Inspect Static Pipeline →',
@@ -70,9 +73,9 @@ export const FEATURES_DATA: FeatureItem[] = [
     badge: 'CI/CD Delivery',
     description:
       'Supports authorized, approval-gated GitHub review comments and remediation delivery when configured.',
-    tags: ['PR Comments', 'Branch Creation', 'RBAC Security'],
+    tags: ['PR Review', 'Approval-Gated Delivery', 'Operator Authorization'],
     targetMode: 'CHANGE_ANALYSIS',
-    actionText: 'Review PR Delivery →',
+    actionText: 'Review Change Analyses →',
   },
 ];
 
@@ -92,7 +95,7 @@ export function LandingFeatures({ onNavigate }: LandingFeaturesProps) {
           Explore RepoLens capabilities
         </h2>
         <p className="text-sm text-slate-400">
-          Confirmed findings must be evidence-backed; scanner coverage may vary and model-generated proposals can be rejected.
+          This is a capability overview, not a live readiness certificate. Results and remediation availability depend on the repository, configuration and recorded evidence.
         </p>
       </div>
 
@@ -127,7 +130,9 @@ export function LandingFeatures({ onNavigate }: LandingFeaturesProps) {
               ))}
             </div>
 
-            {onNavigate && (
+            {feature.href ? (
+              <Link className="feature-action-btn" href={feature.href}>{feature.actionText}</Link>
+            ) : onNavigate && (
               <button
                 type="button"
                 className="feature-action-btn"
@@ -153,7 +158,7 @@ export function LandingFeatures({ onNavigate }: LandingFeaturesProps) {
               Want to see how Tree-sitter and independent verification reduce unsupported findings?
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              Explore the deterministic AST parsing, static toolchain triangulation, and 6-step patch verification sandbox.
+              Explore the deterministic AST parsing, static toolchain triangulation, and bounded patch verification.
             </p>
           </div>
           <button

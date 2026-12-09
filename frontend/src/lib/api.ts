@@ -570,6 +570,7 @@ export interface RemediationCapability {
   plan: boolean;
   patch: boolean;
   revision: boolean;
+  revision_command?: string | null;
   reason: string | null;
   guidance: string | null;
 }
@@ -718,6 +719,9 @@ export async function revisePatch(
     const jobId = jobMatch[1];
     for (let attempt = 0; attempt < REMEDIATION_POLL_ATTEMPTS; attempt += 1) {
       const job = await fetchJob(jobId);
+      if (job.id !== jobId || job.resource_type !== 'PATCH_REVISION' || job.resource_id !== patchId || job.work_kind !== 'PATCH_GENERATION') {
+        throw new ApiError('Revision job does not match the requested parent.', 502, 'REVISION_PROVENANCE_MISMATCH');
+      }
       if (job.state === 'SUCCEEDED') {
         const childId = job.outcome_detail?.patch_id;
         if (typeof childId !== 'string' || !childId) {

@@ -379,3 +379,17 @@ def test_strict_parser_rejects_unknown_backslash_directive():
     with pytest.raises(PatchApplyError, match="Invalid diff line marker"):
         parse_unified_diff(diff)
 
+
+
+def test_preserves_trailing_blank_context_and_spaces(tmp_path):
+    import difflib
+    from app.patching.applier import apply_unified_diff_to_directory
+    original = "one\ntwo\n\n"
+    changed = "one\ntwo changed  \n\n"
+    path = tmp_path / "example.txt"
+    path.write_bytes(original.encode("utf-8"))
+    diff = "".join(difflib.unified_diff(original.splitlines(keepends=True),
+        changed.splitlines(keepends=True), fromfile="a/example.txt", tofile="b/example.txt"))
+    result = apply_unified_diff_to_directory(diff, str(tmp_path))
+    assert result["example.txt"] == changed
+    assert path.read_bytes() == changed.encode("utf-8")

@@ -10,6 +10,7 @@ export interface HumanReviewControlsProps {
   showRejectInput: boolean;
   onToggleRejectInput: () => void;
   revisionFeedback: string;
+  revisionCommand?: string;
   onRevisionFeedbackChange: (val: string) => void;
   rejectReason: string;
   onRejectReasonChange: (val: string) => void;
@@ -27,6 +28,7 @@ export const HumanReviewControls: React.FC<HumanReviewControlsProps> = ({
   showRejectInput,
   onToggleRejectInput,
   revisionFeedback,
+  revisionCommand,
   onRevisionFeedbackChange,
   rejectReason,
   onRejectReasonChange,
@@ -82,12 +84,13 @@ export const HumanReviewControls: React.FC<HumanReviewControlsProps> = ({
       {showReviseInput && canRevise && reviewReady && (
         <div className="space-y-2 pt-2 border-t border-amber-900/40">
           <label className="text-[11px] font-medium text-neutral-300 block">
-            Targeted Revision Feedback (Allows 1 Automatic Revision):
+            {revisionCommand ? 'Supported deterministic revision (one revision allowed):' : 'Targeted Revision Feedback (Allows 1 Automatic Revision):'}
           </label>
           <div className="flex items-center space-x-2">
             <input
               type="text"
               value={revisionFeedback}
+              readOnly={Boolean(revisionCommand)}
               onChange={(e) => onRevisionFeedbackChange(e.target.value)}
               placeholder="e.g. Please add explicit type annotations and timezone check"
               className="flex-1 bg-neutral-900 border border-neutral-700 rounded px-3 py-1.5 text-xs text-neutral-200 focus:outline-none focus:border-sky-500"

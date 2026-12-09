@@ -260,6 +260,7 @@ class RemediationCapabilityResponse(BaseModel):
     plan: bool
     patch: bool
     revision: bool
+    revision_command: Optional[str] = None
     reason: Optional[str] = None
     guidance: Optional[str] = None
 

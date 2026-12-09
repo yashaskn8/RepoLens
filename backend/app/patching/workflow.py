@@ -50,6 +50,7 @@ class PatchWorkflowCoordinator:
         context_engine: ContextEngine,
         original_repo_dir: str,
         manifest: RepositoryManifest,
+        *, revision_command: str | None = None, expected_parent_diff: str | None = None,
     ) -> PatchWorkflowResult:
         """Execute the end-to-end patch generation, sandbox verification, and conditional critic evaluation."""
         if finding.verification_verdict != VerificationVerdict.CONFIRMED:
@@ -67,6 +68,17 @@ class PatchWorkflowCoordinator:
             repo_dir=original_repo_dir,
             manifest=manifest,
         )
+
+        if revision_command is not None:
+            if get_settings().AI_EXECUTION_MODE != "DETERMINISTIC" or proposal.unified_diff != expected_parent_diff:
+                raise ValueError("Revision parent does not match the current source-attested baseline.")
+            revised = await self.patch_service.generate_patch_proposal(
+                finding=finding, fix_plan=fix_plan, context_engine=context_engine,
+                repo_dir=original_repo_dir, manifest=manifest, revision_command=revision_command,
+            )
+            if revised.unified_diff == proposal.unified_diff:
+                raise ValueError("Revision does not change the parent proposal.")
+            proposal = revised
 
         # 2. Run deterministic sandbox verification
         verification_result = await self.verification_service.verify_patch(

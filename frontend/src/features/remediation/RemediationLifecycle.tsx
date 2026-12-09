@@ -291,8 +291,11 @@ export const RemediationLifecycle: React.FC<RemediationLifecycleProps> = ({
     try {
       setError(null);
       setLoadingStep('revise');
-      const updated = await revisePatch(patchId, { user_feedback: revisionFeedback });
       localPatchActionRef.current = true;
+      const updated = await revisePatch(patchId, { user_feedback: revisionFeedback });
+      if (updated.finding_id !== finding.id || updated.scan_id !== finding.scan_id || updated.parent_patch_id !== patchId || updated.revision_number !== 1) {
+        throw new Error('Revision belongs to a different finding, scan or parent patch.');
+      }
       // A revision is a different persisted patch. The old ID/diff and
       // verifier result must not remain actionable as the child proposal.
       setPatchId(updated.id);
@@ -501,7 +504,11 @@ export const RemediationLifecycle: React.FC<RemediationLifecycleProps> = ({
             canRevise={revisionNumber < 1 && capability?.revision === true}
             loadingStep={loadingStep}
             showReviseInput={showReviseInput}
-            onToggleReviseInput={() => setShowReviseInput(!showReviseInput)}
+            onToggleReviseInput={() => {
+              if (capability?.revision_command) setRevisionFeedback(capability.revision_command);
+              setShowReviseInput(!showReviseInput);
+            }}
+            revisionCommand={capability?.revision_command ?? undefined}
             showRejectInput={showRejectInput}
             onToggleRejectInput={() => setShowRejectInput(!showRejectInput)}
             revisionFeedback={revisionFeedback}

@@ -57,7 +57,9 @@ async def test_authenticated_deterministic_queued_remediation(tmp_path, monkeypa
     source.write_bytes(b"import asyncio\nimport time\n\nasync def run():\n    time.sleep(1)\n")
     schema = repo / "openapi.yaml"
     schema.write_bytes(b"openapi: 3.1.0\ncomponents:\n  schemas:\n    Credential:\n      properties:\n        credentialId: { type: [string, 'null'] }\n")
-    before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (source, schema)}
+    mutable = repo / "mutable.py"
+    mutable.write_bytes(b"def collect(items=[]):\n    items.append(1)\n    return items\n")
+    before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (source, schema, mutable)}
     env = safe_git_environment()
     def git(*args):
         return subprocess.check_output(["git", "-C", str(repo), *args], env=env, text=True, timeout=30).strip()
@@ -105,6 +107,9 @@ async def test_authenticated_deterministic_queued_remediation(tmp_path, monkeypa
                 finding = next(f for f in findings if f.detector_id == "ASYNC_BLOCKING_CALL")
                 assert finding.verification_verdict == "CONFIRMED"
                 finding_id = finding.id
+                mutable_finding = next(f for f in findings if f.detector_id == "MUTABLE_DEFAULT_MUTATION")
+                assert mutable_finding.verification_verdict == "CONFIRMED"
+                mutable_id = mutable_finding.id
             root = f"/api/v1/findings/{finding_id}"
             capability = client.get(root + "/remediation-capability")
             assert capability.status_code == 200, capability.text
@@ -142,8 +147,35 @@ async def test_authenticated_deterministic_queued_remediation(tmp_path, monkeypa
             restored_patch = client.get(f"/api/v1/patches/{proposal['id']}")
             assert restored_patch.status_code == 200
             assert restored_patch.json()["status"] == "NEEDS_REVIEW"
+            # Actual authenticated revision of an independently scanned mutable-default finding.
+            mutable_root = f"/api/v1/findings/{mutable_id}"
+            mutable_capability = client.get(mutable_root + "/remediation-capability")
+            assert mutable_capability.status_code == 200
+            assert mutable_capability.json()["revision_command"] == "preserve-explicit-none"
+            queued = client.post(mutable_root + "/patch", headers={"Prefer": "respond-async"})
+            assert queued.status_code == 202, queued.text
+            mutable_job = queued.json()["job_id"]
+            state = await DurableWorkDispatcher.execute_specific(mutable_job, session_factory=TestingSessionLocal)
+            assert state["state"] == "SUCCEEDED", state
+            generated = client.get(f"/api/v1/jobs/{mutable_job}/result").json()
+            parent_id = generated["proposal"]["id"]
+            assert generated["machine_verdict"] == "NEEDS_REVIEW"
+            revision_url = f"/api/v1/patches/{parent_id}/revise"
+            denied = client.post(revision_url, json={"user_feedback": "arbitrary changes"})
+            assert denied.status_code == 503, denied.text
+            revised = client.post(revision_url, json={"user_feedback": "preserve-explicit-none"})
+            assert revised.status_code == 200, revised.text
+            child = revised.json()
+            assert child["parent_patch_id"] == parent_id and child["revision_number"] == 1
+            assert child["finding_id"] == mutable_id and child["scan_id"] == scan_id
+            assert child["status"] == "NEEDS_REVIEW" and child["approved_by"] is None
+            assert "_repolens_missing_default" in child["unified_diff"]
+            repeat = client.post(revision_url, json={"user_feedback": "preserve-explicit-none"})
+            assert repeat.status_code == 200 and repeat.json()["id"] == child["id"]
+            assert client.post(f"/api/v1/patches/{child['id']}/revise",
+                json={"user_feedback": "preserve-explicit-none"}).status_code == 400
             assert not attempts
-            assert before == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (source, schema)}
+            assert before == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (source, schema, mutable)}
             assert git("rev-parse", "HEAD") == revision
     finally:
         for workspace in workspaces:

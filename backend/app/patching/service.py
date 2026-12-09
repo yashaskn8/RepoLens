@@ -62,6 +62,7 @@ class PatchService:
         context_engine: ContextEngine,
         repo_dir: str,
         manifest: Optional[RepositoryManifest] = None,
+        *, revision_command: str | None = None,
     ) -> PatchProposal:
         """Generate a validated PatchProposal for an approved FixPlan."""
         if finding.verification_verdict != VerificationVerdict.CONFIRMED:
@@ -114,7 +115,7 @@ class PatchService:
                     )
 
         if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
-            return build_model_free_patch(finding, fix_plan, source_files, manifest)
+            return build_model_free_patch(finding, fix_plan, source_files, manifest, revision_command=revision_command)
 
         # 2. Retrieve targeted ContextBundle
         query = f"Patch remediation for {finding.title} in {', '.join(fix_plan.files_expected_to_change)}"

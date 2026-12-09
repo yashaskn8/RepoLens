@@ -32,14 +32,14 @@ export const PIPELINE_STEPS: PipelineStep[] = [
         'Supported languages depend on configured parsers and coverage',
       ],
       technicalDetails:
-        'AST Nodes are indexed with byte offsets and line/column coordinates, enabling pinpoint accuracy for downstream LLM prompt grounding.',
+        'Supported syntax nodes carry source coordinates for evidence lookup; parser coverage is bounded.',
     },
   },
   {
     step: '02',
     title: 'Static Tool Triangulation',
     badge: 'Semgrep + CVEs',
-    desc: 'Runs Semgrep AST pattern rules, Trivy container audits, and OSV dependency vulnerability matching simultaneously.',
+    desc: 'Records available Semgrep, Trivy and OSV scanner observations, including failures and unavailable coverage.',
     details: ['Semgrep Security Rules', 'Trivy Vuln DB', 'OSV Dependency Scan'],
     deepDive: {
       overview:
@@ -56,9 +56,9 @@ export const PIPELINE_STEPS: PipelineStep[] = [
   {
     step: '03',
     title: 'Specialist Analysis and Verification',
-    badge: 'Parallel LLMs',
+    badge: 'Evidence Verification',
     desc: 'Specialist workflows analyze bounded source evidence; independent verification checks candidates and may abstain.',
-    details: ['Parallel Evaluation', 'Cross-Validation', 'Confidence Scoring'],
+    details: ['Source Evidence', 'Independent Checks', 'Explicit Abstention'],
     deepDive: {
       overview:
         'Specialist workflows use bounded source-derived context; independent evidence checks constrain their conclusions.',

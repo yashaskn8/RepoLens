@@ -23,17 +23,16 @@ _REFERENCES = {
 
 
 def documented_reference(finding, manifest=None):
-    if not supports_model_free_plan(finding):
+    if not supports_model_free_plan(finding) or finding.detector_id not in _REFERENCES:
         raise ValueError("No curated deterministic research reference is available.")
-    evidence = finding.evidences[0]
-    path = evidence.file_path
-    if manifest is None or not any(
-        entry.path == path and not entry.is_binary and entry.skipped_reason is None
-        and entry.language == "python" and entry.lines_count >= evidence.start_line
-        and (evidence.end_line is None or evidence.start_line <= evidence.end_line <= entry.lines_count)
-        for entry in manifest.files
-    ):
-        raise ValueError("Research target is absent from the authorized manifest.")
+    for evidence in finding.evidences:
+        if manifest is None or not any(
+            entry.path == evidence.file_path and not entry.is_binary and entry.skipped_reason is None
+            and entry.language == "python" and 1 <= evidence.start_line <= entry.lines_count
+            and (evidence.end_line is None or evidence.start_line <= evidence.end_line <= entry.lines_count)
+            for entry in manifest.files
+        ):
+            raise ValueError("Research target is absent from the authorized manifest.")
     refs = [ResearchEvidence(source_url=url, source_title=title,
         supported_claim=claim, retrieved_date="2026-12-04", source_tier=SourceTier.OFFICIAL_DOCS)
         for url, title, claim in _REFERENCES[finding.detector_id]]

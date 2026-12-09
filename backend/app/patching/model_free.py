@@ -11,18 +11,53 @@ from app.patching.schemas import PatchProposal
 from app.patching.validator import validate_patch_proposal
 from app.planning.model_free import supports_model_free_plan
 from app.planning.validator import validate_fix_plan
+from app.patching.route_repair import supports_route_plan, build_route_patch
 
 
 def supports_model_free_patch(finding):
-    return supports_model_free_plan(finding) and finding.detector_id in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL", "MUTABLE_DEFAULT_MUTATION", "BROAD_EXCEPTION_SWALLOW"}
+    return supports_model_free_plan(finding) and (supports_route_plan(finding) or finding.detector_id in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL", "MUTABLE_DEFAULT_MUTATION", "BROAD_EXCEPTION_SWALLOW"})
 
 
-def build_model_free_patch(finding, plan, sources, manifest):
+REVISION_COMMAND = "preserve-explicit-none"
+
+
+def supports_model_free_revision(finding):
+    return (supports_model_free_patch(finding)
+            and finding.detector_id == "MUTABLE_DEFAULT_MUTATION"
+            and len(finding.evidences) == 1)
+
+
+def build_model_free_patch(finding, plan, sources, manifest, *, revision_command=None):
     def unavailable():
         raise ValueError("No supported deterministic rewrite for this exact source.")
 
     if not supports_model_free_patch(finding) or manifest is None:
         unavailable()
+    if revision_command is not None and (revision_command != REVISION_COMMAND or not supports_model_free_revision(finding)):
+        unavailable()
+    if not validate_fix_plan(plan, finding, manifest=manifest).is_valid:
+        unavailable()
+    if supports_route_plan(finding):
+        return build_route_patch(finding, plan, sources, manifest)
+    if len(finding.evidences) > 1:
+        paths = [ev.file_path for ev in finding.evidences]
+        if set(sources) != set(paths) or plan.files_expected_to_change != paths:
+            unavailable()
+        pieces = []
+        for ev in finding.evidences:
+            subfinding = finding.model_copy(update={"evidences": [ev]})
+            from app.planning.model_free import build_model_free_plan
+            subplan = build_model_free_plan(subfinding, manifest=manifest)
+            pieces.append(build_model_free_patch(subfinding, subplan, {ev.file_path: sources[ev.file_path]}, manifest))
+        proposal = PatchProposal(finding_id=finding.id, plan_id=plan.id,
+            unified_diff="".join(p.unified_diff for p in pieces), files_modified=paths,
+            explanation="Combine independently source-attested local transformations; no cross-file equivalence claim.",
+            expected_behavior_change=" ".join(dict.fromkeys(p.expected_behavior_change for p in pieces)),
+            generated_tests_or_test_plan=plan.validation_plan)
+        proposal.validation_report = validate_patch_proposal(proposal, plan, manifest=manifest, repo_files=set(paths))
+        if not proposal.validation_report.is_valid:
+            unavailable()
+        return proposal
     ev = finding.evidences[0]
     path, line = ev.file_path, ev.start_line
     if (not line or ev.end_line != line or plan.finding_id != finding.id
@@ -86,6 +121,23 @@ def build_model_free_patch(finding, plan, sources, manifest):
             unavailable()
         param = header[2]
         changed = lines.copy()
+        if revision_command == REVISION_COMMAND:
+            # This alternative preserves explicit None. Only support an isolated
+            # module-level function with no competing module bindings or sentinel.
+            sentinel = "_repolens_missing_default"
+            if (len(tree.body) != 1 or tree.body[0] is not fn or line != 1
+                    or re.search(r"\b(?:object|_repolens_missing_default|globals|locals|eval|exec)\b", source)):
+                unavailable()
+            changed[line - 1:line] = [
+                f"{sentinel} = object()\n",
+                f"def {header[1]}({param}={sentinel}):\n",
+                f"    if {param} is {sentinel}:\n",
+                f"        {param} = {kind}\n",
+            ]
+            return _finish(finding, plan, manifest, path, line, lines, changed,
+                "Use a distinct sentinel for omitted arguments; preserve explicitly supplied None.",
+                "Omitted calls allocate a fresh collection; explicit None is passed through. Signature introspection and serialization may change.",
+                inserted_lines=3)
         changed[line - 1:line] = [
             f"def {header[1]}({param}=None):\n",
             f"    if {param} is None:\n",

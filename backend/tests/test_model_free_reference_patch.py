@@ -147,3 +147,52 @@ def test_handler_candidate_rejects_unsupported_source(source):
     plan = build_model_free_plan(finding, manifest=manifest)
     with pytest.raises(ValueError, match="No supported"):
         build_model_free_patch(finding, plan, {"main.py": source}, manifest)
+
+
+def test_two_independent_evidenced_files_generate_one_atomic_candidate():
+    finding, manifest, _ = fixture()
+    second = manifest.files[0].model_copy(update={"path": "other.py"})
+    manifest.files.append(second)
+    finding.evidences.append(Evidence(file_path="other.py", start_line=5, end_line=5))
+    plan = build_model_free_plan(finding, manifest=manifest)
+    proposal = build_model_free_patch(finding, plan, {"main.py": SOURCE, "other.py": SOURCE}, manifest)
+    assert proposal.validation_report.is_valid
+    assert set(proposal.files_modified) == {"main.py", "other.py"}
+    assert proposal.unified_diff.count("+    await asyncio.sleep(1)") == 2
+    with pytest.raises(ValueError, match="No supported"):
+        build_model_free_patch(finding, plan, {"main.py": SOURCE, "other.py": SOURCE.replace("sleep(1)", "sleep(2)")}, manifest)
+
+
+def test_revision_preserves_explicit_none_in_trusted_fixture():
+    from app.patching.model_free import REVISION_COMMAND
+    from app.patching.applier import apply_unified_diff_to_directory
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+    source = "def collect(items=[]):\n    items.append(1)\n    return items\n\n\n"
+    finding, manifest, _ = fixture(source)
+    finding.detector_id = "MUTABLE_DEFAULT_MUTATION"
+    finding.evidences[0].start_line = 1
+    finding.evidences[0].end_line = 1
+    plan = build_model_free_plan(finding, manifest=manifest)
+    baseline = build_model_free_patch(finding, plan, {"main.py": source}, manifest)
+    revised = build_model_free_patch(finding, plan, {"main.py": source}, manifest, revision_command=REVISION_COMMAND)
+    assert revised.validation_report.is_valid and revised.unified_diff != baseline.unified_diff
+    expected = "_repolens_missing_default = object()\ndef collect(items=_repolens_missing_default):\n    if items is _repolens_missing_default:\n        items = []\n    items.append(1)\n    return items\n\n\n"
+    with TemporaryDirectory() as root:
+        path = Path(root) / "main.py"
+        path.write_bytes(source.encode())
+        patched = apply_unified_diff_to_directory(revised.unified_diff, root)["main.py"]
+        assert patched == expected
+        # Execute only an exact, test-authored fixture after byte equality.
+        original_ns, revised_ns = {}, {}
+        exec(source, original_ns)
+        exec(expected, revised_ns)
+        fn = revised_ns["collect"]
+        assert fn() == [1] and fn() == [1]
+        given = [2]
+        assert fn(given) is given and given == [2, 1]
+        for candidate in (original_ns["collect"], fn):
+            with pytest.raises(AttributeError):
+                candidate(None)
+    with pytest.raises(ValueError, match="No supported"):
+        build_model_free_patch(finding, plan, {"main.py": source}, manifest, revision_command="arbitrary feedback")

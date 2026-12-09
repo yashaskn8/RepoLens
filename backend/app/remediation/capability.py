@@ -1,6 +1,6 @@
 """Single source of truth for remediation admission and read-only UI capability."""
 from app.execution.types import WorkKind
-from app.patching.model_free import supports_model_free_patch
+from app.patching.model_free import supports_model_free_patch, supports_model_free_revision, REVISION_COMMAND
 from app.planning.model_free import supports_model_free_plan
 from app.schemas.enums import VerificationVerdict
 
@@ -17,7 +17,7 @@ def retired_credential_identifier(finding):
 
 def remediation_capability(finding, *, mode):
     result = {"mode": mode, "research": False, "plan": False, "patch": False,
-              "revision": False, "reason": None, "guidance": None}
+              "revision": False, "revision_command": None, "reason": None, "guidance": None}
     if retired_credential_identifier(finding):
         result["reason"] = "This historical credential-identifier rule is no longer supported. Rescan the exact revision before remediation."
         return result
@@ -35,8 +35,9 @@ def remediation_capability(finding, *, mode):
         guidance = ("Review the confirmed finding against the pinned repository revision and its recorded evidence. "
                     "Establish the intended behavior, choose a minimal change, and validate affected callers and regression tests "
                     "in a trusted environment. No detector-specific edit has been established.")
-    result.update(research=plan, plan=plan, patch=supports_model_free_patch(finding),
-                  guidance=guidance)
+    result.update(research=plan and finding.source_tool != "route_contract", plan=plan, patch=supports_model_free_patch(finding),
+                  guidance=guidance, revision=supports_model_free_revision(finding),
+                  revision_command=REVISION_COMMAND if supports_model_free_revision(finding) else None)
     if not result["patch"]:
         result["reason"] = ("A source-bound plan is available, but no qualified automatic rewrite exists."
                             if plan else "No qualified automatic rewrite or structured plan exists for this detector. Review the recorded guidance and source manually.")

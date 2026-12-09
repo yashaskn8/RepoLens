@@ -3,6 +3,7 @@ from app.planning.schemas import FixPlan, FixScope, OrderedChangeStep
 from app.planning.validator import validate_fix_plan
 from app.schemas.enums import VerificationVerdict
 from app.schemas.finding import Finding
+from app.patching.route_repair import supports_route_plan, route_match
 
 _RULES = {
     "ASYNC_BLOCKING_CALL": (
@@ -34,41 +35,49 @@ _RULES = {
 
 
 def supports_model_free_plan(finding: Finding) -> bool:
+    if supports_route_plan(finding):
+        return True
     return bool(
         finding.verification_verdict == VerificationVerdict.CONFIRMED
         and finding.source_tool == "repolens-python-correctness"
         and finding.detector_kind == "static_scanner"
         and finding.detector_id in _RULES
         and finding.evidences
-        and finding.evidences[0].file_path.endswith(".py")
-        and finding.evidences[0].start_line is not None
+        and len(finding.evidences) <= 8
+        and len({ev.file_path for ev in finding.evidences}) == len(finding.evidences)
+        and all(ev.file_path.endswith(".py") and ev.start_line is not None for ev in finding.evidences)
     )
 
 
 def build_model_free_plan(finding: Finding, *, manifest=None, context_bundle=None, repository_graph=None) -> FixPlan:
     if not supports_model_free_plan(finding):
         raise ValueError("No qualified deterministic fix plan is available for this finding.")
-    evidence = finding.evidences[0]
-    path = evidence.file_path
-    if manifest is None or not any(
-        entry.path == path and not entry.is_binary and entry.skipped_reason is None
-        and entry.language == "python" and entry.lines_count >= evidence.start_line
-        and (evidence.end_line is None or evidence.start_line <= evidence.end_line <= entry.lines_count)
-        for entry in manifest.files
-    ):
-        raise ValueError("Deterministic plan lacks authorized source evidence.")
-    root, objective, check = _RULES[finding.detector_id]
+    route = supports_route_plan(finding)
+    if route:
+        if route_match(finding, manifest) is None:
+            raise ValueError("Deterministic plan lacks authorized source evidence for a unique read route.")
+        root = "A recorded frontend read request does not match the unique backend read route."
+        objective = "Align the literal client method only if the maintainer confirms the response contract."
+        check = "Validate the route match and response-body behavior in trusted integration tests."
+    else:
+        root, objective, check = _RULES[finding.detector_id]
+    paths = [ev.file_path for ev in finding.evidences]
+    for evidence in finding.evidences:
+        if manifest is None or not any(
+            entry.path == evidence.file_path and not entry.is_binary and entry.skipped_reason is None
+            and entry.language in ({"typescript", "javascript", "tsx", "jsx"} if route else {"python"})
+            and 1 <= evidence.start_line <= entry.lines_count
+            and (evidence.end_line is None or evidence.start_line <= evidence.end_line <= entry.lines_count)
+            for entry in manifest.files
+        ):
+            raise ValueError("Deterministic plan lacks authorized source evidence.")
     plan = FixPlan(
-        finding_id=finding.id,
-        root_cause=root,
-        objective=objective,
-        files_expected_to_change=[path],
-        ordered_changes=[OrderedChangeStep(
-            step_number=1, target_file=path, description=objective,
-            rationale=root,
-        )],
+        finding_id=finding.id, root_cause=root, objective=objective,
+        files_expected_to_change=paths,
+        ordered_changes=[OrderedChangeStep(step_number=index, target_file=path,
+            description=objective, rationale=root) for index, path in enumerate(paths, 1)],
         validation_plan=[check],
-        estimated_scope=FixScope.FUNCTION,
+        estimated_scope=FixScope.CROSS_FILE if len(paths) > 1 else FixScope.FUNCTION,
         assumptions=["A maintainer must confirm the intended behavior before editing."],
         regression_risks=["Behavioral compatibility has not been established by static evidence."],
     )

@@ -62,8 +62,9 @@ def parse_unified_diff(unified_diff: str) -> List[FilePatch]:
     Raises:
         PatchApplyError: If diff headers, hunk ranges, or line counts are malformed or invalid.
     """
-    diff_text = unified_diff.strip()
-    if not diff_text:
+    # Strip only framing line breaks; hunk spaces are source bytes.
+    diff_text = unified_diff.strip("\r\n")
+    if not diff_text.strip():
         raise PatchApplyError("Empty unified diff provided.")
 
     # Check for binary patch indicators
@@ -76,8 +77,8 @@ def parse_unified_diff(unified_diff: str) -> List[FilePatch]:
     sections = re.split(r"(?=^--- (?:a/|\S+))", diff_text, flags=re.MULTILINE)
 
     for sec in sections:
-        sec = sec.strip()
-        if not sec:
+        sec = sec.strip("\r\n")
+        if not sec.strip():
             continue
 
         lines = sec.splitlines()
@@ -400,7 +401,7 @@ def apply_unified_diff_to_directory(unified_diff: str, target_dir: str) -> Dict[
         # Write out patched file to disk in temporary workspace
         os.makedirs(os.path.dirname(full_path), exist_ok=True)
         patched_text = "\n".join(new_file_lines) + ("\n" if new_file_lines else "")
-        with open(full_path, "w", encoding="utf-8") as f:
+        with open(full_path, "w", encoding="utf-8", newline="") as f:
             f.write(patched_text)
 
         patched_files[target_rel] = patched_text

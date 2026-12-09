@@ -24,7 +24,10 @@ function simulate({ response, job, child, errorCode = 'REVISION_QUEUED' }) {
     calls.push(['api', url]);
     return response;
   };
-  const fetchJob = async (id) => { calls.push(['job', id]); return job; };
+  const fetchJob = async (id) => {
+    calls.push(['job', id]);
+    return { id, resource_type: 'PATCH_REVISION', resource_id: 'parent-id', work_kind: 'PATCH_GENERATION', ...job };
+  };
   const fetchPatch = async (id) => { calls.push(['patch', id]); return child; };
   const apiErrorFromResponse = async () => new ApiError('Revision queued', 503, errorCode);
   runInNewContext(js, {
@@ -81,4 +84,11 @@ test('unrecognized 503 never enters revision polling', async () => {
     /Revision queued/,
   );
   assert.deepEqual(app.calls.map((x) => x[0]), ['api']);
+});
+
+test('queued revision rejects another parent job before reading a child', async () => {
+  const app = simulate({response: accepted(), job: {state: 'SUCCEEDED', resource_id: 'other-parent',
+    outcome_detail: {patch_id: 'child-id'}}});
+  await assert.rejects(app.revisePatch('parent-id', {user_feedback: 'Fix'}), /does not match the requested parent/);
+  assert.deepEqual(app.calls.map(x => x[0]), ['api', 'job']);
 });

@@ -47,7 +47,7 @@ function mount({ availability = async () => ({ mode: 'HYBRID', research: true, p
   const reviseCalls = [];
   const approveCalls = [];
   const child = {
-    id: 'child-patch', finding_id: 'finding-A', scan_id: 'scan-A',
+    id: 'child-patch', finding_id: 'finding-A', scan_id: 'scan-A', parent_patch_id: 'parent-patch',
     status: 'VERIFIED', revision_number: 1,
     unified_diff: '--- a/new.py\n+++ b/new.py\n@@ -1 +1 @@\n-old\n+child\n',
     files_modified: ['new.py'],

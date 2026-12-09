@@ -38,6 +38,7 @@ from app.patching.schemas import PatchWorkflowResult
 from app.patching.workflow import PatchWorkflowCoordinator
 from app.planning.schemas import FixPlan
 from app.remediation.capability import remediation_allowed
+from app.patching.model_free import REVISION_COMMAND
 from app.planning.service import FixPlanningService
 from app.research.service import ResearchService
 from app.schemas.enums import PatchStatus, ScanStatus, VerificationVerdict
@@ -131,7 +132,17 @@ class RemediationExecutionService:
                         patch_id = None
                     else:
                         feedback = str((work.request_payload or {}).get("user_feedback") or "").strip()
-                        if feedback:
+                        revision_args = {}
+                        if parent_patch is not None and get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+                            if (feedback != REVISION_COMMAND or parent_patch.scan_id != scan.id
+                                    or parent_patch.finding_id != str(finding.id)
+                                    or parent_patch.revision_number != 0
+                                    or parent_patch.status not in ("VERIFIED", "NEEDS_REVIEW")
+                                    or not parent_patch.result_artifact_id):
+                                raise RemediationInvariantError("Unsupported deterministic revision or invalid parent authority.")
+                            revision_args = {"revision_command": feedback,
+                                             "expected_parent_diff": parent_patch.unified_diff}
+                        elif feedback:
                             fix_plan.objective = f"{fix_plan.objective} (Human reviewer feedback: {feedback})"
                         workflow_result = await PatchWorkflowCoordinator().execute_patch_workflow(
                             finding=finding,
@@ -139,6 +150,7 @@ class RemediationExecutionService:
                             context_engine=runtime.context_engine,
                             original_repo_dir=workspace_dir,
                             manifest=runtime.manifest,
+                            **revision_args,
                         )
                         self._validate_patch_lineage(workflow_result, fix_plan, finding.id)
                         result = workflow_result
@@ -276,7 +288,7 @@ class RemediationExecutionService:
 
     @staticmethod
     def _finding_artifact_id(finding: FindingModel, work: WorkItemModel) -> str | None:
-        if work.input_artifact_id:
+        if work.input_artifact_id and work.resource_type != "PATCH_REVISION":
             return str(work.input_artifact_id)
         metadata = finding.model_metadata if isinstance(finding.model_metadata, dict) else {}
         provenance = metadata.get("provenance") or (metadata.get("extra_metadata") or {}).get("provenance") or {}
@@ -294,6 +306,20 @@ class RemediationExecutionService:
     ):
         upstream = self._finding_artifact_id(finding, work)
         lineage = [(LineageRelation.DERIVED_FROM, upstream)] if upstream else []
+        if result_kind == "PATCH_REVISION":
+            parent = db.query(PatchModel).filter_by(id=work.resource_id,
+                finding_id=finding.id, scan_id=scan.id).one_or_none()
+            if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+                if (not upstream or parent is None or not parent.generation_work_item_id
+                        or not work.input_artifact_id or parent.result_artifact_id != work.input_artifact_id):
+                    raise RemediationInvariantError("Revision requires canonical parent and finding provenance.")
+                envelope = self.load_result(db, tenant_id=work.tenant_id,
+                    artifact_id=parent.result_artifact_id, work_item_id=parent.generation_work_item_id)
+                if envelope["result"]["proposal"]["unified_diff"] != parent.unified_diff:
+                    raise RemediationInvariantError("Revision parent differs from its canonical result.")
+                lineage.append((LineageRelation.DERIVED_FROM, parent.result_artifact_id))
+            elif upstream and parent is not None and parent.result_artifact_id == work.input_artifact_id and work.input_artifact_id:
+                lineage.append((LineageRelation.DERIVED_FROM, work.input_artifact_id))
         return CanonicalArtifactService(db).publish_json(
             tenant_id=work.tenant_id,
             repository_id=hashlib.sha256(scan.repository_url.encode("utf-8")).hexdigest()[:32],

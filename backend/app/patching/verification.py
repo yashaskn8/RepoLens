@@ -1,6 +1,9 @@
 """Deterministic patch safety, syntax, secret, contract, and scanner verification service."""
 
+import ast
 import asyncio
+from collections import Counter
+import hashlib
 import logging
 import os
 import re
@@ -12,6 +15,8 @@ from uuid import UUID
 
 from app.analysis.adapters import OSVScannerAdapter, SemgrepAdapter, TrivyAdapter
 from app.analysis.base import BaseScannerAdapter
+from app.analysis.python_correctness import python_correctness_findings
+from app.core.path_confinement import resolve_safe_path
 from app.analysis.store import EvidenceStore
 from app.graph.builder import build_repository_graph
 from app.graph.schemas import ContractMatchStatus
@@ -43,6 +48,43 @@ _SECRET_PATTERNS = [
     (r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", "JSON Web Token"),
     (r"ghp_[A-Za-z0-9]{36}", "GitHub Personal Access Token"),
 ]
+
+    
+def replay_python_target(finding, manifest, original_repo_dir, patched_contents):
+    """Independently attest original targets and compare detector results.
+    
+    This proves only supported static detector resolution, not behavior
+    equivalence. Unchanged extra occurrences of the target rule fail closed.
+    """
+    entries = {entry.path: entry for entry in manifest.files}
+    if not finding.evidences:
+        return False
+    try:
+        for ev in finding.evidences:
+            path = ev.file_path
+            entry = entries.get(path)
+            if (entry is None or entry.is_binary or entry.skipped_reason is not None
+                    or entry.language != "python" or not entry.content_sha256
+                    or path not in patched_contents or not ev.start_line):
+                return False
+            original = resolve_safe_path(original_repo_dir, path)
+            with open(original, "rb") as stream:
+                data = stream.read(entry.size_bytes + 1)
+            if len(data) != entry.size_bytes or hashlib.sha256(data).hexdigest() != entry.content_sha256:
+                return False
+            before = list(python_correctness_findings(path, ast.parse(data.decode("utf-8"))))
+            after = list(python_correctness_findings(path, ast.parse(patched_contents[path])))
+            if sum(item.rule_id == finding.detector_id and item.evidence.start_line == ev.start_line
+                   for item in before) != 1:
+                return False
+            if any(item.rule_id == finding.detector_id for item in after):
+                return False
+            expected = Counter(item.rule_id for item in before if item.rule_id != finding.detector_id)
+            if Counter(item.rule_id for item in after) - expected:
+                return False
+        return True
+    except (ValueError, OSError, SyntaxError, UnicodeError):
+        return False
 
 
 class PatchVerificationService:
@@ -236,7 +278,7 @@ class PatchVerificationService:
             else:
                 checks_failed.append(name)
 
-        diff_text = proposal.unified_diff.strip()
+        diff_text = proposal.unified_diff.strip("\r\n")
 
         # =========================================================================
         # 1. Unified diff syntax
@@ -394,7 +436,10 @@ class PatchVerificationService:
                 # Check if detector_id or evidence identifies the target defect
                 target_matches_in_pre = [
                     ident for ident, m in pre_defective_map.items()
-                    if (not target_fp or ident[0] == target_fp)
+                    if ident[0] == target_fp and (
+                        not (finding.detector_id or "").startswith("route_contract:")
+                        or finding.detector_id == f"route_contract:{ident[0]}:{ident[1]}:{ident[2]}"
+                    )
                 ]
 
                 if not target_matches_in_pre:
@@ -405,7 +450,11 @@ class PatchVerificationService:
                     target_resolved = [ident for ident in target_matches_in_pre if ident in resolved_mismatches]
                     target_still_defective = [ident for ident in target_matches_in_pre if ident in post_defective_map]
 
-                    if target_resolved and not target_still_defective:
+                    matched_sites = {(m.frontend_file, m.frontend_url, m.frontend_line)
+                                     for m in post_contract_report.matches if m.status == ContractMatchStatus.MATCHED}
+                    target_sites = {(m.frontend_file, m.frontend_url, m.frontend_line)
+                                    for ident, m in pre_defective_map.items() if ident in target_resolved}
+                    if target_resolved and not target_still_defective and target_sites <= matched_sites:
                         c7_status = CheckStatus.PASSED
                         c7_details = f"Target route defect resolved: {target_resolved[0][0]} {target_resolved[0][1]} {target_resolved[0][2]} -> MATCHED"
                     else:
@@ -498,12 +547,18 @@ class PatchVerificationService:
                     None,
                 )
 
-            if matching_adapter:
+            if source_tool == "repolens-python-correctness" and detector_kind == "static_scanner":
+                resolved = replay_python_target(finding, manifest, original_repo_dir, patched_contents)
+                finding_resolved_status = CheckStatus.PASSED if resolved else CheckStatus.FAILED
+                finding_resolved_details = ("Independent source detector replay resolved the recorded targets; runtime behavior is not established."
+                                            if resolved else "Independent source detector replay could not establish resolution.")
+            elif matching_adapter:
                 res = result_map.get(matching_adapter.tool_name)
                 if res and res.status == ToolStatus.COMPLETED:
+                    target_files = {ev.file_path.replace("\\", "/").lstrip("/") for ev in finding.evidences}
                     still_flagged = any(
                         (f.rule_id == detector_id or f.detector_id == detector_id)
-                        and f.evidence.file_path.replace("\\", "/").lstrip("/") == target_file
+                        and f.evidence.file_path.replace("\\", "/").lstrip("/") in target_files
                         for f in res.findings
                     )
                     if still_flagged:
