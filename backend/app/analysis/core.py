@@ -255,13 +255,24 @@ def _hardcoded_credential_findings(path: str, text: str) -> list[StaticFinding]:
     findings: list[StaticFinding] = []
     normalized_path = path.lower().replace("\\", "/")
     is_non_prod = bool(_NON_PROD_CONFIG_RE.search(normalized_path))
-    for line_number, line in enumerate(text.splitlines(), 1):
-        match = _SENSITIVE_ASSIGNMENT.match(line)
-        if not match:
-            continue
-        key = match.group("key")
-        value = _literal_assignment_value(match.group("value"))
-        if not _is_sensitive_assignment_key(key) or value is None or _is_obvious_reference_or_placeholder(value):
+    # Use a structured syntax tree for valid YAML. The bounded lexical
+    # fallback remains useful for templates and other configuration formats,
+    # but the semantic verifier does not confirm unsupported YAML syntax.
+    assignments = None
+    if Path(path).suffix.lower() in {".yaml", ".yml"}:
+        from app.analysis.config_context import ContextUnknown, scalar_assignments
+        try:
+            assignments = scalar_assignments(text)
+        except ContextUnknown:
+            pass
+    if assignments is None:
+        assignments = []
+        for line_number, line in enumerate(text.splitlines(), 1):
+            match = _SENSITIVE_ASSIGNMENT.match(line)
+            if match:
+                assignments.append((match.group("key"), _literal_assignment_value(match.group("value")), line_number, line_number))
+    for key, value, line_number, end_line in assignments:
+        if not _is_sensitive_assignment_key(key) or value is None or len(value) < 8 or _is_obvious_reference_or_placeholder(value):
             continue
         if is_non_prod and not _looks_like_real_secret(value):
             continue
@@ -277,7 +288,7 @@ def _hardcoded_credential_findings(path: str, text: str) -> list[StaticFinding]:
                 evidence=Evidence(
                     file_path=path,
                     start_line=line_number,
-                    end_line=line_number,
+                    end_line=end_line,
                     context_notes=f"sensitive_field={key}; fixed_value=true; value_redacted=true",
                 ),
                 mitigation="Generate and inject the credential through a managed secret reference; rotate any deployed fixed value.",

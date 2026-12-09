@@ -6,6 +6,7 @@ No remote resources, plugins, shell commands, environment expansion or aliases.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 import posixpath
@@ -108,7 +109,7 @@ def _identity(obj):
     return api, kind, metadata["name"], metadata.get("namespace")
 
 
-def _merge(base, patch):
+def _merge(base, patch, field=None):
     if isinstance(patch, dict):
         if not isinstance(base, dict):
             base = {}
@@ -119,11 +120,11 @@ def _merge(base, patch):
             if value is None:
                 result.pop(key, None)
             else:
-                result[key] = _merge(result.get(key), value)
+                result[key] = _merge(result.get(key), value, key)
         return result
     if isinstance(patch, list) and base is not None:
         # Only named-list merges used by common workload fields are supported.
-        if not isinstance(base, list) or not all(isinstance(item, dict) and isinstance(item.get("name"), str) for item in [*base, *patch]):
+        if field not in {"containers", "initContainers", "env", "volumes"} or not isinstance(base, list) or not all(isinstance(item, dict) and isinstance(item.get("name"), str) for item in [*base, *patch]):
             raise ContextUnknown("Ambiguous list patch")
         merged = {item["name"]: item for item in base}
         if len(merged) != len(base) or len({item["name"] for item in patch}) != len(patch):
@@ -131,7 +132,7 @@ def _merge(base, patch):
         for item in patch:
             merged[item["name"]] = _merge(merged.get(item["name"]), item)
         return list(merged.values())
-    return patch
+    return deepcopy(patch)
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,7 @@ class LocalDeploymentContext:
         self.paths = frozenset(paths)
         self.read = read
         self.cache = {}
+        self.render_cache = {}
         self.bytes_read = 0
 
     def documents(self, path):
@@ -171,12 +173,20 @@ class LocalDeploymentContext:
             raise ContextUnknown("Local base unavailable or ambiguous")
         return found[0]
 
+    def rendered(self, path):
+        if path not in self.render_cache:
+            try:
+                self.render_cache[path] = self.render(path)
+            except (ContextUnknown, TypeError, AttributeError, KeyError, ValueError):
+                self.render_cache[path] = None
+        return self.render_cache[path]
+
     def render(self, path, stack=()):
         if path in stack or len(stack) >= 8:
             raise ContextUnknown("Deployment recursion budget")
         docs = self.documents(path)
         if len(docs) != 1 or not isinstance(docs[0], dict) or docs[0].get("kind") != "Kustomization":
-            return [Resource(doc, frozenset({path})) for doc in docs if isinstance(doc, dict)]
+            return [Resource(deepcopy(doc), frozenset({path})) for doc in docs if isinstance(doc, dict)]
         cfg = docs[0]
         allowed = {"apiVersion", "kind", "namespace", "resources", "patches", "images"}
         if set(cfg) - allowed:
@@ -284,7 +294,9 @@ def contextual_workload_note(path: str, rule_id: str, context: LocalDeploymentCo
     notes = []
     for overlay in overlays:
         try:
-            resources = context.render(overlay)
+            resources = context.rendered(overlay)
+            if resources is None:
+                continue
             for resource in resources:
                 if path in resource.origins:
                     fact = workload_fact(resource, rule_id)
