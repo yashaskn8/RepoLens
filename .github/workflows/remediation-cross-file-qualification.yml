@@ -25,11 +25,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 364a5a9121ea9a722ec64691fe92c3ba705b888e
+          ref: 0329054a19c178c6e8afc21f1a690ae703bdc067
           persist-credentials: false
       - name: Verify exact candidate
         shell: bash
-        run: test "$(git rev-parse HEAD)" = 364a5a9121ea9a722ec64691fe92c3ba705b888e
+        run: test "$(git rev-parse HEAD)" = 0329054a19c178c6e8afc21f1a690ae703bdc067
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: "3.12"
@@ -68,10 +68,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 364a5a9121ea9a722ec64691fe92c3ba705b888e
+          ref: 0329054a19c178c6e8afc21f1a690ae703bdc067
           persist-credentials: false
       - name: Verify exact candidate
-        run: test "$(git rev-parse HEAD)" = 364a5a9121ea9a722ec64691fe92c3ba705b888e
+        run: test "$(git rev-parse HEAD)" = 0329054a19c178c6e8afc21f1a690ae703bdc067
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: "3.12"
@@ -99,10 +99,10 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: 364a5a9121ea9a722ec64691fe92c3ba705b888e
+      candidate_sha: 0329054a19c178c6e8afc21f1a690ae703bdc067
 
   production-browser:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       NEXT_PUBLIC_API_BASE_URL: https://api.example.com
@@ -110,10 +110,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 364a5a9121ea9a722ec64691fe92c3ba705b888e
+          ref: 0329054a19c178c6e8afc21f1a690ae703bdc067
           persist-credentials: false
       - name: Confirm exact candidate
-        run: test "$(git rev-parse HEAD)" = 364a5a9121ea9a722ec64691fe92c3ba705b888e
+        run: test "$(git rev-parse HEAD)" = 0329054a19c178c6e8afc21f1a690ae703bdc067
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "20"
