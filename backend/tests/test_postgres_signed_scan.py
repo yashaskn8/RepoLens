@@ -107,6 +107,17 @@ def test_postgres_signed_scan_lifecycle(tmp_path, monkeypatch, deterministic_set
         monkeypatch.setattr(isolated_scan, "os", SimpleNamespace(name="posix", link=os.link))
         monkeypatch.setattr(isolated_scan, "_bounded_file", lambda path, limit: path.read_bytes())
 
+        def fixture_copy(path, target, limit, check):
+            # Windows fixture transport only; production uses the POSIX no-follow path.
+            check()
+            raw = path.read_bytes()
+            assert 0 < len(raw) <= limit
+            with target.open("xb") as output:
+                output.write(raw)
+            return isolated_scan.sha256(raw).hexdigest()
+
+        monkeypatch.setattr(isolated_scan, "_copy_worker_artifact", fixture_copy)
+
         class DispatcherAsyncio:
             def __getattr__(self, name):
                 return getattr(asyncio, name)

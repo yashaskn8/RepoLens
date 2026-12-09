@@ -86,7 +86,7 @@ class WorkSubmissionService:
     ) -> WorkSubmission:
         normalized_kind = work_kind if isinstance(work_kind, WorkKind) else WorkKind(work_kind)
         if normalized_kind in {WorkKind.SCAN, WorkKind.CHANGE_ANALYSIS}:
-            existing_identity = db.query(WorkItemModel.id).filter(
+            existing_identity = db.query(WorkItemModel.resource_profile).filter(
                 WorkItemModel.tenant_id == tenant_id,
                 WorkItemModel.work_kind == normalized_kind.value,
             )
@@ -101,10 +101,20 @@ class WorkSubmissionService:
                         WorkItemModel.external_idempotency_key == external_idempotency_key,
                     )
                 )
-            if existing_identity.first() is None:
+            existing = existing_identity.first()
+            if existing is None:
                 # Preserve legitimate idempotency replay, but do not allow
                 # internal callers or recovery paths to create doomed work.
                 require_acquisition_boundary(self.settings)
+            if normalized_kind == WorkKind.SCAN and resource_profile == ResourceProfile.SMALL_REPO_SCAN:
+                if existing is not None:
+                    # Preserve the original scheduling identity on idempotent replay.
+                    resource_profile = ResourceProfile(existing[0])
+                elif (not self.settings.is_production
+                      and getattr(self.settings, "MAX_ACQUIRED_REPOSITORY_BYTES", 52_428_800) > 52_428_800):
+                    # A new remote repository has no trusted size yet. Reserve the
+                    # large-repository slot before acquisition, not after disk use.
+                    resource_profile = ResourceProfile.LARGE_REPO_SCAN
 
         policy_model = OperationalPolicyService.active(db, tenant_id)
         if policy_model is None:

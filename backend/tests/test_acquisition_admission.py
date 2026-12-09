@@ -187,3 +187,16 @@ def test_production_orphan_recovery_skips_unavailable_acquisition_work(
     assert created == 0
     assert db_session.query(WorkItemModel).filter_by(resource_id="orphan-scan").count() == 0
     assert db_session.get(ScanModel, "orphan-scan").status == "PENDING"
+
+
+def test_local_scan_reserves_large_repository_slot_and_replays(client, db_session):
+    headers = {"Idempotency-Key": "large-profile-replay"}
+    payload = {"repository_url": "https://github.com/example/fixture"}
+    with patch("app.api.routes.scans.DurableWorkDispatcher.nudge"):
+        first = client.post("/api/v1/scans", json=payload, headers=headers)
+        assert first.status_code == 202, first.text
+        work = db_session.query(WorkItemModel).filter_by(resource_id=first.json()["id"]).one()
+        assert work.resource_profile == ResourceProfile.LARGE_REPO_SCAN.value
+        replay = client.post("/api/v1/scans", json=payload, headers=headers)
+        assert replay.status_code == 202, replay.text
+        assert replay.json()["id"] == first.json()["id"]
