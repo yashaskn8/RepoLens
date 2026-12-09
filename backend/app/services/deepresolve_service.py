@@ -4,6 +4,7 @@ import re
 
 from app.agent_runtime.deepresolve_authority import MAX_BYTES, AuthorityUnavailable, Record, run
 from app.agent_runtime.deepresolve_projection import Location
+from app.agent_runtime.deepresolve_source_index import retrieve_source_locations
 from app.artifacts.scan_provenance import repository_identity
 from app.artifacts.service import CanonicalArtifactService
 from app.models.artifact import ArtifactReferenceModel, ArtifactReferenceReleaseModel
@@ -101,7 +102,12 @@ def inspect_finding(db, *, finding, scan, tenant):
                  locations=tuple(Location(ev.file_path, ev.start_line, ev.end_line) for ev in evidences),
                  evidence_payloads=expected, detector_kind=finding.detector_kind,
                  source_tool=finding.source_tool, detector_id=finding.detector_id, load=load)
-    for candidate in result["candidates"] + result["hybrid_candidates"]:
+    source = retrieve_source_locations(db, tenant=tenant, repository_url=scan.repository_url,
+        revision=scan.commit_hash, scan_id=scan.id,
+        anchor_texts=tuple(redact_secrets((ev.code_snippet or "")[:1024] + " " + ev.file_path)
+                           for ev in evidences))
+    result.update(source)
+    for candidate in result["candidates"] + result["hybrid_candidates"] + result["source_candidates"]:
         candidate["file_path"] = redact_secrets(candidate["file_path"])
     # No source code, user instructions, or model-generated content is returned.
     return {**result, "finding_id": finding.id, "revision": scan.commit_hash,

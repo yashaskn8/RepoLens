@@ -1,0 +1,100 @@
+import hashlib
+import json
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from app.agent_runtime.deepresolve_source_index import retrieve_source_locations
+from app.models.intelligence import (
+    IndexEntryModel, IndexFactModel, IndexPinModel, IndexPostingModel,
+    IndexProjectionModel, IndexSnapshotModel, IndexTreeModel,
+)
+from app.models.base import Base
+
+URL = "https://github.com/example/source-index"
+REPOSITORY = hashlib.sha256(json.dumps((URL,), separators=(",", ":")).encode()).hexdigest()
+REV = "a" * 40
+KEY = "b" * 16
+
+
+@pytest.fixture
+def catalog():
+    engine = create_engine("sqlite:///:memory:")
+    tables = [m.__table__ for m in (IndexTreeModel, IndexProjectionModel, IndexEntryModel,
+              IndexSnapshotModel, IndexPinModel, IndexPostingModel, IndexFactModel)]
+    Base.metadata.create_all(engine, tables=tables)
+    with Session(engine) as db:
+        db.add(IndexTreeModel(id="root", tenant_id="t", repository_id=REPOSITORY,
+                              object_id="a" * 40, path="", complete=True))
+        db.add(IndexSnapshotModel(id="snap", tenant_id="t", repository_id=REPOSITORY,
+                                  commit_sha=REV, policy_digest="p", root_tree_id="root",
+                                  status="SEALED", coverage={"entry_limits": {}}))
+        db.add(IndexPinModel(tenant_id="t", referrer_id="scan:scan", snapshot_id="snap"))
+        for pid, tenant, path, frequency in (("active", "t", "actual.py", 2),
+                ("historical", "t", "actual.py", 100), ("foreign", "other", "other.py", 100),
+                ("unreachable", "t", "missing.py", 100)):
+            db.add(IndexProjectionModel(id=pid, tenant_id=tenant, repository_id=REPOSITORY,
+                       content_hash="c" * 64, producer_digest="p", payload={}, payload_bytes=2))
+            db.add(IndexPostingModel(projection_id=pid, tenant_id=tenant, repository_id=REPOSITORY,
+                       token="invoice", chunk_key=KEY, component="root", path=path, frequency=frequency))
+            db.add(IndexFactModel(projection_id=pid, fact_id=KEY, tenant_id=tenant,
+                       repository_id=REPOSITORY, kind="CHUNK", lookup="invoice", path=path,
+                       payload={"file_path": path, "start_line": 5, "end_line": 10, "content_hash": "d" * 64}))
+        db.add(IndexEntryModel(tree_id="root", name="actual.py", path="actual.py",
+                object_id="d" * 40, mode="100644", ordinal=1, projection_id="active",
+                classification="source", reason="indexed", size_bytes=50))
+        db.commit()
+        yield db
+    engine.dispose()
+
+
+def retrieve(db, **overrides):
+    args = dict(tenant="t", repository_url=URL, revision=REV, scan_id="scan", anchor_texts=("invoice.ts",))
+    return retrieve_source_locations(db, **{**args, **overrides})
+
+
+def test_exact_scan_pinned_source_posting(catalog):
+    result = retrieve(catalog)
+    assert result["source_index_status"] == "AVAILABLE_PARTIAL"
+    assert result["source_candidates"] == [{"file_path": "actual.py", "start_line": 5,
+        "end_line": 10, "chunk_ref": f"idx:snap:active:{KEY}", "channel": "SOURCE_POSTINGS"}]
+    assert "SOURCE_BYTES_NOT_REREAD" in result["source_index_limitations"]
+
+
+@pytest.mark.parametrize("overrides", [{"tenant": "other"}, {"scan_id": "wrong"},
+    {"revision": "b" * 40}, {"repository_url": URL + "-other"}])
+def test_scope_mismatch(catalog, overrides):
+    assert retrieve(catalog, **overrides)["source_candidates"] == []
+
+
+def test_sealed_boundary(catalog):
+    snapshot = catalog.get(IndexSnapshotModel, "snap")
+    snapshot.coverage = {"entry_limits": {"root": 0}}
+    catalog.commit()
+    assert retrieve(catalog)["source_candidates"] == []
+
+
+def test_wrong_producer_and_forged_location(catalog):
+    projection = catalog.get(IndexProjectionModel, "active")
+    projection.producer_digest = "different"
+    catalog.commit()
+    assert retrieve(catalog)["source_candidates"] == []
+    projection.producer_digest = "p"
+    fact = catalog.get(IndexFactModel, ("active", KEY))
+    fact.payload = {**fact.payload, "file_path": "different.py"}
+    catalog.commit()
+    assert retrieve(catalog)["source_candidates"] == []
+
+
+def test_budget_unavailable(catalog, monkeypatch):
+    monkeypatch.setattr("app.agent_runtime.deepresolve_source_index.MAX_QUERIES", 1)
+    result = retrieve(catalog)
+    assert result["source_index_status"] == "UNAVAILABLE"
+    assert result["source_candidates"] == []
+
+
+def test_unsealed_snapshot_abstains(catalog):
+    catalog.get(IndexSnapshotModel, "snap").status = "BUILDING"
+    catalog.commit()
+    assert retrieve(catalog)["source_index_status"] == "UNAVAILABLE"

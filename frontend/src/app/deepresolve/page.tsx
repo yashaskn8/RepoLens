@@ -9,9 +9,10 @@ import { apiFetch, apiErrorFromResponse } from '@/lib/api';
 type Candidate = { file_path: string; start_line: number; end_line: number; kind: string;
   trail: { ref: string; relationship: string; direction: string }[] };
 type HybridCandidate = { file_path: string; start_line: number; end_line: number; kind: string; node_ref: string; channels: string[] };
+type SourceCandidate = { file_path: string; start_line: number; end_line: number; chunk_ref: string; channel: string };
 type Investigation = { finding_id: string; revision: string; analysis_mode: string;
   status: string; root_cause: string | null; recommendation: string | null;
-  candidates: Candidate[]; hybrid_candidates?: HybridCandidate[]; limitations: string[]; cause_evidence?: string[]; edges_examined: number };
+  candidates: Candidate[]; hybrid_candidates?: HybridCandidate[]; source_candidates?: SourceCandidate[]; source_index_status?: string; source_index_limitations?: string[]; limitations: string[]; cause_evidence?: string[]; edges_examined: number };
 
 function Result({ findingId }: { findingId: string }) {
   const [result, setResult] = useState<Investigation | null>(null);
@@ -53,6 +54,14 @@ function Result({ findingId }: { findingId: string }) {
         {candidate.file_path}:{candidate.start_line}–{candidate.end_line} ({candidate.kind})
         <div>{candidate.channels.join(' · ')} · {candidate.node_ref}</div>
       </li>)}</ol>
+    </section> : null}
+    {result.source_index_status ? <section><h2>Source index navigation</h2>
+      <p>{result.source_index_status} · Bounded source-derived postings, not independently verified source bytes or causes.</p>
+      <ol>{result.source_candidates?.map(candidate => <li key={candidate.chunk_ref}>
+        {candidate.file_path}:{candidate.start_line}–{candidate.end_line}
+        <div>{candidate.chunk_ref}</div>
+      </li>)}</ol>
+      <p>{result.source_index_limitations?.join(', ')}</p>
     </section> : null}
     <section><h2>Limitations</h2><p>{result.limitations.join(', ')}</p>
       <p>Runtime behavior and repair correctness have not been established by this investigation. No code was modified.</p></section>
