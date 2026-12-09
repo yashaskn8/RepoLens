@@ -14,7 +14,7 @@ from app.planning.validator import validate_fix_plan
 
 
 def supports_model_free_patch(finding):
-    return supports_model_free_plan(finding) and finding.detector_id in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL", "MUTABLE_DEFAULT_MUTATION"}
+    return supports_model_free_plan(finding) and finding.detector_id in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL", "MUTABLE_DEFAULT_MUTATION", "BROAD_EXCEPTION_SWALLOW"}
 
 
 def build_model_free_patch(finding, plan, sources, manifest):
@@ -42,6 +42,26 @@ def build_model_free_patch(finding, plan, sources, manifest):
                if x.rule_id == finding.detector_id and x.evidence.start_line == line]
     if len(matches) != 1:
         unavailable()
+    if finding.detector_id == "BROAD_EXCEPTION_SWALLOW":
+        # Explicitly propose propagation, not a claim that callers tolerate it.
+        # Only a single pass in an independently detected broad handler.
+        handlers = [node for node in ast.walk(tree) if isinstance(node, ast.ExceptHandler)
+                    and node.lineno == line and len(node.body) == 1
+                    and isinstance(node.body[0], ast.Pass)]
+        if len(handlers) != 1:
+            unavailable()
+        handler = handlers[0]
+        statement = handler.body[0]
+        lines = source.splitlines(keepends=True)
+        match = re.fullmatch(r"( +)pass\n", lines[statement.lineno - 1])
+        if not match or statement.end_lineno != statement.lineno or statement.lineno <= line:
+            unavailable()
+        changed = lines.copy()
+        changed[statement.lineno - 1] = match[1] + "raise\n"
+        return _finish(finding, plan, manifest, path, line, lines, changed,
+            "Propagate the caught exception instead of silently discarding it.",
+            "Previously swallowed exceptions will escape this handler. Maintainers must confirm the exception contract and cleanup behavior.")
+
     if finding.detector_id == "MUTABLE_DEFAULT_MUTATION":
         # Only a simple top-level, undecorated function with one literal empty
         # list/dict default; explicitly supplied None changes semantics.
@@ -151,7 +171,7 @@ def _finish(finding, plan, manifest, path, line, lines, changed, explanation, be
             continue
         expected[(rule, start + inserted_lines if start > line else start,
                   end + inserted_lines if end > line else end)] += count
-    if after - expected:
+    if any(rule == finding.detector_id and start == line for rule, start, _ in after) or after - expected:
         raise ValueError("No supported deterministic rewrite for this exact source.")
     diff = "".join(difflib.unified_diff(lines, changed, fromfile="a/" + path, tofile="b/" + path))
     proposal = PatchProposal(

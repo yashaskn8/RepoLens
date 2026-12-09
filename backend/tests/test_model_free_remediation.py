@@ -125,3 +125,13 @@ def test_mutable_default_plan_requires_authorized_source():
     plan = build_model_free_plan(finding, manifest=manifest)
     assert plan.validation_report.is_valid
     assert "shared state" in plan.objective
+
+
+def test_unsupported_confirmed_finding_has_review_guidance_not_fake_patch():
+    from app.remediation.capability import remediation_capability
+    finding = _finding(detector_id="UNKNOWN", mitigation_guidance=None)
+    result = remediation_capability(finding, mode="DETERMINISTIC")
+    assert not any(result[key] for key in ("research", "plan", "patch", "revision"))
+    assert "No detector-specific edit" in result["guidance"]
+    finding.mitigation_guidance = "Recorded mitigation"
+    assert remediation_capability(finding, mode="DETERMINISTIC")["guidance"] == "Recorded mitigation"
