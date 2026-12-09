@@ -24,7 +24,7 @@ def _logical_requirements(source: str):
         parts.append(part)
         size += len(part)
         if size > 16_384 or len(parts) > 64:
-            return None
+            raise ValueError("Requirement declaration budget exceeded")
         if continued:
             continue
         text = " ".join(parts)
@@ -35,6 +35,8 @@ def _logical_requirements(source: str):
         text = _HASH_SUFFIX.sub("", text).strip()
         if text and not text.startswith("-") and "--hash" not in text:
             yield first, text
+    if parts:
+        raise ValueError("Incomplete requirement declaration")
 
 
 def exact_pypi_pin_note(path: str, source: str, observation: dict[str, str] | None) -> str | None:
@@ -55,7 +57,11 @@ def exact_pypi_pin_note(path: str, source: str, observation: dict[str, str] | No
     except InvalidVersion:
         return None
     hits = []
-    for number, text in _logical_requirements(source):
+    try:
+        declarations = list(_logical_requirements(source))
+    except ValueError:
+        return None
+    for number, text in declarations:
         try:
             req = Requirement(text)
             specs = list(req.specifier)

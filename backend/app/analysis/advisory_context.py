@@ -76,7 +76,7 @@ def _range_state(events, version):
             if kind == "introduced" and not opened:
                 lower = bound
                 opened = True
-            elif kind in {"fixed", "last_affected", "limit"} and opened and bound is not None:
+            elif kind in {"fixed", "last_affected"} and opened and bound is not None:
                 if lower is not None and bound < lower:
                     return None
                 matched |= (lower is None or version >= lower) and (
@@ -98,7 +98,7 @@ def evaluate_advisory(records, advisory_id: str | None, observation: dict[str, s
     if str(obs.get("ecosystem", "")).lower() not in {"pypi", "pip", "pipenv"}:
         return None
     name, raw = obs.get("pkg_name"), obs.get("installed")
-    if not advisory_id or not name or not raw:
+    if not advisory_id or not name or not raw or not isinstance(name, str) or not isinstance(raw, str):
         return None
     try:
         version = Version(raw)
@@ -142,7 +142,7 @@ def evaluate_advisory(records, advisory_id: str | None, observation: dict[str, s
                 states.append(None)
             else:
                 states.append(_range_state(interval.get("events"), version))
-    if True in states:
+    if True in states and None not in states:
         return AdvisoryMatch("RANGE_MATCH", "Independent digest-pinned advisory record includes this declared package version; platform, installation and reachability remain unresolved.")
     if states and all(state is False for state in states):
         return AdvisoryMatch("NO_RANGE_MATCH", "Supported entries in the pinned advisory record do not include this version; this is not a general clean-security conclusion.")
