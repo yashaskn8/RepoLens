@@ -162,3 +162,15 @@ def test_non_zip_with_matching_digest_is_rejected(bundle, tmp_path):
     with pytest.raises(HandoffError, match="Malformed"):
         materialize_snapshot(artifact, hashlib.sha256(artifact.read_bytes()).hexdigest(), binding, dst)
     assert not list(dst.iterdir())
+
+
+def test_bounded_bundle_copy_checks_size_and_digest(monkeypatch):
+    from io import BytesIO
+    from app.execution import snapshot_handoff
+
+    monkeypatch.setattr(snapshot_handoff, "MAX_BUNDLE_BYTES", 4)
+    target = BytesIO()
+    assert snapshot_handoff.copy_bounded_bundle(BytesIO(b"1234"), target) == hashlib.sha256(b"1234").hexdigest()
+    assert target.getvalue() == b"1234"
+    with pytest.raises(HandoffError, match="size"):
+        snapshot_handoff.copy_bounded_bundle(BytesIO(b"12345"), BytesIO())

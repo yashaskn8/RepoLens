@@ -705,3 +705,14 @@ def test_large_asset_acquisition_keeps_source_analysis_budget(tmp_path):
             max_total_bytes=settings.MAX_TOTAL_SOURCE_BYTES,
             max_git_object_bytes=settings.MAX_GIT_OBJECT_BYTES,
         )
+
+
+def test_worker_acquisition_preserves_qualified_limits(monkeypatch):
+    from app.core.config import Settings
+    from app.ingestion.clone import acquisition_byte_limits
+
+    settings = Settings(_env_file=None)
+    monkeypatch.delenv("REPOLENS_STAGING_PUBLIC_GIT", raising=False)
+    assert acquisition_byte_limits(settings) == (100 * 1024**2, 1024**3, 512 * 1024**2)
+    monkeypatch.setenv("REPOLENS_STAGING_PUBLIC_GIT", "1")
+    assert acquisition_byte_limits(settings) == (1024**2, 50 * 1024**2, 64 * 1024**2)
