@@ -8,6 +8,7 @@ from typing import Any
 from unicodedata import category
 
 from app.agent_runtime.deepresolve_search import Link, search
+from app.agent_runtime.deepresolve_hybrid import Document, retrieve
 
 MAX_NODES = 20_000
 MAX_EDGES = 50_000
@@ -38,7 +39,7 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
                 detector_id: str | None, graph_artifact_id: str,
                 contract_artifact_id: str) -> dict:
     result = {"status": "UNKNOWN", "root_cause": None, "recommendation": None,
-              "candidates": [], "limitations": ["STATIC_EVIDENCE_ONLY"], "edges_examined": 0}
+              "candidates": [], "hybrid_candidates": [], "limitations": ["STATIC_EVIDENCE_ONLY"], "edges_examined": 0}
     limitations = set(result["limitations"])
 
     def finish():
@@ -103,6 +104,7 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
                    adjacency={k: tuple(v) for k, v in adjacency.items()}, seeds=tuple(seeds))
     limitations.update(found.limitations)
     result["edges_examined"] = found.edges_examined
+    replayed = []
     for candidate in found.candidates:
         n = by_id[candidate.node]
         if not valid_location(n.get("file_path"), n.get("start_line"), n.get("end_line")):
@@ -122,8 +124,30 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
             current = link.target
         else:
             if current == candidate.node:
+                replayed.append(candidate.node)
                 result["candidates"].append({"file_path": n["file_path"], "start_line": n["start_line"],
                                              "end_line": n["end_line"], "kind": n["kind"], "trail": trail})
+    # Retrieval-only channel: use canonical node metadata, not arbitrary source
+    # text or detector prose. No hybrid result participates in the cause rule.
+    documents = []
+    node_refs = {}
+    for index, n in enumerate(nodes):
+        if not valid_location(n.get("file_path"), n.get("start_line"), n.get("end_line")):
+            continue
+        metadata = n.get("metadata")
+        route = ""
+        if isinstance(metadata, dict) and n["kind"] in {"ROUTE", "FRONTEND_REQUEST"}:
+            value = metadata.get("path" if n["kind"] == "ROUTE" else "url")
+            if isinstance(value, str) and len(value) <= 1024:
+                route = value
+        label = n.get("label")
+        documents.append(Document(n["id"], n["file_path"], label if isinstance(label, str) else "", route))
+        node_refs[n["id"]] = f"{graph_artifact_id}:node:{index}"
+    for node, channels in retrieve(tuple(documents), tuple(seeds), tuple(replayed)):
+        n = by_id[node]
+        result["hybrid_candidates"].append({"file_path": n["file_path"], "start_line": n["start_line"],
+            "end_line": n["end_line"], "kind": n["kind"], "node_ref": node_refs[node],
+            "channels": list(channels)})
     # This narrow rule describes a positive recorded mismatch, never global absence
     # of routes, runtime failure, or the maintainer's intended repair.
     report = contract.get("contract_match_report")

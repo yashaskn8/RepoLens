@@ -117,3 +117,17 @@ def test_non_displayable_location_rejected():
     assert not valid_location("bad\u202e.py", 1, 1)
     assert not valid_location("bad\x7f.py", 1, 1)
     assert valid_location("src/café.py", 1, 1)
+
+
+def test_hybrid_navigation_never_confirms_a_disconnected_cause():
+    args = case()
+    args["graph"]["edges"] = []
+    args["graph"]["nodes"].append({"id": "related", "kind": "SYMBOL", "file_path": "items.py",
+        "start_line": 1, "end_line": 3, "label": "items"})
+    result = investigate(**args)
+    assert result["root_cause"] is None
+    assert result["status"] == "UNKNOWN"
+    route = next(row for row in result["hybrid_candidates"] if row["file_path"] == "api.py")
+    assert route["node_ref"] == "g:node:1"
+    assert "GRAPH" not in route["channels"]
+    assert "EXACT_METADATA" in route["channels"]

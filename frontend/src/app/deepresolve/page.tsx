@@ -8,9 +8,10 @@ import { apiFetch, apiErrorFromResponse } from '@/lib/api';
 
 type Candidate = { file_path: string; start_line: number; end_line: number; kind: string;
   trail: { ref: string; relationship: string; direction: string }[] };
+type HybridCandidate = { file_path: string; start_line: number; end_line: number; kind: string; node_ref: string; channels: string[] };
 type Investigation = { finding_id: string; revision: string; analysis_mode: string;
   status: string; root_cause: string | null; recommendation: string | null;
-  candidates: Candidate[]; limitations: string[]; cause_evidence?: string[]; edges_examined: number };
+  candidates: Candidate[]; hybrid_candidates?: HybridCandidate[]; limitations: string[]; cause_evidence?: string[]; edges_examined: number };
 
 function Result({ findingId }: { findingId: string }) {
   const [result, setResult] = useState<Investigation | null>(null);
@@ -46,6 +47,13 @@ function Result({ findingId }: { findingId: string }) {
         {candidate.trail.map((edge, step) => <div key={step}>{edge.relationship} · {edge.direction} · {edge.ref}</div>)}
       </li>)}</ol>
     </section>
+    {result.hybrid_candidates?.length ? <section><h2>Hybrid retrieval candidates</h2>
+      <p>Ranked by metadata relevance and graph navigation; not independently verified causes.</p>
+      <ol>{result.hybrid_candidates.map(candidate => <li key={candidate.node_ref}>
+        {candidate.file_path}:{candidate.start_line}–{candidate.end_line} ({candidate.kind})
+        <div>{candidate.channels.join(' · ')} · {candidate.node_ref}</div>
+      </li>)}</ol>
+    </section> : null}
     <section><h2>Limitations</h2><p>{result.limitations.join(', ')}</p>
       <p>Runtime behavior and repair correctness have not been established by this investigation. No code was modified.</p></section>
   </div>;

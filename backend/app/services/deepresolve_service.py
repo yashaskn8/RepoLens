@@ -101,7 +101,7 @@ def inspect_finding(db, *, finding, scan, tenant):
                  locations=tuple(Location(ev.file_path, ev.start_line, ev.end_line) for ev in evidences),
                  evidence_payloads=expected, detector_kind=finding.detector_kind,
                  source_tool=finding.source_tool, detector_id=finding.detector_id, load=load)
-    for candidate in result["candidates"]:
+    for candidate in result["candidates"] + result["hybrid_candidates"]:
         candidate["file_path"] = redact_secrets(candidate["file_path"])
     # No source code, user instructions, or model-generated content is returned.
     return {**result, "finding_id": finding.id, "revision": scan.commit_hash,
