@@ -260,8 +260,8 @@ class RepositorySnapshotService:
                     workspace_path,
                     cleaned_sha,
                     max_files=int(self.settings.MAX_REPO_FILES),
-                    max_file_bytes=int(self.settings.MAX_FILE_SIZE_BYTES),
-                    max_total_bytes=int(self.settings.MAX_TOTAL_SOURCE_BYTES),
+                    max_file_bytes=int(getattr(self.settings, "MAX_ACQUIRED_BLOB_BYTES", self.settings.MAX_FILE_SIZE_BYTES)),
+                    max_total_bytes=int(getattr(self.settings, "MAX_ACQUIRED_REPOSITORY_BYTES", self.settings.MAX_TOTAL_SOURCE_BYTES)),
                     max_git_object_bytes=int(self.settings.MAX_GIT_OBJECT_BYTES),
                     timeout_seconds=min(int(timeout), 60),
                 )

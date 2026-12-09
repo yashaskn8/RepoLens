@@ -242,7 +242,10 @@ class Settings(BaseSettings):
 
     # Repository Ingestion Limits
     CLONE_TIMEOUT_SECONDS: int = 120
-    MAX_GIT_OBJECT_BYTES: int = Field(default=67_108_864, ge=1_048_576, le=536_870_912)
+    MAX_GIT_OBJECT_BYTES: int = Field(default=536_870_912, ge=1_048_576, le=536_870_912)
+    # Acquisition limits are independent of bounded source readers.
+    MAX_ACQUIRED_BLOB_BYTES: int = Field(default=104_857_600, ge=1, le=104_857_600)
+    MAX_ACQUIRED_REPOSITORY_BYTES: int = Field(default=1_073_741_824, ge=1, le=1_073_741_824)
     MAX_REPO_FILES: int = 5000
     MAX_FILE_SIZE_BYTES: int = 1_048_576  # 1 MB
     MAX_TOTAL_SOURCE_BYTES: int = 52_428_800  # 50 MB global source budget

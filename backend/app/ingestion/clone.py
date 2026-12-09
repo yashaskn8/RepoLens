@@ -819,8 +819,8 @@ def clone_repository(
             dest_dir,
             "HEAD",
             max_files=int(settings.MAX_REPO_FILES),
-            max_file_bytes=int(settings.MAX_FILE_SIZE_BYTES),
-            max_total_bytes=int(settings.MAX_TOTAL_SOURCE_BYTES),
+            max_file_bytes=int(getattr(settings, "MAX_ACQUIRED_BLOB_BYTES", settings.MAX_FILE_SIZE_BYTES)),
+            max_total_bytes=int(getattr(settings, "MAX_ACQUIRED_REPOSITORY_BYTES", settings.MAX_TOTAL_SOURCE_BYTES)),
             max_git_object_bytes=int(settings.MAX_GIT_OBJECT_BYTES),
             timeout_seconds=min(timeout, 60),
         )
