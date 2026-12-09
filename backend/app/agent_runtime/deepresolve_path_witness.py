@@ -2,10 +2,11 @@
 import ast
 import operator
 import math
-from itertools import product
+from itertools import chain, product
 
 from app.agent_runtime.deepresolve_affine import candidates
 from app.agent_runtime.deepresolve_interval import candidates as interval_candidates
+from app.agent_runtime.deepresolve_smt import candidates as smt_candidates
 
 MAX_VALUE = 1_000_000
 MAX_STEPS = 192
@@ -165,7 +166,16 @@ def find_witness(source, anchor):
     except (RecursionError, ArithmeticError):
         guided, nonlinear = (), ()
     sampled = (tuple(samples[i] for i in indices) for indices in assignments)
-    for values in dict.fromkeys((*guided, *nonlinear, *sampled)):
+    # Start the optional native solver only if existing candidates did not
+    # reproduce the anchor. Preserve their existing deterministic order.
+    def additional():
+        yield from ((values, True) for values in smt_candidates(fn, names, anchor, MAX_VALUE))
+
+    seen = set()
+    for values, from_smt in chain(((values, False) for values in dict.fromkeys((*guided, *nonlinear, *sampled))), additional()):
+        if values in seen:
+            continue
+        seen.add(values)
         env = {n: (v, frozenset()) for n, v in zip(names, values)}
         steps, trace = 0, []
         conditions = set()
@@ -412,6 +422,8 @@ def find_witness(source, anchor):
                     witness['finalizer_entries'] = finalizer_entries
                 if index != len(trace) - 1:
                     witness['fault_index'] = index
+                if from_smt:
+                    witness['candidate_solver'] = 'Z3_NATIVE'
                 return witness
         except (Unsupported, RecursionError, ArithmeticError):
             continue
@@ -420,7 +432,7 @@ def find_witness(source, anchor):
 
 def valid_witness(witness, anchor, line_count):
     fields = {'code', 'line', 'column', 'inputs', 'trace', 'dependency_lines'}
-    if not isinstance(witness, dict) or not fields <= set(witness) <= fields | {'loop_headers', 'handled_faults', 'finalizer_entries', 'fault_index'}:
+    if not isinstance(witness, dict) or not fields <= set(witness) <= fields | {'loop_headers', 'handled_faults', 'finalizer_entries', 'fault_index', 'candidate_solver'}:
         return False
     code, line, column, inputs, trace, deps = (witness[k] for k in ('code', 'line', 'column', 'inputs', 'trace', 'dependency_lines'))
     basic = (isinstance(code, str) and code in CODES and type(line) is int and line == anchor
@@ -430,7 +442,7 @@ def valid_witness(witness, anchor, line_count):
             and all(type(n) is int and 1 <= n <= line_count for n in trace)
             and isinstance(deps, list) and len(deps) <= MAX_STEPS
             and all(type(n) is int and n in trace and n != anchor for n in deps) and deps == sorted(set(deps)))
-    if not basic:
+    if not basic or ('candidate_solver' in witness and witness['candidate_solver'] != 'Z3_NATIVE'):
         return False
     entries = witness.get('finalizer_entries', [])
     if ('finalizer_entries' in witness and (not isinstance(entries, list) or not entries

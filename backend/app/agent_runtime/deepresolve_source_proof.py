@@ -177,7 +177,8 @@ def apply_proof(result, proof, *, expected, location, detector_kind, source_tool
                                        | ({"ASSERTIONS_ENABLED_ASSUMPTION"} if witness["code"] == "ASSERTION_FAILED" else set())
                                        | ({"BOUNDED_LOOP_PATH"} if "loop_headers" in witness else set())
                                        | ({"RECORDED_HANDLED_EXCEPTIONS"} if "handled_faults" in witness else set())
-                                       | ({"BOUNDED_FINALIZER_PATH"} if "finalizer_entries" in witness else set()))
+                                       | ({"BOUNDED_FINALIZER_PATH"} if "finalizer_entries" in witness else set())
+                                       | ({"Z3_CANDIDATE_CONCRETE_REPLAY"} if witness.get("candidate_solver") == "Z3_NATIVE" else set()))
     protocol = proof.get("protocol_witness")
     if "conditional_failure" not in result and valid_protocol_witness(protocol, location.start_line, proof["line_count"]):
         result["conditional_failure"] = {**protocol, "file_path": location.file_path,

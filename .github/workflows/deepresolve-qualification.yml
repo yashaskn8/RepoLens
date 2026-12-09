@@ -16,7 +16,7 @@ permissions:
   contents: read
 jobs:
   qualify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -33,6 +33,11 @@ jobs:
       - name: Install locked dependencies
         working-directory: backend
         run: uv sync --locked --extra dev --extra observability
+      - name: Provision required native SMT runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libz3-4=4.8.12-3.1build1
+          dpkg-query -W libz3-4
       - name: Provision existing public corpus at exact revisions
         shell: bash
         run: |
@@ -56,7 +61,7 @@ jobs:
             ip link set lo up
             test "$(ip -o link show | wc -l)" -eq 1
             test -z "$(ip route show)"
-            exec runuser -u "$1" -- env -i HOME="$2" PATH="/usr/bin:/bin" TESTING=true ENVIRONMENT=development AI_EXECUTION_MODE=DETERMINISTIC LOCAL_LLM_ENABLED=false LOCAL_EMBEDDING_ENABLED=false SEMGREP_ENABLED=false TRIVY_ENABLED=false OSV_SCANNER_ENABLED=false GITHUB_DELIVERY_ENABLED=false GITHUB_PR_REVIEW_WRITE_ENABLED=false REPOLENS_OFFLINE_CORPUS="$3" REPOLENS_OFFLINE_REPORT_DIR="$4" REPOLENS_DEEPRESOLVE_QUALIFICATION=1 DEEPRESOLVE_PREVIEW_ENABLED=true "$5" -m pytest -q tests/test_deepresolve_*.py tests/test_offline_public_repository_scans.py --junitxml="$4/results.xml"
+            exec runuser -u "$1" -- env -i HOME="$2" PATH="/usr/bin:/bin" TESTING=true ENVIRONMENT=development AI_EXECUTION_MODE=DETERMINISTIC LOCAL_LLM_ENABLED=false LOCAL_EMBEDDING_ENABLED=false SEMGREP_ENABLED=false TRIVY_ENABLED=false OSV_SCANNER_ENABLED=false GITHUB_DELIVERY_ENABLED=false GITHUB_PR_REVIEW_WRITE_ENABLED=false REPOLENS_OFFLINE_CORPUS="$3" REPOLENS_OFFLINE_REPORT_DIR="$4" REPOLENS_DEEPRESOLVE_QUALIFICATION=1 REPOLENS_REQUIRE_NATIVE_SMT=1 DEEPRESOLVE_PREVIEW_ENABLED=true "$5" -m pytest -q tests/test_deepresolve_*.py tests/test_offline_public_repository_scans.py --junitxml="$4/results.xml"
           ' bash "$USER" "$HOME" "$RUNNER_TEMP/repolens-corpus" "$RUNNER_TEMP/deepresolve-reports" "$PWD/.venv/bin/python"
       - name: Require nonempty real-repository observations
         run: |
