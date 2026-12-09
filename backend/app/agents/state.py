@@ -48,6 +48,7 @@ class AnalysisState(TypedDict, total=False):
     branch: Optional[str]
     # Checkpoint compatibility identity, content-free and generation-bound.
     graph_execution_contract: Dict[str, str]
+    execution_mode_at_start: str
 
     # Structural facts populated by Repository Mapper
     manifest_summary: Dict[str, Any]

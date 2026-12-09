@@ -16,6 +16,7 @@ def test_detector_publication_matches_actual_observation_and_claim():
     candidate = scanner_candidates([observed], scan_id=scan)[0]
     gate = DetectorPublicationIndex([observed], [], scan)
     assert gate.supports(candidate)
+    assert not gate.supports(candidate.model_copy(update={"scan_id": uuid4()}))
     assert not gate.supports(candidate.model_copy(update={"severity": Severity.HIGH}))
     assert not DetectorPublicationIndex([], [], scan).supports(candidate)
 
@@ -27,3 +28,20 @@ def test_incomplete_scanner_authority_disables_reuse():
     values["scanner_config"] = None
     assert authority_digest(values) is None
     assert compatibility_digest(values) is None
+
+
+def test_contract_publication_accepts_only_neutral_recorded_fact():
+    from app.agents.deterministic import contract_candidates
+    from app.graph.schemas import ContractMatchStatus, RouteContractMatch
+    from app.services.detector_publication import neutral_contract_claim
+    scan = uuid4()
+    match = RouteContractMatch(frontend_request_id="fixture", frontend_method="GET",
+        frontend_url="/fixture", frontend_file="fixture.ts", frontend_line=1,
+        status=ContractMatchStatus.UNMATCHED_FRONTEND_REQUEST)
+    candidate = contract_candidates([match], scan_id=scan)[0]
+    candidate.title, candidate.description = neutral_contract_claim(candidate)
+    candidate.severity = Severity.INFO
+    candidate.mitigation_guidance = None
+    gate = DetectorPublicationIndex([], [match], scan)
+    assert gate.supports(candidate)
+    assert not gate.supports(candidate.model_copy(update={"description": "Unrelated conclusion"}))

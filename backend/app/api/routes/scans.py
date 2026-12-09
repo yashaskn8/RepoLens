@@ -665,7 +665,13 @@ async def execute_background_scan(
         )
         _commit_scan_execution(db, scan_id=scan_id, tenant_id=tenant_id)
 
-        # 6. Check for terminal workflow failure
+        # 6. Check for terminal workflow failure and incompatible model provenance.
+        if settings.AI_EXECUTION_MODE == "DETERMINISTIC":
+            from app.agent_runtime.deterministic_harness import inference_evidence_conflicts
+            if inference_evidence_conflicts(final_state):
+                final_state = {**final_state, "status": "FAILED", "errors": [
+                    "Deterministic execution contains incompatible model provenance."],
+                }
         if final_state.get("status") == "FAILED":
             scan_model.status = ScanStatus.FAILED.value
             scan_model.completed_at = _utc_now()
@@ -730,6 +736,9 @@ async def execute_background_scan(
             # explicit CONFIRMED verdict with source re-read from the exact
             # repository snapshot can enter canonical persistence.
             if str(verdict or "").upper() != VerificationVerdict.CONFIRMED.value or not canonical_evidences:
+                excluded_candidate_keys.add(str(f.id))
+                continue
+            if f.detector_kind in {"static_scanner", "deterministic_secret", "contract_matcher"} and len(canonical_evidences) != len(f.evidences):
                 excluded_candidate_keys.add(str(f.id))
                 continue
             if f.detector_id == CROSS_FILE_COROUTINE_DETECTOR and (
@@ -928,6 +937,12 @@ async def execute_background_scan(
             # not only the earlier indexing-stage snapshot.
             existing_meta["index_coverage"] = dict(persistent_index.stats)
             existing_meta["retrieval_coverage"] = dict(persistent_index.query_coverage)
+        if settings.AI_EXECUTION_MODE == "DETERMINISTIC":
+            from app.agent_runtime.deterministic_harness import build_agent_report
+            existing_meta["deterministic_agent_report"] = build_agent_report(
+                final_state, evidence_store.scanner_results, existing_meta,
+                graph=graph_data, scan_id=scan_id, commit_sha=commit_sha,
+            )
         scan_model.model_metadata = existing_meta
         flag_modified(scan_model, "model_metadata")
         _commit_scan_execution(db, scan_id=scan_id, tenant_id=tenant_id)

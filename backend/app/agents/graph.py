@@ -854,6 +854,8 @@ async def run_analysis_workflow(
                     or current_state.values.get("tenant_id") != tenant_id
                     or current_state.values.get("repository_url") != evidence_store.manifest.repository_url
                     or current_state.values.get("graph_execution_contract") != graph_execution_contract
+                    or (settings.AI_EXECUTION_MODE == "DETERMINISTIC" and
+                        current_state.values.get("execution_mode_at_start") != "DETERMINISTIC")
                 )
                 commit_incompatible = (
                     (checkpoint_commit is not None and checkpoint_commit != expected_commit)
@@ -988,6 +990,7 @@ async def run_analysis_workflow(
             "repository_url": evidence_store.manifest.repository_url,
             "commit_hash": evidence_store.manifest.commit_hash,
             "graph_execution_contract": graph_execution_contract,
+            "execution_mode_at_start": settings.AI_EXECUTION_MODE,
             "branch": evidence_store.manifest.branch,
             "manifest_summary": summary,
             "languages": evidence_store.manifest.languages,

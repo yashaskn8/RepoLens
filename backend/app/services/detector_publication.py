@@ -10,6 +10,16 @@ from app.agents.deterministic import scanner_candidates, contract_candidates
 KINDS = {"static_scanner", "deterministic_secret", "contract_matcher"}
 
 
+def neutral_contract_claim(finding):
+    evidence = finding.evidences[0]
+    detector = str(finding.detector_id or "").strip()
+    if len(detector) > 256:
+        detector = detector[:256] + "...[truncated]"
+    return ("Deterministic frontend/API contract mismatch",
+            "RepoLens route-contract analysis detected a mismatch at "
+            f"{evidence.file_path}:{evidence.start_line}. Detector reference: {detector}.")
+
+
 def _key(finding):
     def locator(evidence):
         return (evidence.file_path.replace("\\", "/"), evidence.start_line,
@@ -21,6 +31,7 @@ def _key(finding):
 
 class DetectorPublicationIndex:
     def __init__(self, static_findings, contracts, scan_id):
+        self._scan_id = scan_id
         raw = list(static_findings)
         candidates = scanner_candidates(raw, scan_id=scan_id)
         candidates += scanner_candidates(raw, scan_id=scan_id, python_correctness=True)
@@ -31,6 +42,8 @@ class DetectorPublicationIndex:
             self._observations.setdefault(key, []).append(finding)
 
     def supports(self, finding):
+        if finding.scan_id != self._scan_id:
+            return False
         if finding.detector_kind not in KINDS:
             return True  # other claims retain their existing independent verification gate
         matches = self._observations.get(_key(finding), ())
@@ -38,7 +51,11 @@ class DetectorPublicationIndex:
             return False
         if finding.detector_kind == "contract_matcher":
             # Contract prose is independently normalized in the verifier.
-            return getattr(finding.severity, "value", finding.severity) == "INFO" and finding.category == "integration"
+            title, description = neutral_contract_claim(finding)
+            return (getattr(finding.severity, "value", finding.severity) == "INFO"
+                    and finding.category == "integration"
+                    and finding.title == title and finding.description == description
+                    and finding.mitigation_guidance is None)
         # The scanner's normalized claim must survive unchanged. Source evidence
         # is independently rebuilt by canonicalize_repository_evidences.
         return any(

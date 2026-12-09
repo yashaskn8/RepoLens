@@ -27,6 +27,14 @@ def build_repolens_skills() -> list[a2a_types.AgentSkill]:
     """Return non-sensitive A2A skill descriptors backed by real RepoLens workflows."""
     return [
         a2a_types.AgentSkill(
+            id="inspect-deterministic-agents",
+            name="Inspect Deterministic Agent Coverage",
+            description="Read recorded, tenant-bound agent execution and coverage states; no inference or repository execution.",
+            tags=["deterministic", "agent-harness", "coverage", "read-only"],
+            examples=['{"skill_id":"inspect-deterministic-agents","scan_id":"<uuid>","agent_id":"performance"}'],
+            input_modes=["application/json"], output_modes=["application/json"],
+        ),
+        a2a_types.AgentSkill(
             id="inspect-repository-evidence",
             name="Inspect Repository Evidence",
             description=(

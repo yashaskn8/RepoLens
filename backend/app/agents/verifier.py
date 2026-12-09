@@ -535,12 +535,8 @@ def _confirm_deterministic_detection(finding: Finding) -> bool:
     # current domain object. Publish only the exact neutral mismatch fact;
     # discard model-authored impact, severity, and remediation claims.
     if detector_kind == "contract_matcher":
-        finding.title = "Deterministic frontend/API contract mismatch"
-        finding.description = (
-            "RepoLens route-contract analysis detected a mismatch at "
-            f"{evidence.file_path}:{evidence.start_line}. "
-            f"Detector reference: {_bounded_text(detector_id, 256)}."
-        )
+        from app.services.detector_publication import neutral_contract_claim
+        finding.title, finding.description = neutral_contract_claim(finding)
         finding.severity = Severity.INFO
         finding.mitigation_guidance = None
 

@@ -1,3 +1,4 @@
+from app.core.config import get_settings
 """Security specialist using scanner-grounded evidence and bounded tier routing."""
 
 from typing import Any, Dict, Optional
@@ -35,7 +36,11 @@ async def run_security_agent(
         context_engine = get_scan_context_engine(str(scan_id))
     static_findings = state.get("static_findings", [])
 
-    deterministic_candidates = scanner_candidates(static_findings, scan_id=scan_id)
+    if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+        from app.agent_runtime.deterministic_harness import route_model_free_candidates
+        deterministic_candidates, _role_groups = route_model_free_candidates(static_findings, scan_id=scan_id)
+    else:
+        deterministic_candidates = scanner_candidates(static_findings, scan_id=scan_id)
     raw_flows = state.get("deterministic_security_flow_candidates") or []
     flow_hypotheses = []
     for raw in raw_flows:

@@ -176,6 +176,7 @@ def test_agent_card_discovery_and_etag_caching(client: TestClient) -> None:
     assert card["capabilities"]["extendedAgentCard"] is True
     skill_ids = {s["id"] for s in card["skills"]}
     assert skill_ids == {
+        "inspect-deterministic-agents",
         "inspect-repository-evidence",
         "verify-finding-claims",
         "analyze-repository",
@@ -208,7 +209,7 @@ async def test_official_sdk_client_jsonrpc_and_rest_interop(client: TestClient, 
             preferred_bindings=["JSONRPC"],
         )
         card = await rpc_client.discover_agent_card("http://127.0.0.1:8000")
-        assert len(card.skills) == 5
+        assert len(card.skills) == 6
 
         events = await rpc_client.send_task(
             "http://127.0.0.1:8000",
@@ -454,3 +455,27 @@ async def test_durable_task_store_survives_instance_recreation(client: TestClien
     assert loaded is not None
     assert loaded.id == task.id
     assert loaded.status.state == a2a_types.TaskState.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_deterministic_agent_report_a2a_interop(client, db_session):
+    bearer, user = _mint_bearer_for_default_user(client, db_session)
+    scan, _ = _create_completed_scan_with_finding(db_session, owner_user_id=user.id)
+    from app.agent_runtime.deterministic_harness import build_agent_report
+    scan.model_metadata = {"deterministic_agent_report": build_agent_report(
+        {"model_executions": []}, {}, {}, scan_id=scan.id, commit_sha=scan.commit_hash,
+    )}
+    db_session.commit()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://127.0.0.1:8000") as http_client:
+        rpc = RepoLensA2AClient(allow_loopback=True, httpx_client=http_client,
+                               bearer_token=bearer, preferred_bindings=["JSONRPC"])
+        events = await rpc.send_task("http://127.0.0.1:8000",
+            skill_id="inspect-deterministic-agents",
+            data={"scan_id": scan.id, "agent_id": "performance"}, streaming=True)
+        assert events[-1]["state"] == "TASK_STATE_COMPLETED"
+        result = await rpc.get_task("http://127.0.0.1:8000", events[-1]["task_id"])
+        data = result["artifacts"][0]["parts"][0]["data"]
+        assert data["abstained"] is True
+        assert data["agent_statuses"] == {"performance": "LIMITED"}
+        assert data["model_execution_records"] == 0

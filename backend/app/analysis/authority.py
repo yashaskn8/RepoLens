@@ -109,6 +109,8 @@ def runtime_authorities(
     }
     scanner_sources = [
         root / "analysis" / "service.py",
+        root / "agent_runtime" / "deterministic_harness.py",
+        root / "llm" / "execution_mode.py",
         root / "analysis" / "core.py",
         root / "analysis" / "config_context.py",
         root / "analysis" / "dependency_context.py",
