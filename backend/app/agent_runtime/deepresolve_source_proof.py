@@ -13,6 +13,7 @@ from app.agent_runtime.deepresolve_slice import MAX_AST, MAX_DEPTH, MAX_SITES, M
 
 from app.agent_runtime.deepresolve_module_slice import cross_module_slice, validate_certificate, valid_path
 from app.agent_runtime.deepresolve_path_witness import find_witness, valid_witness
+from app.agent_runtime.deepresolve_protocol import find_protocol_witness, valid_protocol_witness
 from app.agent_runtime.deepresolve_workflow_fact import (WORKFLOW_SOURCE, WORKFLOW_RULE,
     mutable_reference, valid_workflow_path)
 
@@ -76,14 +77,16 @@ def build_proof(source, evidence, *, revision, detector_kind, source_tool, detec
         cross = (cross_module_slice(evidence.file_path, line, load=module_loader, exists=module_exists)
                  if node_count <= MAX_AST and module_loader is not None and module_exists is not None else None)
         witness = find_witness(text, line) if node_count <= MAX_AST else None
-        if not replay_rule and not sites and not cross and not witness:
+        protocol = find_protocol_witness(text, line) if node_count <= MAX_AST else None
+        if not replay_rule and not sites and not cross and not witness and not protocol:
             return None
         return {"version": 1, "evidence_id": str(evidence.id), "file_sha256": digest(source),
                 "snippet_digest": notes["snippet_sha256"], "context_digest": digest(evidence.context_notes.encode("utf-8")),
                 "line_count": len(lines), "replay_rule": replay_rule,
                 "slice_sites": [{"line": site.line, "context": [list(call) for call in site.context]} for site in sites],
                 **({"cross_module": cross} if cross is not None else {}),
-                **({"path_witness": witness} if witness is not None else {})}
+                **({"path_witness": witness} if witness is not None else {}),
+                **({"protocol_witness": protocol} if protocol is not None else {})}
     except (AttributeError, ValueError, TypeError, RecursionError, SyntaxError, ArithmeticError, KeyError, IndexError):
         return None
 
@@ -175,6 +178,16 @@ def apply_proof(result, proof, *, expected, location, detector_kind, source_tool
                                        | ({"BOUNDED_LOOP_PATH"} if "loop_headers" in witness else set())
                                        | ({"RECORDED_HANDLED_EXCEPTIONS"} if "handled_faults" in witness else set())
                                        | ({"BOUNDED_FINALIZER_PATH"} if "finalizer_entries" in witness else set()))
+    protocol = proof.get("protocol_witness")
+    if "conditional_failure" not in result and valid_protocol_witness(protocol, location.start_line, proof["line_count"]):
+        result["conditional_failure"] = {**protocol, "file_path": location.file_path,
+                                         "ref": finding_ref + ":source_proof",
+                                         "kind": "BOUNDED_RESOURCE_PROTOCOL_WITNESS"}
+        result["limitations"] = sorted(set(result["limitations"]) | {"CONDITIONAL_INPUT_ONLY", "NO_INCIDENT_CAUSALITY",
+            "STANDARD_LIBRARY_BINDINGS_ASSUMPTION", "LOCAL_RESOURCE_PROTOCOL_ONLY"}
+            | ({"LEGACY_SQLITE_TRANSACTION_ASSUMPTION"} if protocol["code"] in {
+                "CONNECTION_CLOSED", "TRANSACTION_ALREADY_ACTIVE", "TRANSACTION_NOT_ACTIVE"} else set())
+            | ({"LOCAL_LOCK_NO_EXTERNAL_RELEASE_ASSUMPTION"} if protocol["code"] == "LOCAL_LOCK_REACQUIRE" else set()))
     if (result.get("status") == "UNKNOWN" and proof.get("workflow_rule") == WORKFLOW_RULE
             and detector_kind == "static_scanner" and source_tool == WORKFLOW_SOURCE
             and detector_id == rule_id == WORKFLOW_RULE and valid_workflow_path(location.file_path)):
