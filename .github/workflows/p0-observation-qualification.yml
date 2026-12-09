@@ -15,7 +15,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: c936969425efa6537e2ef08c51bacfee185e9ba4
+      CANDIDATE_SHA: 6a7f01a261c8161a288b5dd7b4f30d8b6cc3488a
       TESTING: "true"
       ENVIRONMENT: development
       GITHUB_DELIVERY_ENABLED: "false"
@@ -43,7 +43,7 @@ jobs:
           uv run --locked --extra dev --extra observability alembic upgrade head
       - name: Focused P0 and existing security regressions
         working-directory: backend
-        run: uv run --locked --extra dev --extra observability python -m pytest -q tests/test_config_context.py tests/test_p0_observation_boundaries.py tests/test_verifier_rigor.py tests/test_adversarial_qualification_regressions.py tests/test_verifier_attestation_bounds.py tests/test_finding_grounding.py tests/test_scanner_adapters.py tests/test_scanner_completeness.py tests/test_agent_security_harness.py --junitxml=../p0-qualification.xml
+        run: uv run --locked --extra dev --extra observability python -m pytest -q tests/test_advisory_context.py tests/test_config_context.py tests/test_p0_observation_boundaries.py tests/test_verifier_rigor.py tests/test_adversarial_qualification_regressions.py tests/test_verifier_attestation_bounds.py tests/test_finding_grounding.py tests/test_scanner_adapters.py tests/test_scanner_completeness.py tests/test_agent_security_harness.py --junitxml=../p0-qualification.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -55,4 +55,4 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: c936969425efa6537e2ef08c51bacfee185e9ba4
+      candidate_sha: 6a7f01a261c8161a288b5dd7b4f30d8b6cc3488a
