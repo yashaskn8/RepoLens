@@ -26,6 +26,10 @@ def terraform_priority(path: str, source: str, rule_id: str | None, start: int, 
         return None
     # This deliberately does not parse HCL expressions or heredocs. Any
     # unsupported syntax in a candidate block prevents independent proof.
+    # Block comments/heredocs can contain entire apparent resource blocks;
+    # refuse this narrow proof rather than interpret embedded text as HCL.
+    if any(token in source for token in ("/*", "*/", "<<")):
+        return None
     lines = source.splitlines()
     for i, line in enumerate(lines):
         if not _RESOURCE.fullmatch(line):
@@ -48,13 +52,13 @@ def terraform_priority(path: str, source: str, rule_id: str | None, start: int, 
                         cidr_line = k
                     elif not _LITERAL_FIELD.fullmatch(entry) and entry.strip():
                         break
-            # Limit structural traversal to simple brace-only nesting. Any
-            # string interpolation or comment with braces is unknown.
-            if '"' in current and ("{" in current or "}" in current) and not _RESOURCE.fullmatch(current):
+            # Ignore braces inside complete quoted strings and line comments;
+            # incomplete quoted expressions are outside this bounded subset.
+            structural = re.sub(r'"(?:\\.|[^"\\])*"', '""', current)
+            structural = structural.split("#", 1)[0].split("//", 1)[0]
+            if structural.count('"') % 2:
                 break
-            if current.strip().startswith(("#", "//", "/*", "*")) and ("{" in current or "}" in current):
-                break
-            depth += current.count("{") - current.count("}")
+            depth += structural.count("{") - structural.count("}")
             if depth <= 0:
                 break
     return None

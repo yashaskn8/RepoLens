@@ -841,9 +841,11 @@ async def execute_background_scan(
                     # advisory/package identities; unknown locators remain distinct.
                     locator = item.get("start_line")
                     package = item.get("package_identity")
-                    identity = (item.get("source_tool"), item.get("detector_id"),
-                                item.get("file_path"), locator, item.get("end_line"),
-                                package, item.get("package_version"))
+                    identity = tuple(str(value or "")[:512] for value in (
+                        item.get("source_tool"), item.get("detector_id"),
+                        item.get("file_path"), locator, item.get("end_line"),
+                        package, item.get("package_version"),
+                    ))
                     if (locator is not None or package) and item.get("source_tool") and item.get("detector_id"):
                         if identity in unresolved_identities:
                             excluded_candidate_keys.add(str(candidate_id or f"diagnostic:{index}"))
