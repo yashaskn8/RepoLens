@@ -172,7 +172,8 @@ def apply_proof(result, proof, *, expected, location, detector_kind, source_tool
                                          "kind": "BOUNDED_PRIMITIVE_PATH_WITNESS"}
         result["limitations"] = sorted(set(result["limitations"]) | {"CONDITIONAL_INPUT_ONLY", "NO_INCIDENT_CAUSALITY"}
                                        | ({"ASSERTIONS_ENABLED_ASSUMPTION"} if witness["code"] == "ASSERTION_FAILED" else set())
-                                       | ({"BOUNDED_LOOP_PATH"} if "loop_headers" in witness else set()))
+                                       | ({"BOUNDED_LOOP_PATH"} if "loop_headers" in witness else set())
+                                       | ({"RECORDED_HANDLED_EXCEPTIONS"} if "handled_faults" in witness else set()))
     if (result.get("status") == "UNKNOWN" and proof.get("workflow_rule") == WORKFLOW_RULE
             and detector_kind == "static_scanner" and source_tool == WORKFLOW_SOURCE
             and detector_id == rule_id == WORKFLOW_RULE and valid_workflow_path(location.file_path)):

@@ -12,6 +12,17 @@ MAX_STEPS = 192
 MAX_SAMPLES = 128
 MAX_LOOP_ITERATIONS = 16
 CODES = {"ZERO_DIVISOR", "INDEX_OUT_OF_RANGE", "NONE_ARITHMETIC", "MISSING_MAPPING_KEY", "UNBOUND_LOCAL", "NONE_SUBSCRIPT", "ASSERTION_FAILED"}
+# Fixed exception hierarchy for the primitive operations modeled below.
+FAULT_TYPES = {
+    "ZERO_DIVISOR": {"ZeroDivisionError", "ArithmeticError"},
+    "INDEX_OUT_OF_RANGE": {"IndexError", "LookupError"},
+    "NONE_ARITHMETIC": {"TypeError"},
+    "MISSING_MAPPING_KEY": {"KeyError", "LookupError"},
+    "UNBOUND_LOCAL": {"UnboundLocalError", "NameError"},
+    "NONE_SUBSCRIPT": {"TypeError"},
+    "ASSERTION_FAILED": {"AssertionError"},
+}
+HANDLER_TYPES = {"Exception", "BaseException"} | set().union(*FAULT_TYPES.values())
 OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
        ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod}
 COMPARE = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
@@ -55,7 +66,7 @@ def find_witness(source, anchor):
         if len(names) > 2 or len(set(names)) != len(names):
             return None
         allowed = (ast.FunctionDef, ast.arguments, ast.arg, ast.Assign, ast.AugAssign, ast.Return, ast.If, ast.Assert, ast.While, ast.For,
-                   ast.Break, ast.Continue, ast.Pass, ast.Call,
+                   ast.Break, ast.Continue, ast.Pass, ast.Call, ast.Try, ast.ExceptHandler,
                    ast.Name, ast.Load, ast.Store, ast.Constant, ast.Tuple, ast.List, ast.Dict, ast.Subscript, ast.BoolOp, ast.And, ast.Or, ast.Is, ast.IsNot,
                    ast.BinOp, ast.UnaryOp, ast.USub, ast.UAdd, ast.Not, ast.Compare,
                    *OPS, ast.Div, *COMPARE)
@@ -89,6 +100,32 @@ def find_witness(source, anchor):
         if (any(isinstance(node, ast.Call) and id(node) not in range_calls for node in ast.walk(fn))
                 or (range_calls and ("range" in local_names or any(f.name == "range" for f in functions)))):
             return None
+        handlers = {}
+        for stmt in statements:
+            if not isinstance(stmt, ast.Try):
+                continue
+            # Finalizers can replace an exception or return; until that control
+            # transfer is modeled, reject the entire function.
+            if stmt.finalbody or not stmt.handlers:
+                return None
+            for index, handler in enumerate(stmt.handlers):
+                if handler.name is not None:
+                    return None
+                if handler.type is None:
+                    if index != len(stmt.handlers) - 1:
+                        return None
+                    names_to_catch = {"BaseException"}
+                else:
+                    nodes = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+                    if not nodes or any(not isinstance(n, ast.Name) or n.id not in HANDLER_TYPES for n in nodes):
+                        return None
+                    names_to_catch = {n.id for n in nodes}
+                    if names_to_catch & (local_names | {f.name for f in functions}):
+                        return None
+                handlers[id(handler)] = names_to_catch
+        recorded_lines = [n.lineno for n in ast.walk(fn) if isinstance(n, (ast.stmt, ast.ExceptHandler))]
+        if len(set(recorded_lines)) != len(recorded_lines):
+            return None
         # Parse-only ASTs can include invalid break/continue statements. Reject
         # them before interpreting any path, including unreachable branches.
         def valid_suite(body, in_loop=False):
@@ -97,6 +134,9 @@ def find_witness(source, anchor):
                     return False
                 if isinstance(stmt, (ast.For, ast.While)):
                     if not valid_suite(stmt.body, True) or not valid_suite(stmt.orelse, in_loop):
+                        return False
+                elif isinstance(stmt, ast.Try):
+                    if not all(valid_suite(body, in_loop) for body in (stmt.body, stmt.orelse, *(h.body for h in stmt.handlers))):
                         return False
                 elif isinstance(stmt, ast.If) and not (valid_suite(stmt.body, in_loop) and valid_suite(stmt.orelse, in_loop)):
                     return False
@@ -130,6 +170,7 @@ def find_witness(source, anchor):
         env = {n: (v, frozenset()) for n, v in zip(names, values)}
         steps, trace = 0, []
         conditions = set()
+        handled_faults = []
 
         def tick():
             nonlocal steps
@@ -235,6 +276,27 @@ def find_witness(source, anchor):
                     signal = suite(stmt.body if test else stmt.orelse, control | deps | {stmt.lineno})
                     if signal is not None:
                         return signal
+                elif isinstance(stmt, ast.Try):
+                    try:
+                        signal = suite(stmt.body, control | {stmt.lineno})
+                    except Fault as fault:
+                        types = FAULT_TYPES[fault.code] | {"Exception", "BaseException"}
+                        handler = next((h for h in stmt.handlers if handlers[id(h)] & types), None)
+                        if handler is None:
+                            raise
+                        if not trace or trace[-1] != fault.line:
+                            raise Unsupported()
+                        tick()
+                        trace.append(handler.lineno)
+                        handled_faults.append({"code": fault.code, "line": fault.line, "handler_line": handler.lineno})
+                        caught = fault.deps | {stmt.lineno, fault.line, handler.lineno}
+                        conditions.update(caught)
+                        signal = suite(handler.body, control | caught)
+                    else:
+                        if signal is None:
+                            signal = suite(stmt.orelse, control | {stmt.lineno})
+                    if signal is not None:
+                        return signal
                 elif isinstance(stmt, (ast.While, ast.For)):
                     header = stmt.lineno
                     if isinstance(stmt, ast.For):
@@ -314,6 +376,8 @@ def find_witness(source, anchor):
                 headers = sorted(loop_headers.intersection(trace))
                 if headers:
                     witness['loop_headers'] = headers
+                if handled_faults:
+                    witness['handled_faults'] = handled_faults
                 return witness
         except (Unsupported, RecursionError, ArithmeticError):
             continue
@@ -322,7 +386,7 @@ def find_witness(source, anchor):
 
 def valid_witness(witness, anchor, line_count):
     fields = {'code', 'line', 'column', 'inputs', 'trace', 'dependency_lines'}
-    if not isinstance(witness, dict) or set(witness) not in (fields, fields | {'loop_headers'}):
+    if not isinstance(witness, dict) or not fields <= set(witness) <= fields | {'loop_headers', 'handled_faults'}:
         return False
     code, line, column, inputs, trace, deps = (witness[k] for k in ('code', 'line', 'column', 'inputs', 'trace', 'dependency_lines'))
     basic = (isinstance(code, str) and code in CODES and type(line) is int and line == anchor
@@ -334,6 +398,18 @@ def valid_witness(witness, anchor, line_count):
             and all(type(n) is int and n in trace[:-1] for n in deps) and deps == sorted(set(deps)))
     if not basic:
         return False
+    if 'handled_faults' in witness:
+        records = witness['handled_faults']
+        if not isinstance(records, list) or not 1 <= len(records) <= MAX_STEPS:
+            return False
+        pairs = iter(zip(trace, trace[1:]))
+        for record in records:
+            if (not isinstance(record, dict) or set(record) != {'code', 'line', 'handler_line'}
+                    or not isinstance(record['code'], str) or record['code'] not in CODES
+                    or type(record['line']) is not int or type(record['handler_line']) is not int
+                    or not 1 <= record['line'] < record['handler_line'] <= line_count
+                    or not any(pair == (record['line'], record['handler_line']) for pair in pairs)):
+                return False
     if 'loop_headers' not in witness:
         return len(set(trace)) == len(trace) and trace == sorted(trace)
     headers = witness['loop_headers']
