@@ -37,6 +37,7 @@ CASES = [
 
 # Independent production-source coverage observations, not labeled accuracy cases.
 PRODUCTION_PORTFOLIO = {
+    "wealthgenie": ("wealthgenie", "yashaskn8/Wealthgenie", "69a2470727f265d4303e4f8507eb0735a2a1ad90"),
     "django": ("django", "django/django", "936ffb0bbeae533b8abbd8b8053b3c880e58f6a6"),
     "fastapi": ("fastapi", "fastapi/fastapi", "8e36534d99c08c75ee1cbaa76c2e902235bfe402"),
     "celery": ("celery", "celery/celery", "26ac5f57add029f77c4c667ebc944b78a53e04d8"),
