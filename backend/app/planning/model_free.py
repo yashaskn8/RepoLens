@@ -20,6 +20,11 @@ _RULES = {
         "Establish the intended output normalization contract before deciding whether to carry into the next unit.",
         "Check values just below, at, and above the boundary, including the declared rounding precision, in trusted tests.",
     ),
+    "MUTABLE_DEFAULT_MUTATION": (
+        "A source-issued detector identifies mutation of a shared default collection.",
+        "Confirm whether shared state is intentional; if not, initialize a fresh collection per call while preserving caller-supplied values.",
+        "Verify omitted arguments, explicit arguments, repeated calls and compatibility with the existing signature in trusted tests.",
+    ),
     "BROAD_EXCEPTION_SWALLOW": (
         "A source-issued detector identifies a broad handler that discards caught errors.",
         "Review the intended exception contract and handle expected failures explicitly.",

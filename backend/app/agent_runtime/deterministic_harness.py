@@ -16,6 +16,26 @@ AGENT_IDS = frozenset({
     "verification", "severity", "integrity", "report", "remediation", "resource",
 })
 
+# Scope is an acceptance contract, not an assertion that a specialist ran.
+AGENT_AUTHORITIES = {
+    "orchestrator": "Durable execution state",
+    "repository": "Exact repository revision",
+    "security": "Registered detector evidence",
+    "correctness": "Supported semantic proof",
+    "architecture": "Graph consistency",
+    "dependency": "Version-specific advisory evidence",
+    "performance": "Measured or statically supported observations",
+    "integration": "API and schema contracts",
+    "infrastructure": "Configuration evidence",
+    "concurrency": "Supported asynchronous behavior analysis",
+    "verification": "Independent source attestation",
+    "severity": "Evidence-backed risk classification",
+    "integrity": "Canonical publication records",
+    "resource": "Recorded execution budgets",
+    "report": "Validated execution receipts",
+    "remediation": "Deterministic patch verification",
+}
+
 
 def inference_evidence_conflicts(state):
     if state.get("execution_mode_at_start") not in (None, "DETERMINISTIC"):
@@ -53,12 +73,14 @@ def graph_observations(graph):
     incoming = Counter()
     outgoing = Counter()
     dangling = 0
+    duplicate_relationships = 0
     for edge in graph.edges:
         if edge.source not in nodes or edge.target not in nodes:
             dangling += 1
             continue
         key = (edge.source, edge.target, edge.kind)
         if key in edges:
+            duplicate_relationships += 1
             continue
         edges.add(key)
         if edge.kind.value == "IMPORTS":
@@ -69,6 +91,7 @@ def graph_observations(graph):
     return {"status": "OBSERVED" if graph.complete and not dangling and not duplicate_nodes and counts_match else "LIMITED",
             "nodes": len(nodes), "distinct_relationships": len(edges),
             "dangling_relationships": dangling, "duplicate_node_ids": duplicate_nodes,
+            "duplicate_relationships": duplicate_relationships,
             "reported_counts_match": counts_match,
             "maximum_observed_import_fan_in": max(incoming.values(), default=0),
             "maximum_observed_import_fan_out": max(outgoing.values(), default=0),
@@ -95,7 +118,7 @@ def _recorded_zero_model_provenance(state):
 
 
 def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, commit_sha=None,
-                       reused_from_scan_id=None):
+                       reused_from_scan_id=None, execution_authority=None, canonical_facts=None):
     raw_completed = state.get("completed_nodes")
     completed = set(item for item in raw_completed if isinstance(item, str)) if isinstance(raw_completed, list) else set()
     raw_trace = state.get("workflow_trace")
@@ -106,7 +129,7 @@ def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, c
     agents = {}
 
     def receipt(agent, engine, status, **metrics):
-        agents[agent] = {"engine": engine, "status": status, **metrics}
+        agents[agent] = {"engine": engine, "status": status, "required_authority": AGENT_AUTHORITIES[agent], **metrics}
 
     def node(agent, engine, name, **metrics):
         events = traces.get(name, [])
@@ -193,6 +216,71 @@ def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, c
             index_coverage_recorded=index_recorded,
             manifest_truncated=index.get("manifest_truncated") if index_recorded else None,
             limitation="Index statistics alone do not establish whole-process resource-budget compliance.")
+    # The claim and ledger snapshot are obtained from the execution database,
+    # not from scanner output or caller-provided repository content.
+    if execution_authority is not None:
+        agents["orchestrator"]["durable_attempt"] = {
+            key: execution_authority[key] for key in ("work_item_id", "attempt_id", "work_state")
+        }
+        agents["resource"]["budget_ledger"] = execution_authority["budget"]
+        agents["resource"]["budget_ledger_recorded"] = True
+    else:
+        agents["resource"]["budget_ledger_recorded"] = False
+
+    # Reuse never claims specialist re-execution. OBSERVED remains a coverage
+    # classification rather than a semantic proof or certification.
+    for agent, row in agents.items():
+        row["authority_state"] = "LIMITED" if row["status"] in ("OBSERVED", "LIMITED") else row["status"]
+    if execution_authority is not None and agents["orchestrator"]["status"] == "OBSERVED":
+        agents["orchestrator"]["authority_state"] = "RECORDED"
+    if execution_authority is not None:
+        agents["resource"]["authority_state"] = "RECORDED"
+    if structure["status"] == "OBSERVED" and not structure.get("duplicate_relationships"):
+        agents["architecture"]["authority_state"] = "RECORDED"
+    if (agents["repository"]["status"] == "OBSERVED"
+            and isinstance(commit_sha, str) and len(commit_sha) in (40, 64)
+            and all(ch in "0123456789abcdef" for ch in commit_sha)
+            and metadata.get("repository_revision_artifact_id")):
+        agents["repository"]["authority_state"] = "RECORDED"
+        agents["repository"]["revision_artifact_id"] = metadata["repository_revision_artifact_id"]
+    if (agents["integration"]["status"] == "OBSERVED"
+            and metadata.get("contract_artifact_id")
+            and isinstance(metadata.get("route_contract_coverage"), dict)):
+        agents["integration"]["authority_state"] = "RECORDED"
+        agents["integration"]["contract_artifact_id"] = metadata["contract_artifact_id"]
+    # These are publication-path validated detector facts, not candidate counts.
+    # Missing inventory cannot establish that any specialist proved a finding.
+    if (reused_from_scan_id is None and workflow_completed and valid_counts
+            and isinstance(canonical_facts, list)
+            and len(canonical_facts) == summary["canonical_confirmed_findings"]):
+        role_counts = Counter(candidate_role(fact) for fact in canonical_facts)
+        for role in ("security", "correctness", "integration", "infrastructure",
+                     "performance", "concurrency", "dependency"):
+            agents[role]["published_detector_facts"] = role_counts[role]
+            if role_counts[role] and role != "dependency":
+                agents[role]["authority_state"] = "RECORDED"
+        agents["integrity"]["authority_state"] = "RECORDED"
+        if agents["verification"]["status"] == "OBSERVED":
+            agents["verification"]["authority_state"] = "RECORDED"
+        if agents["report"]["status"] == "OBSERVED":
+            agents["report"]["authority_state"] = "RECORDED"
+    if reused_from_scan_id is None and isinstance(unresolved, dict):
+        observations = unresolved.get("observations")
+        if isinstance(observations, list):
+            advisory_count = sum(isinstance(item, dict)
+                and item.get("source_tool") in ("trivy", "osv", "osv-scanner")
+                and item.get("advisory_range_state") in ("RANGE_MATCH", "NO_RANGE_MATCH")
+                for item in observations)
+            priority_count = sum(isinstance(item, dict)
+                and item.get("source_tool") == "trivy"
+                and item.get("contextual_priority") in ("LOW", "MEDIUM", "HIGH", "CRITICAL")
+                for item in observations)
+            agents["dependency"]["recorded_advisory_range_results"] = advisory_count
+            agents["severity"]["recorded_contextual_priorities"] = priority_count
+            if advisory_count:
+                agents["dependency"]["authority_state"] = "RECORDED"
+            if priority_count:
+                agents["severity"]["authority_state"] = "RECORDED"
     records = state.get("model_executions")
     return {"schema": "deterministic-agents/2", "scan_id": scan_id, "commit_sha": commit_sha,
             "execution_scope": "EXACT_REUSE" if reused_from_scan_id is not None else "WORKFLOW",
@@ -212,6 +300,8 @@ def candidate_role(finding):
         if detector in {"UNAWAITED_ASYNC_CALL", CROSS_FILE_COROUTINE_DETECTOR}:
             return "concurrency"
         return "correctness"
+    if getattr(finding, "detector_kind", None) == "contract_matcher" or finding.category == "integration":
+        return "integration"
     if finding.category in {"dependency", "vulnerability"}:
         return "dependency"
     if finding.category == "misconfiguration":

@@ -13,6 +13,9 @@ _REFERENCES = {
     "ROUNDING_UNIT_BOUNDARY": (
         ("https://docs.python.org/3.12/library/string.html#format-specification-mini-language", "Python 3.12 format specification documentation", "Numeric formatting supports precision and rounding; an application-specific unit normalization contract is separate."),
     ),
+    "MUTABLE_DEFAULT_MUTATION": (
+        ("https://docs.python.org/3.12/reference/compound_stmts.html#function-definitions", "Python 3.12 function definitions", "Default argument expressions are evaluated at definition time; mutations of a shared default can affect subsequent calls."),
+    ),
     "BROAD_EXCEPTION_SWALLOW": (
         ("https://docs.python.org/3.12/tutorial/errors.html#handling-exceptions", "Python 3.12 exception handling documentation", "Handle expected exception types specifically and consider propagating unexpected errors."),
     ),

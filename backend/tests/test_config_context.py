@@ -156,3 +156,7 @@ def test_preparsed_configuration_replay_is_output_equivalent(monkeypatch):
     exclude = {"id": True, "evidence": {"id"}}
     assert [item.model_dump(exclude=exclude) for item in result] == [item.model_dump(exclude=exclude) for item in expected]
     assert _hardcoded_credential_findings("fixture.yaml", text, structured_assignments=[]) == []
+
+def test_reported_openapi_identifier_is_not_a_credential():
+    text = "openapi: 3.1.0\ncomponents:\n  schemas:\n    Credential:\n      properties:\n        credentialId: { type: [string, 'null'] }\n"
+    assert _hardcoded_credential_findings("server/openapi.yaml", text) == []

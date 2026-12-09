@@ -441,3 +441,28 @@ def _assert_production_dispatch_scope(execution_db, monkeypatch, sessions, tenan
     assert claim is not None and claim.work_item_id == scan.work_item_id
     engine.start(claim.work_item_id, claim.lease_token)
     engine.complete(claim.work_item_id, claim.lease_token, outcome=DomainOutcome.COMPLETE, coverage_summary={})
+
+
+def test_scan_authority_records_bound_budget_and_rejects_other_identity(execution_db):
+    from app.agent_runtime.execution_authority import scan_execution_authority
+    from app.execution.context import bind_claim, reset_claim
+
+    engine = DurableExecutionEngine(execution_db, lease_seconds=60)
+    work = engine.enqueue(_request("agent-authority"))
+    claim = engine.claim_next("worker-authority")
+    engine.start(work.work_item_id, claim.lease_token)
+    assert engine.consume_budget(work.work_item_id, claim.lease_token,
+                                 BudgetConsumption(analyzer_seconds=3)).allowed
+    token = bind_claim(claim)
+    try:
+        receipt = scan_execution_authority(execution_db, scan_id="scan-1", tenant_id="tenant-1")
+        assert receipt["work_item_id"] == work.work_item_id
+        assert receipt["attempt_id"] == claim.attempt_id
+        assert receipt["budget"]["usage"]["analyzer_seconds"] == 3
+        assert receipt["budget"]["limits"]["analyzer_seconds"] == 60
+        assert receipt["budget"]["within_recorded_counter_limits"]
+        assert not receipt["budget"]["whole_process_resource_compliance_proven"]
+        assert scan_execution_authority(execution_db, scan_id="scan-2", tenant_id="tenant-1") is None
+        assert scan_execution_authority(execution_db, scan_id="scan-1", tenant_id="other-tenant") is None
+    finally:
+        reset_claim(token)

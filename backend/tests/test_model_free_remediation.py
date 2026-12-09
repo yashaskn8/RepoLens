@@ -101,3 +101,27 @@ def test_plan_requires_analyzed_source_and_valid_location(metadata):
         commit_hash="a" * 40, files=[entry])
     with pytest.raises(ValueError, match="authorized source"):
         build_model_free_plan(_finding(), manifest=manifest)
+
+def test_model_free_capabilities_distinguish_plan_patch_and_retired_rule():
+    from app.remediation.capability import remediation_capability
+    supported = remediation_capability(_finding(), mode="DETERMINISTIC")
+    assert supported["research"] and supported["plan"] and supported["patch"]
+    assert not supported["revision"]
+    mutable = remediation_capability(_finding(detector_id="MUTABLE_DEFAULT_MUTATION"), mode="DETERMINISTIC")
+    assert mutable["research"] and mutable["plan"] and mutable["patch"]
+    retired = _finding(source_tool="repolens-secret", detector_kind="deterministic_secret",
+                       detector_id="iac.security.hardcoded-credentialid",
+                       mitigation_guidance="Obsolete guidance")
+    for mode in ("DETERMINISTIC", "HYBRID"):
+        result = remediation_capability(retired, mode=mode)
+        assert not any(result[key] for key in ("research", "plan", "patch", "revision"))
+        assert result["guidance"] is None and "Rescan" in result["reason"]
+
+
+def test_mutable_default_plan_requires_authorized_source():
+    finding = _finding(detector_id="MUTABLE_DEFAULT_MUTATION")
+    manifest = RepositoryManifest(repository_url="https://github.com/example/repo",
+        commit_hash="a" * 40, files=[FileEntry(path="main.py", language="python", lines_count=3)])
+    plan = build_model_free_plan(finding, manifest=manifest)
+    assert plan.validation_report.is_valid
+    assert "shared state" in plan.objective

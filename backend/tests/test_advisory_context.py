@@ -83,3 +83,9 @@ def test_reusable_pin_index_preserves_duplicate_and_variant_ambiguity():
     assert "line 2" in pins.note(observation("1.0+cpu"))
     duplicate = PythonPinIndex("requirements.txt", "fixture-package==1.0\nfixture-package==1.0")
     assert duplicate.note(observation("1.0")) is None
+
+def test_empty_matching_affected_entry_does_not_prove_exclusion():
+    record = fixture(versions=["1.0"])
+    record["affected"].append({"package": {"ecosystem": "PyPI", "name": "fixture-package"}})
+    assert evaluate_advisory([record], record["id"], observation("2.0")) is None
+    assert evaluate_advisory([record], record["id"], observation("1.0")) is None

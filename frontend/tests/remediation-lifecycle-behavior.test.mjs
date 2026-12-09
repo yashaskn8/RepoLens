@@ -17,7 +17,7 @@ const compiled = ts.transpileModule(source, {
   },
 }).outputText;
 
-function mount() {
+function mount({ availability = async () => ({ mode: 'HYBRID', research: true, plan: true, patch: true, revision: true }) } = {}) {
   const state = [];
   const effects = [];
   let hookIndex = 0;
@@ -56,6 +56,7 @@ function mount() {
     async revisePatch(id, payload) { reviseCalls.push([id, payload]); return child; },
     async approvePatch(id) { approveCalls.push(id); return { ...child, status: 'APPROVED' }; },
     async fetchScanPatches() { return []; },
+    fetchRemediationCapability: availability,
     async listJobs() { return { items: [], next_cursor: null }; },
     async fetchJobResult() { throw Error('unexpected job result fetch'); },
   };
@@ -116,8 +117,12 @@ function mount() {
 
 test('human revision switches every following action to the revised patch identity', async () => {
   const app = mount();
-  app.render();
+  const loading = app.render();
+  assert.equal(app.find(loading, 'HumanReviewControls'), null);
+  assert.equal(app.find(loading, 'PatchCandidatePanel').disabled, true);
+  await new Promise(resolve => setImmediate(resolve));
   let review = app.find(app.render(), 'HumanReviewControls');
+  assert.ok(review, 'Review controls appear after availability resolves');
   assert.equal(review.canRevise, true);
   review.onRevisionFeedbackChange('Use safer validation');
   review = app.find(app.render(), 'HumanReviewControls');
@@ -132,4 +137,30 @@ test('human revision switches every following action to the revised patch identi
   assert.equal(review.canRevise, false);
   await review.onApprove();
   assert.deepEqual(app.approveCalls, ['child-patch']);
+});
+
+test('unavailable deterministic operations never enable generation or revision', async () => {
+  const app = mount({ availability: async () => ({
+    mode: 'DETERMINISTIC', research: true, plan: true, patch: false, revision: false,
+    reason: 'No qualified automatic rewrite exists.',
+  }) });
+  app.render();
+  await new Promise(resolve => setImmediate(resolve));
+  const tree = app.render();
+  assert.equal(app.find(tree, 'ResearchPanel').disabled, false);
+  assert.equal(app.find(tree, 'FixPlanPanel').disabled, false);
+  assert.equal(app.find(tree, 'PatchCandidatePanel').disabled, true);
+  assert.equal(app.find(tree, 'HumanReviewControls').canRevise, false);
+});
+
+test('availability errors fail closed without silently enabling patch controls', async () => {
+  const app = mount({ availability: async () => { throw Error('Availability unavailable'); } });
+  app.render();
+  await new Promise(resolve => setImmediate(resolve));
+  const tree = app.render();
+  assert.equal(app.find(tree, 'PatchCandidatePanel').disabled, true);
+  assert.equal(app.find(tree, 'ResearchPanel').disabled, true);
+  assert.equal(app.find(tree, 'FixPlanPanel').disabled, true);
+  assert.equal(app.find(tree, 'HumanReviewControls'), null);
+  assert.equal(app.find(tree, 'Alert').variant, 'warning');
 });

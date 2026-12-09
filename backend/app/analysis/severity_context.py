@@ -37,6 +37,7 @@ def terraform_priority(path: str, source: str, rule_id: str | None, start: int, 
             continue
         # Only direct resource children in a simple bounded resource body.
         depth = 1
+        matched = False
         for j in range(i + 1, min(len(lines), i + 257)):
             current = lines[j]
             if depth == 1 and _EGRESS.fullmatch(current):
@@ -45,7 +46,7 @@ def terraform_priority(path: str, source: str, rule_id: str | None, start: int, 
                     entry = lines[k]
                     if _CLOSE.fullmatch(entry):
                         if cidr_line is not None and start <= cidr_line + 1 <= end:
-                            return ConfigurationPriority("MEDIUM", "Attested configuration contains unrestricted IPv4 outbound CIDR. This is a network-hardening review priority; deployed exposure and exploitability are not established.")
+                            matched = True
                         break
                     if _CIDR.fullmatch(entry):
                         if cidr_line is not None:
@@ -61,5 +62,7 @@ def terraform_priority(path: str, source: str, rule_id: str | None, start: int, 
                 break
             depth += structural.count("{") - structural.count("}")
             if depth <= 0:
+                if depth == 0 and matched and _CLOSE.fullmatch(current):
+                    return ConfigurationPriority("MEDIUM", "Attested configuration contains unrestricted IPv4 outbound CIDR. This is a network-hardening review priority; deployed exposure and exploitability are not established.")
                 break
     return None
