@@ -81,3 +81,38 @@ def test_workflow_lineage_retains_evidence_without_execution_schema(monkeypatch)
         assert lineage.evidence_digest == workflow_contracts.evidence_digest({"x": 1})
     finally:
         engine.dispose()
+
+
+def test_workflow_lineage_uses_bound_attempt_database(monkeypatch):
+    from types import SimpleNamespace
+    from app.execution.context import bind_claim, bind_execution_session_factory, reset_claim, reset_execution_session_factory
+
+    engine = create_engine("sqlite://")
+    factory = sessionmaker(bind=engine)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE execution_work_items (id TEXT PRIMARY KEY, tenant_id TEXT, "
+            "request_id TEXT, policy_snapshot_id TEXT, resource_type TEXT, resource_id TEXT, created_at DATETIME)"
+        )
+        WorkAttemptModel.__table__.create(connection)
+        connection.exec_driver_sql(
+            "INSERT INTO execution_work_items VALUES "
+            "('current', 'tenant-one', 'request', 'policy', 'SCAN', 'subject', '2025-02-01')"
+        )
+
+    def reject_default_session():
+        raise AssertionError("Nested lineage must use the bound execution database")
+
+    monkeypatch.setattr(workflow_contracts, "SessionLocal", reject_default_session)
+    claim_token = bind_claim(SimpleNamespace())
+    factory_token = bind_execution_session_factory(factory)
+    try:
+        lineage = workflow_contracts.lineage_for_scan(
+            "subject", prompt_template_version="agent/1", output_schema_version=None, evidence={}
+        )
+        assert lineage.work_item_id == "current"
+        assert lineage.tenant_id == "tenant-one"
+    finally:
+        reset_execution_session_factory(factory_token)
+        reset_claim(claim_token)
+        engine.dispose()

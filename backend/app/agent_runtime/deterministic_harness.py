@@ -75,10 +75,32 @@ def graph_observations(graph):
             "runtime_reachability_proven": False}
 
 
-def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, commit_sha=None):
-    completed = set(state.get("completed_nodes") or ())
+def _nonnegative_count(value):
+    return type(value) is int and value >= 0
+
+
+def _recorded_zero_model_provenance(state):
+    budget = state.get("ai_cloud_budget")
+    trace = state.get("workflow_trace")
+    return (
+        state.get("execution_mode_at_start") == "DETERMINISTIC"
+        and state.get("model_executions") == []
+        and isinstance(budget, dict)
+        and all(key in budget for key in ("used_cloud_calls", "used_cloud_tokens"))
+        and isinstance(trace, list) and bool(trace)
+        and all(isinstance(event, dict) and "model_execution_count" in event
+                and "model_identities" in event for event in trace)
+        and not inference_evidence_conflicts(state)
+    )
+
+
+def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, commit_sha=None,
+                       reused_from_scan_id=None):
+    raw_completed = state.get("completed_nodes")
+    completed = set(item for item in raw_completed if isinstance(item, str)) if isinstance(raw_completed, list) else set()
+    raw_trace = state.get("workflow_trace")
     traces = {}
-    for event in state.get("workflow_trace") or []:
+    for event in raw_trace if isinstance(raw_trace, list) else []:
         if isinstance(event, dict) and isinstance(event.get("node"), str):
             traces.setdefault(event["node"], []).append(event)
     agents = {}
@@ -91,8 +113,8 @@ def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, c
         durations = [event.get("duration_ms") for event in events]
         valid_durations = all(type(value) in (int, float) and isfinite(value) and value >= 0 for value in durations)
         status = "NOT_OBSERVED"
-        if name in completed:
-            status = "OBSERVED" if events and valid_durations and all(event.get("status") == "COMPLETED" for event in events) else "LIMITED"
+        if name in completed or events:
+            status = "OBSERVED" if name in completed and events and valid_durations and all(event.get("status") == "COMPLETED" for event in events) else "LIMITED"
         receipt(agent, engine, status, trace_events=len(events),
                 elapsed_ms=sum(durations) if events and valid_durations else None, **metrics)
 
@@ -101,13 +123,17 @@ def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, c
         for name in names:
             result = scanners.get(name)
             if result is not None and result.tool == name:
+                valid = (result.status == ToolStatus.COMPLETED and not result.error_message
+                         and type(result.execution_time_ms) in (int, float)
+                         and isfinite(result.execution_time_ms) and result.execution_time_ms >= 0
+                         and all(finding.tool == name for finding in result.findings))
                 results[name] = {"status": result.status.value,
                                  "diagnostic_present": bool(result.error_message),
-                                 "observations": len(result.findings)}
+                                 "observations": len(result.findings) if valid else None,
+                                 "observation_integrity": valid}
             else:
                 results[name] = {"status": "NOT_OBSERVED"}
-        status = "OBSERVED" if all(r["status"] == ToolStatus.COMPLETED.value and not r.get("diagnostic_present")
-                                   for r in results.values()) else "LIMITED"
+        status = "OBSERVED" if all(r.get("observation_integrity") is True for r in results.values()) else "LIMITED"
         receipt(agent, engine, status, tools=results)
 
     node("orchestrator", "LangGraph + durable execution", "mapper",
@@ -131,7 +157,7 @@ def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, c
         if result.tool != name or result.status != ToolStatus.COMPLETED or result.error_message:
             continue
         for finding in result.findings:
-            if finding.source_tool != PYTHON_CORRECTNESS_SOURCE:
+            if finding.tool != name or finding.source_tool != PYTHON_CORRECTNESS_SOURCE:
                 continue
             detector = finding.detector_id or finding.rule_id
             if detector == "ASYNC_BLOCKING_CALL":
@@ -142,16 +168,22 @@ def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, c
             blocking_delay_observations=performance, runtime_profile_executed=False)
     receipt("concurrency", "Existing coroutine correctness detectors", "LIMITED",
             coroutine_observations=concurrency, synchronization_proof_complete=False)
+    unresolved = metadata.get("unresolved_verification")
+    unresolved_count = unresolved.get("count") if isinstance(unresolved, dict) else None
     node("verification", "Source attestation and rule-specific verification", "verifier",
-         unresolved=metadata.get("unresolved_verification", {}).get("count"))
+         unresolved=unresolved_count if _nonnegative_count(unresolved_count) else None)
     receipt("severity", "Scanner severity and supported contextual priority", "LIMITED",
             limitation="Universal contextual risk calibration is not established.")
     summary = metadata.get("verification_summary")
-    receipt("integrity", "Canonical finding publication", "OBSERVED" if isinstance(summary, dict)
-            and type(summary.get("canonical_confirmed_findings")) is int
-            and summary.get("excluded_noncanonical_findings") == 0 else "LIMITED",
+    valid_counts = (isinstance(summary, dict)
+                    and _nonnegative_count(summary.get("canonical_confirmed_findings"))
+                    and _nonnegative_count(summary.get("excluded_noncanonical_findings"))
+                    and summary["excluded_noncanonical_findings"] == 0)
+    workflow_completed = state.get("status") == "COMPLETED"
+    receipt("integrity", "Canonical finding publication",
+            "OBSERVED" if valid_counts and workflow_completed and reused_from_scan_id is None else "LIMITED",
             counts=summary)
-    receipt("report", "Structured scan metadata", "OBSERVED",
+    receipt("report", "Structured scan metadata", "OBSERVED" if workflow_completed and valid_counts else "LIMITED",
             workflow_status=state.get("status"))
     receipt("remediation", "Model-free planning and patch validation", "NOT_REQUESTED",
             limitation="Separate human-approved workflow; only supported rewrites.")
@@ -163,7 +195,10 @@ def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, c
             limitation="Index statistics alone do not establish whole-process resource-budget compliance.")
     records = state.get("model_executions")
     return {"schema": "deterministic-agents/2", "scan_id": scan_id, "commit_sha": commit_sha,
+            "execution_scope": "EXACT_REUSE" if reused_from_scan_id is not None else "WORKFLOW",
+            "origin_scan_id": reused_from_scan_id,
             "model_execution_records": len(records) if isinstance(records, list) else None,
+            "zero_model_provenance_recorded": _recorded_zero_model_provenance(state),
             "inference_attempts_measured": False,
             "agents": agents}
 

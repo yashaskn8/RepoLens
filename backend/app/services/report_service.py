@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.models.delivery import DeliveryModel
 from app.models.finding import FindingModel
 from app.models.patch import PatchModel
+from app.reporting.truth import is_machine_verified_patch
 from app.models.scan import ScanModel
 from app.models.workflow_event import WorkflowEventModel
 from app.schemas.enums import DeliveryStatus
@@ -747,7 +748,7 @@ class ScanReportService:
 
         # Patch counts
         patches_generated = len(patch_models)
-        patches_verified = sum(1 for p in patch_models if p.status in ("VERIFIED", "APPROVED") or p.machine_verdict == "PASSED")
+        patches_verified = sum(1 for p in patch_models if is_machine_verified_patch(p))
         patches_needing_review = sum(1 for p in patch_models if p.status == "NEEDS_REVIEW" or p.machine_verdict == "NEEDS_REVIEW")
         patches_approved = sum(1 for p in patch_models if p.status == "APPROVED")
         patches_rejected = sum(1 for p in patch_models if p.status == "REJECTED" or p.machine_verdict == "REJECTED")

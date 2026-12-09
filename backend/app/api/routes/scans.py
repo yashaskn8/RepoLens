@@ -604,6 +604,14 @@ async def execute_background_scan(
                 "exhausted": False,
                 "reuse": True,
             }
+            if settings.AI_EXECUTION_MODE == "DETERMINISTIC":
+                from app.agent_runtime.deterministic_harness import build_agent_report
+                graph_meta["deterministic_agent_report"] = build_agent_report(
+                    {"status": "COMPLETED", "model_executions": []},
+                    evidence_store.scanner_results, graph_meta,
+                    graph=graph_data, scan_id=scan_id, commit_sha=commit_sha,
+                    reused_from_scan_id=str(reusable_scan.id),
+                )
             scan_model.model_metadata = graph_meta
             scan_model.status = ScanStatus.COMPLETED.value
             scan_model.completed_at = _utc_now()
