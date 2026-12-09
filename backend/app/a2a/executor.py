@@ -22,6 +22,7 @@ from app.a2a.skills import (
     ASYNC_WORK_SKILLS,
     SkillError,
     execute_inspect_evidence_skill,
+    execute_inspect_agent_report_skill,
     execute_verify_finding_skill,
     parse_skill_request,
     submit_analyze_repository_skill,
@@ -238,6 +239,8 @@ class RepoLensAgentExecutor(AgentExecutor):
         with open_a2a_db_session(call_context=call_context) as db:
             if skill_id == "inspect-repository-evidence":
                 return execute_inspect_evidence_skill(db, params=parsed, current_user=current_user)
+            if skill_id == "inspect-deterministic-agents":
+                return execute_inspect_agent_report_skill(db, params=parsed, current_user=current_user)
             if skill_id == "verify-finding-claims":
                 return execute_verify_finding_skill(db, params=parsed, current_user=current_user)
             raise SkillError("UNSUPPORTED_SKILL", f"Unsupported sync skill '{skill_id}'")

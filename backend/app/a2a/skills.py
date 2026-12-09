@@ -77,6 +77,13 @@ class InspectEvidenceParams(BaseModel):
     limit: int = Field(default=15, ge=1, le=25)
 
 
+class InspectAgentReportParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scan_id: UUID
+    agent_id: str | None = Field(default=None, max_length=32)
+
+
 class VerifyFindingParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -115,6 +122,7 @@ class ProposeRemediationParams(BaseModel):
 
 SKILL_MODELS = {
     "inspect-repository-evidence": InspectEvidenceParams,
+    "inspect-deterministic-agents": InspectAgentReportParams,
     "verify-finding-claims": VerifyFindingParams,
     "analyze-repository": AnalyzeRepositoryParams,
     "analyze-pull-request-impact": AnalyzeChangeParams,
@@ -307,6 +315,26 @@ def execute_inspect_evidence_skill(
         "abstained": abstained,
         "uncertainty_reason": uncertainty_reason,
     }
+
+
+def execute_inspect_agent_report_skill(db: Session, *, params: InspectAgentReportParams,
+                                      current_user: CurrentUser) -> dict[str, Any]:
+    from app.agent_runtime.deterministic_harness import AGENT_IDS
+    scan = get_owned_scan_or_404(db, str(params.scan_id), current_user)
+    if params.agent_id is not None and params.agent_id not in AGENT_IDS:
+        raise InvalidSkillInputError("UNKNOWN_AGENT", "Unknown deterministic agent identifier.")
+    metadata = scan.model_metadata or {}
+    report = metadata.get("deterministic_agent_report")
+    if not isinstance(report, dict) or report.get("schema") != "deterministic-agents/1":
+        return {"skill_id": "inspect-deterministic-agents", "scan_id": scan.id,
+                "abstained": True, "reason": "No deterministic agent report recorded for this scan."}
+    agents = report.get("agents", {})
+    if params.agent_id:
+        agents = {params.agent_id: agents.get(params.agent_id)}
+    return {"skill_id": "inspect-deterministic-agents", "scan_id": scan.id,
+            "commit_hash": scan.commit_hash, "abstained": True,
+            "scope": "Recorded agent execution coverage, not vulnerability proof",
+            "model_execution_records": report.get("model_execution_records"), "agents": agents}
 
 
 def execute_verify_finding_skill(

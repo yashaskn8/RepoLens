@@ -173,6 +173,8 @@ class CapabilityAIGateway:
         return candidates
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
+        from app.llm.execution_mode import require_model_execution_allowed
+        require_model_execution_allowed()
         if request.capability is None:
             raise ValueError("CapabilityAIGateway requires request.capability")
         estimate = self.validate_request_context(request)

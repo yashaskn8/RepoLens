@@ -665,7 +665,13 @@ async def execute_background_scan(
         )
         _commit_scan_execution(db, scan_id=scan_id, tenant_id=tenant_id)
 
-        # 6. Check for terminal workflow failure
+        # 6. Check for terminal workflow failure and incompatible model provenance.
+        if settings.AI_EXECUTION_MODE == "DETERMINISTIC":
+            from app.agent_runtime.deterministic_harness import inference_evidence_conflicts
+            if inference_evidence_conflicts(final_state):
+                final_state = {**final_state, "status": "FAILED", "errors": [
+                    "Deterministic execution contains incompatible model provenance."],
+                }
         if final_state.get("status") == "FAILED":
             scan_model.status = ScanStatus.FAILED.value
             scan_model.completed_at = _utc_now()
@@ -928,6 +934,11 @@ async def execute_background_scan(
             # not only the earlier indexing-stage snapshot.
             existing_meta["index_coverage"] = dict(persistent_index.stats)
             existing_meta["retrieval_coverage"] = dict(persistent_index.query_coverage)
+        if settings.AI_EXECUTION_MODE == "DETERMINISTIC":
+            from app.agent_runtime.deterministic_harness import build_agent_report
+            existing_meta["deterministic_agent_report"] = build_agent_report(
+                final_state, evidence_store.scanner_results, existing_meta,
+            )
         scan_model.model_metadata = existing_meta
         flag_modified(scan_model, "model_metadata")
         _commit_scan_execution(db, scan_id=scan_id, tenant_id=tenant_id)

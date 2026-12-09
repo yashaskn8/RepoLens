@@ -40,3 +40,12 @@ def require_provider_allowed(provider: LLMProvider) -> None:
             provider=provider,
             failure_code=ProviderFailureCode.UNAVAILABLE,
         )
+
+
+def require_model_execution_allowed() -> None:
+    """Reject inference entry before routing, context preparation or adapter use."""
+    if execution_mode() == "DETERMINISTIC":
+        raise LLMError(
+            "Model execution is prohibited in DETERMINISTIC mode.",
+            failure_code=ProviderFailureCode.UNAVAILABLE,
+        )

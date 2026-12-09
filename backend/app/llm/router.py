@@ -247,6 +247,8 @@ class LLMRouter:
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
         """Generate under one logical content-free router span."""
+        from app.llm.execution_mode import require_model_execution_allowed
+        require_model_execution_allowed()
         from app.observability import span
         from opentelemetry.trace import SpanKind
         from app.llm.execution import ExecutionProvenanceStage, observe_execution_stage
