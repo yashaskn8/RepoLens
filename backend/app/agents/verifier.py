@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from app.agents.helpers import extract_json_block
@@ -261,6 +261,7 @@ class _SourceAttestation:
     code_snippet: str
     content_sha256: str
     context_notes: str
+    source_text: str = field(default="", repr=False)
 
 
 def _active_attestation_index(state: AnalysisState, store, repo_dir: str, commit_hash: str):
@@ -459,6 +460,7 @@ def _attest_repository_evidence(
         code_snippet=selected_bytes.decode("utf-8", errors="replace"),
         content_sha256=content_digest,
         context_notes=context_notes,
+        source_text=source_bytes.decode("utf-8", errors="replace"),
     ), ""
 
 
@@ -480,6 +482,10 @@ def _rejection_record(
         "detector_id": finding.detector_id,
         "reported_severity": finding.severity.value,
         "category": finding.category,
+        "package_identity": (finding.scanner_observation or {}).get("pkg_name"),
+        "package_version": (finding.scanner_observation or {}).get("installed"),
+        "start_line": finding.evidences[0].start_line if finding.evidences else None,
+        "end_line": finding.evidences[0].end_line if finding.evidences else None,
     }
 
 
@@ -687,8 +693,18 @@ async def run_verifier_agent(
             tenant_id=str(state.get("tenant_id") or ""),
         )
 
+    from app.analysis.config_context import LocalDeploymentContext, contextual_workload_note
+
+    def read_attested_config(path):
+        source, _ = attest(path, 1, 1)
+        return source.source_text if source is not None else None
+
+    deployment_context = LocalDeploymentContext(
+        (entry.path for entry in getattr(active_manifest, "files", []) if not entry.is_binary and not entry.skipped_reason),
+        read_attested_config,
+    )
     unresolved_without_model = False
-    seen_signatures: Set[Tuple[str, Optional[str], Optional[int]]] = set()
+    seen_signatures: Set[tuple] = set()
     attested_candidate_ids: Set[str] = set()
     candidates_for_llm: List[Tuple[Finding, str, TaskPolicy, str, str]] = []
 
@@ -707,6 +723,22 @@ async def run_verifier_agent(
             continue
 
         file_path = evidence.file_path.replace("\\", "/").strip()
+
+        # Dependency scanner reports are advisory observations. Independently
+        # locate an exact source pin where supported, but never infer runtime
+        # applicability, platform reachability or vulnerability confirmation.
+        if candidate.source_tool in {"trivy", "osv"} and candidate.category in {"vulnerability", "dependency"}:
+            from app.analysis.dependency_context import exact_pypi_pin_note
+            source, _ = attest(file_path, 1, 1)
+            note = exact_pypi_pin_note(file_path, source.source_text, candidate.scanner_observation) if source is not None else None
+            reason = "Advisory observation requires independent affected-range and platform applicability verification."
+            if note:
+                reason += " " + note
+            candidate.verification_verdict = VerificationVerdict.POSSIBLE
+            candidate.verification_reason = reason
+            unresolved_without_model = True
+            rejected_findings.append(_rejection_record(candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason))
+            continue
 
         # An unlocalized scanner observation is not proof at the first line of
         # a file. Keep the original observation unresolved in both modes.
@@ -753,11 +785,20 @@ async def run_verifier_agent(
         if candidate.source_tool == "trivy" and candidate.category == "misconfiguration":
             unresolved_without_model = True
             reason = "Infrastructure scanner observation requires effective configuration and contextual severity verification."
+            if str(candidate.detector_id or "").startswith("KSV-"):
+                contextual_note = contextual_workload_note(attestation.file_path, candidate.detector_id, deployment_context)
+                if contextual_note:
+                    reason += " Scoped configuration context: " + contextual_note
+            from app.analysis.severity_context import terraform_priority
+            priority = terraform_priority(attestation.file_path, attestation.source_text,
+                                           candidate.detector_id, attestation.start_line, attestation.end_line)
             candidate.verification_verdict = VerificationVerdict.POSSIBLE
             candidate.verification_reason = reason
-            rejected_findings.append(_rejection_record(
-                candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason,
-            ))
+            record = _rejection_record(candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason)
+            if priority is not None:
+                record["contextual_priority"] = priority.priority
+                record["reason"] += " " + priority.reason
+            rejected_findings.append(record)
             continue
 
         if (candidate.source_tool == "repolens-secret"
@@ -766,14 +807,26 @@ async def run_verifier_agent(
             # model-supplied prose or redacted evidence. This is not a test
             # of whether a credential is currently valid or deployed.
             from app.analysis.core import _hardcoded_credential_findings
+            if Path(attestation.file_path).suffix.lower() in {".yaml", ".yml"}:
+                from app.analysis.config_context import ContextUnknown, scalar_assignments
+                try:
+                    scalar_assignments(attestation.source_text)
+                except ContextUnknown:
+                    unresolved_without_model = True
+                    rejected_findings.append(_rejection_record(
+                        candidate, verdict=VerificationVerdict.POSSIBLE,
+                        reason="Configuration syntax exceeds supported bounded verification; fixed credential claim remains unresolved.",
+                    ))
+                    continue
             matches = [
                 match for match in _hardcoded_credential_findings(
-                    attestation.file_path, attestation.code_snippet,
+                    attestation.file_path, attestation.source_text,
                 )
                 if match.detector_id == candidate.detector_id
-                and attestation.start_line + match.evidence.start_line - 1 == attestation.start_line
+                and match.evidence.start_line == attestation.start_line
+                and match.evidence.end_line == attestation.end_line
             ]
-            if len(matches) != 1 or attestation.start_line != attestation.end_line:
+            if len(matches) != 1:
                 rejected_findings.append(_rejection_record(
                     candidate, verdict=VerificationVerdict.REJECTED,
                     reason="Attested source does not establish the claimed fixed credential assignment.",
@@ -788,7 +841,11 @@ async def run_verifier_agent(
 
         # 2. Deduplicate against the canonical repository path/range so path
         # aliases cannot evade the publication boundary.
-        sig = (_normalize_title_key(candidate.title), attestation.file_path, attestation.start_line)
+        if candidate.detector_kind in _DETERMINISTIC_DETECTOR_KINDS and candidate.detector_id:
+            sig = (candidate.source_tool, candidate.detector_id, candidate.category, attestation.file_path,
+                   attestation.start_line, attestation.end_line)
+        else:
+            sig = (_normalize_title_key(candidate.title), attestation.file_path, attestation.start_line)
         if sig in seen_signatures:
             rejected_findings.append(_rejection_record(
                 candidate,

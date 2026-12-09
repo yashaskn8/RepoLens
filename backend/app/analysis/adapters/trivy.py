@@ -163,7 +163,8 @@ class TrivyAdapter(BaseScannerAdapter):
                         source_tool="trivy",
                         detector_id=vuln_id,
                         detector_kind="static_scanner",
-                        raw_details={"pkg_name": pkg_name, "installed": installed_ver, "fixed": fixed_ver},
+                        raw_details={"pkg_name": pkg_name, "installed": installed_ver, "fixed": fixed_ver,
+                                     "ecosystem": target_res.get("Type", "")},
                     )
                 )
 

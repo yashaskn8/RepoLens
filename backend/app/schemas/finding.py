@@ -49,6 +49,9 @@ class FindingUpdate(BaseModel):
 class Finding(FindingBase):
     """Canonical domain schema for a Finding."""
 
+    # Scanner-reported identity for diagnostic verification; never a proof by itself.
+    scanner_observation: Optional[dict[str, str]] = None
+
     id: UUID = Field(default_factory=uuid4, description="Unique identifier of the finding")
     scan_id: UUID = Field(..., description="Identifier of the parent scan")
     evidences: List[Evidence] = Field(default_factory=list, description="Associated code evidences")
