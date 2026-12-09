@@ -87,3 +87,41 @@ def test_graph_metrics_do_not_claim_runtime_reachability():
 def test_trace_model_provenance_disagrees_with_zero_model_count():
     assert inference_evidence_conflicts({"model_executions": [],
         "workflow_trace": [{"model_execution_count": 1}]})
+
+
+@pytest.mark.parametrize("state", [
+    {"model_executions": {}},
+    {"ai_cloud_budget": []},
+    {"ai_cloud_budget": {"used_cloud_calls": False}},
+    {"workflow_trace": {}},
+    {"workflow_trace": [{"model_execution_count": False}]},
+    {"workflow_trace": [{"model_identities": ""}]},
+])
+def test_malformed_inference_receipts_are_not_valid_zero_counts(state):
+    assert inference_evidence_conflicts(state)
+
+
+def test_report_uses_actual_osv_tool_identity_and_conservative_resource_scope():
+    names = ("osv-scanner", "trivy", "chainbrain")
+    scanners = {name: ScannerResult(tool=name, status=ToolStatus.COMPLETED) for name in names}
+    result = build_agent_report({}, scanners, {"index_coverage": {"manifest_truncated": True}})
+    assert result["agents"]["dependency"]["status"] == "OBSERVED"
+    assert result["agents"]["resource"]["status"] == "LIMITED"
+    assert result["agents"]["resource"]["manifest_truncated"] is True
+
+
+@pytest.mark.parametrize("duration", [None, -1, float("nan"), float("inf"), True])
+def test_invalid_elapsed_time_cannot_support_observed_receipt(duration):
+    report = build_agent_report({"completed_nodes": ["mapper"],
+        "workflow_trace": [{"node": "mapper", "status": "COMPLETED", "duration_ms": duration}]},
+        {}, {})
+    assert report["agents"]["repository"]["status"] == "LIMITED"
+    assert report["agents"]["repository"]["elapsed_ms"] is None
+
+
+def test_cross_file_coroutine_uses_canonical_specialist_owner():
+    from types import SimpleNamespace
+    from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR, PYTHON_CORRECTNESS_SOURCE
+    from app.agent_runtime.deterministic_harness import candidate_role
+    assert candidate_role(SimpleNamespace(source_tool=PYTHON_CORRECTNESS_SOURCE,
+        detector_id=CROSS_FILE_COROUTINE_DETECTOR)) == "concurrency"

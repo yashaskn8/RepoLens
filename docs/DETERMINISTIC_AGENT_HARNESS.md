@@ -7,3 +7,5 @@ Set AI_EXECUTION_MODE=DETERMINISTIC and keep local LLM/embedding disabled. Route
 The role report distinguishes OBSERVED, LIMITED, NOT_OBSERVED and NOT_REQUESTED. It does not prove universal semantic correctness, full runtime profiling, synchronization safety, comprehensive deployment resolution or arbitrary remediation. No new dependency or agent framework is needed.
 
 Version 2 receipts are bound to the scan ID and immutable commit, distinguish failed/missing execution traces, expose bounded structural graph metrics and return a flat A2A status projection to preserve existing serialization limits. Observed means a supported check ran, not that its entire domain is proven safe.
+
+The receipt projection uses canonical scanner and detector identifiers. Malformed inference counters, invalid elapsed-time values, and missing traces cannot substantiate observed execution; index statistics are explicitly limited resource observations rather than evidence of whole-process resource compliance.

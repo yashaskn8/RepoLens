@@ -7,6 +7,7 @@ runtime projections, never repository instructions.
 """
 from collections import Counter
 from math import isfinite
+from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR, PYTHON_CORRECTNESS_SOURCE
 from app.schemas.static_finding import ToolStatus
 
 AGENT_IDS = frozenset({
@@ -19,18 +20,24 @@ AGENT_IDS = frozenset({
 def inference_evidence_conflicts(state):
     if state.get("execution_mode_at_start") not in (None, "DETERMINISTIC"):
         return True
-    if state.get("model_executions"):
+    records = state.get("model_executions", [])
+    if not isinstance(records, list) or records:
         return True
-    budget = state.get("ai_cloud_budget") or {}
+    budget = state.get("ai_cloud_budget", {})
     if not isinstance(budget, dict):
         return True
     if any(type(budget.get(key, 0)) is not int or budget.get(key, 0) != 0
            for key in ("used_cloud_calls", "used_cloud_tokens")):
         return True
-    for event in state.get("workflow_trace") or []:
+    trace = state.get("workflow_trace", [])
+    if not isinstance(trace, list):
+        return True
+    for event in trace:
         if not isinstance(event, dict):
             return True
-        if event.get("model_identities") or event.get("model_execution_count", 0) != 0:
+        count = event.get("model_execution_count", 0)
+        identities = event.get("model_identities", [])
+        if type(count) is not int or count != 0 or not isinstance(identities, list) or identities:
             return True
     return False
 
@@ -85,7 +92,7 @@ def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, c
         valid_durations = all(type(value) in (int, float) and isfinite(value) and value >= 0 for value in durations)
         status = "NOT_OBSERVED"
         if name in completed:
-            status = "OBSERVED" if events and all(event.get("status") == "COMPLETED" for event in events) else "LIMITED"
+            status = "OBSERVED" if events and valid_durations and all(event.get("status") == "COMPLETED" for event in events) else "LIMITED"
         receipt(agent, engine, status, trace_events=len(events),
                 elapsed_ms=sum(durations) if events and valid_durations else None, **metrics)
 
@@ -115,7 +122,7 @@ def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, c
             structural_metrics=structure,
             candidate_count=len(state.get("deterministic_architecture_candidates") or []),
             limitation="Structural relationships are not independently proven design defects.")
-    scanner_group("dependency", "OSV, Trivy and ChainBrain", ("osv", "trivy", "chainbrain"))
+    scanner_group("dependency", "OSV, Trivy and ChainBrain", ("osv-scanner", "trivy", "chainbrain"))
     scanner_group("infrastructure", "Workflow and configuration checks", ("repolens-workflow-security", "trivy"))
     node("integration", "Deterministic route-contract matcher", "integration")
     # Reuse existing correctness observations; do not run another source pass.
@@ -124,10 +131,12 @@ def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, c
         if result.tool != name or result.status != ToolStatus.COMPLETED or result.error_message:
             continue
         for finding in result.findings:
+            if finding.source_tool != PYTHON_CORRECTNESS_SOURCE:
+                continue
             detector = finding.detector_id or finding.rule_id
             if detector == "ASYNC_BLOCKING_CALL":
                 performance += 1
-            if detector in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL", "python.correctness.cross-file-discarded-coroutine"}:
+            if detector in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL", CROSS_FILE_COROUTINE_DETECTOR}:
                 concurrency += 1
     receipt("performance", "Existing asynchronous correctness detectors", "LIMITED",
             blocking_delay_observations=performance, runtime_profile_executed=False)
@@ -146,8 +155,12 @@ def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, c
             workflow_status=state.get("status"))
     receipt("remediation", "Model-free planning and patch validation", "NOT_REQUESTED",
             limitation="Separate human-approved workflow; only supported rewrites.")
-    receipt("resource", "Durable budgets and index coverage", "OBSERVED" if metadata.get("index_coverage") else "LIMITED",
-            index_coverage_recorded=bool(metadata.get("index_coverage")))
+    index = metadata.get("index_coverage")
+    index_recorded = isinstance(index, dict) and bool(index)
+    receipt("resource", "Durable budgets and index coverage", "LIMITED",
+            index_coverage_recorded=index_recorded,
+            manifest_truncated=index.get("manifest_truncated") if index_recorded else None,
+            limitation="Index statistics alone do not establish whole-process resource-budget compliance.")
     records = state.get("model_executions")
     return {"schema": "deterministic-agents/2", "scan_id": scan_id, "commit_sha": commit_sha,
             "model_execution_records": len(records) if isinstance(records, list) else None,
@@ -157,11 +170,11 @@ def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, c
 
 def candidate_role(finding):
     """Single owner for each normalized candidate; not a semantic verdict."""
-    if finding.source_tool == "repolens-python-correctness":
+    if finding.source_tool == PYTHON_CORRECTNESS_SOURCE:
         detector = finding.detector_id
         if detector == "ASYNC_BLOCKING_CALL":
             return "performance"
-        if detector in {"UNAWAITED_ASYNC_CALL", "CROSS_FILE_UNAWAITED_ASYNC_CALL"}:
+        if detector in {"UNAWAITED_ASYNC_CALL", CROSS_FILE_COROUTINE_DETECTOR}:
             return "concurrency"
         return "correctness"
     if finding.category in {"dependency", "vulnerability"}:
