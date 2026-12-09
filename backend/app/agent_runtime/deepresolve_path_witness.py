@@ -10,6 +10,7 @@ from app.agent_runtime.deepresolve_interval import candidates as interval_candid
 MAX_VALUE = 1_000_000
 MAX_STEPS = 192
 MAX_SAMPLES = 128
+MAX_LOOP_ITERATIONS = 16
 CODES = {"ZERO_DIVISOR", "INDEX_OUT_OF_RANGE", "NONE_ARITHMETIC", "MISSING_MAPPING_KEY", "UNBOUND_LOCAL", "NONE_SUBSCRIPT", "ASSERTION_FAILED"}
 OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
        ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod}
@@ -53,7 +54,8 @@ def find_witness(source, anchor):
         names = [p.arg for p in (*fn.args.posonlyargs, *fn.args.args)]
         if len(names) > 2 or len(set(names)) != len(names):
             return None
-        allowed = (ast.FunctionDef, ast.arguments, ast.arg, ast.Assign, ast.Return, ast.If, ast.Assert,
+        allowed = (ast.FunctionDef, ast.arguments, ast.arg, ast.Assign, ast.AugAssign, ast.Return, ast.If, ast.Assert, ast.While, ast.For,
+                   ast.Break, ast.Continue, ast.Pass, ast.Call,
                    ast.Name, ast.Load, ast.Store, ast.Constant, ast.Tuple, ast.List, ast.Dict, ast.Subscript, ast.BoolOp, ast.And, ast.Or, ast.Is, ast.IsNot,
                    ast.BinOp, ast.UnaryOp, ast.USub, ast.UAdd, ast.Not, ast.Compare,
                    *OPS, ast.Div, *COMPARE)
@@ -68,6 +70,39 @@ def find_witness(source, anchor):
                 if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
                     return None
                 local_names.add(stmt.targets[0].id)
+            elif isinstance(stmt, ast.AugAssign):
+                if not isinstance(stmt.target, ast.Name) or type(stmt.op) not in (*OPS, ast.Div):
+                    return None
+                local_names.add(stmt.target.id)
+        loop_headers = {stmt.lineno for stmt in statements if isinstance(stmt, (ast.While, ast.For))}
+        range_calls = set()
+        for stmt in statements:
+            if isinstance(stmt, ast.For):
+                if not isinstance(stmt.target, ast.Name):
+                    return None
+                local_names.add(stmt.target.id)
+                if isinstance(stmt.iter, ast.Call):
+                    if (not isinstance(stmt.iter.func, ast.Name) or stmt.iter.func.id != "range"
+                            or stmt.iter.keywords or not 1 <= len(stmt.iter.args) <= 3):
+                        return None
+                    range_calls.add(id(stmt.iter))
+        if (any(isinstance(node, ast.Call) and id(node) not in range_calls for node in ast.walk(fn))
+                or (range_calls and ("range" in local_names or any(f.name == "range" for f in functions)))):
+            return None
+        # Parse-only ASTs can include invalid break/continue statements. Reject
+        # them before interpreting any path, including unreachable branches.
+        def valid_suite(body, in_loop=False):
+            for stmt in body:
+                if isinstance(stmt, (ast.Break, ast.Continue)) and not in_loop:
+                    return False
+                if isinstance(stmt, (ast.For, ast.While)):
+                    if not valid_suite(stmt.body, True) or not valid_suite(stmt.orelse, in_loop):
+                        return False
+                elif isinstance(stmt, ast.If) and not (valid_suite(stmt.body, in_loop) and valid_suite(stmt.orelse, in_loop)):
+                    return False
+            return True
+        if not valid_suite(fn.body):
+            return None
         if any(isinstance(stmt, ast.Assert) and stmt.msg is not None and
                not isinstance(stmt.msg, ast.Constant) for stmt in statements):
             return None
@@ -175,6 +210,21 @@ def find_witness(source, anchor):
                     return seq[idx], ds | di
             raise Unsupported()
 
+        def iterate(node):
+            if isinstance(node, ast.Call):
+                tick()
+                args = [value(arg) for arg in node.args]
+                if any(type(v) is not int for v, _ in args):
+                    raise Unsupported()
+                try:
+                    return range(*(v for v, _ in args)), frozenset().union(*(d for _, d in args))
+                except ValueError:
+                    raise Unsupported() from None
+            values, deps = value(node)
+            if type(values) is not tuple:
+                raise Unsupported()
+            return values, deps
+
         def suite(body, control=frozenset()):
             for stmt in body:
                 tick()
@@ -182,11 +232,66 @@ def find_witness(source, anchor):
                 if isinstance(stmt, ast.If):
                     test, deps = value(stmt.test)
                     conditions.update(deps | {stmt.lineno})
-                    if suite(stmt.body if test else stmt.orelse, control | deps | {stmt.lineno}):
-                        return True
+                    signal = suite(stmt.body if test else stmt.orelse, control | deps | {stmt.lineno})
+                    if signal is not None:
+                        return signal
+                elif isinstance(stmt, (ast.While, ast.For)):
+                    header = stmt.lineno
+                    if isinstance(stmt, ast.For):
+                        items, deps = iterate(stmt.iter)
+                        iterator = iter(items)
+                    iterations = 0
+                    broken = False
+                    while True:
+                        if iterations:
+                            tick()
+                            trace.append(header)
+                        if isinstance(stmt, ast.While):
+                            test, deps = value(stmt.test)
+                            conditions.update(deps | {header})
+                            if not test:
+                                break
+                        else:
+                            conditions.update(deps | {header})
+                            try:
+                                item = next(iterator)
+                            except StopIteration:
+                                break
+                        if iterations >= MAX_LOOP_ITERATIONS:
+                            raise Unsupported()
+                        iterations += 1
+                        loop_control = control | deps | {header}
+                        if isinstance(stmt, ast.For):
+                            if type(item) not in (int, bool, type(None)) or (type(item) is int and abs(item) > MAX_VALUE):
+                                raise Unsupported()
+                            env[stmt.target.id] = (item, loop_control)
+                        signal = suite(stmt.body, loop_control)
+                        if signal == "return":
+                            return signal
+                        if signal == "break":
+                            broken = True
+                            break
+                        # A continue advances the nearest enclosing loop.
+                    if not broken:
+                        signal = suite(stmt.orelse, control | deps | {header})
+                        if signal is not None:
+                            return signal
+                elif isinstance(stmt, (ast.Break, ast.Continue)):
+                    conditions.update(control | {stmt.lineno})
+                    return "break" if isinstance(stmt, ast.Break) else "continue"
+                elif isinstance(stmt, ast.Pass):
+                    pass
                 elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
                     v, deps = value(stmt.value)
                     env[stmt.targets[0].id] = (v, deps | control | {stmt.lineno})
+                elif isinstance(stmt, ast.AugAssign):
+                    previous, _ = value(stmt.target)
+                    if type(previous) not in (int, float, type(None)):
+                        raise Unsupported()
+                    # Only primitive numeric in-place operations are modeled.
+                    expr = ast.copy_location(ast.BinOp(left=stmt.target, op=stmt.op, right=stmt.value), stmt)
+                    v, deps = value(expr)
+                    env[stmt.target.id] = (v, deps | control | {stmt.lineno})
                 elif isinstance(stmt, ast.Assert):
                     test, deps = value(stmt.test)
                     if not test:
@@ -195,31 +300,53 @@ def find_witness(source, anchor):
                 elif isinstance(stmt, ast.Return):
                     if stmt.value is not None:
                         value(stmt.value)
-                    return True
+                    return "return"
                 else:
                     raise Unsupported()
-            return False
+            return None
 
         try:
             suite(fn.body)
         except Fault as fault:
             if fault.line == anchor and trace[-1] == anchor:
-                return {'code': fault.code, 'line': anchor, 'column': fault.column,
-                        'inputs': list(values), 'trace': trace, 'dependency_lines': sorted((fault.deps | conditions) - {anchor})}
+                witness = {'code': fault.code, 'line': anchor, 'column': fault.column,
+                           'inputs': list(values), 'trace': trace, 'dependency_lines': sorted((fault.deps | conditions) - {anchor})}
+                headers = sorted(loop_headers.intersection(trace))
+                if headers:
+                    witness['loop_headers'] = headers
+                return witness
         except (Unsupported, RecursionError, ArithmeticError):
             continue
     return None
 
 
 def valid_witness(witness, anchor, line_count):
-    if not isinstance(witness, dict) or set(witness) != {'code', 'line', 'column', 'inputs', 'trace', 'dependency_lines'}:
+    fields = {'code', 'line', 'column', 'inputs', 'trace', 'dependency_lines'}
+    if not isinstance(witness, dict) or set(witness) not in (fields, fields | {'loop_headers'}):
         return False
     code, line, column, inputs, trace, deps = (witness[k] for k in ('code', 'line', 'column', 'inputs', 'trace', 'dependency_lines'))
-    return (isinstance(code, str) and code in CODES and type(line) is int and line == anchor
+    basic = (isinstance(code, str) and code in CODES and type(line) is int and line == anchor
             and type(column) is int and 0 <= column <= 65536 and isinstance(inputs, list)
             and len(inputs) <= 2 and all(type(v) is int and abs(v) <= MAX_VALUE for v in inputs)
             and isinstance(trace, list) and 1 <= len(trace) <= MAX_STEPS and trace[-1] == anchor
             and all(type(n) is int and 1 <= n <= line_count for n in trace)
-            and len(set(trace)) == len(trace) and trace == sorted(trace)
             and isinstance(deps, list) and len(deps) <= MAX_STEPS
             and all(type(n) is int and n in trace[:-1] for n in deps) and deps == sorted(set(deps)))
+    if not basic:
+        return False
+    if 'loop_headers' not in witness:
+        return len(set(trace)) == len(trace) and trace == sorted(trace)
+    headers = witness['loop_headers']
+    if (not isinstance(headers, list) or not 1 <= len(headers) <= MAX_STEPS
+            or any(type(n) is not int or n not in trace for n in headers)
+            or headers != sorted(set(headers))):
+        return False
+    # Repeated/backward transitions must be recorded loop-header revisits.
+    # The source digest and trusted scan-time interpreter establish semantics;
+    # this read-time check validates only the certificate shape.
+    seen = set()
+    for i, line in enumerate(trace):
+        if i and line <= trace[i-1] and (line not in headers or line not in seen):
+            return False
+        seen.add(line)
+    return True

@@ -155,7 +155,8 @@ def apply_proof(result, proof, *, expected, location, detector_kind, source_tool
                                          "ref": finding_ref + ":source_proof",
                                          "kind": "BOUNDED_PRIMITIVE_PATH_WITNESS"}
         result["limitations"] = sorted(set(result["limitations"]) | {"CONDITIONAL_INPUT_ONLY", "NO_INCIDENT_CAUSALITY"}
-                                       | ({"ASSERTIONS_ENABLED_ASSUMPTION"} if witness["code"] == "ASSERTION_FAILED" else set()))
+                                       | ({"ASSERTIONS_ENABLED_ASSUMPTION"} if witness["code"] == "ASSERTION_FAILED" else set())
+                                       | ({"BOUNDED_LOOP_PATH"} if "loop_headers" in witness else set()))
     rule = proof.get("replay_rule")
     if (result.get("status") == "UNKNOWN" and isinstance(rule, str) and rule in EXPLANATIONS
             and detector_kind == "static_scanner" and source_tool == SOURCE and rule == detector_id == rule_id):
