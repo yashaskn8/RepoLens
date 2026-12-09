@@ -49,7 +49,8 @@ def complete_scanner_observation(results: Any) -> str | None:
         return None
     observations = []
     for name, result in sorted(results.items()):
-        if getattr(result.status, "value", result.status) != "COMPLETED":
+        if (getattr(result.status, "value", result.status) != "COMPLETED"
+                or result.tool != name or result.error_message):
             return None
         findings = []
         for finding in result.findings:
@@ -65,6 +66,14 @@ def exact_reuse_eligible(source: ScanModel, target: ScanModel) -> bool:
     source_meta = source.model_metadata if isinstance(source.model_metadata, dict) else {}
     target_meta = target.model_metadata if isinstance(target.model_metadata, dict) else {}
     observed = source_meta.get("complete_scanner_observation")
+    # A completed workflow may still contain unresolved or excluded claims.
+    # Reuse must not turn incomplete verification into an apparently clean scan.
+    unresolved = source_meta.get("unresolved_verification")
+    summary = source_meta.get("verification_summary")
+    if unresolved is not None and (not isinstance(unresolved, dict) or unresolved.get("count") != 0 or unresolved.get("observations") or unresolved.get("truncated")):
+        return False
+    if summary is not None and (not isinstance(summary, dict) or summary.get("excluded_noncanonical_findings") != 0):
+        return False
     return bool(
         source_meta.get("workflow_completion_status") == "COMPLETED"
         and source_meta.get("graph_complete") is True

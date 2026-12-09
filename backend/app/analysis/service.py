@@ -40,6 +40,7 @@ class RepositoryIntelligenceService:
         persistent_index=None,
         external_scanner_run: Callable[[], Awaitable[dict[str, ScannerResult]]] | None = None,
         on_stage: Callable[[str, float | None], None] | None = None,
+        parallel_passive_checks: bool = False,
     ) -> EvidenceStore:
         """Run structural ingestion parsing and all deterministic scanner adapters in parallel.
 
@@ -142,36 +143,57 @@ class RepositoryIntelligenceService:
 
             finish_stage("indexed_correctness", started)
 
-        started = start_stage("workflow_security")
-        # Passive GitHub Actions workflow checks use bounded read-only source inspection.
-        # An incomplete workflow audit is never reported as a clean result.
-        try:
-            workflow_result = await asyncio.to_thread(analyze_workflow_repository, repo_dir)
-        except Exception:
-            logger.error("RepoLens workflow security inspection failed")
-            workflow_result = ScannerResult(
-                tool="repolens-workflow-security", status=ToolStatus.FAILED,
-                error_message="Workflow security inspection failed.",
-            )
-        scanner_results[workflow_result.tool] = workflow_result
-        finish_stage("workflow_security", started)
-        started = start_stage("supply_chain")
+        async def workflow_check():
+            try:
+                return await asyncio.to_thread(analyze_workflow_repository, repo_dir)
+            except Exception:
+                logger.error("RepoLens workflow security inspection failed")
+                return ScannerResult(tool="repolens-workflow-security", status=ToolStatus.FAILED,
+                                     error_message="Workflow security inspection failed.")
 
-        # ChainBrain is a RepoLens-owned, no-network package risk analyzer.
-        # Keep its status separate: incomplete metadata is INVALID_OUTPUT,
-        # never silently counted as zero package risk.
-        try:
-            supply_result = await asyncio.to_thread(
-                analyze_supply_chain_repository, repo_dir, manifest, persistent_index=persistent_index,
-            )
-        except Exception:
-            logger.error("ChainBrain package risk analyzer failed (details withheld).")
-            supply_result = ScannerResult(
-                tool="chainbrain", status=ToolStatus.FAILED,
-                error_message="ChainBrain package-risk analysis failed.",
-            )
+        async def supply_check():
+            try:
+                return await asyncio.to_thread(
+                    analyze_supply_chain_repository, repo_dir, manifest, persistent_index=persistent_index,
+                )
+            except Exception:
+                logger.error("ChainBrain package risk analyzer failed (details withheld).")
+                return ScannerResult(tool="chainbrain", status=ToolStatus.FAILED,
+                                     error_message="ChainBrain package-risk analysis failed.")
+
+        # Only the workflow inspection is independent of the index session.
+        # The supply-chain analyzer remains the sole user of that session.
+        # Do not overlap with external scanners or core/indexed analysis.
+        if parallel_passive_checks:
+            workflow_started = start_stage("workflow_security")
+            supply_started = start_stage("supply_chain")
+            async def timed(check):
+                result = await check()
+                return result, monotonic()
+            pending = asyncio.gather(timed(workflow_check), timed(supply_check))
+            try:
+                (workflow_result, workflow_finished), (supply_result, supply_finished) = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                # Do not close the index or workspace while either owner still reads it.
+                while not pending.done():
+                    try:
+                        await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        continue
+                raise
+            check_stop_requested()
+            if on_stage is not None:
+                on_stage("workflow_security", (workflow_finished - workflow_started) * 1000)
+                on_stage("supply_chain", (supply_finished - supply_started) * 1000)
+        else:
+            started = start_stage("workflow_security")
+            workflow_result = await workflow_check()
+            finish_stage("workflow_security", started)
+            started = start_stage("supply_chain")
+            supply_result = await supply_check()
+            finish_stage("supply_chain", started)
+        scanner_results[workflow_result.tool] = workflow_result
         scanner_results[supply_result.tool] = supply_result
-        finish_stage("supply_chain", started)
 
         # 3. Assemble unified EvidenceStore
         store = EvidenceStore(manifest=manifest, scanner_results=scanner_results)

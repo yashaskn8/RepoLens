@@ -338,6 +338,7 @@ async def execute_background_scan(
             resolved_branch_or_ref=resolved_branch,
             persistent_index=persistent_index,
             on_stage=report_analysis_stage,
+            **({"parallel_passive_checks": True} if get_settings().ANALYSIS_PARALLEL_PASSIVE_CHECKS else {}),
             **({"external_scanner_run": run_isolated_scanners} if isolated is not None else {}),
         )
         if evidence_store.persistent_index is persistent_index:
@@ -589,7 +590,7 @@ async def execute_background_scan(
             # Carry the source's recorded architecture and verification coverage;
             # the reuse path did not run the specialists again.
             source_meta = reusable_scan.model_metadata or {}
-            for key in ("architecture_overview", "architecture_intelligence", "languages", "frameworks", "candidate_selection_coverage", "index_authority"):
+            for key in ("architecture_overview", "architecture_intelligence", "languages", "frameworks", "candidate_selection_coverage", "index_authority", "unresolved_verification"):
                 if key in source_meta:
                     graph_meta[key] = source_meta[key]
             graph_meta["workflow_completion_status"] = "COMPLETED"

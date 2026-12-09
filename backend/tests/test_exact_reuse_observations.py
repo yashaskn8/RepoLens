@@ -32,3 +32,17 @@ def test_complete_observation_rejects_unavailable_tools():
     assert complete_scanner_observation({"a": a, "b": b}) != complete_scanner_observation({"a": a})
     assert complete_scanner_observation({"a": ScannerResult(tool="a", status=ToolStatus.UNAVAILABLE)}) is None
     assert complete_scanner_observation({}) is None
+
+
+def test_partial_scanner_diagnostic_cannot_enter_exact_reuse():
+    result = ScannerResult(tool="a", status=ToolStatus.COMPLETED, error_message="Partial coverage")
+    assert complete_scanner_observation({"a": result}) is None
+    assert complete_scanner_observation({"different": ScannerResult(tool="a", status=ToolStatus.COMPLETED)}) is None
+
+
+def test_unresolved_or_excluded_claims_prevent_exact_reuse():
+    assert not exact_reuse_eligible(_scan(unresolved_verification={"count": 1, "observations": []}), _scan())
+    assert not exact_reuse_eligible(_scan(verification_summary={"excluded_noncanonical_findings": 1}), _scan())
+    assert not exact_reuse_eligible(_scan(unresolved_verification={"count": 0, "truncated": True}), _scan())
+    assert exact_reuse_eligible(_scan(unresolved_verification={"count": 0, "observations": [], "truncated": False},
+                                    verification_summary={"excluded_noncanonical_findings": 0}), _scan())
