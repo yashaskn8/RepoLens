@@ -1,0 +1,83 @@
+from copy import deepcopy
+
+from app.agent_runtime.deepresolve_projection import Location, investigate
+
+
+def case():
+    graph = {"schema_version": "1.0", "nodes": [
+        {"id": "req", "kind": "FRONTEND_REQUEST", "file_path": "client.ts", "start_line": 3, "end_line": 3,
+         "metadata": {"http_method": "GET", "url": "/items"}},
+        {"id": "route", "kind": "ROUTE", "file_path": "api.py", "start_line": 8, "end_line": 10,
+         "metadata": {"http_method": "HEAD", "path": "/items"}}],
+        "edges": [{"source": "req", "target": "route", "kind": "MATCHES_ROUTE"}]}
+    contract = {"schema_version": "1.0", "contract_match_report": {"matches": [{
+        "frontend_file": "client.ts", "frontend_line": 3, "frontend_request_id": "req", "frontend_method": "GET",
+        "frontend_url": "/items", "status": "METHOD_MISMATCH", "matched_route_ids": ["route"],
+        "matched_backend_methods": ["HEAD"], "matched_backend_paths": ["/items"], "backend_file": "api.py", "backend_line": 8}]}}
+    return dict(snapshot="rev", expected_snapshot="rev", graph=graph, contract=contract,
+                locations=(Location("client.ts", 3, 3),), detector_kind="contract_matcher", source_tool="route_contract",
+                detector_id="route_contract:client.ts:GET:/items", graph_artifact_id="g", contract_artifact_id="c")
+
+
+def test_recorded_contract_not_runtime_claim():
+    result = investigate(**case())
+    assert result["status"] == "RECORDED_STATIC_MISMATCH"
+    assert result["cause_evidence"] == ["c:match:0", "g:edge:0"]
+    assert result["candidates"][1]["file_path"] == "api.py"
+    assert result["candidates"][1]["trail"] == [{"ref": "g:edge:0", "relationship": "MATCHES_ROUTE", "direction": "FORWARD"}]
+    assert "STATIC_EVIDENCE_ONLY" in result["limitations"]
+
+
+def test_snapshot_and_detector_mismatch():
+    args = case()
+    assert investigate(**{**args, "expected_snapshot": "other"})["status"] == "UNKNOWN"
+    assert investigate(**{**args, "detector_id": "other"})["root_cause"] is None
+
+
+def test_duplicate_contract_and_graph_identity():
+    args = case()
+    matches = args["contract"]["contract_match_report"]["matches"]
+    matches.append(deepcopy(matches[0]))
+    assert "AMBIGUOUS_CONTRACT" in investigate(**args)["limitations"]
+    args = case()
+    args["graph"]["nodes"].append(deepcopy(args["graph"]["nodes"][0]))
+    assert "INVALID_GRAPH" in investigate(**args)["limitations"]
+
+
+def test_graph_conflict_or_missing_edge():
+    args = case()
+    args["graph"]["nodes"][1]["metadata"]["http_method"] = "POST"
+    assert investigate(**args)["root_cause"] is None
+    args = case()
+    args["graph"]["edges"] = []
+    assert investigate(**args)["root_cause"] is None
+
+
+def test_invalid_path_and_unknown_detector():
+    args = case()
+    assert investigate(**{**args, "locations": (Location("../client.ts", 3, 3),)})["status"] == "UNKNOWN"
+    assert investigate(**{**args, "detector_kind": "static_scanner"})["root_cause"] is None
+
+
+def test_limits_and_malformed_contract():
+    args = case()
+    args["graph"]["nodes"] = [None] * 20_001
+    assert "GRAPH_UNAVAILABLE_OR_LIMITED" in investigate(**args)["limitations"]
+    args = case()
+    args["contract"]["contract_match_report"]["matches"][0]["frontend_method"] = []
+    assert investigate(**args)["status"] == "UNKNOWN"
+
+
+def test_reverse_navigation_is_not_causality():
+    args = case()
+    args["locations"] = (Location("api.py", 8, 8),)
+    result = investigate(**args)
+    assert result["status"] == "UNKNOWN"
+    assert result["candidates"][1]["trail"][0]["direction"] == "REVERSE"
+
+
+def test_malformed_graph_kind_and_projection():
+    args = case()
+    args["graph"]["nodes"][0]["kind"] = []
+    assert "INVALID_GRAPH" in investigate(**args)["limitations"]
+    assert "INVALID_PROJECTION" in investigate(**{**case(), "graph": []})["limitations"]
