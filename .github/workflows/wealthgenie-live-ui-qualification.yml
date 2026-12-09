@@ -219,6 +219,44 @@ jobs:
           })().catch(error => { console.error(error.name); process.exitCode=1; });
           JS
           node "$RUNNER_TEMP/repolens-browser/live.cjs"
+      - name: Collect bounded backend failure diagnostics
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          evidence = root / "repolens-live-evidence"
+          evidence.mkdir(exist_ok=True)
+          log = root / "live-backend.log"
+          frames = []
+          exceptions = []
+          categories = set()
+          if log.exists():
+              for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+                  frame = re.search(r'File "[^"]*/backend/(app/[A-Za-z0-9_/.-]+\.py)", line ([0-9]+), in ([A-Za-z0-9_<>]+)', line)
+                  if frame:
+                      frames.append({"file": frame[1], "line": int(frame[2]), "function": frame[3]})
+                  exc = re.match(r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Violation|Bound|Lost))(?::|$)", line.strip())
+                  if exc:
+                      exceptions.append(exc[1])
+                  lower = line.lower()
+                  for text, category in (
+                      ("database is locked", "SQLITE_LOCKED"),
+                      ("no such savepoint", "SQLITE_SAVEPOINT"),
+                      ("no such table", "MISSING_TABLE"),
+                      ("unique constraint failed", "UNIQUE_CONSTRAINT"),
+                      ("foreign key constraint failed", "FOREIGN_KEY_CONSTRAINT"),
+                      ("disk i/o error", "SQLITE_IO"),
+                  ):
+                      if text in lower:
+                          categories.add(category)
+          report = {"backend_log_present": log.exists(), "application_frames": frames[-80:],
+                    "exception_types": exceptions[-40:], "known_failure_categories": sorted(categories)}
+          (evidence / "backend-diagnostics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+          print(json.dumps(report))
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
