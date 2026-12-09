@@ -15,7 +15,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 6a7f01a261c8161a288b5dd7b4f30d8b6cc3488a
+      CANDIDATE_SHA: 5f103920f2ca295caf2fd0b41dca0ac75340203d
       TESTING: "true"
       ENVIRONMENT: development
       GITHUB_DELIVERY_ENABLED: "false"
@@ -55,4 +55,52 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: 6a7f01a261c8161a288b5dd7b4f30d8b6cc3488a
+      candidate_sha: 5f103920f2ca295caf2fd0b41dca0ac75340203d
+
+  measured-regression:
+    needs: focused
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TESTING: "true"
+      ENVIRONMENT: development
+      AI_EXECUTION_MODE: DETERMINISTIC
+      GITHUB_DELIVERY_ENABLED: "false"
+      GITHUB_PR_REVIEW_WRITE_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 5f103920f2ca295caf2fd0b41dca0ac75340203d
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: yashaskn8/Wealthgenie
+          ref: 69a2470727f265d4303e4f8507eb0735a2a1ad90
+          path: wealthgenie
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: 0.12.10
+          enable-cache: true
+          cache-dependency-glob: candidate/backend/uv.lock
+      - name: Verify exact revisions
+        shell: bash
+        run: |
+          test "$(git -C candidate rev-parse HEAD)" = 5f103920f2ca295caf2fd0b41dca0ac75340203d
+          test "$(git -C wealthgenie rev-parse HEAD)" = 69a2470727f265d4303e4f8507eb0735a2a1ad90
+      - name: Read-only historical regression and lookup latency
+        working-directory: candidate/backend
+        run: uv run --locked --extra dev --extra observability python -m app.cli.verification_regression ../../wealthgenie --output ../../measurements/regression.json
+      - name: Existing labelled development benchmark
+        working-directory: candidate/backend
+        run: uv run --locked --extra dev --extra observability python -m app.cli.run_benchmark --split DEV --output-dir ../../measurements/dev
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: verification-accuracy-and-lookup-latency
+          path: measurements/
+          retention-days: 14
