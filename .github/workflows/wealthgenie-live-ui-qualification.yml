@@ -168,7 +168,11 @@ jobs:
               assert.ok(initial.id);
               report.steps.push('Real browser scan submitted');
               const resultButton = page.getByRole('button',{name:'View Results',exact:true});
-              await resultButton.waitFor({timeout:900000});
+              // View Results is available before completion; wait for the actual terminal UI state.
+              const terminal = page.locator('.badge-tag').filter({hasText:/^(COMPLETED|FAILED)$/}).first();
+              await terminal.waitFor({timeout:900000});
+              assert.equal((await terminal.textContent()).trim(),'COMPLETED','Scan reported terminal failure');
+              await resultButton.waitFor({timeout:15000});
               const response = await context.request.get(origin + '/api/v1/scans/' + initial.id);
               assert.equal(response.status(),200);
               const scan = await response.json();
