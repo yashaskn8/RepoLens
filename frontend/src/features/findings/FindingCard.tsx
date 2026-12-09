@@ -70,10 +70,12 @@ export const FindingCard: React.FC<FindingCardProps> = ({
 
           {finding.verification_verdict && (
             <Badge
-              variant={finding.verification_verdict === 'CONFIRMED' ? 'success' : 'medium'}
+              variant="medium"
               size="sm"
             >
-              {finding.verification_verdict === 'CONFIRMED' ? 'Verified' : finding.verification_verdict}
+              {finding.verification_verdict === 'CONFIRMED'
+                ? 'Confirmed finding (review evidence)'
+                : finding.verification_verdict}
             </Badge>
           )}
 

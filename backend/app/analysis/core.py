@@ -206,7 +206,7 @@ def _is_obvious_reference_or_placeholder(value: str) -> bool:
         }
         or normalized.startswith((
             "<", "your_", "your-", "example", "placeholder", "changeme",
-            "change-me", "dummy", "test_", "dev_", "dev-", "fake_", "fake-",
+            "change-me", "change_me", "dummy", "test_", "dev_", "dev-", "fake_", "fake-",
             "mock_", "mock-", "sample_", "sample-", "not-a-secret", "not_a_secret",
         ))
         or set(normalized) <= {"x", "*", "-", "_"}
@@ -215,6 +215,10 @@ def _is_obvious_reference_or_placeholder(value: str) -> bool:
 
 def _is_sensitive_assignment_key(key: str) -> bool:
     normalized = key.lower().replace("-", "_")
+    # Identifiers and authenticator metadata are not credential material.
+    compact = normalized.replace("_", "")
+    if compact.endswith(("credentialid", "credentialdevicetype", "credentialbackedup")):
+        return False
     if normalized.endswith(("secret_id", "secret_name", "secret_ref", "secret_path", "secret_arn", "secret_string")):
         return False
     return (
@@ -238,6 +242,10 @@ def _literal_assignment_value(raw_value: str) -> str | None:
         value = value[1:end]
     else:
         value = value.split(" #", 1)[0].strip()
+        # A flow collection or block scalar header is not itself a literal.
+        # This lexical check does not interpret multiline YAML or nested values.
+        if value.startswith(("{", "[", "|", ">")):
+            return None
     return value if len(value) >= 8 else None
 
 

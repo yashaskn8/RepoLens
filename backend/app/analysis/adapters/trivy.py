@@ -215,8 +215,24 @@ class TrivyAdapter(BaseScannerAdapter):
                 raw_sev = misconf.get("Severity")
                 resolution = misconf.get("Resolution")
 
+                # Trivy reports resource identity and line ranges in CauseMetadata.
+                # These are proposed locators, not independent semantic proof.
+                cause = misconf.get("CauseMetadata") or {}
+                if not isinstance(cause, dict):
+                    raise ScannerOutputError(self.tool_name, "Malformed result entry: Misconfigurations.CauseMetadata")
+                start = cause.get("StartLine")
+                end = cause.get("EndLine")
+                if type(start) is not int or start < 1:
+                    start = end = None
+                elif type(end) is not int or end < start:
+                    end = None
+                resource = cause.get("Resource")
+                if not isinstance(resource, str):
+                    resource = None
                 evidence = Evidence(
                     file_path=rel_target,
+                    start_line=start,
+                    end_line=end,
                     context_notes=misconf.get("Message", "Infrastructure misconfiguration"),
                 )
 
@@ -230,7 +246,8 @@ class TrivyAdapter(BaseScannerAdapter):
                         category="misconfiguration",
                         evidence=evidence,
                         mitigation=resolution,
-                        raw_details={"id": rule_id},
+                        raw_details={"id": rule_id, "resource": resource,
+                                     "start_line": start, "end_line": end},
                     )
                 )
 
