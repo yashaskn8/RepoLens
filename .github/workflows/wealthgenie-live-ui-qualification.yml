@@ -173,7 +173,7 @@ jobs:
               // View Results is available before completion; wait for the actual terminal UI state.
               const terminal = page.locator('.badge-tag').filter({hasText:/^(COMPLETED|FAILED)$/}).first();
               await terminal.waitFor({timeout:900000});
-              assert.equal((await terminal.textContent()).trim(),'COMPLETED','Scan reported terminal failure');
+              report.ui_terminal_status = (await terminal.textContent()).trim();
               await resultButton.waitFor({timeout:15000});
               const response = await context.request.get(origin + '/api/v1/scans/' + initial.id);
               assert.equal(response.status(),200);
@@ -181,7 +181,10 @@ jobs:
               report.actual_revision = scan.commit_hash || scan.commit_sha;
               report.scan_status = scan.status;
               report.findings_count = scan.findings_count;
-              assert.equal(scan.status,'COMPLETED');
+              const failureCode = scan.model_metadata?.failure_code;
+              report.failure_code = typeof failureCode === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/.test(failureCode) ? failureCode : null;
+              assert.equal(report.ui_terminal_status,scan.status,'UI and persisted terminal states disagree');
+              assert.equal(scan.status,'COMPLETED','Scan failed: ' + (report.failure_code || 'unclassified'));
               assert.equal(report.actual_revision,report.expected_revision,'Target main changed or incorrect revision scanned');
               const metadata = scan.model_metadata || {};
               report.reported_cloud_calls = metadata.ai_cloud_budget?.used_cloud_calls ?? null;
