@@ -12,7 +12,9 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.artifacts.service import get_artifact_store
-from app.models.artifact import ArtifactModel, ArtifactTombstoneModel
+from app.models.artifact import ArtifactModel, ArtifactReferenceModel, ArtifactTombstoneModel
+from app.artifacts.scan_provenance import repository_identity
+from app.reporting.truth import is_machine_verified_patch
 from app.models.finding import EvidenceModel, FindingModel
 from app.models.patch import PatchModel
 from app.models.scan import ScanModel
@@ -158,13 +160,24 @@ def _canonical_coverage_payload(
     *,
     tenant_id: str,
     artifact_id: str | None,
+    scan_id: str,
+    repository_url: str,
+    commit_sha: str | None,
 ) -> dict[str, Any] | None:
-    if not artifact_id:
+    if not artifact_id or not commit_sha:
         return None
-    model = db.query(ArtifactModel).filter(
+    model = db.query(ArtifactModel).join(
+        ArtifactReferenceModel,
+        ArtifactReferenceModel.artifact_id == ArtifactModel.id,
+    ).filter(
         ArtifactModel.id == artifact_id,
         ArtifactModel.tenant_id == tenant_id,
         ArtifactModel.artifact_type == "COVERAGE",
+        ArtifactModel.repository_id == repository_identity(repository_url),
+        ArtifactModel.revision_id == commit_sha,
+        ArtifactReferenceModel.tenant_id == tenant_id,
+        ArtifactReferenceModel.referrer_kind == "SCAN",
+        ArtifactReferenceModel.referrer_id == scan_id,
     ).first()
     if model is None:
         return None
@@ -176,11 +189,10 @@ def _canonical_coverage_payload(
         return None
     try:
         store = get_artifact_store()
-        if not store.verify_digest(model.payload_locator, model.content_digest):
-            return None
         with store.get(model.payload_locator) as stream:
             raw = stream.read(min(model.payload_size_bytes + 1, 1_048_577))
-        if len(raw) > 1_048_576:
+        if (len(raw) > 1_048_576 or len(raw) != model.payload_size_bytes
+                or hashlib.sha256(raw).hexdigest() != model.content_digest):
             return None
         payload = json.loads(raw.decode("utf-8"))
         return payload if isinstance(payload, dict) else None
@@ -314,7 +326,12 @@ class ReportAssembler:
             db,
             tenant_id=tenant_id,
             artifact_id=str(meta.get("coverage_artifact_id")) if meta.get("coverage_artifact_id") else None,
+            scan_id=str(scan.id), repository_url=scan.repository_url, commit_sha=scan.commit_hash,
         )
+        if meta.get("coverage_artifact_id") and (
+            canonical_coverage is None or not isinstance(canonical_coverage.get("scanners"), list)
+        ):
+            raise ReportAssemblyError("Recorded canonical scan coverage could not be verified.")
         if canonical_coverage is not None and isinstance(canonical_coverage.get("scanners"), list):
             # Canonical immutable coverage supersedes compatibility metadata.
             meta["scanner_coverage"] = canonical_coverage["scanners"]
@@ -402,7 +419,7 @@ class ReportAssembler:
             patches = patches_by_finding.get(str(row.id), [])
             verified_patches = [
                 patch for patch in patches
-                if patch.status in {"VERIFIED", "APPROVED"} or patch.machine_verdict == "PASSED"
+                if is_machine_verified_patch(patch)
             ]
             if verified_patches:
                 availability = "VERIFIED_PATCH"

@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import inspect, select
 
 from app.core.database import SessionLocal
+from app.execution.context import current_claim, new_execution_session
 from app.llm.types import AIExecutionLineage
 from app.models.execution import WorkAttemptModel, WorkItemModel
 
@@ -187,6 +188,11 @@ def evidence_digest(value: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _lineage_session():
+    """Use the durable attempt's database authority for nested agent calls."""
+    return new_execution_session() if current_claim() is not None else SessionLocal()
+
+
 def lineage_for_resource(
     *,
     resource_type: str,
@@ -202,7 +208,7 @@ def lineage_for_resource(
     }
     work_items = WorkItemModel.__table__
     attempts = WorkAttemptModel.__table__
-    with SessionLocal() as db:
+    with _lineage_session() as db:
         connection = db.connection()
         if not inspect(connection).has_table(work_items.name):
             return AIExecutionLineage(**lineage_fields)
@@ -274,7 +280,7 @@ def lineage_for_finding(
 ) -> AIExecutionLineage:
     from app.models.finding import FindingModel
 
-    db = SessionLocal()
+    db = _lineage_session()
     try:
         finding = db.query(FindingModel).filter(FindingModel.id == str(finding_id)).first()
         scan_id = finding.scan_id if finding is not None else None

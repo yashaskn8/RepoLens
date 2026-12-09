@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 from app.models.finding import FindingModel
 from app.models.patch import PatchModel
 from app.models.scan import ScanModel
+from app.reporting.truth import is_machine_verified_patch
 from app.security.markdown import escape_markdown_text, safe_fenced_block, safe_inline_code
 from app.security.redaction import redact_secrets
 
@@ -42,7 +43,7 @@ def generate_pr_body(
         f"## 🛡️ RepoLens Automated Remediation",
         "",
         f"> **Target Issue**: {title_escaped}  ",
-        f"> **Severity**: `{finding.severity}` | **Category**: `{finding.category or 'Security/Quality'}` | **Verdict**: `{finding.verification_verdict or 'CONFIRMED'}`  ",
+        f"> **Severity**: `{finding.severity}` | **Category**: `{finding.category or 'Security/Quality'}` | **Verdict**: `{finding.verification_verdict or 'UNRECORDED'}`  ",
         f"> **Exact Scanned Commit**: `{scan.commit_hash}`  ",
         "",
         "---",
@@ -61,10 +62,13 @@ def generate_pr_body(
         "",
         "### 🔍 Verification & Safety Boundary",
         "",
-        f"- **Machine Verification Verdict**: `{patch.machine_verdict or 'PASSED'}`",
-        f"- **Human Approval**: Approved by `{patch.approved_by or 'user'}`",
+        f"- **Machine Verification Verdict**: `{patch.machine_verdict or 'UNRECORDED'}`",
+        ("- **Human Approval**: Approved by " + safe_inline_code(patch.approved_by)
+         if patch.status == "APPROVED" and patch.approved_by else "- **Human Approval**: Not recorded"),
         f"- **Delivery Triggered By**: `{requested_by}`",
-        "- **Safety Guarantee**: RepoLens deterministic patch verification passed applicable static, syntax, and contract alignment checks.",
+        ("- **Verification Scope**: Recorded machine verification passed; this is not a guarantee of runtime correctness."
+         if is_machine_verified_patch(patch) else
+         "- **Verification Scope**: Passing machine verification is not established."),
         "- **Execution Boundary**: RepoLens does not execute untrusted repository test suites or build scripts during remediation.",
         "",
     ]
@@ -80,7 +84,7 @@ def generate_pr_body(
     lines.extend([
         "---",
         "",
-        "*This pull request was created only after explicit human approval in RepoLens.*",
+        "*Human approval and delivery authorization are separate from machine verification.*",
     ])
 
     return "\n".join(lines)

@@ -125,3 +125,53 @@ def test_cross_file_coroutine_uses_canonical_specialist_owner():
     from app.agent_runtime.deterministic_harness import candidate_role
     assert candidate_role(SimpleNamespace(source_tool=PYTHON_CORRECTNESS_SOURCE,
         detector_id=CROSS_FILE_COROUTINE_DETECTOR)) == "concurrency"
+
+@pytest.mark.parametrize("summary", [
+    {"canonical_confirmed_findings": -1, "excluded_noncanonical_findings": 0},
+    {"canonical_confirmed_findings": 1, "excluded_noncanonical_findings": False},
+    {"canonical_confirmed_findings": 1, "excluded_noncanonical_findings": 1},
+    {"canonical_confirmed_findings": True, "excluded_noncanonical_findings": 0},
+])
+def test_invalid_counts_do_not_support_integrity_receipts(summary):
+    report = build_agent_report({"status": "COMPLETED"}, {}, {"verification_summary": summary})
+    assert report["agents"]["integrity"]["status"] == "LIMITED"
+    assert report["agents"]["report"]["status"] == "LIMITED"
+
+
+def test_exact_reuse_does_not_claim_specialist_execution():
+    report = build_agent_report({"status": "COMPLETED", "model_executions": []}, {},
+        {"verification_summary": {"canonical_confirmed_findings": 1, "excluded_noncanonical_findings": 0}},
+        reused_from_scan_id="source")
+    assert report["execution_scope"] == "EXACT_REUSE"
+    assert report["origin_scan_id"] == "source"
+    assert report["agents"]["correctness"]["status"] == "NOT_OBSERVED"
+    assert report["agents"]["verification"]["status"] == "NOT_OBSERVED"
+    assert report["agents"]["integrity"]["status"] == "LIMITED"
+    assert not report["zero_model_provenance_recorded"]
+
+
+def test_missing_completion_and_missing_model_provenance_stay_explicit():
+    report = build_agent_report({"model_executions": []}, {}, {})
+    assert report["agents"]["report"]["status"] == "LIMITED"
+    assert not report["zero_model_provenance_recorded"]
+    assert not report["inference_attempts_measured"]
+    state = {"execution_mode_at_start": "DETERMINISTIC", "model_executions": [],
+             "ai_cloud_budget": {"used_cloud_calls": 0, "used_cloud_tokens": 0},
+             "workflow_trace": [{"model_execution_count": 0, "model_identities": []}]}
+    assert build_agent_report(state, {}, {})["zero_model_provenance_recorded"]
+    state["workflow_trace"][0].pop("model_execution_count")
+    assert not build_agent_report(state, {}, {})["zero_model_provenance_recorded"]
+
+
+def test_scanner_receipt_cannot_count_mismatched_tool_observation():
+    from app.schemas.static_finding import StaticFinding
+    from app.schemas.evidence import Evidence
+    from app.schemas.enums import Severity
+    finding = StaticFinding(tool="other", title="Synthetic", description="Synthetic",
+                            severity=Severity.INFO, evidence=Evidence(file_path="fixture.py"))
+    results = {name: ScannerResult(tool=name, status=ToolStatus.COMPLETED)
+               for name in ("osv-scanner", "trivy", "chainbrain")}
+    results["trivy"].findings.append(finding)
+    report = build_agent_report({}, results, {})
+    assert report["agents"]["dependency"]["status"] == "LIMITED"
+    assert report["agents"]["dependency"]["tools"]["trivy"]["observations"] is None

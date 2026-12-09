@@ -56,7 +56,9 @@ async def test_cold_warm_incremental_scan_profile(e2e_client, tmp_path, monkeypa
     monkeypatch.setattr(CapabilityAIGateway, "generate", reject_inference)
     monkeypatch.setattr(LocalEmbeddingService, "_ensure_loaded", reject_embedding)
     source = tmp_path / "fixture.git"
-    base, changed, shape = generate_passive_repository(source, 48, symbols_per_file=2)
+    fixture_files = int(os.environ.get("REPOLENS_LATENCY_FILES", "48"))
+    assert 48 <= fixture_files <= 2048, "Scan measurement fixture exceeds the qualification bounds"
+    base, changed, shape = generate_passive_repository(source, fixture_files, symbols_per_file=2)
     url = "https://github.com/repolens-benchmark/passive-fixture.git"
     git_env = safe_git_environment()
     report = {"scope": "authenticated API submission through persisted local deterministic results",
@@ -137,6 +139,9 @@ async def test_cold_warm_incremental_scan_profile(e2e_client, tmp_path, monkeypa
                     target.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
                     assert scan.commit_hash == revision and scan.status == "COMPLETED"
                     assert canonical
+                    # A zero-finding result must not pass as a valid latency sample.
+                    assert any(item.detector_id == "ASYNC_BLOCKING_CALL"
+                               or item.rule_id == "ASYNC_BLOCKING_CALL" for item in findings)
                     assert not inference_attempts
                     assert metadata.get("deterministic_agent_report", {}).get("model_execution_records") == 0
                     assert (metadata.get("ai_cloud_budget") or {}).get("used_cloud_calls") == 0

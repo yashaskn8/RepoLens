@@ -49,9 +49,6 @@ dev = [
 local-sqlite = [
     "langgraph-checkpoint-sqlite>=3.0.0,<4.0.0",
 ]
-local-ml = [
-    "sentence-transformers>=6.0.0,<7.0.0",
-]
 pdf-qa = [
     "pdfplumber>=0.11.0,<0.12.0",
 ]

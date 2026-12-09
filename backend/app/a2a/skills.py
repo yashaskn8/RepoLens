@@ -346,6 +346,9 @@ def execute_inspect_agent_report_skill(db: Session, *, params: InspectAgentRepor
             "commit_hash": scan.commit_hash, "abstained": True,
             "scope": "Recorded agent execution coverage, not vulnerability proof",
             "model_execution_records": records if type(records) is int and records >= 0 else None,
+            "execution_scope": report.get("execution_scope") if report.get("execution_scope") in ("WORKFLOW", "EXACT_REUSE") else "UNRECORDED",
+            "zero_model_provenance_recorded": report.get("zero_model_provenance_recorded") is True and type(records) is int and records == 0,
+            "inference_attempts_measured": False,
             "agent_statuses": statuses}
 
 
