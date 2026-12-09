@@ -663,49 +663,45 @@ async def get_change_analysis_events(
 
         poll_sessions = sessionmaker(autocommit=False, autoflush=False, bind=db.get_bind())
 
+        def poll_events(cursor: int):
+            from app.schemas.workflow_event import WorkflowEventResponse
+            with poll_sessions() as poll_db:
+                current_status = poll_db.query(ChangeAnalysisModel.status).filter(
+                    ChangeAnalysisModel.id == str(analysis_id)
+                ).scalar()
+                events = WorkflowEventService.list_after_id_for_change_analysis(
+                    db=poll_db, change_analysis_id=str(analysis_id),
+                    after_id=cursor, limit=100,
+                )
+                return [
+                    (ev.id, ev.event_type, json.dumps(
+                        WorkflowEventResponse.model_validate(ev).model_dump(mode="json")
+                    )) for ev in events
+                ], current_status
+
         async def event_generator() -> AsyncGenerator[str, None]:
             current_id = start_id
+            heartbeat_ticks = 0
+            terminal_types = {"CHANGE_ANALYSIS_COMPLETED", "CHANGE_ANALYSIS_FAILED"}
             while True:
                 if await request.is_disconnected():
                     break
-                poll_db = poll_sessions()
-                try:
-                    events = WorkflowEventService.list_after_id_for_change_analysis(
-                        db=poll_db,
-                        change_analysis_id=str(analysis_id),
-                        after_id=current_id,
-                        limit=100,
-                    )
-                    curr_model = poll_db.query(ChangeAnalysisModel).filter(
-                        ChangeAnalysisModel.id == str(analysis_id)
-                    ).first()
-                    is_terminal = bool(
-                        curr_model
-                        and curr_model.status in (
-                            ChangeAnalysisStatus.COMPLETED.value,
-                            ChangeAnalysisStatus.FAILED.value,
-                        )
-                    )
-                finally:
-                    poll_db.close()
-
-                from app.schemas.workflow_event import WorkflowEventResponse
-                terminal_types = {"CHANGE_ANALYSIS_COMPLETED", "CHANGE_ANALYSIS_FAILED"}
+                frames, current_status = await asyncio.to_thread(poll_events, current_id)
                 saw_terminal_event = False
-                for ev in events:
-                    current_id = max(current_id, ev.id)
-                    saw_terminal_event = saw_terminal_event or ev.event_type in terminal_types
-                    payload = WorkflowEventResponse.model_validate(ev).model_dump(mode="json")
-                    yield f"id: {ev.id}\nevent: {ev.event_type}\ndata: {json.dumps(payload)}\n\n"
-
-                if is_terminal:
+                for event_id, event_type, payload in frames:
+                    current_id = max(current_id, event_id)
+                    saw_terminal_event = saw_terminal_event or event_type in terminal_types
+                    yield f"id: {event_id}\nevent: {event_type}\ndata: {payload}\n\n"
+                if frames:
+                    heartbeat_ticks = 0
+                if len(frames) == 100:
+                    await asyncio.sleep(0)
+                    continue
+                if current_status in (ChangeAnalysisStatus.COMPLETED.value, ChangeAnalysisStatus.FAILED.value):
                     if not saw_terminal_event:
-                        # Operational event persistence is best effort. Report
-                        # the actual terminal database state rather than leaving
-                        # the UI reconnecting when its event was not recorded.
                         terminal_type = (
                             "CHANGE_ANALYSIS_COMPLETED"
-                            if curr_model.status == ChangeAnalysisStatus.COMPLETED.value
+                            if current_status == ChangeAnalysisStatus.COMPLETED.value
                             else "CHANGE_ANALYSIS_FAILED"
                         )
                         payload = {
@@ -718,10 +714,14 @@ async def get_change_analysis_events(
                         }
                         yield f"event: {terminal_type}\ndata: {json.dumps(payload)}\n\n"
                     break
-
+                if not frames:
+                    heartbeat_ticks += 1
+                    if heartbeat_ticks >= 15:
+                        yield ": heartbeat\n\n"
+                        heartbeat_ticks = 0
                 await asyncio.sleep(0.5)
 
-        return StreamingResponse(event_generator(), media_type="text/event-stream")
+        return StreamingResponse(event_generator(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     # Otherwise return JSON list of events
     if start_id > 0:

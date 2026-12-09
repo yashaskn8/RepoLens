@@ -310,6 +310,24 @@ async def execute_background_scan(
         async def run_isolated_scanners():
             return await asyncio.to_thread(isolated.scan, acquired)
 
+        def report_analysis_stage(stage: str, elapsed_ms: float | None) -> None:
+            # Only stage boundaries, not per-file writes, to avoid amplifying
+            # index/database contention. A finished stage is not a clean verdict.
+            assert_current_claim(
+                work_kind="SCAN", resource_type="SCAN", resource_id=scan_id,
+                tenant_id=tenant_id, required=settings.is_production,
+            )
+            WorkflowEventService.emit(
+                db=db,
+                event=WorkflowEventCreate(
+                    event_type=(WorkflowEventType.STAGE_STARTED if elapsed_ms is None
+                                else WorkflowEventType.STAGE_COMPLETED),
+                    scan_id=UUID(scan_id), commit_sha=commit_sha, stage=stage,
+                    message=f"{stage.replace('_', ' ')} {'started' if elapsed_ms is None else 'finished'}",
+                    metadata_payload={} if elapsed_ms is None else {"duration_ms": round(elapsed_ms, 1)},
+                ),
+            )
+
         evidence_store = await service.analyze_repository(
             repo_dir=workspace_dir,
             repository_url=repo_url,
@@ -318,6 +336,7 @@ async def execute_background_scan(
             requested_branch=requested_branch,
             resolved_branch_or_ref=resolved_branch,
             persistent_index=persistent_index,
+            on_stage=report_analysis_stage,
             **({"external_scanner_run": run_isolated_scanners} if isolated is not None else {}),
         )
         if evidence_store.persistent_index is persistent_index:
@@ -1340,53 +1359,49 @@ async def stream_scan_events(
     # Helper to obtain a short-lived session against the active database engine
     session_factory = sessionmaker(autocommit=False, autoflush=False, bind=db.bind) if db and db.bind else SessionLocal
 
+    def poll_events(cursor: int):
+        # Keep synchronous SQL and serialization outside the API event loop.
+        with session_factory() as poll_db:
+            current_status = poll_db.query(ScanModel.status).filter(
+                ScanModel.id == str(scan_id)
+            ).scalar()
+            events = WorkflowEventService.list_after_id(
+                db=poll_db, scan_id=str(scan_id), after_id=cursor, limit=100,
+            )
+            frames = [
+                (evt.id, evt.event_type, json.dumps(
+                    WorkflowEventResponse.model_validate(evt).model_dump(mode="json")
+                ))
+                for evt in events
+            ]
+            return frames, current_status
+
     async def event_generator():
         current_id = start_id
         heartbeat_ticks = 0
-
         while True:
             if await request.is_disconnected():
                 break
-
-            poll_db = session_factory()
-            try:
-                events = WorkflowEventService.list_after_id(
-                    db=poll_db,
-                    scan_id=str(scan_id),
-                    after_id=current_id,
-                    limit=100,
-                )
-                current_scan = poll_db.query(ScanModel).filter(ScanModel.id == str(scan_id)).first()
-                is_terminal = (
-                    current_scan.status in (ScanStatus.COMPLETED.value, ScanStatus.FAILED.value)
-                    if current_scan
-                    else False
-                )
-            finally:
-                poll_db.close()
-
+            frames, current_status = await asyncio.to_thread(poll_events, current_id)
             saw_terminal_event = False
-            if events:
-                for evt in events:
-                    current_id = evt.id
-                    saw_terminal_event = saw_terminal_event or evt.event_type in {"SCAN_COMPLETED", "SCAN_FAILED"}
-                    payload = WorkflowEventResponse.model_validate(evt).model_dump(mode="json")
-                    data_str = json.dumps(payload)
-                    yield f"id: {evt.id}\nevent: {evt.event_type}\ndata: {data_str}\n\n"
+            for event_id, event_type, data_str in frames:
+                current_id = event_id
+                saw_terminal_event = saw_terminal_event or event_type in {"SCAN_COMPLETED", "SCAN_FAILED"}
+                yield f"id: {event_id}\nevent: {event_type}\ndata: {data_str}\n\n"
+            if frames:
                 heartbeat_ticks = 0
-
-            if is_terminal:
+            # A terminal scan can have multiple replay pages. Drain them before
+            # synthesizing a terminal signal or closing the connection.
+            if len(frames) == 100:
+                await asyncio.sleep(0)
+                continue
+            if current_status in (ScanStatus.COMPLETED.value, ScanStatus.FAILED.value):
                 if not saw_terminal_event:
-                    # Audit the database state, not an assumed operational event:
-                    # emit an explicitly sourced terminal UI signal if persistence
-                    # of the optional event was unavailable.
                     terminal_type = (
-                        "SCAN_COMPLETED" if current_scan.status == ScanStatus.COMPLETED.value
-                        else "SCAN_FAILED"
+                        "SCAN_COMPLETED" if current_status == ScanStatus.COMPLETED.value else "SCAN_FAILED"
                     )
                     payload = {
-                        "id": current_id,
-                        "event_type": terminal_type,
+                        "id": current_id, "event_type": terminal_type,
                         "scan_id": str(scan_id),
                         "message": "Scan reached its persisted terminal state.",
                         "metadata_payload": {"status_source": "persisted_resource_state"},
@@ -1394,13 +1409,11 @@ async def stream_scan_events(
                     }
                     yield f"event: {terminal_type}\ndata: {json.dumps(payload)}\n\n"
                 break
-
-            if not events:
+            if not frames:
                 heartbeat_ticks += 1
-                if heartbeat_ticks >= 15:  # Every ~7.5s on 0.5s poll
+                if heartbeat_ticks >= 15:
                     yield ": heartbeat\n\n"
                     heartbeat_ticks = 0
-
             await asyncio.sleep(0.5)
 
     return StreamingResponse(

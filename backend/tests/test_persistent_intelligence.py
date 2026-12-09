@@ -1385,3 +1385,25 @@ def test_omitted_python_correctness_retains_digest_bound_method_proofs(indexed_r
     assert not any(f.evidence.file_path == "worker.py" for f in findings)
     assert index.stats["omitted_python_correctness"]["unavailable"] == 1
     assert not index.stats["omitted_python_correctness"]["complete"]
+
+
+def test_sqlite_catalog_commits_at_elapsed_boundary_without_waiting_for_full_page():
+    from unittest.mock import MagicMock
+    from app.indexing.persistent import PersistentIndex
+
+    index = object.__new__(PersistentIndex)
+    index.db = MagicMock()
+    index.limits = IndexLimits(page_size=64, sqlite_commit_interval_seconds=0.5)
+    index.pending_entries = 1
+    index._pending_postings = []
+    index._pending_facts = []
+    index._sqlite_catalog = True
+    index._last_catalog_commit = 0.0
+    index._fence_writer = MagicMock()
+    index._flush_pending_batches = MagicMock()
+    with patch("app.indexing.persistent.time.monotonic", return_value=1.0):
+        index._commit()
+    index.db.commit.assert_called_once()
+    index._fence_writer.assert_called_once()
+    assert index.pending_entries == 0
+    assert index._last_catalog_commit == 1.0

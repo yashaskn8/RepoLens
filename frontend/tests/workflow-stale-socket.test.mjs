@@ -24,7 +24,7 @@ function fixture() {
   const state = { events: [], status: 'connected', progress: 0 };
   const handleEvent = new Function(
     'eventSourceRef', 'terminalReceivedRef', 'lastEventIdRef', 'retryTimeoutRef',
-    'isNewWorkflowEvent', 'retryBudget', 'setEvents', 'setStatus', 'clearTimeout', 'isMounted',
+    'isNewWorkflowEvent', 'retryBudget', 'setEvents', 'setStatus', 'clearTimeout', 'isMounted', 'scanId', 'changeAnalysisId',
     handlerJs + '\nreturn handleEvent;',
   )(
     eventSourceRef, terminalReceivedRef, lastEventIdRef, retryTimeoutRef,
@@ -32,7 +32,7 @@ function fixture() {
     { recordProgress: () => { state.progress += 1; } },
     update => { state.events = update(state.events); },
     status => { state.status = status; },
-    () => {}, true,
+    () => {}, true, 'fixture-scan', null,
   );
   return { active, obsolete, state, handleEvent, lastEventIdRef, terminalReceivedRef };
 }
@@ -69,4 +69,22 @@ test('both default and named EventSource callbacks are bound to their socket', (
   assert.match(source, /const handleActiveEvent = \(event: MessageEvent\) => handleEvent\(event, es\)/);
   assert.match(source, /es\.onmessage = handleActiveEvent/);
   assert.match(source, /es\.addEventListener\(eventType, handleActiveEvent as EventListener\)/);
+});
+
+
+test('status-derived terminal signal closes the current resource without fabricating an event ID', () => {
+  const run = fixture();
+  run.handleEvent({ data: JSON.stringify({ id: 0, event_type: 'SCAN_COMPLETED',
+    scan_id: 'fixture-scan', metadata_payload: { status_source: 'persisted_resource_state' } }) }, run.active);
+  assert.equal(run.state.status, 'completed');
+  assert.equal(run.state.events.length, 0);
+  assert.equal(run.lastEventIdRef.current, 0);
+});
+
+test('status-derived terminal signal for another resource does not close the stream', () => {
+  const run = fixture();
+  run.handleEvent({ data: JSON.stringify({ id: 0, event_type: 'SCAN_COMPLETED',
+    scan_id: 'another-scan', metadata_payload: { status_source: 'persisted_resource_state' } }) }, run.active);
+  assert.equal(run.state.status, 'connected');
+  assert.equal(run.active.closed, false);
 });

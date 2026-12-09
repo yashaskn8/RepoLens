@@ -68,7 +68,8 @@ export function useWorkflowStream(
 
       try {
         const parsed = JSON.parse(messageEvent.data) as WorkflowEvent;
-        if (isNewWorkflowEvent(parsed, lastEventIdRef.current)) {
+        const newEvent = isNewWorkflowEvent(parsed, lastEventIdRef.current);
+        if (newEvent) {
           lastEventIdRef.current = parsed.id;
           // Old/replayed/malformed event IDs must not reset retries or
           // trigger terminal state transitions after an SSE reconnect.
@@ -81,7 +82,16 @@ export function useWorkflowStream(
             return [...prev, parsed].sort((a, b) => a.id - b.id);
           });
 
-          // Check if terminal event received
+        }
+
+        // A status-derived terminal signal is not a new audit event. Accept it
+        // only on this active resource stream, without advancing the cursor.
+        const statusTerminal = parsed.metadata_payload?.status_source === 'persisted_resource_state'
+          && parsed.id === lastEventIdRef.current
+          && (changeAnalysisId
+            ? parsed.change_analysis_id === changeAnalysisId && ['CHANGE_ANALYSIS_COMPLETED', 'CHANGE_ANALYSIS_FAILED'].includes(parsed.event_type)
+            : parsed.scan_id === scanId && ['SCAN_COMPLETED', 'SCAN_FAILED'].includes(parsed.event_type));
+        if (newEvent || statusTerminal) {
           if (
             parsed.event_type === 'SCAN_COMPLETED' ||
             parsed.event_type === 'SCAN_FAILED' ||
@@ -162,8 +172,11 @@ export function useWorkflowStream(
           setStatus('reconnecting');
           retryTimeoutRef.current = setTimeout(connect, delay);
         } else {
-          setStatus('error');
-          setError('Live connection lost after multiple retry attempts.');
+          // A long outage is not a terminal job state. Keep a low-frequency
+          // recovery attempt while this authenticated view remains mounted.
+          setStatus('reconnecting');
+          setError('Live connection interrupted. Reconnecting; job status may be stale.');
+          retryTimeoutRef.current = setTimeout(connect, 30000);
         }
       };
     }

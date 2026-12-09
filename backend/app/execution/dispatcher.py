@@ -101,6 +101,9 @@ class DurableWorkDispatcher:
 
     @classmethod
     def start(cls) -> asyncio.Task | None:
+        # API-only local processes enqueue durable jobs but never claim them.
+        if getattr(get_settings(), "EXECUTION_ROLE", "embedded") == "api":
+            return None
         try:
             asyncio.get_running_loop()
         except RuntimeError:

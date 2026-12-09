@@ -176,3 +176,22 @@ def test_stream_events_partial_replay_with_after_id_query_param(client: TestClie
 
     assert f"id: {e1.id}" not in content
     assert f"id: {e2.id}" in content
+
+
+def test_terminal_scan_replays_all_pages(client, db_session):
+    scan_id = uuid4()
+    scan = ScanModel(id=str(scan_id), repository_url="https://github.com/org/paged",
+                     status=ScanStatus.COMPLETED.value)
+    db_session.add(scan)
+    db_session.commit()
+    for index in range(105):
+        WorkflowEventService.emit_critical(db_session, WorkflowEventCreate(
+            event_type=WorkflowEventType.STAGE_STARTED, scan_id=scan_id,
+            message=f"fixture stage {index}",
+        ))
+    db_session.commit()
+    response = client.get(f"/api/v1/scans/{scan_id}/events")
+    assert response.status_code == 200
+    assert response.text.count("event: STAGE_STARTED") == 105
+    assert "fixture stage 104" in response.text
+    assert "event: SCAN_COMPLETED" in response.text
