@@ -11,6 +11,7 @@ from app.analysis.python_correctness import python_correctness_findings
 from app.analysis.python_coroutine_flow import cross_file_coroutine_findings
 from app.analysis.schemas import ScannerResult, StaticFinding, ToolStatus
 from app.ingestion.attestation import match_attested_bytes
+from app.execution.cooperative import check_stop_requested
 from app.ingestion.schemas import RepositoryManifest
 from app.schemas.enums import Severity
 from app.schemas.evidence import Evidence
@@ -249,7 +250,7 @@ def _literal_assignment_value(raw_value: str) -> str | None:
     return value if len(value) >= 8 else None
 
 
-def _hardcoded_credential_findings(path: str, text: str) -> list[StaticFinding]:
+def _hardcoded_credential_findings(path: str, text: str, *, structured_assignments=None) -> list[StaticFinding]:
     if Path(path).suffix.lower() not in _CONFIG_SUFFIXES:
         return []
     findings: list[StaticFinding] = []
@@ -258,8 +259,8 @@ def _hardcoded_credential_findings(path: str, text: str) -> list[StaticFinding]:
     # Use a structured syntax tree for valid YAML. The bounded lexical
     # fallback remains useful for templates and other configuration formats,
     # but the semantic verifier does not confirm unsupported YAML syntax.
-    assignments = None
-    if Path(path).suffix.lower() in {".yaml", ".yml"}:
+    assignments = structured_assignments
+    if assignments is None and Path(path).suffix.lower() in {".yaml", ".yml"}:
         from app.analysis.config_context import ContextUnknown, scalar_assignments
         try:
             assignments = scalar_assignments(text)
@@ -700,6 +701,7 @@ def analyze_core_repository(
     contents: list[tuple[str, str, bool]] = []
     manifest_entries_by_path: dict[str, tuple[int | None, str | None]] = {}
     for entry in sorted(manifest.files, key=lambda item: item.path):
+        check_stop_requested()
         norm_path = entry.path.replace("\\", "/")
         if entry.is_binary or entry.skipped_reason or entry.size_bytes > _MAX_CORE_FILE_BYTES:
             continue
@@ -764,6 +766,7 @@ def analyze_core_repository(
     attested_py_paths: list[str] = []
     seed_trees: dict[str, ast.Module] = {}
     for path, text, source_is_attested in contents:
+        check_stop_requested()
         if Path(path).suffix.lower() == ".py":
             try:
                 tree = ast.parse(text)
@@ -794,6 +797,7 @@ def analyze_core_repository(
         cross_file_known_paths = set()
         try:
             for idx_entry in persistent_index.iter_files():
+                check_stop_requested()
                 norm = idx_entry.path.replace("\\", "/")
                 cross_file_known_paths.add(norm)
                 if (
@@ -808,6 +812,7 @@ def analyze_core_repository(
 
     if cross_file_known_paths is not None and len(cross_file_known_paths) > 1 and attested_py_paths:
         def _demand_load_module(rel_path: str) -> ast.Module | None:
+            check_stop_requested()
             if rel_path in manifest_entries_by_path:
                 exp_size, exp_sha = manifest_entries_by_path[rel_path]
                 return _load_attested_python_ast(

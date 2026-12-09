@@ -13,6 +13,7 @@ import stat
 from pathlib import Path
 
 from app.analysis.schemas import ScannerResult, StaticFinding, ToolStatus
+from app.execution.cooperative import check_stop_requested
 from app.schemas.enums import Severity
 from app.schemas.evidence import Evidence
 
@@ -346,6 +347,7 @@ def analyze_workflow_repository(repo_dir: str) -> ScannerResult:
         files = _workflow_contents(repo_dir)
         findings: list[StaticFinding] = []
         for path, source in files:
+            check_stop_requested()
             findings.extend(_inspect_source(path, source))
             if len(findings) > MAX_FINDINGS:
                 raise WorkflowInspectionIncomplete("Workflow finding limit exceeded.")

@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 from app.analysis.schemas import ScannerResult, StaticFinding, ToolStatus
 from app.ingestion.schemas import RepositoryManifest
+from app.execution.cooperative import check_stop_requested
 from app.schemas.enums import Severity
 from app.schemas.evidence import Evidence
 
@@ -249,6 +250,7 @@ def _install_scripts(data: dict[str, Any], path: str, source: str,
 
 def _npm(root_reader: Any, files: dict[str, Any], collector: _Collector, *, strict: bool = False) -> None:
     for path in sorted(files):
+        check_stop_requested()
         if not (path == "package.json" or path.endswith("/package.json")):
             continue
         if "node_modules/" in path:
@@ -290,6 +292,7 @@ def _npm(root_reader: Any, files: dict[str, Any], collector: _Collector, *, stri
 
 def _locks(read: Any, files: dict[str, Any], collector: _Collector) -> None:
     for path in sorted(files):
+        check_stop_requested()
         if not path.endswith(("package-lock.json", "npm-shrinkwrap.json")):
             continue
         source = read(path)
@@ -354,6 +357,7 @@ def _locks(read: Any, files: dict[str, Any], collector: _Collector) -> None:
 
 def _python(read: Any, files: dict[str, Any], collector: _Collector) -> None:
     for path in sorted(files):
+        check_stop_requested()
         if not (PurePosixPath(path).name.startswith("requirements") and path.endswith(".txt")):
             continue
         source = read(path)
@@ -383,6 +387,7 @@ def _python(read: Any, files: dict[str, Any], collector: _Collector) -> None:
                 collector.add("CB-PY-001", path, name, source, ecosystem="pypi",
                               depth="direct", line_hint=name)
     for path in sorted(files):
+        check_stop_requested()
         if not (path == "pyproject.toml" or path.endswith("/pyproject.toml")):
             continue
         source = read(path)
@@ -457,6 +462,7 @@ def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest,
             deadline = time.monotonic() + 15
             inventory = {}
             for entry in index.iter_files():
+                check_stop_requested()
                 if len(inventory) >= 20_000 or time.monotonic() >= deadline:
                     raise ChainBrainInputError("Metadata inventory budget exceeded")
                 if entry.path in inventory:
