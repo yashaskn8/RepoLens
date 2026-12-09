@@ -832,3 +832,39 @@ async def test_model_free_verification_abstains_without_retrieval_or_generation(
     context.build_context_bundle.assert_not_awaited()
     router.assert_not_called()
     resolver.assert_not_called()
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["DETERMINISTIC", "HYBRID"])
+async def test_unlocalized_scanner_observation_never_becomes_confirmed(
+    workspace_with_code, monkeypatch, mode,
+):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "AI_EXECUTION_MODE", mode)
+    scan_id = str(uuid4())
+    finding = Finding(
+        scan_id=scan_id,
+        title="Synthetic configuration observation",
+        description="Unlocalized scanner claim",
+        severity=Severity.CRITICAL,
+        category="misconfiguration",
+        evidences=[Evidence(file_path="auth.py")],
+        source_tool="trivy",
+        detector_id="TEST-001",
+        detector_kind="static_scanner",
+    )
+    mock_router = AsyncMock()
+    mock_router.generate.side_effect = AssertionError("Unlocalized claim must remain unresolved")
+    with patch("app.agents.verifier.get_llm_router", return_value=mock_router):
+        result = await _run_verifier({
+            "scan_id": scan_id,
+            "commit_hash": "feedface",
+            "repo_dir": workspace_with_code,
+            "candidate_findings": [finding],
+        }, workspace_with_code)
+    assert result["verified_findings"] == []
+    assert result["rejected_findings"][0]["verdict"] == VerificationVerdict.POSSIBLE.value
+    assert result["verification_decision"] == "uncertain"
+    mock_router.generate.assert_not_awaited()

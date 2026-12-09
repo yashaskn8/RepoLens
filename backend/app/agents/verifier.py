@@ -704,6 +704,19 @@ async def run_verifier_agent(
 
         file_path = evidence.file_path.replace("\\", "/").strip()
 
+        # An unlocalized scanner observation is not proof at the first line of
+        # a file. Keep the original observation unresolved in both modes.
+        if (candidate.detector_kind in _DETERMINISTIC_DETECTOR_KINDS
+                and evidence.start_line is None):
+            unresolved_without_model = True
+            reason = "Scanner observation has no precise source locator; semantic claim remains unconfirmed."
+            candidate.verification_verdict = VerificationVerdict.POSSIBLE
+            candidate.verification_reason = reason
+            rejected_findings.append(_rejection_record(
+                candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason,
+            ))
+            continue
+
         # 1. Validate the locator and replace all model-supplied evidence content
         # with exact bytes from the checked repository before any model sees it.
         attestation, attestation_error = attest(file_path, evidence.start_line, evidence.end_line)
