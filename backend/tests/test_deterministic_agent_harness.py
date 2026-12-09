@@ -40,3 +40,19 @@ async def test_router_and_gateway_refuse_before_request_routing(monkeypatch):
         await LLMRouter.generate(None, None)
     with pytest.raises(LLMError):
         await CapabilityAIGateway.generate(None, None)
+
+
+def test_role_routing_preserves_all_normalized_candidates():
+    from uuid import uuid4
+    from app.agent_runtime.deterministic_harness import route_model_free_candidates
+    from app.schemas.static_finding import StaticFinding
+    from app.schemas.evidence import Evidence
+    from app.schemas.enums import Severity
+    raw = [StaticFinding(tool="fixture", title=category, description="fixture",
+                         severity=Severity.INFO, category=category,
+                         evidence=Evidence(file_path="fixture.py", start_line=1, end_line=1))
+           for category in ("sast", "dependency", "misconfiguration")]
+    candidates, groups = route_model_free_candidates(raw, scan_id=uuid4())
+    assert [candidate.category for candidate in candidates] == ["sast", "dependency", "misconfiguration"]
+    assert set(groups) == {"security", "dependency", "infrastructure"}
+    assert sum(map(len, groups.values())) == len(candidates)

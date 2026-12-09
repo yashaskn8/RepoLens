@@ -92,3 +92,33 @@ def build_agent_report(state, scanners, metadata):
             "model_execution_records": len(records) if isinstance(records, list) else None,
             "inference_attempts_measured": False,
             "agents": agents}
+
+
+def candidate_role(finding):
+    """Single owner for each normalized candidate; not a semantic verdict."""
+    if finding.source_tool == "repolens-python-correctness":
+        detector = finding.detector_id
+        if detector == "ASYNC_BLOCKING_CALL":
+            return "performance"
+        if detector in {"UNAWAITED_ASYNC_CALL", "CROSS_FILE_UNAWAITED_ASYNC_CALL"}:
+            return "concurrency"
+        return "correctness"
+    if finding.category in {"dependency", "vulnerability"}:
+        return "dependency"
+    if finding.category == "misconfiguration":
+        return "infrastructure"
+    return "security"
+
+
+def route_model_free_candidates(raw, *, scan_id, python_correctness=False):
+    """Use canonical normalization once, then dispatch by specialist ownership.
+
+    The existing verifier consumes the original candidate order. Role
+    ownership never raises confidence, alters severity, or drops a candidate.
+    """
+    from app.agents.deterministic import scanner_candidates
+    candidates = scanner_candidates(raw, scan_id=scan_id, python_correctness=python_correctness)
+    groups = {}
+    for candidate in candidates:
+        groups.setdefault(candidate_role(candidate), []).append(candidate)
+    return candidates, groups

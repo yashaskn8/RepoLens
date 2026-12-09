@@ -1,3 +1,4 @@
+from app.core.config import get_settings
 """Bug specialist using compact evidence and governed free-first routing."""
 
 import hashlib
@@ -71,9 +72,15 @@ async def run_bug_agent(
 ) -> Dict[str, Any]:
     """Analyze code logic, exception handling, resource management, and asynchronous patterns using targeted ContextBundle."""
     scan_id = safe_to_uuid(state["scan_id"])
-    deterministic_findings = scanner_candidates(
-        state.get("static_findings", []), scan_id=scan_id, python_correctness=True,
-    )
+    if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC":
+        from app.agent_runtime.deterministic_harness import route_model_free_candidates
+        deterministic_findings, _role_groups = route_model_free_candidates(
+            state.get("static_findings", []), scan_id=scan_id, python_correctness=True,
+        )
+    else:
+        deterministic_findings = scanner_candidates(
+            state.get("static_findings", []), scan_id=scan_id, python_correctness=True,
+        )
     context_engine = None
     if runtime is not None and getattr(runtime, "context", None) is not None:
         context_engine = runtime.context.context_engine

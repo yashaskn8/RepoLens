@@ -39,6 +39,22 @@ async def test_cold_warm_incremental_scan_profile(e2e_client, tmp_path, monkeypa
         "GEMINI_API_KEY", "NVIDIA_API_KEY", "GROQ_API_KEY", "HUGGINGFACE_API_KEY",
         "CLOUDFLARE_API_TOKEN", "MISTRAL_API_KEY", "OPENROUTER_API_KEY", "COHERE_API_KEY",
     ))
+    from app.llm.router import LLMRouter
+    from app.llm.gateway import CapabilityAIGateway
+    from app.embeddings.service import LocalEmbeddingService
+    inference_attempts = []
+
+    async def reject_inference(*args, **kwargs):
+        inference_attempts.append("model")
+        raise AssertionError("Inference entrypoint reached in deterministic scan")
+
+    def reject_embedding(*args, **kwargs):
+        inference_attempts.append("embedding")
+        raise AssertionError("Embedding entrypoint reached in deterministic scan")
+
+    monkeypatch.setattr(LLMRouter, "generate", reject_inference)
+    monkeypatch.setattr(CapabilityAIGateway, "generate", reject_inference)
+    monkeypatch.setattr(LocalEmbeddingService, "_ensure_loaded", reject_embedding)
     source = tmp_path / "fixture.git"
     base, changed, shape = generate_passive_repository(source, 48, symbols_per_file=2)
     url = "https://github.com/repolens-benchmark/passive-fixture.git"
@@ -112,6 +128,8 @@ async def test_cold_warm_incremental_scan_profile(e2e_client, tmp_path, monkeypa
                               "finding_count": len(findings),
                               "finding_signature_sha256": hashlib.sha256(json.dumps(signature).encode()).hexdigest(),
                               "canonical_evidence": canonical,
+                              "observed_inference_entrypoint_attempts": len(inference_attempts),
+                              "deterministic_agent_report": metadata.get("deterministic_agent_report"),
                               "parallel_passive_checks": parallel}
                     report["runs"].append(record)
                     target = Path(os.environ["REPOLENS_LATENCY_REPORT"])
@@ -119,6 +137,8 @@ async def test_cold_warm_incremental_scan_profile(e2e_client, tmp_path, monkeypa
                     target.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
                     assert scan.commit_hash == revision and scan.status == "COMPLETED"
                     assert canonical
+                    assert not inference_attempts
+                    assert metadata.get("deterministic_agent_report", {}).get("model_execution_records") == 0
                     assert (metadata.get("ai_cloud_budget") or {}).get("used_cloud_calls") == 0
             finally:
                 for workspace in workspaces:
