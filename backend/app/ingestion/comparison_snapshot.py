@@ -126,7 +126,12 @@ def validate_workspace_safety(
 
     cfg = settings or get_settings()
     max_files = getattr(cfg, "MAX_REPO_FILES", 5000)
-    max_total_bytes = getattr(cfg, "MAX_TOTAL_SOURCE_BYTES", 52_428_800)  # 50 MB
+    max_total_bytes = getattr(cfg, "MAX_ACQUIRED_REPOSITORY_BYTES", getattr(cfg, "MAX_TOTAL_SOURCE_BYTES", 52_428_800))
+    max_blob_bytes = getattr(cfg, "MAX_ACQUIRED_BLOB_BYTES", getattr(cfg, "MAX_FILE_SIZE_BYTES", 1_048_576))
+    if getattr(cfg, "is_production", False):
+        # The isolated worker handoff retains its independently qualified bounds.
+        max_total_bytes = min(max_total_bytes, getattr(cfg, "MAX_TOTAL_SOURCE_BYTES", 52_428_800))
+        max_blob_bytes = min(max_blob_bytes, getattr(cfg, "MAX_FILE_SIZE_BYTES", 1_048_576))
 
     real_workspace_root = os.path.realpath(workspace_path)
     total_files = 0
@@ -187,6 +192,8 @@ def validate_workspace_safety(
                 raise SnapshotRehydrationError("Snapshot workspace file is inaccessible.") from exc
             if not stat.S_ISREG(st.st_mode):
                 raise SnapshotRehydrationError("Snapshot workspace contains a non-regular file.")
+            if st.st_size > max_blob_bytes:
+                raise ResourceLimitExceededError("Repository file exceeds the acquisition blob budget.")
             total_bytes += st.st_size
             if total_bytes > max_total_bytes:
                 raise ResourceLimitExceededError(

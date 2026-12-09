@@ -40,7 +40,7 @@ class CloneFailedError(IngestionError):
 
 class RepositoryResourceLimitError(IngestionError):
     """Raised when Git tree metadata or source blob sizes exceed admission limits."""
-    pass
+    failure_code = "REPOSITORY_LIMIT_EXCEEDED"
 
 
 # Strict regex for public GitHub repository: https://github.com/owner/repo(.git)?

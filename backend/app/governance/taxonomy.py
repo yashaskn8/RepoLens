@@ -153,6 +153,12 @@ def safe_failure(
             message="Repository acquisition is disabled until its hard resource boundary is available.",
             retryable=False,
         )
+    if getattr(exc, "failure_code", None) == FailureCode.REPOSITORY_LIMIT_EXCEEDED.value:
+        return CanonicalFailure(
+            code=FailureCode.REPOSITORY_LIMIT_EXCEEDED,
+            message="The repository exceeds the configured acquisition resource limits.",
+            retryable=False,
+        )
     if "TIMEOUT" in name:
         return CanonicalFailure(code=FailureCode.WORKFLOW_TIMEOUT, message="The operation exceeded its time budget.", retryable=True)
     if "RATE" in name and "LIMIT" in name:
