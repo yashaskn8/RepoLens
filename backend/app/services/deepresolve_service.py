@@ -111,6 +111,11 @@ def inspect_finding(db, *, finding, scan, tenant):
         candidate["file_path"] = redact_secrets(candidate["file_path"])
     if result.get("source_slice"):
         result["source_slice"]["file_path"] = redact_secrets(result["source_slice"]["file_path"])
+    if result.get("cross_module_slice"):
+        for site in result["cross_module_slice"]["sites"]:
+            site["file_path"] = redact_secrets(site["file_path"])
+            for call in site["context"]:
+                call[0] = redact_secrets(call[0])
     # No source code, user instructions, or model-generated content is returned.
     return {**result, "finding_id": finding.id, "revision": scan.commit_hash,
             "analysis_mode": "DETERMINISTIC_PREVIEW"}

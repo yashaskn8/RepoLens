@@ -11,6 +11,8 @@ import re
 
 from app.agent_runtime.deepresolve_slice import MAX_AST, MAX_DEPTH, MAX_SITES, MAX_SOURCE, backward_slice
 
+from app.agent_runtime.deepresolve_module_slice import cross_module_slice, validate_certificate, valid_path
+
 SOURCE = "repolens-python-correctness"
 EXPLANATIONS = {
     "ROUNDING_UNIT_BOUNDARY": "The source-only numeric witness reproduced a rounded value reaching its unit boundary while retaining the previous unit.",
@@ -25,7 +27,7 @@ def digest(value):
     return hashlib.sha256(value).hexdigest()
 
 
-def build_proof(source, evidence, *, revision, detector_kind, source_tool, detector_id):
+def build_proof(source, evidence, *, revision, detector_kind, source_tool, detector_id, module_loader=None, module_exists=None):
     if not isinstance(source, bytes) or not 0 < len(source) <= MAX_SOURCE:
         return None
     try:
@@ -54,12 +56,15 @@ def build_proof(source, evidence, *, revision, detector_kind, source_tool, detec
             if len(matches) == 1:
                 replay_rule = detector_id
         sites = backward_slice(text, line)
-        if not replay_rule and not sites:
+        cross = (cross_module_slice(evidence.file_path, line, load=module_loader, exists=module_exists)
+                 if module_loader is not None and module_exists is not None else None)
+        if not replay_rule and not sites and not cross:
             return None
         return {"version": 1, "evidence_id": str(evidence.id), "file_sha256": digest(source),
                 "snippet_digest": notes["snippet_sha256"], "context_digest": digest(evidence.context_notes.encode("utf-8")),
                 "line_count": len(lines), "replay_rule": replay_rule,
-                "slice_sites": [{"line": site.line, "context": [list(call) for call in site.context]} for site in sites]}
+                "slice_sites": [{"line": site.line, "context": [list(call) for call in site.context]} for site in sites],
+                **({"cross_module": cross} if cross is not None else {})}
     except (AttributeError, ValueError, TypeError, RecursionError, SyntaxError, ArithmeticError, KeyError, IndexError):
         return None
 
@@ -79,16 +84,27 @@ def from_index(index, finding, *, tenant, repository_url, revision):
         snapshot = index.snapshot()
         if snapshot.status != "SEALED" or snapshot.commit_sha != revision or snapshot.policy_digest != index.producer:
             return None
-        entry = index.file_entry(path)
-        projection = index.file_projection(path)
-        if (entry is None or projection is None or entry.path != path or entry.mode not in ("100644", "100755")
-                or not 0 < entry.size_bytes <= MAX_SOURCE or entry.projection_id != projection.id):
-            return None
-        source = index.inventory.read_object(entry.object_id, kind="blob", max_bytes=MAX_SOURCE)
-        if len(source) != entry.size_bytes or digest(source) != projection.content_hash:
+        def load(target):
+            if not valid_path(target) or index.snapshot_id != snapshot.id:
+                return None
+            entry = index.file_entry(target)
+            projection = index.file_projection(target)
+            if (entry is None or projection is None or entry.path != target or entry.mode not in ("100644", "100755")
+                    or not 0 <= entry.size_bytes <= MAX_SOURCE or entry.projection_id != projection.id):
+                return None
+            data = index.inventory.read_object(entry.object_id, kind="blob", max_bytes=MAX_SOURCE)
+            if len(data) != entry.size_bytes or digest(data) != projection.content_hash:
+                return None
+            return data
+
+        source = load(path)
+        if source is None:
             return None
         return build_proof(source, evidence, revision=revision, detector_kind=finding.detector_kind,
-                           source_tool=finding.source_tool, detector_id=finding.detector_id)
+                           source_tool=finding.source_tool, detector_id=finding.detector_id,
+                           module_loader=lambda target: source if target == path else load(target),
+                           module_exists=lambda target: valid_path(target) and index.snapshot_id == snapshot.id
+                           and index.file_entry(target) is not None)
     except (AttributeError, OSError, RuntimeError, ValueError, TypeError, KeyError):
         return None
 
@@ -126,6 +142,10 @@ def apply_proof(result, proof, *, expected, location, detector_kind, source_tool
     if sites:
         result["source_slice"] = {"file_path": location.file_path, "sites": sites,
                                   "ref": finding_ref + ":source_proof", "kind": "CLOSED_PYTHON_VALUE_DEPENDENCE"}
+    cross = proof.get("cross_module")
+    if validate_certificate(cross, location.file_path, location.start_line, proof["file_sha256"]):
+        result["cross_module_slice"] = {"sites": cross["sites"], "ref": finding_ref + ":source_proof",
+                                        "kind": "CLOSED_WORLD_PYTHON_VALUE_DEPENDENCE"}
     rule = proof.get("replay_rule")
     if (result.get("status") == "UNKNOWN" and isinstance(rule, str) and rule in EXPLANATIONS
             and detector_kind == "static_scanner" and source_tool == SOURCE and rule == detector_id == rule_id):

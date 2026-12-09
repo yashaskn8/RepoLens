@@ -57,3 +57,20 @@ def test_replay_rule_requires_matching_authority():
     assert result['status'] == 'RECORDED_STATIC_WITNESS'
     assert 'SCAN_TIME_DETECTOR_REPLAY' in result['limitations']
     assert result['cause_evidence'] == ['f:source_proof', 'e']
+
+
+def test_cross_module_certificate_bound_to_anchor_and_navigation_only():
+    files = {'a.py': b'from helper import inc\ndef f(x):\n    return inc(x)\n',
+             'helper.py': b'def inc(x):\n    return x + 1\n'}
+    ev = evidence()
+    ev.code_snippet = '    return inc(x)'
+    ev.context_notes = json.dumps({**json.loads(ev.context_notes), 'file_sha256': digest(files['a.py']),
+                                   'snippet_sha256': digest(ev.code_snippet.encode())})
+    record = build_proof(files['a.py'], ev, revision=REV, detector_kind='other', source_tool='other', detector_id='other',
+                         module_loader=files.get, module_exists=files.__contains__)
+    assert record is not None and record['slice_sites'] == []
+    result = apply(record)
+    assert result['root_cause'] is None
+    assert result['cross_module_slice']['kind'] == 'CLOSED_WORLD_PYTHON_VALUE_DEPENDENCE'
+    record['cross_module']['files']['a.py']['sha256'] = 'b' * 64
+    assert 'cross_module_slice' not in apply(record)

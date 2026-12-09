@@ -11,9 +11,10 @@ type Candidate = { file_path: string; start_line: number; end_line: number; kind
 type HybridCandidate = { file_path: string; start_line: number; end_line: number; kind: string; node_ref: string; channels: string[] };
 type SourceCandidate = { file_path: string; start_line: number; end_line: number; chunk_ref: string; channel: string };
 type SourceSlice = { file_path: string; sites: { line: number; context: number[][] }[]; ref: string; kind: string };
+type CrossModuleSlice = { sites: { file_path: string; line: number; context: [string, number, number][] }[]; ref: string; kind: string };
 type Investigation = { finding_id: string; revision: string; analysis_mode: string;
   status: string; root_cause: string | null; recommendation: string | null;
-  candidates: Candidate[]; hybrid_candidates?: HybridCandidate[]; source_candidates?: SourceCandidate[]; source_slice?: SourceSlice; source_index_status?: string; source_index_limitations?: string[]; limitations: string[]; cause_evidence?: string[]; edges_examined: number };
+  candidates: Candidate[]; hybrid_candidates?: HybridCandidate[]; source_candidates?: SourceCandidate[]; source_slice?: SourceSlice; cross_module_slice?: CrossModuleSlice; source_index_status?: string; source_index_limitations?: string[]; limitations: string[]; cause_evidence?: string[]; edges_examined: number };
 
 function Result({ findingId }: { findingId: string }) {
   const [result, setResult] = useState<Investigation | null>(null);
@@ -71,6 +72,14 @@ function Result({ findingId }: { findingId: string }) {
         {site.context.length ? ' · Call context ' + site.context.map(call => call.join(':')).join(' / ') : ''}
       </li>)}</ol>
       <p>{result.source_slice.ref}</p>
+    </section> : null}
+    {result.cross_module_slice ? <section><h2>Cross-module Python value-dependence slice</h2>
+      <p>Recorded dependencies under repository-root import assumptions; not general runtime or control-flow proof.</p>
+      <ol>{result.cross_module_slice.sites.map((site, index) => <li key={index}>
+        {site.file_path}:{site.line}
+        {site.context.length ? ' · Call context ' + site.context.map(call => call.join(':')).join(' / ') : ''}
+      </li>)}</ol>
+      <p>{result.cross_module_slice.ref}</p>
     </section> : null}
     <section><h2>Limitations</h2><p>{result.limitations.join(', ')}</p>
       <p>Runtime behavior and repair correctness have not been established by this investigation. No code was modified.</p></section>
