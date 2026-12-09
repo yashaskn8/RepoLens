@@ -268,6 +268,8 @@ class Settings(BaseSettings):
     SCANNER_OFFLINE: bool = False
     TRIVY_CACHE_DIR: str = ""
     OSV_OFFLINE_CACHE_DIR: str = ""
+    INDEPENDENT_ADVISORY_CATALOG_PATH: str = ""
+    INDEPENDENT_ADVISORY_CATALOG_SHA256: str = ""
     SCANNER_TIMEOUT_SECONDS: int = 60
     # Only the authenticated, user-initiated narrative path may invoke an LLM.
     # Deterministic ChainBrain risk detection is always model-independent.

@@ -693,7 +693,7 @@ async def run_verifier_agent(
             tenant_id=str(state.get("tenant_id") or ""),
         )
 
-    from app.analysis.config_context import LocalDeploymentContext, contextual_workload_note
+    from app.analysis.config_context import LocalDeploymentContext, contextual_workload_note, normalize_rule_id
 
     def read_attested_config(path):
         source, _ = attest(path, 1, 1)
@@ -703,6 +703,17 @@ async def run_verifier_agent(
         (entry.path for entry in getattr(active_manifest, "files", []) if not entry.is_binary and not entry.skipped_reason),
         read_attested_config,
     )
+    from app.analysis.advisory_context import AdvisoryIndex, load_catalog, evaluate_advisory
+    from app.analysis.dependency_context import PythonPinIndex
+    advisory_settings = get_settings()
+    catalog = AdvisoryIndex(load_catalog(
+        getattr(advisory_settings, "INDEPENDENT_ADVISORY_CATALOG_PATH", ""),
+        getattr(advisory_settings, "INDEPENDENT_ADVISORY_CATALOG_SHA256", ""), repo_dir,
+    ))
+    # Only derived, bounded diagnostic metadata is cached. The canonical
+    # publication path still independently attests evidence on every claim.
+    pin_indexes = {}
+    advisory_results = {}
     unresolved_without_model = False
     seen_signatures: Set[tuple] = set()
     attested_candidate_ids: Set[str] = set()
@@ -728,16 +739,34 @@ async def run_verifier_agent(
         # locate an exact source pin where supported, but never infer runtime
         # applicability, platform reachability or vulnerability confirmation.
         if candidate.source_tool in {"trivy", "osv"} and candidate.category in {"vulnerability", "dependency"}:
-            from app.analysis.dependency_context import exact_pypi_pin_note
-            source, _ = attest(file_path, 1, 1)
-            note = exact_pypi_pin_note(file_path, source.source_text, candidate.scanner_observation) if source is not None else None
+            if file_path in pin_indexes:
+                pin_index = pin_indexes[file_path]
+            else:
+                source, _ = attest(file_path, 1, 1)
+                pin_index = PythonPinIndex(file_path, source.source_text) if source is not None else None
+                if len(pin_indexes) < 32:
+                    pin_indexes[file_path] = pin_index
+            note = pin_index.note(candidate.scanner_observation) if pin_index is not None else None
             reason = "Advisory observation requires independent affected-range and platform applicability verification."
             if note:
                 reason += " " + note
             candidate.verification_verdict = VerificationVerdict.POSSIBLE
             candidate.verification_reason = reason
             unresolved_without_model = True
-            rejected_findings.append(_rejection_record(candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason))
+            record = _rejection_record(candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason)
+            if note:
+                obs = candidate.scanner_observation or {}
+                key = (candidate.detector_id, obs.get("ecosystem"), obs.get("pkg_name"), obs.get("installed"))
+                if key in advisory_results:
+                    match = advisory_results[key]
+                else:
+                    match = evaluate_advisory(catalog, candidate.detector_id, obs)
+                    if len(advisory_results) < 2048:
+                        advisory_results[key] = match
+                if match is not None:
+                    record["advisory_range_state"] = match.state
+                    record["reason"] += " " + match.note
+            rejected_findings.append(record)
             continue
 
         # An unlocalized scanner observation is not proof at the first line of
@@ -785,7 +814,7 @@ async def run_verifier_agent(
         if candidate.source_tool == "trivy" and candidate.category == "misconfiguration":
             unresolved_without_model = True
             reason = "Infrastructure scanner observation requires effective configuration and contextual severity verification."
-            if str(candidate.detector_id or "").startswith("KSV-"):
+            if normalize_rule_id(candidate.detector_id).startswith("KSV-"):
                 contextual_note = contextual_workload_note(attestation.file_path, candidate.detector_id, deployment_context)
                 if contextual_note:
                     reason += " Scoped configuration context: " + contextual_note

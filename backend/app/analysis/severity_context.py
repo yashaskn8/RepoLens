@@ -6,6 +6,7 @@ HCL, expressions, unresolved deployment, and unsupported rules remain unknown.
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from app.analysis.config_context import normalize_rule_id
 
 
 @dataclass(frozen=True)
@@ -22,7 +23,7 @@ _LITERAL_FIELD = re.compile(r'^\s*(?:from_port|to_port|protocol|description)\s*=
 
 
 def terraform_priority(path: str, source: str, rule_id: str | None, start: int, end: int) -> ConfigurationPriority | None:
-    if PurePosixPath(path).suffix != ".tf" or rule_id != "AWS-0104" or len(source.encode("utf-8")) > 1_048_576:
+    if PurePosixPath(path).suffix != ".tf" or normalize_rule_id(rule_id) != "AWS-0104" or len(source.encode("utf-8")) > 1_048_576:
         return None
     # This deliberately does not parse HCL expressions or heredocs. Any
     # unsupported syntax in a candidate block prevents independent proof.

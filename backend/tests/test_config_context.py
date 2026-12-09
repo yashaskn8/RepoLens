@@ -62,7 +62,7 @@ resources: [../base]
 images:
   - name: example/app
     newName: example/app
-    digest: sha256:fixture
+    digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 patches:
   - path: patch.yaml
     target:
@@ -90,7 +90,7 @@ spec:
     rendered = context.rendered("prod/kustomization.yaml")
     assert rendered is not None
     assert rendered[0].value["metadata"]["namespace"] == "production"
-    assert "read-only root filesystems" in contextual_workload_note("prod/patch.yaml", "KSV-0014", context)
+    assert "read-only root filesystems" in contextual_workload_note("prod/patch.yaml", "AVD-KSV-0014", context)
     assert "explicitly require non-root" in contextual_workload_note("prod/patch.yaml", "KSV-0012", context)
     assert "No workload container uses" in contextual_workload_note("prod/patch.yaml", "KSV-0013", context)
     assert context.rendered("base/kustomization.yaml")[0].value["spec"]["template"]["spec"]["containers"][0]["image"] == "example/app:latest"
@@ -118,3 +118,24 @@ def test_egress_configuration_priority_requires_localized_actual_configuration()
     assert terraform_priority("fixture.tf", text, "AWS-0104", 1, 1) is None
     assert terraform_priority("fixture.tf", text.replace("egress", "ingress"), "AWS-0104", 2, 4) is None
     assert terraform_priority("fixture.tf", text.replace('    cidr_blocks', '    # cidr_blocks'), "AWS-0104", 2, 4) is None
+
+
+def test_rule_ids_and_unapplied_deletion_remain_contextual():
+    from app.analysis.config_context import normalize_rule_id
+    assert normalize_rule_id("AVD-AWS-0104") == "AWS-0104"
+    files = {"delete.yaml": "$patch: delete\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: fixture"}
+    assert contextual_workload_note("delete.yaml", "KSV-0012", LocalDeploymentContext(files, files.get)) is None
+
+
+def test_duplicate_effective_resource_identity_is_unknown():
+    files = {"kustomization.yaml": "kind: Kustomization\nresources: [base.yaml, base.yaml]",
+             "base.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: fixture"}
+    assert LocalDeploymentContext(files, files.get).rendered("kustomization.yaml") is None
+
+
+def test_hash_continuation_is_one_literal_declaration():
+    observation = {"pkg_name": "fixture-package", "installed": "1.0", "ecosystem": "PyPI"}
+    declaration = "fixture-package==1.0 \\\n    --hash=sha256:" + "a" * 64
+    assert "line 1" in exact_pypi_pin_note("requirements.txt", declaration, observation)
+    assert exact_pypi_pin_note("requirements.txt", "fixture-package==1.0 \\", observation) is None
+    assert exact_pypi_pin_note("requirements.txt", "fixture-package==1.0 --hash=invalid", observation) is None
