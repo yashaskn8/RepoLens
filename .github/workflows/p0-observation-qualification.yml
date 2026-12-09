@@ -15,7 +15,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: d356d50207068b7c02f6795e45c6748ab865ea47
+      CANDIDATE_SHA: 8aa1c1a00f0df584cbf775705365fd51a31aced5
       TESTING: "true"
       ENVIRONMENT: development
       GITHUB_DELIVERY_ENABLED: "false"
@@ -43,7 +43,7 @@ jobs:
           uv run --locked --extra dev --extra observability alembic upgrade head
       - name: Focused P0 and existing security regressions
         working-directory: backend
-        run: uv run --locked --extra dev --extra observability python -m pytest -q tests/test_deterministic_agent_harness.py tests/test_model_free_remediation.py tests/test_workflow_security.py tests/test_scan_resource_limits.py tests/test_ai_execution_mode.py tests/test_e2e_correctness_release_gate.py tests/test_a2a_protocol.py tests/test_a2a_security.py tests/test_deterministic_core_contracts.py tests/test_detector_publication.py tests/test_workflow_event_service.py tests/test_canonical_scan_authority.py tests/test_exact_reuse_observations.py tests/test_scan_reuse_admission.py tests/test_cooperative_scan_lifecycle.py tests/test_local_execution_roles.py tests/test_persistent_intelligence.py tests/test_scale_benchmark.py tests/test_workflow_event_stream.py tests/test_intelligence_service.py tests/test_scan_recovery.py tests/test_durable_execution.py tests/test_advisory_context.py tests/test_config_context.py tests/test_p0_observation_boundaries.py tests/test_verifier_rigor.py tests/test_adversarial_qualification_regressions.py tests/test_verifier_attestation_bounds.py tests/test_finding_grounding.py tests/test_scanner_adapters.py tests/test_scanner_completeness.py tests/test_agent_security_harness.py --junitxml=../p0-qualification.xml
+        run: uv run --locked --extra dev --extra observability python -m pytest -q tests/test_deterministic_agent_harness.py tests/test_model_free_remediation.py tests/test_workflow_security.py tests/test_scan_resource_limits.py tests/test_ai_execution_mode.py tests/test_e2e_correctness_release_gate.py tests/test_a2a_protocol.py tests/test_a2a_security.py tests/test_deterministic_core_contracts.py tests/test_detector_publication.py tests/test_workflow_event_service.py tests/test_canonical_scan_authority.py tests/test_exact_reuse_observations.py tests/test_scan_reuse_admission.py tests/test_cooperative_scan_lifecycle.py tests/test_local_execution_roles.py tests/test_persistent_intelligence.py tests/test_scale_benchmark.py tests/test_workflow_event_stream.py tests/test_intelligence_service.py tests/test_evidence_store.py tests/test_scan_recovery.py tests/test_durable_execution.py tests/test_advisory_context.py tests/test_config_context.py tests/test_p0_observation_boundaries.py tests/test_verifier_rigor.py tests/test_adversarial_qualification_regressions.py tests/test_verifier_attestation_bounds.py tests/test_finding_grounding.py tests/test_scanner_adapters.py tests/test_scanner_completeness.py tests/test_agent_security_harness.py --junitxml=../p0-qualification.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -55,7 +55,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: d356d50207068b7c02f6795e45c6748ab865ea47
+      candidate_sha: 8aa1c1a00f0df584cbf775705365fd51a31aced5
 
   measured-regression:
     needs: focused
@@ -70,7 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: d356d50207068b7c02f6795e45c6748ab865ea47
+          ref: 8aa1c1a00f0df584cbf775705365fd51a31aced5
           path: candidate
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -90,7 +90,7 @@ jobs:
       - name: Verify exact revisions
         shell: bash
         run: |
-          test "$(git -C candidate rev-parse HEAD)" = d356d50207068b7c02f6795e45c6748ab865ea47
+          test "$(git -C candidate rev-parse HEAD)" = 8aa1c1a00f0df584cbf775705365fd51a31aced5
           test "$(git -C wealthgenie rev-parse HEAD)" = 69a2470727f265d4303e4f8507eb0735a2a1ad90
       - name: Read-only historical regression and lookup latency
         working-directory: candidate/backend
@@ -108,6 +108,9 @@ jobs:
         run: |
           uv run --locked --extra dev --extra observability python -m pytest -q tests/test_measured_scan_lifecycle.py
           cat ../../measurements/scan-lifecycle.json
+      - name: Measure evidence lookup output equivalence
+        working-directory: candidate/backend
+        run: uv run --locked --extra dev --extra observability python -m pytest -q -s tests/test_evidence_store.py -k indexed_evidence_lookup_matches_linear_reference
       - name: Existing labelled development benchmark
         working-directory: candidate/backend
         run: uv run --locked --extra dev --extra observability python -m app.cli.run_benchmark --split DEV --output-dir ../../measurements/dev
