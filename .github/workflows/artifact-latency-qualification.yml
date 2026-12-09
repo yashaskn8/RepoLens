@@ -1,0 +1,139 @@
+name: Artifact latency qualification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/artifact-latency-qualification.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: artifact-latency-qualification
+  cancel-in-progress: false
+jobs:
+  focused:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      TESTING: "true"
+      ENVIRONMENT: development
+      AI_EXECUTION_MODE: DETERMINISTIC
+      LOCAL_LLM_ENABLED: "false"
+      LOCAL_EMBEDDING_ENABLED: "false"
+      GITHUB_DELIVERY_ENABLED: "false"
+      GITHUB_PR_REVIEW_WRITE_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 9ba47c2d62a79039999ad045babe9a5de0deec87
+          persist-credentials: false
+      - name: Verify exact revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = 9ba47c2d62a79039999ad045babe9a5de0deec87
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: 0.12.10
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - working-directory: backend
+        run: uv sync --locked --extra dev --extra observability
+      - name: Validate artifact lifecycle and evidence authority
+        working-directory: backend
+        run: uv run --no-sync python -m pytest -q tests/test_artifact_platform.py tests/test_canonical_scan_authority.py tests/test_e2e_correctness_release_gate.py tests/test_verifier_attestation_bounds.py tests/test_detector_publication.py --junitxml=../artifact-latency.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: artifact-latency-${{ matrix.os }}
+          path: artifact-latency.xml
+          if-no-files-found: error
+          retention-days: 14
+  paired-measurement:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TESTING: "true"
+      ENVIRONMENT: development
+      AI_EXECUTION_MODE: DETERMINISTIC
+      LOCAL_LLM_ENABLED: "false"
+      LOCAL_EMBEDDING_ENABLED: "false"
+      SCANNER_OFFLINE: "true"
+      GITHUB_DELIVERY_ENABLED: "false"
+      GITHUB_PR_REVIEW_WRITE_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: def8207f86adb96beee4f74ee3d92abbe91eb20c
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 9ba47c2d62a79039999ad045babe9a5de0deec87
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: 0.12.10
+          enable-cache: true
+          cache-dependency-glob: candidate/backend/uv.lock
+      - name: Prepare locked environments and confirm revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C baseline rev-parse HEAD)" = def8207f86adb96beee4f74ee3d92abbe91eb20c
+          test "$(git -C candidate rev-parse HEAD)" = 9ba47c2d62a79039999ad045babe9a5de0deec87
+          cmp baseline/backend/uv.lock candidate/backend/uv.lock
+          for revision in baseline candidate; do
+            (cd "$revision/backend" && uv sync --locked --extra dev --extra observability)
+          done
+      - name: Measure five alternating paired scan lifecycles
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/measurements"
+          for i in 1 2 3 4 5; do
+            if (( i % 2 == 0 )); then order="candidate baseline"; else order="baseline candidate"; fi
+            for revision in $order; do
+              (cd "$revision/backend" && REPOLENS_LATENCY_REPORT="$GITHUB_WORKSPACE/measurements/$revision-$i.json" uv run --no-sync python -m pytest -q tests/test_measured_scan_lifecycle.py)
+            done
+          done
+      - name: Summarize paired results without extrapolation
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, statistics
+          from pathlib import Path
+          root = Path("measurements")
+          result = {"scope": "48-file local fixture, five paired repetitions; no production SLA", "phases": {}}
+          for phase in ("cold", "warm", "incremental", "warm_parallel"):
+              groups = {}
+              for revision in ("baseline", "candidate"):
+                  rows = [next(r for r in json.loads((root / f"{revision}-{i}.json").read_text())["runs"] if r["phase"] == phase) for i in range(1, 6)]
+                  assert all(r["observed_inference_entrypoint_attempts"] == 0 and r["canonical_evidence"] and r["status"] == "COMPLETED" for r in rows)
+                  groups[revision] = rows
+              assert all(a["finding_signature_sha256"] == b["finding_signature_sha256"] and a["finding_count"] == b["finding_count"] for a,b in zip(groups["baseline"], groups["candidate"]))
+              result["phases"][phase] = {rev: {"median_wall_seconds": statistics.median(r["wall_seconds"] for r in rows), "median_cpu_seconds": statistics.median(r["process_cpu_seconds"] for r in rows), "median_sql_statements": statistics.median(r["sql_statements"] for r in rows)} for rev, rows in groups.items()}
+          (root / "summary.json").write_text(json.dumps(result, indent=2))
+          print(json.dumps(result, indent=2))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: paired-artifact-latency
+          path: measurements/
+          if-no-files-found: error
+          retention-days: 14
+  full-candidate-ci:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      candidate_sha: 9ba47c2d62a79039999ad045babe9a5de0deec87
