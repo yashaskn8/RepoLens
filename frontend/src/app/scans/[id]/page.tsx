@@ -151,6 +151,28 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
     };
   }, [scanId, findingsRetryKey]);
 
+  // Live telemetry is supplementary; never block the authoritative status poll.
+  useEffect(() => {
+    if (activeTab !== 'raw_details' || !scan || scan.status === 'COMPLETED' || scan.status === 'FAILED') return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function pollTelemetry() {
+      try {
+        const current = await fetchScanTelemetry(scanId);
+        if (!cancelled) setTelemetry(current);
+      } catch {
+        // Keep last reported telemetry; status polling remains independent.
+      } finally {
+        if (!cancelled) timer = setTimeout(pollTelemetry, 15000);
+      }
+    }
+    void pollTelemetry();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [scanId, activeTab, scan?.status]);
+
   // Tab definitions conforming to task requirements
   const tabs = [
     { id: 'findings', label: 'Findings', count: findings.length, icon: <ShieldAlert size={15} /> },
@@ -649,7 +671,7 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
         {activeTab === 'raw_details' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
             {telemetry ? <ScanTelemetryPanel telemetry={telemetry} /> : (
-              <EmptyState title="Execution telemetry unavailable" description="No telemetry was reported for this scan." />
+              <EmptyState title="Execution telemetry unavailable" description={scan?.status === 'RUNNING' ? 'Waiting for reported metrics; the scan may still be running.' : 'No telemetry was reported for this scan.'} />
             )}
             <WorkflowTimelineView events={events} status={streamStatus} error={streamError} autoScroll={false} showPayload={false} />
           </div>
