@@ -378,7 +378,12 @@ def test_async_repository_scan_submit_cancel_and_restart_reconciliation(client: 
     assert work_item2.state == ExecutionState.CANCELLED.value
 
 
-def test_remediation_skill_pauses_at_human_approval_boundary(client: TestClient, db_session) -> None:
+def test_remediation_skill_pauses_at_human_approval_boundary(db_session, monkeypatch, request) -> None:
+    from app.core.config import get_settings
+    # This test manually drives terminal state. Do not race those synthetic
+    # transitions with an embedded worker on the shared SQLite SAVEPOINT.
+    monkeypatch.setattr(get_settings(), "EXECUTION_ROLE", "api")
+    client = request.getfixturevalue("client")
     bearer, user = _mint_bearer_for_default_user(client, db_session)
     scan, finding = _create_completed_scan_with_finding(db_session, owner_user_id=user.id, confirmed=True)
     headers = {"Authorization": f"Bearer {bearer}", "A2A-Version": "1.0"}

@@ -225,10 +225,14 @@ def python_correctness_findings(path: str, tree: ast.Module) -> Iterator[StaticF
             elif isinstance(default, ast.Set):
                 mutable_defaults[arg.arg] = (default.lineno, "set")
         if mutable_defaults:
-            _MUTATING_METHODS = frozenset({
-                "append", "extend", "insert", "pop", "remove", "clear",
-                "update", "add", "discard", "setdefault", "sort", "reverse",
-            })
+            mutating_arities = {
+                "list": {"append": {1}, "extend": {1}, "insert": {2}, "pop": {0, 1},
+                         "remove": {1}, "clear": {0}, "reverse": {0}, "sort": {0}},
+                "dict": {"update": {1}, "pop": {1, 2}, "popitem": {0}, "clear": {0},
+                         "setdefault": {1, 2}},
+                "set": {"add": {1}, "discard": {1}, "remove": {1}, "pop": {0},
+                        "clear": {0}, "update": {1}},
+            }
             rebound_params: set[str] = set()
             for node in _body_nodes(function.body):
                 if isinstance(node, ast.Assign):
@@ -243,16 +247,23 @@ def python_correctness_findings(path: str, tree: ast.Module) -> Iterator[StaticF
                 mutated_name: str | None = None
                 if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                         and isinstance(node.func.value, ast.Name)
-                        and node.func.attr in _MUTATING_METHODS
-                        and node.func.value.id in mutable_defaults):
+                        and node.func.value.id in mutable_defaults
+                        and not node.keywords and not any(isinstance(arg, ast.Starred) for arg in node.args)
+                        and len(node.args) in mutating_arities[mutable_defaults[node.func.value.id][1]].get(node.func.attr, ())):
                     mutated_name = node.func.value.id
                 elif isinstance(node, ast.Assign):
                     for tgt in node.targets:
-                        if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name) and tgt.value.id in mutable_defaults:
+                        if (isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name)
+                                and tgt.value.id in mutable_defaults and mutable_defaults[tgt.value.id][1] in {"list", "dict"}):
                             mutated_name = tgt.value.id
                             break
-                elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id in mutable_defaults:
-                    mutated_name = node.target.id
+                elif (isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)
+                      and node.target.id in mutable_defaults):
+                    kind = mutable_defaults[node.target.id][1]
+                    if ((kind == "list" and isinstance(node.op, (ast.Add, ast.Mult)))
+                            or (kind in {"dict", "set"} and isinstance(node.op, ast.BitOr))
+                            or (kind == "set" and isinstance(node.op, (ast.BitAnd, ast.BitXor, ast.Sub)))):
+                        mutated_name = node.target.id
                 if mutated_name and mutated_name not in rebound_params and mutated_name not in reported_mutable:
                     reported_mutable.add(mutated_name)
                     _, kind_name = mutable_defaults[mutated_name]

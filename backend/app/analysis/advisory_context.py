@@ -156,6 +156,8 @@ def evaluate_advisory(records, advisory_id: str | None, observation: dict[str, s
         except (InvalidVersion, TypeError):
             states.append(None)
             continue
+        if not versions and not ranges:
+            states.append(None)
         if versions:
             states.append(explicit)
         for interval in ranges:

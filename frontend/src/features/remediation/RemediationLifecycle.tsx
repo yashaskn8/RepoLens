@@ -17,6 +17,8 @@ import {
   fetchDeliveryPreview,
   fetchScanPatches,
   fetchJobResult,
+  fetchRemediationCapability,
+  type RemediationCapability,
   listJobs,
   rejectPatch,
   requestDelivery,
@@ -53,6 +55,9 @@ export const RemediationLifecycle: React.FC<RemediationLifecycleProps> = ({
   const [diff, setDiff] = useState<string>(initialPatch?.unified_diff || '');
   const [filesModified, setFilesModified] = useState<string[]>(initialPatch?.files_modified || []);
 
+  const [capability, setCapability] = useState<RemediationCapability | null>(null);
+  const [capabilityError, setCapabilityError] = useState<string | null>(null);
+  const [capabilityRetry, setCapabilityRetry] = useState(0);
   const [loadingStep, setLoadingStep] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [revisionFeedback, setRevisionFeedback] = useState<string>('');
@@ -89,6 +94,22 @@ export const RemediationLifecycle: React.FC<RemediationLifecycleProps> = ({
     setDeliveryPreview(null);
     setError(null);
   }, [finding.id, initialPatch?.id]);
+
+  // The server owns availability; do not guess from a finding title or severity.
+  useEffect(() => {
+    let active = true;
+    setCapability(null);
+    setCapabilityError(null);
+    void (async () => {
+      try {
+        const value = await fetchRemediationCapability(finding.id);
+        if (active) setCapability(value);
+      } catch (err: unknown) {
+        if (active) setCapabilityError(err instanceof Error ? err.message : 'Remediation availability could not be checked.');
+      }
+    })();
+    return () => { active = false; };
+  }, [finding.id, capabilityRetry]);
 
   // Restore the latest persisted proposal after refresh. A late recovery
   // response must not overwrite a newly generated or revised patch.
@@ -201,8 +222,8 @@ export const RemediationLifecycle: React.FC<RemediationLifecycleProps> = ({
     try {
       setError(null);
       setLoadingStep('patch');
-      const res = await requestPatchGeneration(finding.id);
       localPatchActionRef.current = true;
+      const res = await requestPatchGeneration(finding.id);
       setWorkflowResult(res);
       setPatchId(res.proposal.id);
       setRevisionNumber(0);
@@ -398,11 +419,11 @@ export const RemediationLifecycle: React.FC<RemediationLifecycleProps> = ({
         <div className="flex items-center space-x-2 flex-wrap gap-1.5">
           {patchId && (
             <span className="px-2.5 py-1 text-[11px] font-bold rounded-md uppercase tracking-wider bg-purple-950/80 text-purple-300 border border-purple-800">
-              🤖 AI GENERATED
+              PATCH PROPOSAL
             </span>
           )}
 
-          {workflowResult?.verification_result?.status === 'PASSED' && (
+          {workflowResult?.machine_verdict === 'PASSED' && workflowResult?.verification_result?.status === 'PASSED' && (
             <span className="px-2.5 py-1 text-[11px] font-bold rounded-md uppercase tracking-wider bg-sky-950/80 text-sky-300 border border-sky-800">
               🛡️ DETERMINISTICALLY VERIFIED
             </span>
@@ -429,6 +450,20 @@ export const RemediationLifecycle: React.FC<RemediationLifecycleProps> = ({
       </div>
 
       {error && <Alert variant="error">{error}</Alert>}
+      {capabilityError ? (
+        <Alert variant="warning">{capabilityError} <button type="button" className="underline" onClick={() => setCapabilityRetry(value => value + 1)}>Retry availability check</button></Alert>
+      ) : !capability ? (
+        <p role="status" className="text-sm text-neutral-400">Checking available remediation options…</p>
+      ) : capability.reason && (
+        <Alert variant="warning">{capability.reason}</Alert>
+      )}
+      {capability?.guidance && (
+        <section className="rounded-lg border border-neutral-800 p-4 text-sm">
+          <h4 className="font-semibold">Recorded remediation guidance</h4>
+          <p className="mt-2 whitespace-pre-wrap">{capability.guidance}</p>
+          <p className="mt-2 text-xs text-neutral-400">Manual guidance is not a generated or verified patch.</p>
+        </section>
+      )}
 
       {/* Lifecycle Steps */}
       <div className="grid grid-cols-1 gap-4">
@@ -436,7 +471,7 @@ export const RemediationLifecycle: React.FC<RemediationLifecycleProps> = ({
         <ResearchPanel
           research={research}
           isLoading={loadingStep === 'research'}
-          disabled={loadingStep !== null}
+          disabled={loadingStep !== null || capability?.research !== true}
           onRequestResearch={handleRequestResearch}
         />
 
@@ -444,7 +479,7 @@ export const RemediationLifecycle: React.FC<RemediationLifecycleProps> = ({
         <FixPlanPanel
           plan={plan}
           isLoading={loadingStep === 'plan'}
-          disabled={loadingStep !== null}
+          disabled={loadingStep !== null || capability?.plan !== true}
           onRequestPlan={handleRequestPlan}
         />
 
@@ -455,15 +490,15 @@ export const RemediationLifecycle: React.FC<RemediationLifecycleProps> = ({
           patchStatus={patchStatus}
           workflowResult={workflowResult}
           isLoading={loadingStep === 'patch'}
-          disabled={loadingStep !== null}
+          disabled={loadingStep !== null || capability?.patch !== true}
           onRequestPatch={handleRequestPatch}
         />
 
         {/* 4. Human Approval / Rejection / Revision Gate */}
-        {diff && patchStatus !== 'APPROVED' && patchStatus !== 'REJECTED' && (
+        {diff && capability && (capability.patch || capability.plan || capability.research) && patchStatus !== 'APPROVED' && patchStatus !== 'REJECTED' && (
           <HumanReviewControls
             patchStatus={patchStatus}
-            canRevise={revisionNumber < 1}
+            canRevise={revisionNumber < 1 && capability?.revision === true}
             loadingStep={loadingStep}
             showReviseInput={showReviseInput}
             onToggleReviseInput={() => setShowReviseInput(!showReviseInput)}
@@ -480,7 +515,7 @@ export const RemediationLifecycle: React.FC<RemediationLifecycleProps> = ({
         )}
 
         {/* 5. GitHub Pull Request Delivery (Phase 5) */}
-        {patchStatus === 'APPROVED' && (
+        {patchStatus === 'APPROVED' && capability && (capability.patch || capability.plan || capability.research) && (
           <div className="rounded-lg border border-emerald-900/60 bg-emerald-950/20 p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>

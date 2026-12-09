@@ -14,6 +14,8 @@ from app.api.dependencies import get_current_user, verify_csrf
 from app.core.database import get_db
 from app.delivery.approval import compute_patch_approval_digest, patch_artifact_digest
 from app.models.delivery import DeliveryModel
+from app.models.finding import FindingModel
+from app.remediation.capability import retired_credential_identifier
 from app.models.patch import PatchModel
 from app.models.platform import OutboxEventModel
 from app.models.scan import ScanModel
@@ -86,6 +88,10 @@ async def approve_patch(
     """Explicit human approval endpoint for a candidate patch."""
     patch_model = get_owned_patch_or_404(db, str(patch_id), current_user)
     db.refresh(patch_model, with_for_update=True)
+
+    finding = db.query(FindingModel).filter_by(id=str(patch_model.finding_id), scan_id=str(patch_model.scan_id)).first()
+    if finding is not None and retired_credential_identifier(finding):
+        raise HTTPException(status_code=422, detail="This historical detector rule has been retired; rescan before approving remediation.")
 
     # Transition validation
     if patch_model.status == PatchStatus.REJECTED.value:

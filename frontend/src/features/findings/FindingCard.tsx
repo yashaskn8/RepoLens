@@ -158,16 +158,18 @@ export const FindingCard: React.FC<FindingCardProps> = ({
           variant={isExpanded ? 'secondary' : 'glow'}
           size="sm"
           onClick={onToggleExpand}
+          type="button"
           aria-expanded={isExpanded}
+          aria-controls={`remediation-${finding.id}`}
           leftIcon={<Wrench size={14} />}
         >
-          {isExpanded ? 'Hide Suggested Fix' : 'View Suggested Fix'}
+          {isExpanded ? 'Hide Remediation Options' : 'View Suggested Fix'}
         </Button>
       </div>
 
       {/* Embedded Remediation Lifecycle */}
       {isExpanded && (
-        <div style={{ marginTop: '0.75rem', paddingTop: '0.75rem', borderTop: '1px solid var(--border-subtle)' }}>
+        <div id={`remediation-${finding.id}`} style={{ marginTop: '0.75rem', paddingTop: '0.75rem', borderTop: '1px solid var(--border-subtle)' }}>
           <RemediationLifecycle key={finding.id} finding={finding} />
         </div>
       )}

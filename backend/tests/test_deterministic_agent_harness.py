@@ -175,3 +175,40 @@ def test_scanner_receipt_cannot_count_mismatched_tool_observation():
     report = build_agent_report({}, results, {})
     assert report["agents"]["dependency"]["status"] == "LIMITED"
     assert report["agents"]["dependency"]["tools"]["trivy"]["observations"] is None
+
+def test_every_agent_has_explicit_authority_without_invented_pass():
+    from app.agent_runtime.deterministic_harness import AGENT_AUTHORITIES
+    report = build_agent_report({}, {}, {})
+    assert set(AGENT_AUTHORITIES) == AGENT_IDS == set(report["agents"])
+    for name, receipt in report["agents"].items():
+        assert receipt["required_authority"] == AGENT_AUTHORITIES[name]
+        assert receipt["authority_state"] != "RECORDED"
+    assert report["agents"]["resource"]["budget_ledger_recorded"] is False
+
+
+def test_recorded_execution_ledger_is_not_whole_process_compliance():
+    report = build_agent_report(
+        {"completed_nodes": ["mapper"], "workflow_trace": [
+            {"node": "mapper", "status": "COMPLETED", "duration_ms": 1.0}]}, {}, {},
+        execution_authority={"work_item_id": "work", "attempt_id": "attempt", "work_state": "RUNNING",
+                             "budget": {"whole_process_resource_compliance_proven": False}},
+    )
+    assert report["agents"]["orchestrator"]["authority_state"] == "RECORDED"
+    assert report["agents"]["resource"]["authority_state"] == "RECORDED"
+    assert not report["agents"]["resource"]["budget_ledger"]["whole_process_resource_compliance_proven"]
+
+
+def test_authority_requires_actual_publication_inventory():
+    from types import SimpleNamespace
+    state = {"status": "COMPLETED"}
+    meta = {"verification_summary": {"canonical_confirmed_findings": 1,
+                                     "excluded_noncanonical_findings": 0}}
+    missing = build_agent_report(state, {}, meta, canonical_facts=[])
+    assert missing["agents"]["performance"]["authority_state"] != "RECORDED"
+    actual = SimpleNamespace(source_tool="repolens-python-correctness",
+                             detector_id="ASYNC_BLOCKING_CALL", category="correctness")
+    recorded = build_agent_report(state, {}, meta, canonical_facts=[actual])
+    assert recorded["agents"]["performance"]["published_detector_facts"] == 1
+    assert recorded["agents"]["performance"]["authority_state"] == "RECORDED"
+    assert recorded["agents"]["performance"]["runtime_profile_executed"] is False
+    assert recorded["agents"]["integrity"]["authority_state"] == "RECORDED"

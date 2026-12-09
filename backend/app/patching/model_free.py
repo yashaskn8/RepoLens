@@ -1,5 +1,6 @@
 """A deliberately narrow, source-attested Python correctness rewrite."""
 import ast
+from collections import Counter
 import difflib
 import hashlib
 import re
@@ -13,7 +14,7 @@ from app.planning.validator import validate_fix_plan
 
 
 def supports_model_free_patch(finding):
-    return supports_model_free_plan(finding) and finding.detector_id in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL"}
+    return supports_model_free_plan(finding) and finding.detector_id in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL", "MUTABLE_DEFAULT_MUTATION"}
 
 
 def build_model_free_patch(finding, plan, sources, manifest):
@@ -41,6 +42,40 @@ def build_model_free_patch(finding, plan, sources, manifest):
                if x.rule_id == finding.detector_id and x.evidence.start_line == line]
     if len(matches) != 1:
         unavailable()
+    if finding.detector_id == "MUTABLE_DEFAULT_MUTATION":
+        # Only a simple top-level, undecorated function with one literal empty
+        # list/dict default; explicitly supplied None changes semantics.
+        owners = [fn for fn in tree.body if isinstance(fn, ast.FunctionDef)
+                  and fn.lineno == line and not fn.decorator_list]
+        if len(owners) != 1:
+            unavailable()
+        fn = owners[0]
+        args = fn.args
+        if (args.posonlyargs or args.vararg or args.kwarg or args.kwonlyargs
+                or len(args.args) != 1 or len(args.defaults) != 1
+                or args.args[0].annotation is not None or fn.returns is not None
+                or ast.get_docstring(fn) is not None):
+            unavailable()
+        default = args.defaults[0]
+        kind = "[]" if isinstance(default, ast.List) and not default.elts else "{}" if isinstance(default, ast.Dict) and not default.keys else None
+        lines = source.splitlines(keepends=True)
+        header = re.fullmatch(r"def ([A-Za-z_][A-Za-z0-9_]*)\(([A-Za-z_][A-Za-z0-9_]*)=(\[\]|\{\})\):\n", lines[line - 1])
+        if (kind is None or header is None or header[2] != args.args[0].arg
+                or header[3] != kind or not fn.body or fn.body[0].lineno != line + 1
+                or fn.body[0].col_offset != 4):
+            unavailable()
+        param = header[2]
+        changed = lines.copy()
+        changed[line - 1:line] = [
+            f"def {header[1]}({param}=None):\n",
+            f"    if {param} is None:\n",
+            f"        {param} = {kind}\n",
+        ]
+        return _finish(finding, plan, manifest, path, line, lines, changed,
+            "Replace one source-attested shared empty default with per-call initialization.",
+            "Explicit None will now initialize a collection; review signature, shared-state intent and caller compatibility.",
+            inserted_lines=2)
+
     if finding.detector_id == "UNAWAITED_ASYNC_CALL":
         # The detector independently proves a direct call to a prior coroutine.
         # Only direct, single-line statements of module-level async functions
@@ -101,10 +136,22 @@ def build_model_free_patch(finding, plan, sources, manifest):
         "Other tasks can run during the delay; cancellation and scheduling behavior require maintainer review.")
 
 
-def _finish(finding, plan, manifest, path, line, lines, changed, explanation, behavior):
-    after = ast.parse("".join(changed))
-    if any(x.rule_id == finding.detector_id and x.evidence.start_line == line
-           for x in python_correctness_findings(path, after)):
+def _finish(finding, plan, manifest, path, line, lines, changed, explanation, behavior, inserted_lines=0):
+    def detected(source_lines):
+        return Counter(
+            (item.rule_id, item.evidence.start_line, item.evidence.end_line)
+            for item in python_correctness_findings(path, ast.parse("".join(source_lines)))
+        )
+
+    before = detected(lines)
+    after = detected(changed)
+    expected = Counter()
+    for (rule, start, end), count in before.items():
+        if rule == finding.detector_id and start == line:
+            continue
+        expected[(rule, start + inserted_lines if start > line else start,
+                  end + inserted_lines if end > line else end)] += count
+    if after - expected:
         raise ValueError("No supported deterministic rewrite for this exact source.")
     diff = "".join(difflib.unified_diff(lines, changed, fromfile="a/" + path, tofile="b/" + path))
     proposal = PatchProposal(

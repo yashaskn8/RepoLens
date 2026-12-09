@@ -29,7 +29,7 @@ from app.execution.context import (
 from app.execution.types import WorkKind
 from app.governance.events import AuditLedger, DomainOutbox
 from app.ingestion.snapshot import get_snapshot_service
-from app.models.artifact import ArtifactModel, ArtifactReferenceModel
+from app.models.artifact import ArtifactModel, ArtifactReferenceModel, ArtifactReferenceReleaseModel
 from app.models.execution import WorkItemModel
 from app.models.finding import FindingModel
 from app.models.patch import PatchModel
@@ -37,8 +37,7 @@ from app.models.scan import ScanModel
 from app.patching.schemas import PatchWorkflowResult
 from app.patching.workflow import PatchWorkflowCoordinator
 from app.planning.schemas import FixPlan
-from app.planning.model_free import supports_model_free_plan
-from app.patching.model_free import supports_model_free_patch
+from app.remediation.capability import remediation_allowed
 from app.planning.service import FixPlanningService
 from app.research.service import ResearchService
 from app.schemas.enums import PatchStatus, ScanStatus, VerificationVerdict
@@ -95,13 +94,8 @@ class RemediationExecutionService:
             if finding_model.verification_verdict != VerificationVerdict.CONFIRMED.value:
                 raise RemediationInvariantError("Only confirmed findings may enter remediation.")
             finding = finding_model_to_schema(finding_model)
-            if get_settings().AI_EXECUTION_MODE == "DETERMINISTIC" and (
-                parent_patch is not None or not (
-                    work.work_kind in {WorkKind.FIX_PLAN.value, WorkKind.RESEARCH.value}
-                    and supports_model_free_plan(finding)
-                    or work.work_kind == WorkKind.PATCH_GENERATION.value and supports_model_free_patch(finding)
-                )
-            ):
+            if not remediation_allowed(finding, mode=get_settings().AI_EXECUTION_MODE,
+                                       kind=work.work_kind, revision=parent_patch is not None):
                 raise RemediationInvariantError("No qualified deterministic implementation is available for this request.")
 
             async with get_snapshot_service().open_snapshot(scan_id=scan.id, db=db) as workspace_dir:
@@ -152,6 +146,8 @@ class RemediationExecutionService:
                         patch_id = str(workflow_result.proposal.id)
 
             payload = self._result_payload(result)
+            if str(payload.get("finding_id")) != str(finding.id):
+                raise RemediationModelOutputError("Remediation result does not match the selected finding.")
             artifact = self._publish_result(
                 db,
                 work=work,
@@ -190,22 +186,59 @@ class RemediationExecutionService:
             db.close()
 
     @staticmethod
-    def load_result(db: Session, *, tenant_id: str, artifact_id: str) -> dict[str, Any]:
+    def load_result(db: Session, *, tenant_id: str, artifact_id: str, work_item_id: str) -> dict[str, Any]:
         record = CanonicalArtifactService(db).registry.get(
             tenant_id=tenant_id,
             artifact_id=artifact_id,
             include_tombstoned=False,
         )
+        work = db.query(WorkItemModel).populate_existing().filter_by(id=work_item_id, tenant_id=tenant_id).one_or_none()
+        if (work is None or work.state != "SUCCEEDED" or work.output_artifact_id != artifact_id
+                or record.artifact_type != ArtifactType.REMEDIATION_RESULT
+                or record.policy_snapshot_id != work.policy_snapshot_id):
+            raise RemediationInvariantError("Remediation result is not owned by the completed job.")
+        reference = (db.query(ArtifactReferenceModel)
+            .outerjoin(ArtifactReferenceReleaseModel,
+                       ArtifactReferenceReleaseModel.reference_id == ArtifactReferenceModel.id)
+            .filter(ArtifactReferenceModel.tenant_id == tenant_id,
+                    ArtifactReferenceModel.artifact_id == artifact_id,
+                    ArtifactReferenceModel.referrer_kind == "WORK_ITEM",
+                    ArtifactReferenceModel.referrer_id == work.id,
+                    ArtifactReferenceReleaseModel.id.is_(None)).first())
+        if reference is None:
+            raise RemediationInvariantError("Remediation result has no active job reference.")
+        finding_id, parent = RemediationExecutionService._resolve_subject(db, work)
+        scan = (db.query(ScanModel).join(FindingModel, FindingModel.scan_id == ScanModel.id)
+            .filter(FindingModel.id == finding_id, ScanModel.owner_user_id == tenant_id).one_or_none())
+        if (scan is None or record.revision_id != scan.commit_hash
+                or record.repository_id != hashlib.sha256(scan.repository_url.encode("utf-8")).hexdigest()[:32]):
+            raise RemediationInvariantError("Remediation result does not match the repository revision.")
+        maximum = 16 * 1024 * 1024
+        if record.payload_size_bytes > maximum:
+            raise RemediationInvariantError("Remediation result exceeds the API materialization limit.")
         stream = get_artifact_store().get(record.payload_locator)
         try:
-            payload = stream.read()
+            payload = stream.read(maximum + 1)
         finally:
             stream.close()
-        if len(payload) > 16 * 1024 * 1024:
-            raise RemediationInvariantError("Remediation result exceeds the API materialization limit.")
+        if len(payload) > maximum or len(payload) != record.payload_size_bytes:
+            raise RemediationInvariantError("Remediation result has invalid size.")
         if record.content_digest != hashlib.sha256(payload).hexdigest():
             raise RemediationInvariantError("Remediation artifact failed digest verification.")
-        return json.loads(payload.decode("utf-8"))
+        envelope = json.loads(payload.decode("utf-8"))
+        expected_kind = "PATCH_REVISION" if parent is not None else work.work_kind
+        result = envelope.get("result") if isinstance(envelope, dict) else None
+        if (not isinstance(result, dict) or envelope.get("result_kind") != expected_kind
+                or str(result.get("finding_id")) != finding_id):
+            raise RemediationInvariantError("Remediation result has invalid subject or operation.")
+        if expected_kind in {"PATCH_GENERATION", "PATCH_REVISION"}:
+            proposal = result.get("proposal")
+            patch = db.query(PatchModel).filter_by(generation_work_item_id=work.id).one_or_none()
+            if (not isinstance(proposal, dict) or patch is None
+                    or str(proposal.get("id")) != str(patch.id)
+                    or str(proposal.get("finding_id")) != finding_id):
+                raise RemediationInvariantError("Remediation patch result has invalid identity.")
+        return envelope
 
     @staticmethod
     def _resolve_subject(db: Session, work: WorkItemModel) -> tuple[str, PatchModel | None]:

@@ -44,7 +44,7 @@ export const HumanReviewControls: React.FC<HumanReviewControlsProps> = ({
             4. Human Authorization Checkpoint
           </span>
           <p className="text-[11px] text-neutral-400 mt-0.5">
-            LLM generated changes require explicit human authorization before remediation merge.
+            Candidate changes require explicit human authorization; approval does not establish machine verification or authorize delivery by itself.
           </p>
         </div>
 

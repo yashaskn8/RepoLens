@@ -126,8 +126,10 @@ test('failed approval releases the lock so a retry works', async () => {
 });
 
 test('request panels disable new actions while another lifecycle action runs', () => {
-  for (const name of ['ResearchPanel', 'FixPlanPanel', 'PatchCandidatePanel']) {
-    assert.match(source, new RegExp('<' + name + '[\\s\\S]*?disabled=\\{loadingStep !== null\\}'));
+  for (const [name, capability] of [['ResearchPanel', 'research'], ['FixPlanPanel', 'plan'], ['PatchCandidatePanel', 'patch']]) {
+    const start = source.indexOf('<' + name);
+    const panel = source.slice(start, source.indexOf('/>', start));
+    assert.ok(panel.includes('disabled={loadingStep !== null || capability?.' + capability + ' !== true}'));
   }
   for (const file of ['ResearchPanel.tsx', 'FixPlanPanel.tsx', 'PatchCandidatePanel.tsx']) {
     const panel = readFileSync(join(root, 'src/features/remediation', file), 'utf8');

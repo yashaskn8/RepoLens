@@ -529,16 +529,32 @@ export async function fetchJobResult<T>(jobId: string): Promise<T> {
   return response.json();
 }
 
-async function resolveRemediationResponse<T>(response: Response, failureLabel: string): Promise<T> {
+async function resolveRemediationResponse<T>(response: Response, failureLabel: string, findingId: string, workKind: string): Promise<T> {
   if (!response.ok) {
     throw await apiErrorFromResponse(response, failureLabel);
   }
   const value: unknown = await response.json();
-  if (!isRemediationAccepted(value)) return value as T;
+  const validate = (result: unknown): T => {
+    if (!result || typeof result !== 'object' || !('finding_id' in result) || result.finding_id !== findingId) {
+      throw new Error('Remediation result does not match the selected finding.');
+    }
+    if (workKind === 'PATCH_GENERATION') {
+      const proposal = (result as PatchWorkflowResult).proposal;
+      if (!proposal || proposal.finding_id !== findingId || !proposal.id) {
+        throw new Error('Remediation patch does not match the selected finding.');
+      }
+    }
+    return result as T;
+  };
+  if (!isRemediationAccepted(value)) return validate(value);
 
   for (let attempt = 0; attempt < REMEDIATION_POLL_ATTEMPTS; attempt += 1) {
     const job = await fetchJob(value.job_id);
-    if (job.state === 'SUCCEEDED') return fetchJobResult<T>(job.id);
+    if (job.id !== value.job_id || job.resource_type !== 'FINDING' ||
+        job.resource_id !== findingId || job.work_kind !== workKind) {
+      throw new Error('Remediation job does not match the selected finding and operation.');
+    }
+    if (job.state === 'SUCCEEDED') return validate(await fetchJobResult<T>(job.id));
     if (TERMINAL_JOB_STATES.has(job.state)) {
       const failure = job.failures.at(-1)?.message;
       throw new Error(failure || `${failureLabel}: job ended in ${job.state.toLowerCase()}`);
@@ -548,12 +564,35 @@ async function resolveRemediationResponse<T>(response: Response, failureLabel: s
   throw new Error(`${failureLabel}: job is still running; retry to restore its durable result`);
 }
 
+export interface RemediationCapability {
+  mode: string;
+  research: boolean;
+  plan: boolean;
+  patch: boolean;
+  revision: boolean;
+  reason: string | null;
+  guidance: string | null;
+}
+
+export async function fetchRemediationCapability(findingId: string): Promise<RemediationCapability> {
+  const response = await apiFetch(`/api/v1/findings/${encodeURIComponent(findingId)}/remediation-capability`, {
+    cache: 'no-store', signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response, 'Remediation availability could not be checked');
+  const value = await response.json() as RemediationCapability;
+  if (!value || typeof value.mode !== 'string' ||
+      !(['research', 'plan', 'patch', 'revision'] as const).every(key => typeof value[key] === 'boolean')) {
+    throw new Error('Invalid remediation availability response.');
+  }
+  return value;
+}
+
 export async function requestFindingResearch(findingId: string): Promise<ResearchResult> {
   const response = await apiFetch(`/api/v1/findings/${findingId}/research`, {
     method: 'POST',
     headers: { Prefer: 'respond-async' },
   });
-  return resolveRemediationResponse<ResearchResult>(response, 'Failed to research finding');
+  return resolveRemediationResponse<ResearchResult>(response, 'Failed to research finding', findingId, 'RESEARCH');
 }
 
 export async function requestFixPlan(findingId: string): Promise<FixPlan> {
@@ -561,7 +600,7 @@ export async function requestFixPlan(findingId: string): Promise<FixPlan> {
     method: 'POST',
     headers: { Prefer: 'respond-async' },
   });
-  return resolveRemediationResponse<FixPlan>(response, 'Failed to generate fix plan');
+  return resolveRemediationResponse<FixPlan>(response, 'Failed to generate fix plan', findingId, 'FIX_PLAN');
 }
 
 export async function requestPatchGeneration(findingId: string): Promise<PatchWorkflowResult> {
@@ -569,7 +608,7 @@ export async function requestPatchGeneration(findingId: string): Promise<PatchWo
     method: 'POST',
     headers: { Prefer: 'respond-async' },
   });
-  return resolveRemediationResponse<PatchWorkflowResult>(response, 'Failed to generate patch');
+  return resolveRemediationResponse<PatchWorkflowResult>(response, 'Failed to generate patch', findingId, 'PATCH_GENERATION');
 }
 
 /* ========================================================================= */

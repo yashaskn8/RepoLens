@@ -196,6 +196,7 @@ def get_job_result(
         db,
         tenant_id=current_user.id,
         artifact_id=model.output_artifact_id,
+        work_item_id=model.id,
     )
     return _materialize_result(envelope)
 

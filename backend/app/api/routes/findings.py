@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import sessionmaker
 
@@ -18,11 +19,11 @@ from app.execution.dispatcher import DurableWorkDispatcher
 from app.execution.errors import IdempotencyConflict
 from app.execution.types import RequestBudget, ResourceProfile, WorkKind
 from app.models.finding import FindingModel
+from app.models.execution import WorkItemModel
 from app.models.scan import ScanModel
 from app.patching.schemas import PatchWorkflowResult
 from app.planning.schemas import FixPlan
-from app.planning.model_free import supports_model_free_plan
-from app.patching.model_free import supports_model_free_patch
+from app.remediation.capability import remediation_allowed, remediation_capability
 from app.research.schemas import ResearchResult
 from app.remediation.service import RemediationExecutionService
 from app.schemas.auth import CurrentUser
@@ -50,6 +51,29 @@ def _finding_artifact_id(model: FindingModel) -> str | None:
     provenance = metadata.get("provenance") or (metadata.get("extra_metadata") or {}).get("provenance") or {}
     return provenance.get("finding_artifact_id")
 
+    
+def _remediation_request_identity(db, *, tenant_id, kind, finding_id, revision, client_identity):
+    if client_identity:
+        return client_identity
+    base = f"{kind.value.lower().replace('_', '-')}:{finding_id}:{revision}"
+    # A deterministic successor of the latest terminal failure coalesces
+    # concurrent retries under the existing unique idempotency constraint.
+    previous = (db.query(WorkItemModel)
+        .filter(WorkItemModel.tenant_id == tenant_id,
+                WorkItemModel.work_kind == kind.value,
+                WorkItemModel.resource_type == "FINDING",
+                WorkItemModel.resource_id == str(finding_id),
+                or_(WorkItemModel.idempotency_key == base,
+                    WorkItemModel.idempotency_key.startswith(base + ":retry:")))
+        .order_by(WorkItemModel.created_at.desc(), WorkItemModel.id.desc()).first())
+    if previous is None:
+        return base
+    if (previous.state in {"FAILED", "CANCELLED", "TIMED_OUT"}
+            and not previous.reconciliation_required and not previous.output_artifact_id
+            and previous.side_effect_class == "SAFE_RECOMPUTATION"):
+        return base + ":retry:" + previous.id
+    return previous.idempotency_key
+
 
 async def _submit_remediation(
     *,
@@ -64,13 +88,11 @@ async def _submit_remediation(
 ) -> dict[str, Any] | RemediationAccepted:
     finding, scan = _get_verified_finding_and_scan(finding_id, current_user, db)
     model_free = get_settings().AI_EXECUTION_MODE == "DETERMINISTIC"
-    if model_free and not (
-        kind in {WorkKind.FIX_PLAN, WorkKind.RESEARCH} and supports_model_free_plan(finding)
-        or kind == WorkKind.PATCH_GENERATION and supports_model_free_patch(finding)
-    ):
+    if not remediation_allowed(finding, mode=get_settings().AI_EXECUTION_MODE, kind=kind):
         raise HTTPException(status_code=503, detail={
             "error_code": "MODEL_FREE_CAPABILITY_UNAVAILABLE",
-            "message": "No qualified deterministic implementation is available for this request.",
+            "message": remediation_capability(finding, mode=get_settings().AI_EXECUTION_MODE)["reason"]
+                or "No qualified deterministic implementation is available for this request.",
         })
     finding_model = get_owned_finding_or_404(db, str(finding_id), current_user)
     scope = kind.value.lower().replace("_", "-")
@@ -79,7 +101,10 @@ async def _submit_remediation(
         idempotency_key,
         maximum=get_settings().IDEMPOTENCY_KEY_MAX_LENGTH,
     )
-    semantic_identity = client_identity or f"{scope}:{finding_id}:{scan.commit_hash}"
+    semantic_identity = _remediation_request_identity(
+        db, tenant_id=current_user.id, kind=kind, finding_id=finding_id,
+        revision=scan.commit_hash, client_identity=client_identity,
+    )
     profile = (ResourceProfile.CHANGE_ANALYSIS if model_free and kind != WorkKind.PATCH_GENERATION else
                ResourceProfile.PATCH_GENERATION if kind == WorkKind.PATCH_GENERATION else ResourceProfile.LLM_REASONING)
     budget = RequestBudget(
@@ -165,6 +190,7 @@ async def _submit_remediation(
         db,
         tenant_id=current_user.id,
         artifact_id=str(execution["output_artifact_id"]),
+        work_item_id=job_id,
     )
     return dict(stored["result"])
 
@@ -226,6 +252,26 @@ def get_finding_by_id(
     """Retrieve detailed information and evidence for a specific finding."""
     fm = get_owned_finding_or_404(db, str(finding_id), current_user)
     return finding_model_to_schema(fm)
+
+
+class RemediationCapabilityResponse(BaseModel):
+    mode: str
+    research: bool
+    plan: bool
+    patch: bool
+    revision: bool
+    reason: Optional[str] = None
+    guidance: Optional[str] = None
+
+
+@router.get("/{finding_id}/remediation-capability", response_model=RemediationCapabilityResponse)
+def get_remediation_capability(
+    finding_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    finding, _ = _get_verified_finding_and_scan(finding_id, current_user, db)
+    return remediation_capability(finding, mode=get_settings().AI_EXECUTION_MODE)
 
 
 @router.post("/{finding_id}/research", response_model=Union[ResearchResult, RemediationAccepted])

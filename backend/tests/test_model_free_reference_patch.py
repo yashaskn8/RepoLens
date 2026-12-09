@@ -95,3 +95,24 @@ def test_reference_rejects_out_of_range_location():
     finding.evidences[0].start_line = 100
     with pytest.raises(ValueError, match="authorized manifest"):
         documented_reference(finding, manifest)
+
+
+def test_mutable_default_candidate_is_source_attested_and_requires_review():
+    source = "def collect(items=[]):\n    items.append(1)\n    return items\n"
+    finding = Finding(scan_id=uuid4(), title="Shared default", description="Observed mutation",
+        severity=Severity.MEDIUM, verification_verdict=VerificationVerdict.CONFIRMED,
+        source_tool="repolens-python-correctness", detector_kind="static_scanner",
+        detector_id="MUTABLE_DEFAULT_MUTATION",
+        evidences=[Evidence(file_path="main.py", start_line=1, end_line=1)])
+    manifest = RepositoryManifest(repository_url="https://github.com/example/project", commit_hash="a"*40,
+        files=[FileEntry(path="main.py", language="python", lines_count=3, size_bytes=len(source.encode()),
+        content_sha256=hashlib.sha256(source.encode()).hexdigest())])
+    plan = build_model_free_plan(finding, manifest=manifest)
+    proposal = build_model_free_patch(finding, plan, {"main.py": source}, manifest)
+    assert proposal.validation_report.is_valid
+    assert "+def collect(items=None):" in proposal.unified_diff
+    assert "+        items = []" in proposal.unified_diff
+    assert "Explicit None" in proposal.expected_behavior_change
+    assert proposal.model_metadata is None
+    with pytest.raises(ValueError, match="No supported"):
+        build_model_free_patch(finding, plan, {"main.py": source.replace("append(1)", "append(2)")}, manifest)

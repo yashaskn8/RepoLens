@@ -606,11 +606,13 @@ async def execute_background_scan(
             }
             if settings.AI_EXECUTION_MODE == "DETERMINISTIC":
                 from app.agent_runtime.deterministic_harness import build_agent_report
+                from app.agent_runtime.execution_authority import scan_execution_authority
                 graph_meta["deterministic_agent_report"] = build_agent_report(
                     {"status": "COMPLETED", "model_executions": []},
                     evidence_store.scanner_results, graph_meta,
                     graph=graph_data, scan_id=scan_id, commit_sha=commit_sha,
                     reused_from_scan_id=str(reusable_scan.id),
+                    execution_authority=scan_execution_authority(db, scan_id=scan_id, tenant_id=tenant_id),
                 )
             scan_model.model_metadata = graph_meta
             scan_model.status = ScanStatus.COMPLETED.value
@@ -711,11 +713,11 @@ async def execute_background_scan(
             .filter(FindingModel.scan_id == scan_id).all())
         existing_findings_by_id = {str(existing.id): existing for existing in existing_finding_models}
         existing_finding_ids = set(existing_findings_by_id)
-        existing_canonical_count = sum(
-            1
-            for existing in existing_finding_models
+        existing_canonical_findings = [
+            existing for existing in existing_finding_models
             if is_canonical_confirmed_finding(existing, expected_commit_sha=commit_sha)
-        )
+        ]
+        existing_canonical_count = len(existing_canonical_findings)
         raw_verified_findings = list(final_state.get("verified_findings", []) or [])
         newly_persisted_findings: list[Finding] = []
         excluded_candidate_keys: set[str] = set()
@@ -947,9 +949,12 @@ async def execute_background_scan(
             existing_meta["retrieval_coverage"] = dict(persistent_index.query_coverage)
         if settings.AI_EXECUTION_MODE == "DETERMINISTIC":
             from app.agent_runtime.deterministic_harness import build_agent_report
+            from app.agent_runtime.execution_authority import scan_execution_authority
             existing_meta["deterministic_agent_report"] = build_agent_report(
                 final_state, evidence_store.scanner_results, existing_meta,
                 graph=graph_data, scan_id=scan_id, commit_sha=commit_sha,
+                execution_authority=scan_execution_authority(db, scan_id=scan_id, tenant_id=tenant_id),
+                canonical_facts=existing_canonical_findings + newly_persisted_findings,
             )
         scan_model.model_metadata = existing_meta
         flag_modified(scan_model, "model_metadata")

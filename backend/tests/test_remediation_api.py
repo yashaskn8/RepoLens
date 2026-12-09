@@ -97,6 +97,7 @@ def test_request_finding_research_endpoint(client, db_session):
     db_session.commit()
 
     mock_research = ResearchResult(
+        finding_id=UUID(finding_id),
         target_framework="pydantic",
         recommended_version="v2.x",
         migration_summary="Migrate .dict() to .model_dump()",
@@ -149,7 +150,7 @@ def test_request_fix_plan_endpoint(client, db_session):
     db_session.commit()
 
     mock_plan = FixPlan(
-        finding_id=uuid4(),
+        finding_id=UUID(finding_id),
         root_cause="Query string formatting",
         objective="Use parameterized query",
         files_expected_to_change=["app/db.py"],
@@ -391,6 +392,7 @@ def test_remediation_eligibility_enforced_across_all_endpoints(client, db_sessio
         final_verdict="PASSED",
     )
     mock_research = ResearchResult(
+        finding_id=UUID(confirmed_id),
         target_framework="FastAPI",
         recommended_version="0.110.0",
         migration_summary="Fix issue",

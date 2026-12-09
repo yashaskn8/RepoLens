@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.idempotency import idempotency_identity, request_digest
-from app.api.routes.findings import _get_verified_finding_and_scan
+from app.api.routes.findings import _get_verified_finding_and_scan, _remediation_request_identity
 from app.atomic_claims import claims_from_metadata
 from app.api.errors import require_acquisition_available
 from app.core.config import get_settings
@@ -27,8 +27,7 @@ from app.models.change_analysis import ChangeAnalysisModel
 from app.models.finding import FindingModel
 from app.models.intelligence import IndexFactModel, IndexSnapshotModel
 from app.models.scan import ScanModel
-from app.patching.model_free import supports_model_free_patch
-from app.planning.model_free import supports_model_free_plan
+from app.remediation.capability import remediation_allowed, remediation_capability
 from app.schemas.auth import CurrentUser, get_user_id
 from app.schemas.change_analysis import ChangeAnalysisStatus
 from app.schemas.enums import ScanStatus, UsageOperation
@@ -319,7 +318,7 @@ def execute_inspect_evidence_skill(
 
 def execute_inspect_agent_report_skill(db: Session, *, params: InspectAgentReportParams,
                                       current_user: CurrentUser) -> dict[str, Any]:
-    from app.agent_runtime.deterministic_harness import AGENT_IDS
+    from app.agent_runtime.deterministic_harness import AGENT_AUTHORITIES, AGENT_IDS
     scan = get_owned_scan_or_404(db, str(params.scan_id), current_user)
     if params.agent_id is not None and params.agent_id not in AGENT_IDS:
         raise InvalidSkillInputError("UNKNOWN_AGENT", "Unknown deterministic agent identifier.")
@@ -336,10 +335,15 @@ def execute_inspect_agent_report_skill(db: Session, *, params: InspectAgentRepor
                 "abstained": True, "reason": "Incomplete agent receipt inventory."}
     selected = [params.agent_id] if params.agent_id else sorted(AGENT_IDS)
     statuses = {}
+    authorities = {}
     for agent in selected:
         receipt = agents.get(agent)
         status = receipt.get("status") if isinstance(receipt, dict) else None
         statuses[agent] = status if status in ("OBSERVED", "LIMITED", "NOT_OBSERVED", "NOT_REQUESTED") else "NOT_OBSERVED"
+        authority = receipt.get("authority_state") if isinstance(receipt, dict) else None
+        authorities[agent] = authority if (isinstance(receipt, dict)
+            and receipt.get("required_authority") == AGENT_AUTHORITIES[agent]
+            and authority in ("RECORDED", "LIMITED", "NOT_OBSERVED", "NOT_REQUESTED")) else "NOT_OBSERVED"
     # Flat, bounded projections survive the existing nested A2A redaction envelope.
     records = report.get("model_execution_records")
     return {"skill_id": "inspect-deterministic-agents", "scan_id": scan.id,
@@ -349,7 +353,7 @@ def execute_inspect_agent_report_skill(db: Session, *, params: InspectAgentRepor
             "execution_scope": report.get("execution_scope") if report.get("execution_scope") in ("WORKFLOW", "EXACT_REUSE") else "UNRECORDED",
             "zero_model_provenance_recorded": report.get("zero_model_provenance_recorded") is True and type(records) is int and records == 0,
             "inference_attempts_measured": False,
-            "agent_statuses": statuses}
+            "agent_statuses": statuses, "agent_authority_states": authorities}
 
 
 def execute_verify_finding_skill(
@@ -677,13 +681,11 @@ def submit_remediation_skill(
 
     settings = get_settings()
     model_free = settings.AI_EXECUTION_MODE == "DETERMINISTIC"
-    if model_free and not (
-        kind == WorkKind.FIX_PLAN and supports_model_free_plan(finding)
-        or kind == WorkKind.PATCH_GENERATION and supports_model_free_patch(finding)
-    ):
+    if not remediation_allowed(finding, mode=settings.AI_EXECUTION_MODE, kind=kind):
         raise SkillError(
             "MODEL_FREE_CAPABILITY_UNAVAILABLE",
-            "No qualified deterministic remediation implementation is available for this finding in DETERMINISTIC mode.",
+            remediation_capability(finding, mode=settings.AI_EXECUTION_MODE)["reason"]
+            or "No qualified deterministic remediation implementation is available for this finding in DETERMINISTIC mode.",
             rejected=False,
         )
 
@@ -693,7 +695,10 @@ def submit_remediation_skill(
         if params.idempotency_key
         else None
     )
-    semantic_id = ext_id or f"{scope}:{params.finding_id}:{scan.commit_hash}"
+    semantic_id = _remediation_request_identity(
+        db, tenant_id=current_user.id, kind=kind, finding_id=params.finding_id,
+        revision=scan.commit_hash, client_identity=ext_id,
+    )
     profile = (
         ResourceProfile.CHANGE_ANALYSIS
         if model_free and kind != WorkKind.PATCH_GENERATION
