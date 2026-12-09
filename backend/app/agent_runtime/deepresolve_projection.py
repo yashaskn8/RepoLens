@@ -5,6 +5,7 @@ Graph paths are navigation evidence, not proof of runtime causality.
 """
 from dataclasses import dataclass
 from typing import Any
+from unicodedata import category
 
 from app.agent_runtime.deepresolve_search import Link, search
 
@@ -26,7 +27,7 @@ class Location:
 def valid_location(path: Any, start: Any, end: Any) -> bool:
     return (isinstance(path, str) and 0 < len(path) <= 1024
             and not any(c in path for c in ("\\", ":", "\x00"))
-            and not any(ord(c) < 32 for c in path)
+            and not any(category(c) in {"Cc", "Cf", "Cs"} for c in path)
             and all(part not in ("", ".", "..") for part in path.split("/"))
             and type(start) is int and type(end) is int and 1 <= start <= end)
 
@@ -189,12 +190,22 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
             or not valid_location(route.get("file_path"), route.get("start_line"), route.get("end_line"))):
         limitations.add("CONTRACT_GRAPH_MISMATCH")
         return finish()
-    matching_edges = [ref for ref, edge in indexed_edges.items() if edge == (req_id, route_ids[0], "MATCHES_ROUTE")]
-    if len(matching_edges) != 1:
+    # A positive mismatch must not contradict another recorded match or
+    # a recorded same-path route accepting the client's method.
+    matching_edges = [(ref, edge) for ref, edge in indexed_edges.items()
+                      if edge[0] == req_id and edge[2] == "MATCHES_ROUTE"]
+    if (len(matching_edges) != 1
+            or matching_edges[0][1] != (req_id, route_ids[0], "MATCHES_ROUTE")):
         limitations.add("CONTRACT_GRAPH_MISMATCH")
         return finish()
+    for other in by_id.values():
+        other_meta = other.get("metadata")
+        if (other["kind"] == "ROUTE" and isinstance(other_meta, dict)
+                and other_meta.get("path") == url and other_meta.get("http_method") == method):
+            limitations.add("CONTRADICTORY_ROUTE_EVIDENCE")
+            return finish()
     result.update(status="RECORDED_STATIC_MISMATCH",
                   root_cause=f"The recorded client method {method} differs from the recorded backend method {backend_methods[0]} for the same path.",
                   recommendation="Review the intended request and response contract before changing either endpoint; validate in trusted integration tests.",
-                  cause_evidence=[f"{contract_artifact_id}:match:{i}", matching_edges[0]])
+                  cause_evidence=[f"{contract_artifact_id}:match:{i}", matching_edges[0][0]])
     return finish()

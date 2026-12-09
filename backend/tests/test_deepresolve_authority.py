@@ -12,17 +12,20 @@ def fixture():
     a = case()
     rev = "a" * 40
     records = {}
+    repository = "c" * 32
     def add(ident, kind, value, parents=()):
         data = json.dumps(value).encode()
-        records[ident] = Record(ident, "t", "r", rev, kind, hashlib.sha256(data).hexdigest(),
+        records[ident] = Record(ident, "t", repository, rev, kind, hashlib.sha256(data).hexdigest(),
                                 len(data), frozenset(parents), data)
     evidence = {"file_path": "client.ts", "start_line": 3, "end_line": 3, "snippet_digest": "digest"}
+    add("revision", "REPOSITORY_REVISION", {"commit_sha": rev, "repository_url_digest": "c" * 64})
+    add("analyzer", "ANALYZER_RUN", {"manifest": {}, "scanners": []}, ["revision"])
     add("f", "FINDING", {"finding_id": "finding"}, ["claim"])
     add("claim", "CLAIM", {"finding_id": "finding", "verification_verdict": "CONFIRMED"}, ["e"])
     add("e", "EVIDENCE", evidence, ["revision", "analyzer"])
     add("g", "SYMBOL_INDEX", a["graph"], ["revision", "analyzer"])
     add("c", "CONTRACT", a["contract"], ["revision", "analyzer", "g"])
-    args = dict(tenant="t", repository="r", revision=rev, finding_id="finding", graph_id="g",
+    args = dict(tenant="t", repository=repository, revision=rev, finding_id="finding", graph_id="g",
                 contract_id="c", finding_artifact_id="f", claim_id="claim", evidence_ids=("e",), revision_artifact_id="revision", analyzer_id="analyzer",
                 locations=a["locations"], evidence_payloads=(evidence,), detector_kind=a["detector_kind"],
                 source_tool=a["source_tool"], detector_id=a["detector_id"], load=records.__getitem__)
@@ -54,3 +57,69 @@ def test_wrong_evidence_or_finding():
         run(**{**args, "finding_id": "other"})
     with pytest.raises(AuthorityUnavailable):
         run(**{**args, "evidence_payloads": ({"file_path": "wrong.py"},)})
+
+
+@pytest.mark.parametrize("ident,field,value", [
+    ("revision", "payload", b"{}"),
+    ("analyzer", "parents", frozenset()),
+    ("revision", "revision", "b" * 40),
+    ("analyzer", "tenant", "other"),
+    ("revision", "size", True),
+])
+def test_ancestor_authority(ident, field, value):
+    records, args = fixture()
+    records[ident] = replace(records[ident], **{field: value})
+    with pytest.raises(AuthorityUnavailable):
+        run(**args)
+
+
+def update_payload(records, ident, payload):
+    records[ident] = replace(records[ident], payload=payload, size=len(payload),
+                             digest=hashlib.sha256(payload).hexdigest())
+
+
+@pytest.mark.parametrize("payload", [
+    b'{"schema_version":"1.0","schema_version":"1.0"}',
+    b'{"schema_version":"1.0","nested":{"x":1,"x":2}}',
+    b'{"schema_version":"1.0","x":NaN}',
+    b'{"schema_version":"1.0","x":Infinity}',
+    b'{"schema_version":"1.0","x":-Infinity}',
+    b'{"schema_version":"1.0","x":1e999}',
+])
+def test_ambiguous_json_rejected_even_with_valid_digest(payload):
+    records, args = fixture()
+    update_payload(records, "g", payload)
+    with pytest.raises(AuthorityUnavailable):
+        run(**args)
+
+
+def test_missing_ancestor_and_alias_rejected():
+    records, args = fixture()
+    del records["revision"]
+    with pytest.raises(AuthorityUnavailable):
+        run(**args)
+    with pytest.raises(AuthorityUnavailable, match="INVALID_ARTIFACT_IDENTITIES"):
+        run(**{**args, "graph_id": "c"})
+
+
+def test_aggregate_budget(monkeypatch):
+    records, args = fixture()
+    monkeypatch.setattr("app.agent_runtime.deepresolve_authority.MAX_TOTAL_BYTES",
+                        sum(r.size for r in records.values()) - 1)
+    with pytest.raises(AuthorityUnavailable, match="AGGREGATE_ARTIFACT_BUDGET"):
+        run(**args)
+
+
+def test_ancestor_payload_binding():
+    records, args = fixture()
+    update_payload(records, "revision", json.dumps({"commit_sha": "b" * 40,
+        "repository_url_digest": "c" * 64}).encode())
+    with pytest.raises(AuthorityUnavailable, match="INVALID_ANALYSIS_LINEAGE"):
+        run(**args)
+
+
+def test_metadata_size_budget(monkeypatch):
+    records, args = fixture()
+    monkeypatch.setattr("app.agent_runtime.deepresolve_authority.MAX_METADATA_BYTES", 64)
+    with pytest.raises(AuthorityUnavailable, match="ARTIFACT_INTEGRITY_FAILURE"):
+        run(**args)

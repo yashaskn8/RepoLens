@@ -92,3 +92,28 @@ def test_current_detector_identity_and_both_grounded_locations():
     assert "BACKEND_EVIDENCE_MISMATCH" in investigate(**args)["limitations"]
     args["locations"] = (Location("client.ts", 3, 3),)
     assert investigate(**args)["root_cause"] is None
+
+
+def test_conflicting_recorded_route_abstains():
+    args = case()
+    args["graph"]["nodes"].append({"id": "compatible", "kind": "ROUTE", "file_path": "other.py",
+        "start_line": 1, "end_line": 2, "metadata": {"http_method": "GET", "path": "/items"}})
+    result = investigate(**args)
+    assert result["root_cause"] is None
+    assert "CONTRADICTORY_ROUTE_EVIDENCE" in result["limitations"]
+
+
+def test_conflicting_match_edge_abstains():
+    args = case()
+    args["graph"]["nodes"].append({"id": "other", "kind": "ROUTE", "file_path": "other.py",
+        "start_line": 1, "end_line": 2, "metadata": {"http_method": "POST", "path": "/items"}})
+    args["graph"]["edges"].append({"source": "req", "target": "other", "kind": "MATCHES_ROUTE"})
+    assert investigate(**args)["root_cause"] is None
+
+
+def test_non_displayable_location_rejected():
+    from app.agent_runtime.deepresolve_projection import valid_location
+    assert not valid_location("bad\ud800.py", 1, 1)
+    assert not valid_location("bad\u202e.py", 1, 1)
+    assert not valid_location("bad\x7f.py", 1, 1)
+    assert valid_location("src/café.py", 1, 1)
