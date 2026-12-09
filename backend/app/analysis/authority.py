@@ -111,6 +111,7 @@ def runtime_authorities(
         root / "analysis" / "core.py",
         root / "analysis" / "config_context.py",
         root / "analysis" / "dependency_context.py",
+        root / "analysis" / "advisory_context.py",
         root / "analysis" / "severity_context.py",
         root / "analysis" / "python_correctness.py",
         root / "analysis" / "indexed_correctness.py",
@@ -155,6 +156,9 @@ def runtime_authorities(
         # authority version: findings naturally differ between commits.  The
         # scanner implementation/configuration identity is stable instead.
         "scanner_config": scanner_config_fingerprint,
+        # An external catalog is a separate authority: disable reuse while configured
+        # until its actual bytes and status are bound into the persisted scan key.
+
     }
     for key, path in authority_files.items():
         values[key] = source_fingerprint(str(path))
@@ -168,6 +172,8 @@ def runtime_authorities(
     values["detectors"] = source_fingerprint(*(str(root / "agents" / name) for name in (
         "deterministic.py", "architecture.py", "integration.py", "security.py", "bug.py", "mapper.py",
     )))
+    if getattr(get_settings(), "INDEPENDENT_ADVISORY_CATALOG_PATH", ""):
+        values["scanner_config"] = None
     return values
 
 

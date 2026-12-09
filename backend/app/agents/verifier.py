@@ -703,6 +703,10 @@ async def run_verifier_agent(
         (entry.path for entry in getattr(active_manifest, "files", []) if not entry.is_binary and not entry.skipped_reason),
         read_attested_config,
     )
+    from app.analysis.advisory_context import load_catalog, evaluate_advisory
+    advisory_settings = get_settings()
+    catalog = load_catalog(getattr(advisory_settings, "INDEPENDENT_ADVISORY_CATALOG_PATH", ""),
+                           getattr(advisory_settings, "INDEPENDENT_ADVISORY_CATALOG_SHA256", ""), repo_dir)
     unresolved_without_model = False
     seen_signatures: Set[tuple] = set()
     attested_candidate_ids: Set[str] = set()
@@ -737,7 +741,13 @@ async def run_verifier_agent(
             candidate.verification_verdict = VerificationVerdict.POSSIBLE
             candidate.verification_reason = reason
             unresolved_without_model = True
-            rejected_findings.append(_rejection_record(candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason))
+            record = _rejection_record(candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason)
+            if note:
+                match = evaluate_advisory(catalog, candidate.detector_id, candidate.scanner_observation)
+                if match is not None:
+                    record["advisory_range_state"] = match.state
+                    record["reason"] += " " + match.note
+            rejected_findings.append(record)
             continue
 
         # An unlocalized scanner observation is not proof at the first line of

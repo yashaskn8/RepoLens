@@ -857,7 +857,7 @@ async def execute_background_scan(
                             key: redact_secrets(str(item.get(key) or ""))[:512]
                             for key in ("title", "file_path", "reason", "source_tool",
                                         "detector_id", "reported_severity", "category", "package_identity", "package_version",
-                                        "start_line", "end_line", "contextual_priority")
+                                        "start_line", "end_line", "contextual_priority", "advisory_range_state")
                         })
             else:
                 candidate_id = getattr(item, "finding_id", None) or getattr(item, "id", None)
