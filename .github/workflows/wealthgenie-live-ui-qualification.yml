@@ -82,6 +82,8 @@ jobs:
           export GIT_LFS_SKIP_SMUDGE=1
           export GIT_CONFIG_NOSYSTEM=1
           export GIT_CONFIG_GLOBAL=/dev/null
+          # Resolve the test-only hostname for both Chromium and Node API verification.
+          printf '127.0.0.1 repolens-ci.test\n' | sudo tee -a /etc/hosts >/dev/null
           # Test-only TLS; application production origin checks remain unchanged.
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=repolens-ci.test' -addext 'subjectAltName=DNS:repolens-ci.test' -keyout "$RUNNER_TEMP/live-key.pem" -out "$RUNNER_TEMP/live-cert.pem" >/dev/null 2>&1
           (cd backend && uv run --no-sync python -m alembic upgrade head)
