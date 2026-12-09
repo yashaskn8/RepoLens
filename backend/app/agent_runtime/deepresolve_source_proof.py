@@ -12,6 +12,7 @@ import re
 from app.agent_runtime.deepresolve_slice import MAX_AST, MAX_DEPTH, MAX_SITES, MAX_SOURCE, backward_slice
 
 from app.agent_runtime.deepresolve_module_slice import cross_module_slice, validate_certificate, valid_path
+from app.agent_runtime.deepresolve_path_witness import find_witness, valid_witness
 
 SOURCE = "repolens-python-correctness"
 EXPLANATIONS = {
@@ -58,13 +59,15 @@ def build_proof(source, evidence, *, revision, detector_kind, source_tool, detec
         sites = backward_slice(text, line)
         cross = (cross_module_slice(evidence.file_path, line, load=module_loader, exists=module_exists)
                  if module_loader is not None and module_exists is not None else None)
-        if not replay_rule and not sites and not cross:
+        witness = find_witness(text, line)
+        if not replay_rule and not sites and not cross and not witness:
             return None
         return {"version": 1, "evidence_id": str(evidence.id), "file_sha256": digest(source),
                 "snippet_digest": notes["snippet_sha256"], "context_digest": digest(evidence.context_notes.encode("utf-8")),
                 "line_count": len(lines), "replay_rule": replay_rule,
                 "slice_sites": [{"line": site.line, "context": [list(call) for call in site.context]} for site in sites],
-                **({"cross_module": cross} if cross is not None else {})}
+                **({"cross_module": cross} if cross is not None else {}),
+                **({"path_witness": witness} if witness is not None else {})}
     except (AttributeError, ValueError, TypeError, RecursionError, SyntaxError, ArithmeticError, KeyError, IndexError):
         return None
 
@@ -146,6 +149,12 @@ def apply_proof(result, proof, *, expected, location, detector_kind, source_tool
     if validate_certificate(cross, location.file_path, location.start_line, proof["file_sha256"]):
         result["cross_module_slice"] = {"sites": cross["sites"], "ref": finding_ref + ":source_proof",
                                         "kind": "CLOSED_WORLD_PYTHON_VALUE_DEPENDENCE"}
+    witness = proof.get("path_witness")
+    if valid_witness(witness, location.start_line, proof["line_count"]):
+        result["conditional_failure"] = {**witness, "file_path": location.file_path,
+                                         "ref": finding_ref + ":source_proof",
+                                         "kind": "BOUNDED_PRIMITIVE_PATH_WITNESS"}
+        result["limitations"] = sorted(set(result["limitations"]) | {"CONDITIONAL_INPUT_ONLY", "NO_INCIDENT_CAUSALITY"})
     rule = proof.get("replay_rule")
     if (result.get("status") == "UNKNOWN" and isinstance(rule, str) and rule in EXPLANATIONS
             and detector_kind == "static_scanner" and source_tool == SOURCE and rule == detector_id == rule_id):

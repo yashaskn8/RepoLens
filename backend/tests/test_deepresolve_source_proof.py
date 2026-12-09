@@ -74,3 +74,20 @@ def test_cross_module_certificate_bound_to_anchor_and_navigation_only():
     assert result['cross_module_slice']['kind'] == 'CLOSED_WORLD_PYTHON_VALUE_DEPENDENCE'
     record['cross_module']['files']['a.py']['sha256'] = 'b' * 64
     assert 'cross_module_slice' not in apply(record)
+
+
+
+def test_conditional_failure_does_not_promote_unrelated_finding():
+    source = b'def f(x):\n    d = x - 2\n    return 8 // d\n'
+    ev = evidence()
+    ev.code_snippet = '    return 8 // d'
+    ev.context_notes = json.dumps({**json.loads(ev.context_notes), 'file_sha256': digest(source),
+                                   'snippet_sha256': digest(ev.code_snippet.encode())})
+    record = proof(ev, source)
+    result = apply(record)
+    assert result['status'] == 'UNKNOWN' and result['root_cause'] is None
+    assert result['conditional_failure']['code'] == 'ZERO_DIVISOR'
+    assert result['conditional_failure']['dependency_lines'] == [2]
+    assert 'NO_INCIDENT_CAUSALITY' in result['limitations']
+    record['path_witness']['line'] = 2
+    assert 'conditional_failure' not in apply(record)

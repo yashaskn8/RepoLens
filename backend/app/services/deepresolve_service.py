@@ -116,6 +116,8 @@ def inspect_finding(db, *, finding, scan, tenant):
             site["file_path"] = redact_secrets(site["file_path"])
             for call in site["context"]:
                 call[0] = redact_secrets(call[0])
+    if result.get("conditional_failure"):
+        result["conditional_failure"]["file_path"] = redact_secrets(result["conditional_failure"]["file_path"])
     # No source code, user instructions, or model-generated content is returned.
     return {**result, "finding_id": finding.id, "revision": scan.commit_hash,
             "analysis_mode": "DETERMINISTIC_PREVIEW"}

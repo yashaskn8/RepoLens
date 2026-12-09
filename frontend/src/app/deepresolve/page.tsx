@@ -12,9 +12,10 @@ type HybridCandidate = { file_path: string; start_line: number; end_line: number
 type SourceCandidate = { file_path: string; start_line: number; end_line: number; chunk_ref: string; channel: string };
 type SourceSlice = { file_path: string; sites: { line: number; context: number[][] }[]; ref: string; kind: string };
 type CrossModuleSlice = { sites: { file_path: string; line: number; context: [string, number, number][] }[]; ref: string; kind: string };
+type ConditionalFailure = { code: string; file_path: string; line: number; column: number; inputs: number[]; trace: number[]; dependency_lines: number[]; ref: string; kind: string };
 type Investigation = { finding_id: string; revision: string; analysis_mode: string;
   status: string; root_cause: string | null; recommendation: string | null;
-  candidates: Candidate[]; hybrid_candidates?: HybridCandidate[]; source_candidates?: SourceCandidate[]; source_slice?: SourceSlice; cross_module_slice?: CrossModuleSlice; source_index_status?: string; source_index_limitations?: string[]; limitations: string[]; cause_evidence?: string[]; edges_examined: number };
+  candidates: Candidate[]; hybrid_candidates?: HybridCandidate[]; source_candidates?: SourceCandidate[]; source_slice?: SourceSlice; cross_module_slice?: CrossModuleSlice; conditional_failure?: ConditionalFailure; source_index_status?: string; source_index_limitations?: string[]; limitations: string[]; cause_evidence?: string[]; edges_examined: number };
 
 function Result({ findingId }: { findingId: string }) {
   const [result, setResult] = useState<Investigation | null>(null);
@@ -80,6 +81,14 @@ function Result({ findingId }: { findingId: string }) {
         {site.context.length ? ' · Call context ' + site.context.map(call => call.join(':')).join(' / ') : ''}
       </li>)}</ol>
       <p>{result.cross_module_slice.ref}</p>
+    </section> : null}
+    {result.conditional_failure ? <section><h2>Conditional failure witness</h2>
+      <p>{result.conditional_failure.code} · {result.conditional_failure.file_path}:{result.conditional_failure.line}</p>
+      <p>Primitive-value path analysis with synthetic inputs, not a reproduction of the original incident.</p>
+      <p>Positional inputs: {JSON.stringify(result.conditional_failure.inputs)}</p>
+      <p>Interpreted statement path: {result.conditional_failure.trace.join(' → ')}</p>
+      <p>Recorded value dependencies: {result.conditional_failure.dependency_lines.join(', ') || 'None'}</p>
+      <p>{result.conditional_failure.ref}</p>
     </section> : null}
     <section><h2>Limitations</h2><p>{result.limitations.join(', ')}</p>
       <p>Runtime behavior and repair correctness have not been established by this investigation. No code was modified.</p></section>
