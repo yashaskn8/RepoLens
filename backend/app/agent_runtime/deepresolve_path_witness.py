@@ -5,11 +5,12 @@ import math
 from itertools import product
 
 from app.agent_runtime.deepresolve_affine import candidates
+from app.agent_runtime.deepresolve_interval import candidates as interval_candidates
 
 MAX_VALUE = 1_000_000
 MAX_STEPS = 192
 MAX_SAMPLES = 128
-CODES = {"ZERO_DIVISOR", "INDEX_OUT_OF_RANGE", "NONE_ARITHMETIC", "MISSING_MAPPING_KEY", "UNBOUND_LOCAL", "NONE_SUBSCRIPT"}
+CODES = {"ZERO_DIVISOR", "INDEX_OUT_OF_RANGE", "NONE_ARITHMETIC", "MISSING_MAPPING_KEY", "UNBOUND_LOCAL", "NONE_SUBSCRIPT", "ASSERTION_FAILED"}
 OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
        ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod}
 COMPARE = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
@@ -52,7 +53,7 @@ def find_witness(source, anchor):
         names = [p.arg for p in (*fn.args.posonlyargs, *fn.args.args)]
         if len(names) > 2 or len(set(names)) != len(names):
             return None
-        allowed = (ast.FunctionDef, ast.arguments, ast.arg, ast.Assign, ast.Return, ast.If,
+        allowed = (ast.FunctionDef, ast.arguments, ast.arg, ast.Assign, ast.Return, ast.If, ast.Assert,
                    ast.Name, ast.Load, ast.Store, ast.Constant, ast.Tuple, ast.List, ast.Dict, ast.Subscript, ast.BoolOp, ast.And, ast.Or, ast.Is, ast.IsNot,
                    ast.BinOp, ast.UnaryOp, ast.USub, ast.UAdd, ast.Not, ast.Compare,
                    *OPS, ast.Div, *COMPARE)
@@ -67,6 +68,9 @@ def find_witness(source, anchor):
                 if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
                     return None
                 local_names.add(stmt.targets[0].id)
+        if any(isinstance(stmt, ast.Assert) and stmt.msg is not None and
+               not isinstance(stmt.msg, ast.Constant) for stmt in statements):
+            return None
         constants = {n.value for n in ast.walk(fn) if isinstance(n, ast.Constant)
                      and type(n.value) is int and abs(n.value) <= MAX_VALUE}
         constants.update(-n.operand.value for n in ast.walk(fn) if isinstance(n, ast.UnaryOp)
@@ -81,9 +85,13 @@ def find_witness(source, anchor):
     except (SyntaxError, ValueError, RecursionError):
         return None
 
-    guided = candidates(fn, names, anchor, MAX_VALUE)
+    try:
+        guided = candidates(fn, names, anchor, MAX_VALUE)
+        nonlinear = interval_candidates(fn, names, anchor, MAX_VALUE)
+    except (RecursionError, ArithmeticError):
+        guided, nonlinear = (), ()
     sampled = (tuple(samples[i] for i in indices) for indices in assignments)
-    for values in dict.fromkeys((*guided, *sampled)):
+    for values in dict.fromkeys((*guided, *nonlinear, *sampled)):
         env = {n: (v, frozenset()) for n, v in zip(names, values)}
         steps, trace = 0, []
         conditions = set()
@@ -179,6 +187,11 @@ def find_witness(source, anchor):
                 elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
                     v, deps = value(stmt.value)
                     env[stmt.targets[0].id] = (v, deps | control | {stmt.lineno})
+                elif isinstance(stmt, ast.Assert):
+                    test, deps = value(stmt.test)
+                    if not test:
+                        raise Fault("ASSERTION_FAILED", stmt, deps)
+                    conditions.update(deps | {stmt.lineno})
                 elif isinstance(stmt, ast.Return):
                     if stmt.value is not None:
                         value(stmt.value)

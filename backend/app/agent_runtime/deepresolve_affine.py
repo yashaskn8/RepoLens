@@ -193,9 +193,17 @@ def candidates(fn, names, anchor, bound):
                     row = affine(node.right, env)
                     if row is not None:
                         collect((*rows, row, neg(row)))
-            collect(rows)
+            if isinstance(stmt, ast.Assert):
+                for extra in branches(stmt.test, env, False):
+                    collect(rows+extra)
+            else:
+                collect(rows)
             continue
-        if isinstance(stmt, ast.If):
+        if isinstance(stmt, ast.Assert):
+            for extra in branches(stmt.test, env, True):
+                if len(pending) < MAX_PATHS:
+                    pending.append((tail, env.copy(), rows+extra))
+        elif isinstance(stmt, ast.If):
             for truth in (False, True):
                 chosen = stmt.body if truth else stmt.orelse
                 # Do not explore branches whose first statement is beyond the anchor.

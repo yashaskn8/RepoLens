@@ -91,3 +91,18 @@ def test_conditional_failure_does_not_promote_unrelated_finding():
     assert 'NO_INCIDENT_CAUSALITY' in result['limitations']
     record['path_witness']['line'] = 2
     assert 'conditional_failure' not in apply(record)
+
+
+def test_assertion_witness_is_conditional_and_assumptions_are_explicit():
+    source = b'def f(x):\n    d = x*x - 18769\n    assert d != 0\n'
+    ev = evidence()
+    ev.code_snippet = '    assert d != 0'
+    ev.context_notes = json.dumps({**json.loads(ev.context_notes), 'file_sha256': digest(source),
+                                   'snippet_sha256': digest(ev.code_snippet.encode())})
+    record = proof(ev, source)
+    result = apply(record)
+    assert result['status'] == 'UNKNOWN' and result['root_cause'] is None
+    witness = result['conditional_failure']
+    assert witness['code'] == 'ASSERTION_FAILED' and witness['inputs'][0] ** 2 == 18769
+    assert 'ASSERTIONS_ENABLED_ASSUMPTION' in result['limitations']
+    assert 'NO_INCIDENT_CAUSALITY' in result['limitations']
