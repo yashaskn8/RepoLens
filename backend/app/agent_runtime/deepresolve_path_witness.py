@@ -36,6 +36,7 @@ class Unsupported(ValueError):
 class Fault(Exception):
     def __init__(self, code, node, deps):
         self.code, self.line, self.column, self.deps = code, node.lineno, node.col_offset, deps
+        self.trace_index = None
 
 
 def find_witness(source, anchor):
@@ -104,9 +105,7 @@ def find_witness(source, anchor):
         for stmt in statements:
             if not isinstance(stmt, ast.Try):
                 continue
-            # Finalizers can replace an exception or return; until that control
-            # transfer is modeled, reject the entire function.
-            if stmt.finalbody or not stmt.handlers:
+            if not stmt.finalbody and not stmt.handlers:
                 return None
             for index, handler in enumerate(stmt.handlers):
                 if handler.name is not None:
@@ -136,7 +135,7 @@ def find_witness(source, anchor):
                     if not valid_suite(stmt.body, True) or not valid_suite(stmt.orelse, in_loop):
                         return False
                 elif isinstance(stmt, ast.Try):
-                    if not all(valid_suite(body, in_loop) for body in (stmt.body, stmt.orelse, *(h.body for h in stmt.handlers))):
+                    if not all(valid_suite(body, in_loop) for body in (stmt.body, stmt.orelse, stmt.finalbody, *(h.body for h in stmt.handlers))):
                         return False
                 elif isinstance(stmt, ast.If) and not (valid_suite(stmt.body, in_loop) and valid_suite(stmt.orelse, in_loop)):
                     return False
@@ -171,6 +170,7 @@ def find_witness(source, anchor):
         steps, trace = 0, []
         conditions = set()
         handled_faults = []
+        finalizer_entries = []
 
         def tick():
             nonlocal steps
@@ -277,24 +277,53 @@ def find_witness(source, anchor):
                     if signal is not None:
                         return signal
                 elif isinstance(stmt, ast.Try):
+                    signal = None
+                    pending_fault = None
                     try:
-                        signal = suite(stmt.body, control | {stmt.lineno})
+                        try:
+                            signal = suite(stmt.body, control | {stmt.lineno})
+                        except Fault as fault:
+                            types = FAULT_TYPES[fault.code] | {"Exception", "BaseException"}
+                            handler = next((h for h in stmt.handlers if handlers[id(h)] & types), None)
+                            if handler is None:
+                                raise
+                            index = fault.trace_index if fault.trace_index is not None else len(trace) - 1
+                            if index < 0 or trace[index] != fault.line:
+                                raise Unsupported()
+                            tick()
+                            record = {"code": fault.code, "line": fault.line, "handler_line": handler.lineno}
+                            if index != len(trace) - 1:
+                                record.update(fault_index=index, handler_index=len(trace))
+                            trace.append(handler.lineno)
+                            handled_faults.append(record)
+                            caught = fault.deps | {stmt.lineno, fault.line, handler.lineno}
+                            conditions.update(caught)
+                            signal = suite(handler.body, control | caught)
+                        else:
+                            if signal is None:
+                                signal = suite(stmt.orelse, control | {stmt.lineno})
                     except Fault as fault:
-                        types = FAULT_TYPES[fault.code] | {"Exception", "BaseException"}
-                        handler = next((h for h in stmt.handlers if handlers[id(h)] & types), None)
-                        if handler is None:
+                        if not stmt.finalbody:
                             raise
-                        if not trace or trace[-1] != fault.line:
-                            raise Unsupported()
-                        tick()
-                        trace.append(handler.lineno)
-                        handled_faults.append({"code": fault.code, "line": fault.line, "handler_line": handler.lineno})
-                        caught = fault.deps | {stmt.lineno, fault.line, handler.lineno}
-                        conditions.update(caught)
-                        signal = suite(handler.body, control | caught)
-                    else:
-                        if signal is None:
-                            signal = suite(stmt.orelse, control | {stmt.lineno})
+                        if fault.trace_index is None:
+                            if not trace or trace[-1] != fault.line:
+                                raise Unsupported()
+                            fault.trace_index = len(trace) - 1
+                        pending_fault = fault
+                    # An analysis limitation is not a Python exception. Never
+                    # run a finalizer to hide an Unsupported or budget failure.
+                    if stmt.finalbody:
+                        finalizer_entries.append(len(trace))
+                        cleanup_control = control | {stmt.lineno}
+                        if pending_fault is not None:
+                            cleanup_control |= pending_fault.deps | {pending_fault.line}
+                            conditions.update(cleanup_control)
+                        cleanup_signal = suite(stmt.finalbody, cleanup_control)
+                        if cleanup_signal is not None:
+                            signal = cleanup_signal
+                            pending_fault = None
+                        if pending_fault is not None:
+                            raise pending_fault
                     if signal is not None:
                         return signal
                 elif isinstance(stmt, (ast.While, ast.For)):
@@ -370,7 +399,8 @@ def find_witness(source, anchor):
         try:
             suite(fn.body)
         except Fault as fault:
-            if fault.line == anchor and trace[-1] == anchor:
+            index = fault.trace_index if fault.trace_index is not None else len(trace) - 1
+            if fault.line == anchor and index >= 0 and trace[index] == anchor:
                 witness = {'code': fault.code, 'line': anchor, 'column': fault.column,
                            'inputs': list(values), 'trace': trace, 'dependency_lines': sorted((fault.deps | conditions) - {anchor})}
                 headers = sorted(loop_headers.intersection(trace))
@@ -378,6 +408,10 @@ def find_witness(source, anchor):
                     witness['loop_headers'] = headers
                 if handled_faults:
                     witness['handled_faults'] = handled_faults
+                if finalizer_entries:
+                    witness['finalizer_entries'] = finalizer_entries
+                if index != len(trace) - 1:
+                    witness['fault_index'] = index
                 return witness
         except (Unsupported, RecursionError, ArithmeticError):
             continue
@@ -386,30 +420,52 @@ def find_witness(source, anchor):
 
 def valid_witness(witness, anchor, line_count):
     fields = {'code', 'line', 'column', 'inputs', 'trace', 'dependency_lines'}
-    if not isinstance(witness, dict) or not fields <= set(witness) <= fields | {'loop_headers', 'handled_faults'}:
+    if not isinstance(witness, dict) or not fields <= set(witness) <= fields | {'loop_headers', 'handled_faults', 'finalizer_entries', 'fault_index'}:
         return False
     code, line, column, inputs, trace, deps = (witness[k] for k in ('code', 'line', 'column', 'inputs', 'trace', 'dependency_lines'))
     basic = (isinstance(code, str) and code in CODES and type(line) is int and line == anchor
             and type(column) is int and 0 <= column <= 65536 and isinstance(inputs, list)
             and len(inputs) <= 2 and all(type(v) is int and abs(v) <= MAX_VALUE for v in inputs)
-            and isinstance(trace, list) and 1 <= len(trace) <= MAX_STEPS and trace[-1] == anchor
+            and isinstance(trace, list) and 1 <= len(trace) <= MAX_STEPS
             and all(type(n) is int and 1 <= n <= line_count for n in trace)
             and isinstance(deps, list) and len(deps) <= MAX_STEPS
-            and all(type(n) is int and n in trace[:-1] for n in deps) and deps == sorted(set(deps)))
+            and all(type(n) is int and n in trace and n != anchor for n in deps) and deps == sorted(set(deps)))
     if not basic:
+        return False
+    entries = witness.get('finalizer_entries', [])
+    if ('finalizer_entries' in witness and (not isinstance(entries, list) or not entries
+            or len(entries) > MAX_STEPS or any(type(i) is not int or not 1 <= i < len(trace) for i in entries)
+            or entries != sorted(set(entries)))):
+        return False
+    fault_index = witness.get('fault_index', len(trace) - 1)
+    if (type(fault_index) is not int or not 0 <= fault_index < len(trace) or trace[fault_index] != anchor
+            or ('fault_index' in witness and (fault_index == len(trace) - 1 or not any(i > fault_index for i in entries)))):
         return False
     if 'handled_faults' in witness:
         records = witness['handled_faults']
         if not isinstance(records, list) or not 1 <= len(records) <= MAX_STEPS:
             return False
-        pairs = iter(zip(trace, trace[1:]))
+        cursor = 0
         for record in records:
-            if (not isinstance(record, dict) or set(record) != {'code', 'line', 'handler_line'}
+            fields = {'code', 'line', 'handler_line'}
+            if (not isinstance(record, dict) or set(record) not in (fields, fields | {'fault_index', 'handler_index'})
                     or not isinstance(record['code'], str) or record['code'] not in CODES
                     or type(record['line']) is not int or type(record['handler_line']) is not int
-                    or not 1 <= record['line'] < record['handler_line'] <= line_count
-                    or not any(pair == (record['line'], record['handler_line']) for pair in pairs)):
+                    or not 1 <= record['line'] < record['handler_line'] <= line_count):
                 return False
+            if 'fault_index' in record:
+                i, j = record['fault_index'], record['handler_index']
+                if (type(i) is not int or type(j) is not int or not 0 <= i < j-1 < len(trace)-1
+                        or j < cursor or trace[i] != record['line'] or trace[j] != record['handler_line']
+                        or not any(i < k < j for k in entries)):
+                    return False
+                cursor = j + 1
+            else:
+                match = next((i for i in range(cursor, len(trace)-1)
+                              if (trace[i], trace[i+1]) == (record['line'], record['handler_line'])), None)
+                if match is None:
+                    return False
+                cursor = match + 2
     if 'loop_headers' not in witness:
         return len(set(trace)) == len(trace) and trace == sorted(trace)
     headers = witness['loop_headers']
