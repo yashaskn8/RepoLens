@@ -49,7 +49,9 @@ def load_catalog(path: str, digest: str, repo_dir: str):
         records = json.loads(raw, object_pairs_hook=_unique_object)
         if not isinstance(records, list) or len(records) > MAX_RECORDS:
             return ()
-        return tuple(r for r in records if isinstance(r, dict))
+        if not all(isinstance(r, dict) for r in records):
+            return ()
+        return tuple(records)
     except (OSError, ValueError, RecursionError):
         return ()
 
@@ -97,19 +99,22 @@ class AdvisoryIndex:
     """Per-verifier lookup index; ambiguous aliases remain ambiguous."""
     def __init__(self, records):
         self.by_id = {}
+        self.complete = True
         for record in records:
             if not isinstance(record, dict):
-                continue
+                self.complete = False
+                break
             aliases = record.get("aliases", [])
             if not isinstance(aliases, list) or len(aliases) > 256:
-                continue
+                self.complete = False
+                break
             identities = {item for item in [record.get("id"), *aliases]
                           if isinstance(item, str) and 0 < len(item) <= 256}
             for identity in identities:
                 self.by_id.setdefault(identity, []).append(record)
 
     def matching(self, advisory_id):
-        return self.by_id.get(advisory_id, ())
+        return self.by_id.get(advisory_id, ()) if self.complete else ()
 
 
 def evaluate_advisory(records, advisory_id: str | None, observation: dict[str, str] | None):

@@ -739,10 +739,13 @@ async def run_verifier_agent(
         # locate an exact source pin where supported, but never infer runtime
         # applicability, platform reachability or vulnerability confirmation.
         if candidate.source_tool in {"trivy", "osv"} and candidate.category in {"vulnerability", "dependency"}:
-            if file_path not in pin_indexes and len(pin_indexes) < 32:
+            if file_path in pin_indexes:
+                pin_index = pin_indexes[file_path]
+            else:
                 source, _ = attest(file_path, 1, 1)
-                pin_indexes[file_path] = PythonPinIndex(file_path, source.source_text) if source is not None else None
-            pin_index = pin_indexes.get(file_path)
+                pin_index = PythonPinIndex(file_path, source.source_text) if source is not None else None
+                if len(pin_indexes) < 32:
+                    pin_indexes[file_path] = pin_index
             note = pin_index.note(candidate.scanner_observation) if pin_index is not None else None
             reason = "Advisory observation requires independent affected-range and platform applicability verification."
             if note:
