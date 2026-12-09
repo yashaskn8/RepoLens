@@ -19,7 +19,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: bf0fb77fc69cd9cac626000a397c4c49cd46e61b
+      CANDIDATE_SHA: 65a976c3cbc11b1d1f1ec21ef727564dfaa6991e
       TESTING: "true"
       ENVIRONMENT: "development"
       GITHUB_DELIVERY_ENABLED: "false"
@@ -51,7 +51,7 @@ jobs:
       - name: Focused acquisition regressions
         working-directory: backend
         run: |
-          uv run --locked --extra dev --extra observability python -m pytest -q tests/test_safe_clone.py tests/test_snapshot_rehydration.py tests/test_acquisition_admission.py tests/test_verifier_rigor.py tests/test_verifier_attestation_bounds.py tests/test_finding_grounding.py tests/test_hybrid_retrieval.py tests/test_ollama_adapter.py tests/test_phase4_observability_release_gate.py tests/test_github_app_control_plane.py tests/test_patch_verification.py tests/test_scanner_completeness.py tests/test_scanner_process_isolation.py tests/test_cold_imports.py tests/test_observability.py tests/test_full_analysis_evaluation.py tests/test_evaluation_next_run.py tests/test_context_tool_optimization.py tests/test_live_model_campaign.py --junitxml=../acquisition.xml
+          uv run --locked --extra dev --extra observability python -m pytest -q tests/test_safe_clone.py tests/test_scan_resource_limits.py tests/test_manifest_builder.py tests/test_snapshot_rehydration.py tests/test_comparison_snapshot.py tests/test_acquisition_admission.py tests/test_verifier_rigor.py tests/test_verifier_attestation_bounds.py tests/test_finding_grounding.py tests/test_hybrid_retrieval.py tests/test_ollama_adapter.py tests/test_phase4_observability_release_gate.py tests/test_github_app_control_plane.py tests/test_patch_verification.py tests/test_scanner_completeness.py tests/test_scanner_process_isolation.py tests/test_cold_imports.py tests/test_observability.py tests/test_full_analysis_evaluation.py tests/test_evaluation_next_run.py tests/test_context_tool_optimization.py tests/test_live_model_campaign.py --junitxml=../acquisition.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -65,4 +65,4 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: bf0fb77fc69cd9cac626000a397c4c49cd46e61b
+      candidate_sha: 65a976c3cbc11b1d1f1ec21ef727564dfaa6991e
