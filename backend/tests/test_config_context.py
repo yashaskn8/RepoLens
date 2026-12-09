@@ -139,3 +139,19 @@ def test_hash_continuation_is_one_literal_declaration():
     assert "line 1" in exact_pypi_pin_note("requirements.txt", declaration, observation)
     assert exact_pypi_pin_note("requirements.txt", "fixture-package==1.0 \\", observation) is None
     assert exact_pypi_pin_note("requirements.txt", "fixture-package==1.0 --hash=invalid", observation) is None
+
+
+def test_preparsed_configuration_replay_is_output_equivalent(monkeypatch):
+    import app.analysis.config_context as context
+    text = 'data:\n  DB_PASSWORD: "SyntheticFixtureOnly-2026"\n  API_KEY: CHANGE_ME_API_KEY\n'
+    expected = _hardcoded_credential_findings("fixture.yaml", text)
+    assignments = scalar_assignments(text)
+
+    def unexpected_parse(*args, **kwargs):
+        raise AssertionError("Already parsed assignments must not trigger another parser pass")
+
+    monkeypatch.setattr(context, "scalar_assignments", unexpected_parse)
+    result = _hardcoded_credential_findings("fixture.yaml", text, structured_assignments=assignments)
+    assert expected
+    assert [item.model_dump() for item in result] == [item.model_dump() for item in expected]
+    assert _hardcoded_credential_findings("fixture.yaml", text, structured_assignments=[]) == []
