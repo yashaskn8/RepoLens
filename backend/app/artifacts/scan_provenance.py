@@ -199,6 +199,7 @@ def publish_finding_provenance(
     analyzer_artifact_id: str,
     finding: Any,
     request_id: str | None = None,
+    deepresolve_source_proof: dict | None = None,
 ) -> dict[str, Any]:
     evidence_values = list(getattr(finding, "evidences", None) or [])
     if not evidence_values:
@@ -288,6 +289,7 @@ def publish_finding_provenance(
             "severity": str(getattr(finding, "severity", "")),
             "category": str(getattr(finding, "category", ""))[:128],
             "rule_id": str(getattr(finding, "rule_id", "") or "")[:128],
+            **({"deepresolve_source_proof": deepresolve_source_proof} if deepresolve_source_proof is not None else {}),
         },
         producer="repolens-analysis-workflow",
         producer_version="1.0",

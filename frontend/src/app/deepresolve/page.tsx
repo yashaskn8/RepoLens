@@ -10,9 +10,10 @@ type Candidate = { file_path: string; start_line: number; end_line: number; kind
   trail: { ref: string; relationship: string; direction: string }[] };
 type HybridCandidate = { file_path: string; start_line: number; end_line: number; kind: string; node_ref: string; channels: string[] };
 type SourceCandidate = { file_path: string; start_line: number; end_line: number; chunk_ref: string; channel: string };
+type SourceSlice = { file_path: string; sites: { line: number; context: number[][] }[]; ref: string; kind: string };
 type Investigation = { finding_id: string; revision: string; analysis_mode: string;
   status: string; root_cause: string | null; recommendation: string | null;
-  candidates: Candidate[]; hybrid_candidates?: HybridCandidate[]; source_candidates?: SourceCandidate[]; source_index_status?: string; source_index_limitations?: string[]; limitations: string[]; cause_evidence?: string[]; edges_examined: number };
+  candidates: Candidate[]; hybrid_candidates?: HybridCandidate[]; source_candidates?: SourceCandidate[]; source_slice?: SourceSlice; source_index_status?: string; source_index_limitations?: string[]; limitations: string[]; cause_evidence?: string[]; edges_examined: number };
 
 function Result({ findingId }: { findingId: string }) {
   const [result, setResult] = useState<Investigation | null>(null);
@@ -62,6 +63,14 @@ function Result({ findingId }: { findingId: string }) {
         <div>{candidate.chunk_ref}</div>
       </li>)}</ol>
       <p>{result.source_index_limitations?.join(', ')}</p>
+    </section> : null}
+    {result.source_slice ? <section><h2>Bounded Python value-dependence slice</h2>
+      <p>Recorded straight-line value dependencies, not runtime or general control-flow proof.</p>
+      <ol>{result.source_slice.sites.map((site, index) => <li key={index}>
+        {result.source_slice?.file_path}:{site.line}
+        {site.context.length ? ' · Call context ' + site.context.map(call => call.join(':')).join(' / ') : ''}
+      </li>)}</ol>
+      <p>{result.source_slice.ref}</p>
     </section> : null}
     <section><h2>Limitations</h2><p>{result.limitations.join(', ')}</p>
       <p>Runtime behavior and repair correctness have not been established by this investigation. No code was modified.</p></section>

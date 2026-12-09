@@ -109,6 +109,8 @@ def inspect_finding(db, *, finding, scan, tenant):
     result.update(source)
     for candidate in result["candidates"] + result["hybrid_candidates"] + result["source_candidates"]:
         candidate["file_path"] = redact_secrets(candidate["file_path"])
+    if result.get("source_slice"):
+        result["source_slice"]["file_path"] = redact_secrets(result["source_slice"]["file_path"])
     # No source code, user instructions, or model-generated content is returned.
     return {**result, "finding_id": finding.id, "revision": scan.commit_hash,
             "analysis_mode": "DETERMINISTIC_PREVIEW"}

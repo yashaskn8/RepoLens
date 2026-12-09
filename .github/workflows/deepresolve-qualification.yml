@@ -55,7 +55,7 @@ jobs:
             ip link set lo up
             test "$(ip -o link show | wc -l)" -eq 1
             test -z "$(ip route show)"
-            exec runuser -u "$1" -- env -i HOME="$2" PATH="/usr/bin:/bin" TESTING=true ENVIRONMENT=development AI_EXECUTION_MODE=DETERMINISTIC LOCAL_LLM_ENABLED=false LOCAL_EMBEDDING_ENABLED=false SEMGREP_ENABLED=false TRIVY_ENABLED=false OSV_SCANNER_ENABLED=false GITHUB_DELIVERY_ENABLED=false GITHUB_PR_REVIEW_WRITE_ENABLED=false REPOLENS_OFFLINE_CORPUS="$3" REPOLENS_OFFLINE_REPORT_DIR="$4" REPOLENS_DEEPRESOLVE_QUALIFICATION=1 "$5" -m pytest -q tests/test_deepresolve_*.py tests/test_offline_public_repository_scans.py --junitxml="$4/results.xml"
+            exec runuser -u "$1" -- env -i HOME="$2" PATH="/usr/bin:/bin" TESTING=true ENVIRONMENT=development AI_EXECUTION_MODE=DETERMINISTIC LOCAL_LLM_ENABLED=false LOCAL_EMBEDDING_ENABLED=false SEMGREP_ENABLED=false TRIVY_ENABLED=false OSV_SCANNER_ENABLED=false GITHUB_DELIVERY_ENABLED=false GITHUB_PR_REVIEW_WRITE_ENABLED=false REPOLENS_OFFLINE_CORPUS="$3" REPOLENS_OFFLINE_REPORT_DIR="$4" REPOLENS_DEEPRESOLVE_QUALIFICATION=1 DEEPRESOLVE_PREVIEW_ENABLED=true "$5" -m pytest -q tests/test_deepresolve_*.py tests/test_offline_public_repository_scans.py --junitxml="$4/results.xml"
           ' bash "$USER" "$HOME" "$RUNNER_TEMP/repolens-corpus" "$RUNNER_TEMP/deepresolve-reports" "$PWD/.venv/bin/python"
       - name: Require nonempty real-repository observations
         run: |
@@ -67,6 +67,7 @@ jobs:
                      for name in ("humanize", "weaviate")]
           assert all(r["selected"] > 0 and r["observed_inference_entrypoint_attempts"] == 0 for r in reports), reports
           assert sum(r["available"] for r in reports) > 0, reports
+          assert sum(r["recorded_static_witness"] for r in reports) > 0, reports
           print(json.dumps(reports, indent=2))
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

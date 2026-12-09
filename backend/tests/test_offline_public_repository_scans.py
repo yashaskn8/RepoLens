@@ -193,9 +193,11 @@ async def test_preprovisioned_public_scan(e2e_client, tmp_path, monkeypatch, nam
 
                 monkeypatch.setattr(deepresolve, "get_settings", lambda: SimpleNamespace(
                     DEEPRESOLVE_PREVIEW_ENABLED=True, is_production=False))
-                selected = sorted(findings, key=lambda f: f.id)[:12]
+                selected = sorted(findings, key=lambda f: (
+                    f.detector_id not in {"ROUNDING_UNIT_BOUNDARY", "ASYNC_BLOCKING_CALL"},
+                    f.detector_id or "", min((e.file_path, e.start_line or 0) for e in f.evidences), f.id))[:12]
                 counts = {"selected": len(selected), "available": 0, "unavailable": 0,
-                          "recorded_static_mismatch": 0, "unknown": 0, "source_available": 0}
+                          "recorded_static_mismatch": 0, "recorded_static_witness": 0, "unknown": 0, "source_available": 0}
                 before = dict(attempts)
                 start_investigation = time.perf_counter()
                 for finding in selected:
@@ -207,7 +209,7 @@ async def test_preprovisioned_public_scan(e2e_client, tmp_path, monkeypatch, nam
                     data = response.json()
                     assert data["finding_id"] == finding.id and data["revision"] == revision
                     assert data["analysis_mode"] == "DETERMINISTIC_PREVIEW"
-                    assert data["status"] in ("UNKNOWN", "RECORDED_STATIC_MISMATCH")
+                    assert data["status"] in ("UNKNOWN", "RECORDED_STATIC_MISMATCH", "RECORDED_STATIC_WITNESS")
                     assert (data["root_cause"] is None) == (data["status"] == "UNKNOWN")
                     counts["available"] += 1
                     counts[data["status"].lower()] += 1

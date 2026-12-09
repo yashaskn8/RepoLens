@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from app.agent_runtime.deepresolve_projection import Location, investigate
+from app.agent_runtime.deepresolve_source_proof import apply_proof
 
 MAX_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_BYTES = 16 * 1024 * 1024
@@ -131,6 +132,13 @@ def run(*, tenant: str, repository: str, revision: str, finding_id: str,
     contract, c = read(contract_id, "CONTRACT")
     if graph.parents != common_parents or contract.parents != common_parents | {("DERIVED_FROM", graph_id)}:
         raise AuthorityUnavailable("GRAPH_LINEAGE_MISMATCH")
-    return investigate(snapshot=revision, expected_snapshot=revision, graph=g, contract=c,
+    result = investigate(snapshot=revision, expected_snapshot=revision, graph=g, contract=c,
                        locations=locations, detector_kind=detector_kind, source_tool=source_tool,
                        detector_id=detector_id, graph_artifact_id=graph_id, contract_artifact_id=contract_id)
+    invalid = {"INVALID_GRAPH", "INVALID_PROJECTION", "INVALID_LOCATION", "GRAPH_UNAVAILABLE_OR_LIMITED", "SNAPSHOT_MISMATCH", "EVIDENCE_UNAVAILABLE"}
+    if len(locations) == 1 and not invalid.intersection(result["limitations"]):
+        apply_proof(result, f.get("deepresolve_source_proof"), expected=evidence_payloads[0],
+                    location=locations[0], detector_kind=detector_kind, source_tool=source_tool,
+                    detector_id=detector_id, rule_id=f.get("rule_id"), finding_ref=finding_artifact_id,
+                    evidence_ref=evidence_ids[0])
+    return result

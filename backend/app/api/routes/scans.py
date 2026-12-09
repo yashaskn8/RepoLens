@@ -721,6 +721,7 @@ async def execute_background_scan(
         raw_verified_findings = list(final_state.get("verified_findings", []) or [])
         newly_persisted_findings: list[Finding] = []
         excluded_candidate_keys: set[str] = set()
+        deepresolve_proof_attempts = 0
         for index, item in enumerate(raw_verified_findings):
             check_stop_requested()
             try:
@@ -767,6 +768,15 @@ async def execute_background_scan(
                     excluded_candidate_keys.add(str(f.id))
                 continue
 
+            source_proof = None
+            if (getattr(settings, "DEEPRESOLVE_PREVIEW_ENABLED", False) and not settings.is_production
+                    and persistent_index is not None and deepresolve_proof_attempts < 32
+                    and len(f.evidences) == 1 and f.evidences[0].file_path.endswith(".py")):
+                from app.agent_runtime.deepresolve_source_proof import from_index
+                deepresolve_proof_attempts += 1
+                source_proof = from_index(persistent_index, f, tenant=tenant_id,
+                                          repository_url=repo_url, revision=commit_sha)
+
             provenance = publish_finding_provenance(
                 db,
                 scan=scan_model,
@@ -774,6 +784,7 @@ async def execute_background_scan(
                 revision_artifact_id=revision_artifact_id,
                 analyzer_artifact_id=artifact_projection["analyzer_run_artifact_id"],
                 finding=f,
+                **({"deepresolve_source_proof": source_proof} if source_proof is not None else {}),
             )
 
             sev_val = f.severity.value if hasattr(f.severity, "value") else str(f.severity)

@@ -1,0 +1,135 @@
+"""Optional scan-time source replay and bounded slice, without retaining source.
+
+Only an existing sealed index and the canonical finding's exact byte digest
+can admit source. Replay is a repeat of the established deterministic detector,
+not an independent runtime experiment or a new finding verdict.
+"""
+import ast
+import hashlib
+import json
+import re
+
+from app.agent_runtime.deepresolve_slice import MAX_AST, MAX_DEPTH, MAX_SITES, MAX_SOURCE, backward_slice
+
+SOURCE = "repolens-python-correctness"
+EXPLANATIONS = {
+    "ROUNDING_UNIT_BOUNDARY": "The source-only numeric witness reproduced a rounded value reaching its unit boundary while retaining the previous unit.",
+    "ASYNC_BLOCKING_CALL": "The source-only detector reproduced a synchronous sleep inside an async function.",
+    "UNAWAITED_ASYNC_CALL": "The source-only detector reproduced a discarded coroutine call.",
+    "MUTABLE_DEFAULT_MUTATION": "The source-only detector reproduced mutation of a mutable default argument.",
+    "BROAD_EXCEPTION_SWALLOW": "The source-only detector reproduced a broad exception handler that discards errors.",
+}
+
+
+def digest(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def build_proof(source, evidence, *, revision, detector_kind, source_tool, detector_id):
+    if not isinstance(source, bytes) or not 0 < len(source) <= MAX_SOURCE:
+        return None
+    try:
+        notes = json.loads(evidence.context_notes)
+        text = source.decode("utf-8")
+        lines = text.splitlines()
+        line = evidence.start_line
+        if (not isinstance(notes, dict) or notes.get("schema_version") != "repository-evidence/1.0"
+                or notes.get("commit_sha") != revision or notes.get("file_path") != evidence.file_path
+                or type(line) is not int or not 1 <= line <= len(lines) or evidence.end_line != line
+                or notes.get("start_line") != line or notes.get("end_line") != line
+                or notes.get("file_sha256") != digest(source) or "\x00" in text
+                or lines[line - 1] != evidence.code_snippet
+                or notes.get("snippet_sha256") != digest(evidence.code_snippet.encode("utf-8"))):
+            return None
+        tree = ast.parse(text)
+        if sum(1 for _ in ast.walk(tree)) > MAX_AST:
+            return None
+        replay_rule = None
+        if detector_kind == "static_scanner" and source_tool == SOURCE and detector_id in EXPLANATIONS:
+            from app.analysis.python_correctness import python_correctness_findings
+            matches = [item for item in python_correctness_findings(evidence.file_path, tree)
+                       if item.detector_id == detector_id and item.source_tool == SOURCE
+                       and item.evidence.file_path == evidence.file_path
+                       and item.evidence.start_line == item.evidence.end_line == line]
+            if len(matches) == 1:
+                replay_rule = detector_id
+        sites = backward_slice(text, line)
+        if not replay_rule and not sites:
+            return None
+        return {"version": 1, "evidence_id": str(evidence.id), "file_sha256": digest(source),
+                "snippet_digest": notes["snippet_sha256"], "context_digest": digest(evidence.context_notes.encode("utf-8")),
+                "line_count": len(lines), "replay_rule": replay_rule,
+                "slice_sites": [{"line": site.line, "context": [list(call) for call in site.context]} for site in sites]}
+    except (AttributeError, ValueError, TypeError, RecursionError, SyntaxError, ArithmeticError, KeyError, IndexError):
+        return None
+
+
+def from_index(index, finding, *, tenant, repository_url, revision):
+    """Read one bounded passive Git object from the original scan's sealed catalog."""
+    if index is None or len(finding.evidences) != 1:
+        return None
+    evidence = finding.evidences[0]
+    path = evidence.file_path
+    if not path.endswith(".py") or len(path) > 512 or "\\" in path or any(p in ("", ".", "..") for p in path.split("/")):
+        return None
+    try:
+        if (index.building or index.tenant_id != tenant or index.repository_url != repository_url
+                or index.commit_sha != revision):
+            return None
+        snapshot = index.snapshot()
+        if snapshot.status != "SEALED" or snapshot.commit_sha != revision or snapshot.policy_digest != index.producer:
+            return None
+        entry = index.file_entry(path)
+        projection = index.file_projection(path)
+        if (entry is None or projection is None or entry.path != path or entry.mode not in ("100644", "100755")
+                or not 0 < entry.size_bytes <= MAX_SOURCE or entry.projection_id != projection.id):
+            return None
+        source = index.inventory.read_object(entry.object_id, kind="blob", max_bytes=MAX_SOURCE)
+        if len(source) != entry.size_bytes or digest(source) != projection.content_hash:
+            return None
+        return build_proof(source, evidence, revision=revision, detector_kind=finding.detector_kind,
+                           source_tool=finding.source_tool, detector_id=finding.detector_id)
+    except (AttributeError, OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return None
+
+
+def apply_proof(result, proof, *, expected, location, detector_kind, source_tool, detector_id, rule_id, finding_ref, evidence_ref):
+    """Validate an immutable recorded certificate; never promote a finding verdict."""
+    if not isinstance(proof, dict) or type(proof.get("version")) is not int or proof["version"] != 1:
+        return
+    if (proof.get("evidence_id") != expected.get("evidence_id")
+            or proof.get("snippet_digest") != expected.get("snippet_digest")
+            or proof.get("context_digest") != expected.get("context_digest")
+            or not isinstance(proof.get("file_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", proof["file_sha256"])
+            or type(proof.get("line_count")) is not int or not 1 <= proof["line_count"] <= MAX_SOURCE
+            or location.start_line != location.end_line or not 1 <= location.start_line <= proof["line_count"]):
+        return
+    sites = proof.get("slice_sites")
+    if not isinstance(sites, list) or len(sites) > MAX_SITES:
+        return
+    seen = set()
+    for site in sites:
+        if (not isinstance(site, dict) or type(site.get("line")) is not int
+                or not 1 <= site["line"] <= proof["line_count"] or not isinstance(site.get("context"), list)
+                or len(site["context"]) > MAX_DEPTH):
+            return
+        for call in site["context"]:
+            if (not isinstance(call, list) or len(call) != 2 or any(type(n) is not int for n in call)
+                    or not 1 <= call[0] <= proof["line_count"] or not 0 <= call[1] <= MAX_SOURCE):
+                return
+        key = (site["line"], tuple(tuple(call) for call in site["context"]))
+        if key in seen:
+            return
+        seen.add(key)
+    if sites and (location.start_line, ()) not in seen:
+        return
+    if sites:
+        result["source_slice"] = {"file_path": location.file_path, "sites": sites,
+                                  "ref": finding_ref + ":source_proof", "kind": "CLOSED_PYTHON_VALUE_DEPENDENCE"}
+    rule = proof.get("replay_rule")
+    if (result.get("status") == "UNKNOWN" and isinstance(rule, str) and rule in EXPLANATIONS
+            and detector_kind == "static_scanner" and source_tool == SOURCE and rule == detector_id == rule_id):
+        result.update(status="RECORDED_STATIC_WITNESS", root_cause=EXPLANATIONS[rule],
+                      recommendation="Review the reproduced source condition and validate intended behavior in trusted tests.",
+                      cause_evidence=[finding_ref + ":source_proof", evidence_ref])
+        result["limitations"] = sorted((set(result["limitations"]) - {"NO_QUALIFIED_CAUSE_RULE"}) | {"SCAN_TIME_DETECTOR_REPLAY", "NO_RUNTIME_PROOF"})

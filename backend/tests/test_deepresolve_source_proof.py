@@ -1,0 +1,59 @@
+import json
+from types import SimpleNamespace
+
+from app.agent_runtime.deepresolve_projection import Location
+from app.agent_runtime.deepresolve_source_proof import build_proof, apply_proof, digest
+
+SOURCE = b'def f(x):\n    y = x + 1\n    return y\n'
+REV = 'a' * 40
+
+
+def evidence():
+    snippet = '    return y'
+    notes = json.dumps(dict(schema_version='repository-evidence/1.0', commit_sha=REV, file_path='a.py',
+                            start_line=3, end_line=3, file_sha256=digest(SOURCE), snippet_sha256=digest(snippet.encode())))
+    return SimpleNamespace(id='e', context_notes=notes, file_path='a.py', start_line=3, end_line=3, code_snippet=snippet)
+
+
+def proof(ev=None, source=SOURCE):
+    return build_proof(source, ev or evidence(), revision=REV, detector_kind='other', source_tool='other', detector_id='other')
+
+
+def test_source_proof_binds_complete_source_and_slice():
+    record = proof()
+    assert record['slice_sites'] == [{'line': 2, 'context': []}, {'line': 3, 'context': []}]
+    assert record['replay_rule'] is None
+    assert 'source' not in record
+    assert proof(source=SOURCE + b'\n') is None
+    ev = evidence()
+    ev.code_snippet = '    return x'
+    assert proof(ev) is None
+
+
+def apply(record, **overrides):
+    result = {'status': 'UNKNOWN', 'root_cause': None, 'limitations': ['NO_QUALIFIED_CAUSE_RULE']}
+    expected = {key: record[key] for key in ('evidence_id', 'snippet_digest', 'context_digest')}
+    args = dict(expected=expected, location=Location('a.py', 3, 3), detector_kind='other', source_tool='other',
+                detector_id='other', rule_id='other', finding_ref='f', evidence_ref='e')
+    apply_proof(result, record, **{**args, **overrides})
+    return result
+
+
+def test_slice_is_navigation_only_and_tampered_certificate_abstains():
+    record = proof()
+    assert apply(record)['source_slice']['ref'] == 'f:source_proof'
+    assert apply(record)['root_cause'] is None
+    assert 'source_slice' not in apply(record, expected={})
+    record['slice_sites'][0]['context'] = [[0, 1]]
+    assert 'source_slice' not in apply(record)
+
+
+def test_replay_rule_requires_matching_authority():
+    record = proof()
+    record['replay_rule'] = 'ASYNC_BLOCKING_CALL'
+    assert apply(record)['root_cause'] is None
+    result = apply(record, detector_kind='static_scanner', source_tool='repolens-python-correctness',
+                   detector_id='ASYNC_BLOCKING_CALL', rule_id='ASYNC_BLOCKING_CALL')
+    assert result['status'] == 'RECORDED_STATIC_WITNESS'
+    assert 'SCAN_TIME_DETECTOR_REPLAY' in result['limitations']
+    assert result['cause_evidence'] == ['f:source_proof', 'e']
