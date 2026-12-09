@@ -1,0 +1,219 @@
+name: Wealthgenie live UI qualification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/wealthgenie-live-ui-qualification.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: wealthgenie-live-ui-qualification
+  cancel-in-progress: false
+jobs:
+  live-read-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CANDIDATE_SHA: 789c3219661d7cbe37737b32d494fb2a55ae21a6
+      ENVIRONMENT: development
+      AI_EXECUTION_MODE: DETERMINISTIC
+      LOCAL_LLM_ENABLED: "false"
+      LOCAL_EMBEDDING_ENABLED: "false"
+      SCANNER_OFFLINE: "true"
+      SEMGREP_ENABLED: "false"
+      TRIVY_ENABLED: "false"
+      OSV_SCANNER_ENABLED: "false"
+      GITHUB_DELIVERY_ENABLED: "false"
+      GITHUB_PR_REVIEW_WRITE_ENABLED: "false"
+      REDIS_ENABLED: "false"
+      CORS_ORIGINS: '["https://repolens-ci.test:8443"]'
+      TRUSTED_HOSTS: '["repolens-ci.test","127.0.0.1","localhost"]'
+      NEXT_PUBLIC_API_BASE_URL: https://repolens-ci.test:8443
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify application and target revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          revision="$(git ls-remote https://github.com/yashaskn8/Wealthgenie.git refs/heads/main | cut -f1)"
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "WEALTHGENIE_SHA=$revision" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/repolens-live-evidence"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: "0.12.10"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: backend
+        run: uv sync --locked --extra dev --extra observability
+      - working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Install pinned Chromium test tooling
+        run: |
+          mkdir -p "$RUNNER_TEMP/repolens-browser"
+          printf '{}' > "$RUNNER_TEMP/repolens-browser/package.json"
+          npm install --prefix "$RUNNER_TEMP/repolens-browser" --no-save --ignore-scripts playwright@1.56.1
+          node "$RUNNER_TEMP/repolens-browser/node_modules/playwright/cli.js" install --with-deps chromium
+      - name: Run actual application and browser-driven public repository analysis
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/repolens-live-evidence"
+          export DATABASE_URL="sqlite:///$RUNNER_TEMP/repolens-live.sqlite"
+          export CHECKPOINT_DATABASE_URL="sqlite:///$RUNNER_TEMP/repolens-live-checkpoint.sqlite"
+          export ARTIFACT_ROOT_DIR="$RUNNER_TEMP/repolens-live-artifacts"
+          export REPORT_ARTIFACT_DIR="$RUNNER_TEMP/repolens-live-reports"
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_LFS_SKIP_SMUDGE=1
+          export GIT_CONFIG_NOSYSTEM=1
+          export GIT_CONFIG_GLOBAL=/dev/null
+          # Test-only TLS; application production origin checks remain unchanged.
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=repolens-ci.test' -addext 'subjectAltName=DNS:repolens-ci.test' -keyout "$RUNNER_TEMP/live-key.pem" -out "$RUNNER_TEMP/live-cert.pem" >/dev/null 2>&1
+          (cd backend && uv run --no-sync python -m alembic upgrade head)
+          (cd backend && exec uv run --no-sync uvicorn app.main:app --host 127.0.0.1 --port 8000) > "$RUNNER_TEMP/live-backend.log" 2>&1 &
+          backend_pid=$!
+          (cd frontend && exec npm run start -- --hostname 127.0.0.1 --port 3000) > "$RUNNER_TEMP/live-frontend.log" 2>&1 &
+          frontend_pid=$!
+          cat > "$RUNNER_TEMP/live-gateway.cjs" <<'JS'
+          const https = require('node:https');
+          const http = require('node:http');
+          const fs = require('node:fs');
+          const root = process.env.RUNNER_TEMP;
+          https.createServer({
+            key: fs.readFileSync(root + '/live-key.pem'),
+            cert: fs.readFileSync(root + '/live-cert.pem'),
+          }, (req, res) => {
+            const path = new URL(req.url, 'https://repolens-ci.test').pathname;
+            const backend = path.startsWith('/api/') || path === '/health' || path.startsWith('/health/');
+            const upstream = http.request({
+              hostname: '127.0.0.1', port: backend ? 8000 : 3000,
+              path: req.url, method: req.method,
+              headers: {...req.headers, 'x-forwarded-proto': 'https'},
+            }, incoming => {
+              res.writeHead(incoming.statusCode, incoming.headers);
+              incoming.pipe(res);
+            });
+            upstream.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+            req.on('aborted', () => upstream.destroy());
+            res.on('close', () => upstream.destroy());
+            req.pipe(upstream);
+          }).listen(8443, '127.0.0.1');
+          JS
+          node "$RUNNER_TEMP/live-gateway.cjs" &
+          gateway_pid=$!
+          trap 'kill "$backend_pid" "$frontend_pid" "$gateway_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null && curl -fsS http://127.0.0.1:3000/scan >/dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8000/health >/dev/null
+          curl -fsS http://127.0.0.1:3000/scan >/dev/null
+          cat > "$RUNNER_TEMP/repolens-browser/live.cjs" <<'JS'
+          const assert = require('node:assert/strict');
+          const {randomBytes} = require('node:crypto');
+          const fs = require('node:fs');
+          const {chromium} = require('playwright');
+          (async () => {
+            const origin = 'https://repolens-ci.test:8443';
+            const repo = 'https://github.com/yashaskn8/Wealthgenie';
+            const evidence = process.env.RUNNER_TEMP + '/repolens-live-evidence';
+            const report = {
+              scope: 'REAL_UI_REPOSITORY_SCAN_SMOKE',
+              application_revision: process.env.CANDIDATE_SHA,
+              repository: repo,
+              expected_revision: process.env.WEALTHGENIE_SHA,
+              external_scanners_enabled: false,
+              independent_accuracy_measured: false,
+              inference_network_attempts_measured: false,
+              status: 'STARTED',
+              steps: [],
+            };
+            const browser = await chromium.launch({headless:true,args:['--host-resolver-rules=MAP repolens-ci.test 127.0.0.1','--no-proxy-server']});
+            try {
+              const context = await browser.newContext({ignoreHTTPSErrors:true});
+              const page = await context.newPage();
+              const pageErrors = [];
+              page.on('pageerror', error => pageErrors.push(error.name));
+              await page.goto(origin + '/account');
+              await page.getByRole('button',{name:'Sign In / Register',exact:true}).click();
+              await page.getByRole('button',{name:"Don't have an account? Register",exact:true}).click();
+              await page.getByPlaceholder('operator@repolens.internal').fill('qualification@example.com');
+              await page.locator('input[type=password]').fill('Test-' + randomBytes(24).toString('hex'));
+              await page.getByRole('button',{name:'Complete Registration',exact:true}).click();
+              await page.getByText('qualification@example.com',{exact:true}).waitFor({timeout:30000});
+              report.steps.push('Authenticated using real disposable account');
+              await page.goto(origin + '/scan');
+              await page.getByRole('textbox',{name:'GitHub repository URL'}).fill(repo);
+              await page.getByRole('textbox',{name:'Repository branch'}).fill('main');
+              const create = page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/scans' && r.request().method() === 'POST');
+              await page.getByRole('button',{name:'Analyze Repository',exact:true}).click();
+              const created = await create;
+              assert.equal(created.status(),202,'Real scan submission did not return 202');
+              const initial = await created.json();
+              assert.ok(initial.id);
+              report.steps.push('Real browser scan submitted');
+              const resultButton = page.getByRole('button',{name:'View Results',exact:true});
+              await resultButton.waitFor({timeout:900000});
+              const response = await context.request.get(origin + '/api/v1/scans/' + initial.id);
+              assert.equal(response.status(),200);
+              const scan = await response.json();
+              report.actual_revision = scan.commit_hash || scan.commit_sha;
+              report.scan_status = scan.status;
+              report.findings_count = scan.findings_count;
+              assert.equal(scan.status,'COMPLETED');
+              assert.equal(report.actual_revision,report.expected_revision,'Target main changed or incorrect revision scanned');
+              const metadata = scan.model_metadata || {};
+              report.reported_cloud_calls = metadata.ai_cloud_budget?.used_cloud_calls ?? null;
+              report.reported_workflow_status = metadata.workflow_completion_status ?? null;
+              report.reported_execution_mode = metadata.execution_mode_at_start ?? metadata.ai_admission?.execution_mode ?? null;
+              assert.equal(report.reported_cloud_calls,0,'Missing or nonzero backend-reported cloud call count');
+              await page.getByText(report.actual_revision,{exact:true}).waitFor({timeout:15000});
+              await page.screenshot({path:evidence+'/scan-completed.png'});
+              await resultButton.click();
+              await page.waitForURL('**/scans/'+initial.id);
+              await page.getByText('Findings by Severity',{exact:true}).waitFor({timeout:30000});
+              const findings = await context.request.get(origin + '/api/v1/scans/' + initial.id + '/findings');
+              assert.equal(findings.status(),200);
+              const items = await findings.json();
+              assert.ok(Array.isArray(items));
+              report.persisted_findings_count = items.length;
+              await page.reload();
+              await page.getByText('Findings by Severity',{exact:true}).waitFor({timeout:30000});
+              report.steps.push('Opened real persisted results and reloaded');
+              report.page_error_types = pageErrors;
+              assert.deepEqual(pageErrors,[]);
+              report.status = 'PASSED';
+            } catch (error) {
+              report.status = 'FAILED';
+              report.error_type = error.name;
+              console.error(error.name, error.message.split('\n')[0]);
+              process.exitCode = 1;
+            } finally {
+              fs.writeFileSync(evidence+'/report.json',JSON.stringify(report,null,2));
+              await browser.close();
+            }
+          })().catch(error => { console.error(error.name); process.exitCode=1; });
+          JS
+          node "$RUNNER_TEMP/repolens-browser/live.cjs"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: wealthgenie-live-ui-smoke-evidence
+          path: ${{ runner.temp }}/repolens-live-evidence/
+          if-no-files-found: error
+          retention-days: 14
