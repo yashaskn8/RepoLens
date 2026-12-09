@@ -15,7 +15,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 8aa1c1a00f0df584cbf775705365fd51a31aced5
+      CANDIDATE_SHA: deaa74e4f1a6dda16df26825b99296d3e485750e
       TESTING: "true"
       ENVIRONMENT: development
       GITHUB_DELIVERY_ENABLED: "false"
@@ -55,7 +55,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: 8aa1c1a00f0df584cbf775705365fd51a31aced5
+      candidate_sha: deaa74e4f1a6dda16df26825b99296d3e485750e
 
   measured-regression:
     needs: focused
@@ -70,7 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 8aa1c1a00f0df584cbf775705365fd51a31aced5
+          ref: deaa74e4f1a6dda16df26825b99296d3e485750e
           path: candidate
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -90,7 +90,7 @@ jobs:
       - name: Verify exact revisions
         shell: bash
         run: |
-          test "$(git -C candidate rev-parse HEAD)" = 8aa1c1a00f0df584cbf775705365fd51a31aced5
+          test "$(git -C candidate rev-parse HEAD)" = deaa74e4f1a6dda16df26825b99296d3e485750e
           test "$(git -C wealthgenie rev-parse HEAD)" = 69a2470727f265d4303e4f8507eb0735a2a1ad90
       - name: Read-only historical regression and lookup latency
         working-directory: candidate/backend
