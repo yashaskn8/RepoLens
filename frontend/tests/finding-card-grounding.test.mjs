@@ -21,3 +21,9 @@ test('missing source evidence is described accurately', () => {
   assert.match(source, /No source evidence is attached/);
   assert.doesNotMatch(source, /Identified in repository configuration or manifest/);
 });
+
+
+test('scanner confirmation does not present an unconditional verified vulnerability badge', () => {
+  assert.match(source, /Confirmed finding \(review evidence\)/);
+  assert.doesNotMatch(source, /\? 'Verified' : finding\.verification_verdict/);
+});

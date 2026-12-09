@@ -217,8 +217,12 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
     (tool) => String(tool.status || '').toUpperCase() !== 'COMPLETED'
   );
   const analysisStatus = String(analysisCoverage.status || '').toUpperCase();
+  const unresolvedVerification = asRecord(metadata.unresolved_verification);
+  const unresolvedCount = asCount(unresolvedVerification.count) ?? 0;
+  const unresolvedObservations = Array.isArray(unresolvedVerification.observations)
+    ? unresolvedVerification.observations.map(asRecord) : [];
   const coverageLimited = Boolean(
-    analysisStatus && analysisStatus !== 'COMPLETE'
+    unresolvedCount > 0 || analysisStatus && analysisStatus !== 'COMPLETE'
     || indexCoverage.manifest_truncated === true
     || graphCoverage.complete === false
   );
@@ -642,6 +646,25 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
                 </div>
               )}
             </div>
+          </div>
+        )}
+
+        {unresolvedCount > 0 && (
+          <div className="glass-panel" style={{ padding: '1rem 1.25rem' }}>
+            <h3>Unresolved verification — {unresolvedCount} candidate(s)</h3>
+            <p>These observations are not verified vulnerabilities and are excluded from confirmed severity totals. Scanner-reported severity is not an independently justified risk rating.</p>
+            <details>
+              <summary>Review available unresolved observations</summary>
+              {unresolvedObservations.map((observation, index) => (
+                <div key={index} style={{ marginTop: '0.75rem' }}>
+                  <strong>{String(observation.title || 'Unresolved candidate')}</strong>
+                  <div>{String(observation.file_path || '')} · {String(observation.detector_id || '')}</div>
+                  <div>Reported severity: {String(observation.reported_severity || 'Unknown')}</div>
+                  <div>{String(observation.reason || 'Insufficient evidence')}</div>
+                </div>
+              ))}
+              {unresolvedVerification.truncated === true && <p>Only the first 100 observations are shown.</p>}
+            </details>
           </div>
         )}
 

@@ -830,9 +830,19 @@ async def execute_background_scan(
                 },
             )
 
+        unresolved_count = 0
+        unresolved_observations = []
         for index, item in enumerate(final_state.get("rejected_findings", []) or []):
             if isinstance(item, dict):
                 candidate_id = item.get("finding_id") or item.get("id")
+                if item.get("verdict") == "POSSIBLE":
+                    unresolved_count += 1
+                    if len(unresolved_observations) < 100:
+                        unresolved_observations.append({
+                            key: redact_secrets(str(item.get(key) or ""))[:512]
+                            for key in ("title", "file_path", "reason", "source_tool",
+                                        "detector_id", "reported_severity", "category")
+                        })
             else:
                 candidate_id = getattr(item, "finding_id", None) or getattr(item, "id", None)
             excluded_candidate_keys.add(str(candidate_id or f"diagnostic:{index}"))
@@ -854,6 +864,11 @@ async def execute_background_scan(
             "verification_summary": {
                 "canonical_confirmed_findings": existing_canonical_count + len(newly_persisted_findings),
                 "excluded_noncanonical_findings": len(excluded_candidate_keys),
+            },
+            "unresolved_verification": {
+                "count": unresolved_count,
+                "observations": unresolved_observations,
+                "truncated": unresolved_count > len(unresolved_observations),
             },
         })
         workflow_summary = final_state.get("manifest_summary") or {}
