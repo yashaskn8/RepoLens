@@ -1,0 +1,153 @@
+name: Cross-file remediation, revision and browser qualification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/remediation-cross-file-qualification.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: remediation-cross-file-qualification
+  cancel-in-progress: false
+jobs:
+  focused:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      TESTING: "true"
+      ENVIRONMENT: development
+      GITHUB_DELIVERY_ENABLED: "false"
+      GITHUB_PR_REVIEW_WRITE_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 364a5a9121ea9a722ec64691fe92c3ba705b888e
+          persist-credentials: false
+      - name: Verify exact candidate
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = 364a5a9121ea9a722ec64691fe92c3ba705b888e
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: "0.12.10"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - working-directory: backend
+        run: uv sync --locked --extra dev --extra observability
+      - name: Integrated remediation, authority, identity and regression checks
+        working-directory: backend
+        run: uv run --no-sync python -m pytest -q tests/test_remediation_capability_api.py tests/test_remediation_api.py tests/test_model_free_remediation.py tests/test_deterministic_route_repair.py tests/test_model_free_reference_patch.py tests/test_config_context.py tests/test_detector_publication.py tests/test_remediation_persisted_verdict.py tests/test_exact_repository_remediation.py tests/test_e2e_correctness_release_gate.py tests/test_workflow_lineage.py tests/test_a2a_protocol.py tests/test_a2a_security.py tests/test_job_result_contract.py tests/test_agent_authority_contracts.py tests/test_deterministic_agent_harness.py tests/test_execution_platform_kernel.py tests/test_advisory_context.py tests/test_product_quality_intelligence.py tests/test_patch_verification.py tests/test_strict_patch_applier.py tests/test_strict_patch_semantics.py tests/test_model_free_boundaries.py tests/test_exact_reuse_observations.py --junitxml=../integrated-audit.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: integrated-audit-${{ matrix.os }}
+          path: integrated-audit.xml
+          if-no-files-found: error
+          retention-days: 14
+  deterministic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TESTING: "true"
+      ENVIRONMENT: development
+      AI_EXECUTION_MODE: DETERMINISTIC
+      LOCAL_LLM_ENABLED: "false"
+      LOCAL_EMBEDDING_ENABLED: "false"
+      SCANNER_OFFLINE: "true"
+      GITHUB_DELIVERY_ENABLED: "false"
+      GITHUB_PR_REVIEW_WRITE_ENABLED: "false"
+      REPOLENS_REMEDIATION_E2E: "1"
+      REPOLENS_LATENCY_FILES: "512"
+      REPOLENS_LATENCY_REPORT: "../integrated-lifecycle.json"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 364a5a9121ea9a722ec64691fe92c3ba705b888e
+          persist-credentials: false
+      - name: Verify exact candidate
+        run: test "$(git rev-parse HEAD)" = 364a5a9121ea9a722ec64691fe92c3ba705b888e
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: "0.12.10"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - working-directory: backend
+        run: uv sync --locked --extra dev --extra observability
+      - name: Actual deterministic lifecycle and bounded patch controls
+        working-directory: backend
+        run: uv run --no-sync python -m pytest -q tests/test_deterministic_remediation_lifecycle.py tests/test_measured_scan_lifecycle.py tests/test_deterministic_route_repair.py tests/test_model_free_reference_patch.py tests/test_model_free_remediation.py tests/test_agent_authority_contracts.py tests/test_remediation_capability_api.py --junitxml=../integrated-lifecycle.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: integrated-deterministic
+          path: |
+            integrated-lifecycle.json
+            integrated-lifecycle.xml
+          if-no-files-found: error
+          retention-days: 14
+  full-candidate-ci:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      candidate_sha: 364a5a9121ea9a722ec64691fe92c3ba705b888e
+
+  production-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      NEXT_PUBLIC_API_BASE_URL: https://api.example.com
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 364a5a9121ea9a722ec64691fe92c3ba705b888e
+          persist-credentials: false
+      - name: Confirm exact candidate
+        run: test "$(git rev-parse HEAD)" = 364a5a9121ea9a722ec64691fe92c3ba705b888e
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build the actual production frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Install isolated pinned Chromium test tooling
+        run: |
+          mkdir -p "$RUNNER_TEMP/repolens-browser"
+          printf '{}' > "$RUNNER_TEMP/repolens-browser/package.json"
+          npm install --prefix "$RUNNER_TEMP/repolens-browser" --no-save --ignore-scripts playwright@1.56.1
+          node "$RUNNER_TEMP/repolens-browser/node_modules/playwright/cli.js" install --with-deps chromium
+      - name: Exercise production UI in real Chromium with controlled API fixtures
+        working-directory: frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run start -- --hostname 127.0.0.1 --port 3000 > ../browser-server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/findings -o /dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:3000/findings -o /dev/null
+          PLAYWRIGHT_PACKAGE_JSON="$RUNNER_TEMP/repolens-browser/package.json" node tests/browser/remediation-smoke.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: browser-server-log
+          path: browser-server.log
+          if-no-files-found: warn
+          retention-days: 14
