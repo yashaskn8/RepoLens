@@ -13,7 +13,10 @@ from app.agent_runtime.deepresolve_slice import MAX_AST, MAX_DEPTH, MAX_SITES, M
 
 from app.agent_runtime.deepresolve_module_slice import cross_module_slice, validate_certificate, valid_path
 from app.agent_runtime.deepresolve_path_witness import find_witness, valid_witness
+from app.agent_runtime.deepresolve_workflow_fact import (WORKFLOW_SOURCE, WORKFLOW_RULE,
+    mutable_reference, valid_workflow_path)
 
+MAX_REPLAY_AST = 16_000
 SOURCE = "repolens-python-correctness"
 EXPLANATIONS = {
     "ROUNDING_UNIT_BOUNDARY": "The source-only numeric witness reproduced a rounded value reaching its unit boundary while retaining the previous unit.",
@@ -22,6 +25,10 @@ EXPLANATIONS = {
     "MUTABLE_DEFAULT_MUTATION": "The source-only detector reproduced mutation of a mutable default argument.",
     "BROAD_EXCEPTION_SWALLOW": "The source-only detector reproduced a broad exception handler that discards errors.",
 }
+
+
+def eligible_source_path(path):
+    return valid_path(path) or valid_workflow_path(path)
 
 
 def digest(value):
@@ -44,11 +51,20 @@ def build_proof(source, evidence, *, revision, detector_kind, source_tool, detec
                 or lines[line - 1] != evidence.code_snippet
                 or notes.get("snippet_sha256") != digest(evidence.code_snippet.encode("utf-8"))):
             return None
+        if valid_workflow_path(evidence.file_path):
+            if (detector_kind != "static_scanner" or source_tool != WORKFLOW_SOURCE
+                    or detector_id != WORKFLOW_RULE or not mutable_reference(text, line)):
+                return None
+            return {"version": 1, "evidence_id": str(evidence.id), "file_sha256": digest(source),
+                    "snippet_digest": notes["snippet_sha256"], "context_digest": digest(evidence.context_notes.encode("utf-8")),
+                    "line_count": len(lines), "replay_rule": None, "slice_sites": [], "workflow_rule": WORKFLOW_RULE}
         tree = ast.parse(text)
-        if sum(1 for _ in ast.walk(tree)) > MAX_AST:
+        node_count = sum(1 for _ in ast.walk(tree))
+        eligible_replay = detector_kind == "static_scanner" and source_tool == SOURCE and detector_id in EXPLANATIONS
+        if node_count > (MAX_REPLAY_AST if eligible_replay else MAX_AST):
             return None
         replay_rule = None
-        if detector_kind == "static_scanner" and source_tool == SOURCE and detector_id in EXPLANATIONS:
+        if eligible_replay:
             from app.analysis.python_correctness import python_correctness_findings
             matches = [item for item in python_correctness_findings(evidence.file_path, tree)
                        if item.detector_id == detector_id and item.source_tool == SOURCE
@@ -56,10 +72,10 @@ def build_proof(source, evidence, *, revision, detector_kind, source_tool, detec
                        and item.evidence.start_line == item.evidence.end_line == line]
             if len(matches) == 1:
                 replay_rule = detector_id
-        sites = backward_slice(text, line)
+        sites = backward_slice(text, line) if node_count <= MAX_AST else ()
         cross = (cross_module_slice(evidence.file_path, line, load=module_loader, exists=module_exists)
-                 if module_loader is not None and module_exists is not None else None)
-        witness = find_witness(text, line)
+                 if node_count <= MAX_AST and module_loader is not None and module_exists is not None else None)
+        witness = find_witness(text, line) if node_count <= MAX_AST else None
         if not replay_rule and not sites and not cross and not witness:
             return None
         return {"version": 1, "evidence_id": str(evidence.id), "file_sha256": digest(source),
@@ -78,7 +94,7 @@ def from_index(index, finding, *, tenant, repository_url, revision):
         return None
     evidence = finding.evidences[0]
     path = evidence.file_path
-    if not path.endswith(".py") or len(path) > 512 or "\\" in path or any(p in ("", ".", "..") for p in path.split("/")):
+    if not eligible_source_path(path):
         return None
     try:
         if (index.building or index.tenant_id != tenant or index.repository_url != repository_url
@@ -88,7 +104,7 @@ def from_index(index, finding, *, tenant, repository_url, revision):
         if snapshot.status != "SEALED" or snapshot.commit_sha != revision or snapshot.policy_digest != index.producer:
             return None
         def load(target):
-            if not valid_path(target) or index.snapshot_id != snapshot.id:
+            if not eligible_source_path(target) or index.snapshot_id != snapshot.id:
                 return None
             entry = index.file_entry(target)
             projection = index.file_projection(target)
@@ -157,6 +173,15 @@ def apply_proof(result, proof, *, expected, location, detector_kind, source_tool
         result["limitations"] = sorted(set(result["limitations"]) | {"CONDITIONAL_INPUT_ONLY", "NO_INCIDENT_CAUSALITY"}
                                        | ({"ASSERTIONS_ENABLED_ASSUMPTION"} if witness["code"] == "ASSERTION_FAILED" else set())
                                        | ({"BOUNDED_LOOP_PATH"} if "loop_headers" in witness else set()))
+    if (result.get("status") == "UNKNOWN" and proof.get("workflow_rule") == WORKFLOW_RULE
+            and detector_kind == "static_scanner" and source_tool == WORKFLOW_SOURCE
+            and detector_id == rule_id == WORKFLOW_RULE and valid_workflow_path(location.file_path)):
+        result.update(status="RECORDED_STATIC_WITNESS", cause_code=WORKFLOW_RULE,
+                      root_cause="The attested workflow uses a literal external action reference instead of a full immutable commit SHA.",
+                      recommendation="Review and pin the action to the intended immutable commit; verify the workflow in trusted tests.",
+                      cause_evidence=[finding_ref + ":source_proof", evidence_ref])
+        result["limitations"] = sorted((set(result["limitations"]) - {"NO_QUALIFIED_CAUSE_RULE"})
+                                       | {"INDEPENDENT_WORKFLOW_STRUCTURE_CHECK", "NO_RUNTIME_PROOF"})
     rule = proof.get("replay_rule")
     if (result.get("status") == "UNKNOWN" and isinstance(rule, str) and rule in EXPLANATIONS
             and detector_kind == "static_scanner" and source_tool == SOURCE and rule == detector_id == rule_id):

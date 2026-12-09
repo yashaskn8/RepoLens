@@ -771,11 +771,12 @@ async def execute_background_scan(
             source_proof = None
             if (getattr(settings, "DEEPRESOLVE_PREVIEW_ENABLED", False) and not settings.is_production
                     and persistent_index is not None and deepresolve_proof_attempts < 32
-                    and len(f.evidences) == 1 and f.evidences[0].file_path.endswith(".py")):
-                from app.agent_runtime.deepresolve_source_proof import from_index
-                deepresolve_proof_attempts += 1
-                source_proof = from_index(persistent_index, f, tenant=tenant_id,
-                                          repository_url=repo_url, revision=commit_sha)
+                    and len(f.evidences) == 1):
+                from app.agent_runtime.deepresolve_source_proof import from_index, eligible_source_path
+                if eligible_source_path(f.evidences[0].file_path):
+                    deepresolve_proof_attempts += 1
+                    source_proof = from_index(persistent_index, f, tenant=tenant_id,
+                                              repository_url=repo_url, revision=commit_sha)
 
             provenance = publish_finding_provenance(
                 db,
