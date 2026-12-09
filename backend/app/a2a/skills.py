@@ -162,7 +162,7 @@ def infer_skill_id(explicit_skill: str | None, params: dict[str, Any]) -> str:
     if "repository_url" in params:
         return "analyze-repository"
     if "scan_id" in params:
-        return "inspect-repository-evidence"
+        return "inspect-deterministic-agents" if "agent_id" in params else "inspect-repository-evidence"
     if "finding_id" in params:
         if "mode" in params:
             return "propose-remediation-plan"

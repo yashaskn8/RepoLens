@@ -1,5 +1,4 @@
 """Deterministic agent harness and inference boundary tests."""
-from unittest.mock import AsyncMock
 import pytest
 from app.agent_runtime.deterministic_harness import AGENT_IDS, build_agent_report, inference_evidence_conflicts
 from app.core.config import get_settings
@@ -29,3 +28,15 @@ def test_model_free_provenance_and_mode_gate(monkeypatch):
     assert inference_evidence_conflicts({"ai_cloud_budget": {"used_cloud_calls": 1}})
     assert not inference_evidence_conflicts({"execution_mode_at_start": "DETERMINISTIC",
                                              "model_executions": [], "ai_cloud_budget": {"used_cloud_calls": 0}})
+
+
+@pytest.mark.asyncio
+async def test_router_and_gateway_refuse_before_request_routing(monkeypatch):
+    from app.llm.router import LLMRouter
+    from app.llm.gateway import CapabilityAIGateway
+    monkeypatch.setattr(get_settings(), "AI_EXECUTION_MODE", "DETERMINISTIC")
+    # The operator-owned boundary precedes request or adapter access.
+    with pytest.raises(LLMError):
+        await LLMRouter.generate(None, None)
+    with pytest.raises(LLMError):
+        await CapabilityAIGateway.generate(None, None)

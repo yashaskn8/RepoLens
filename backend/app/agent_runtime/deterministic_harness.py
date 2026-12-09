@@ -52,7 +52,8 @@ def build_agent_report(state, scanners, metadata):
     node("repository", "Shared AST manifest and persistent index", "mapper",
          files=metadata.get("total_files"))
     scanner_group("security", "Core and external static checks", ("repolens-core", "semgrep", "trivy"))
-    node("correctness", "Python correctness checks and indexed candidates", "bug")
+    node("correctness", "Python correctness checks and indexed candidates", "bug",
+         candidate_count=len(state.get("deterministic_correctness_candidates") or []))
     node("architecture", "Relationship graph and structural candidate selection", "architecture",
          candidate_count=len(state.get("deterministic_architecture_candidates") or []),
          limitation="Structural candidates are not independently proven design defects.")
