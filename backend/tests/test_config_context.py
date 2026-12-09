@@ -1,0 +1,110 @@
+"""Regression tests for bounded syntax, scoped deployment and dependency observations."""
+import pytest
+from app.analysis.config_context import ContextUnknown, LocalDeploymentContext, contextual_workload_note, scalar_assignments
+from app.analysis.core import _hardcoded_credential_findings
+from app.analysis.dependency_context import exact_pypi_pin_note
+
+
+def test_structured_yaml_scalar_ranges_and_schemas():
+    text = """
+properties:
+  credentialId: {type: string}
+  password: {type: string, minLength: 12}
+data:
+  SERVICE_API_KEY: "CHANGE_ME_SERVICE_API_KEY"
+  DB_PASSWORD: |-
+    R7!zQ2mV9#kL4nT8
+"""
+    hits = _hardcoded_credential_findings("fixture.yaml", text)
+    assert len(hits) == 1
+    assert hits[0].detector_id == "iac.security.hardcoded-db_password"
+    assert hits[0].evidence.start_line == 7
+    assert hits[0].evidence.end_line == 8
+
+
+@pytest.mark.parametrize("source", ["a: &value secret\nb: *value", "a: 1\na: 2", "a: !custom value"])
+def test_unsupported_yaml_is_not_silently_interpreted(source):
+    with pytest.raises(ContextUnknown):
+        scalar_assignments(source)
+
+
+def test_local_overlay_inherits_security_context_and_overrides_image_without_mutating_base():
+    files = {
+        "base/deploy.yaml": """
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: example/app:latest
+          securityContext:
+            readOnlyRootFilesystem: true
+""",
+        "base/kustomization.yaml": """
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [deploy.yaml]
+""",
+        "prod/kustomization.yaml": """
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: production
+resources: [../base]
+images:
+  - name: example/app
+    newName: example/app
+    digest: sha256:fixture
+patches:
+  - path: patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: app
+""",
+        "prod/patch.yaml": """
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          env:
+            - name: SETTING
+              value: enabled
+""",
+    }
+    context = LocalDeploymentContext(files, files.get)
+    rendered = context.rendered("prod/kustomization.yaml")
+    assert rendered is not None
+    assert rendered[0].value["metadata"]["namespace"] == "production"
+    assert "read-only root filesystems" in contextual_workload_note("prod/patch.yaml", "KSV-0014", context)
+    assert "explicitly require non-root" in contextual_workload_note("prod/patch.yaml", "KSV-0012", context)
+    assert "No workload container uses" in contextual_workload_note("prod/patch.yaml", "KSV-0013", context)
+    assert context.rendered("base/kustomization.yaml")[0].value["spec"]["template"]["spec"]["containers"][0]["image"] == "example/app:latest"
+
+
+def test_remote_or_unsupported_kustomization_is_unknown():
+    files = {"kustomization.yaml": "kind: Kustomization\nresources: [https://example.invalid/base]"}
+    context = LocalDeploymentContext(files, files.get)
+    assert context.rendered("kustomization.yaml") is None
+
+
+def test_exact_dependency_pin_preserves_package_variant_and_conditional_scope():
+    observation = {"pkg_name": "sample-package", "installed": "2.6.0+cpu", "ecosystem": "PyPI"}
+    assert exact_pypi_pin_note("requirements.txt", "sample_package==2.6.0", observation) is None
+    note = exact_pypi_pin_note("requirements.txt", 'sample_package==2.6.0+cpu; python_version >= "3.12"', observation)
+    assert note is not None and "line 1" in note and "marker applicability is unresolved" in note
+    assert exact_pypi_pin_note("requirements.txt", "sample-package==2.6.0+cpu\nsample-package==2.6.0+cpu", observation) is None

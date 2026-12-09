@@ -482,6 +482,8 @@ def _rejection_record(
         "detector_id": finding.detector_id,
         "reported_severity": finding.severity.value,
         "category": finding.category,
+        "package_identity": (finding.scanner_observation or {}).get("pkg_name"),
+        "package_version": (finding.scanner_observation or {}).get("installed"),
     }
 
 
@@ -719,6 +721,22 @@ async def run_verifier_agent(
             continue
 
         file_path = evidence.file_path.replace("\\", "/").strip()
+
+        # Dependency scanner reports are advisory observations. Independently
+        # locate an exact source pin where supported, but never infer runtime
+        # applicability, platform reachability or vulnerability confirmation.
+        if candidate.source_tool in {"trivy", "osv"} and candidate.category in {"vulnerability", "dependency"}:
+            from app.analysis.dependency_context import exact_pypi_pin_note
+            source, _ = attest(file_path, 1, 1)
+            note = exact_pypi_pin_note(file_path, source.source_text, candidate.scanner_observation) if source is not None else None
+            reason = "Advisory observation requires independent affected-range and platform applicability verification."
+            if note:
+                reason += " " + note
+            candidate.verification_verdict = VerificationVerdict.POSSIBLE
+            candidate.verification_reason = reason
+            unresolved_without_model = True
+            rejected_findings.append(_rejection_record(candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason))
+            continue
 
         # An unlocalized scanner observation is not proof at the first line of
         # a file. Keep the original observation unresolved in both modes.

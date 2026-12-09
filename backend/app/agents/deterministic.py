@@ -33,8 +33,13 @@ def scanner_candidates(
                 if not isinstance(anchors, list) or not 2 <= len(anchors) <= 6:
                     continue
                 evidences.extend(Evidence.model_validate(anchor) for anchor in anchors)
+            observation = None
+            if finding.tool in {"trivy", "osv-scanner"} and finding.category in {"vulnerability", "dependency"}:
+                observation = {key: str(finding.raw_details.get(key) or "")[:256]
+                               for key in ("pkg_name", "installed", "ecosystem")}
             candidates.append(
                 Finding(
+                    scanner_observation=observation,
                     scan_id=scan_id,
                     title=finding.title,
                     description=finding.description,

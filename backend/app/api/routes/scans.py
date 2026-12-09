@@ -841,7 +841,7 @@ async def execute_background_scan(
                         unresolved_observations.append({
                             key: redact_secrets(str(item.get(key) or ""))[:512]
                             for key in ("title", "file_path", "reason", "source_tool",
-                                        "detector_id", "reported_severity", "category")
+                                        "detector_id", "reported_severity", "category", "package_identity", "package_version")
                         })
             else:
                 candidate_id = getattr(item, "finding_id", None) or getattr(item, "id", None)

@@ -148,6 +148,7 @@ class LocalDeploymentContext:
         self.cache = {}
         self.render_cache = {}
         self.bytes_read = 0
+        self.render_steps = 0
 
     def documents(self, path):
         if path not in self.paths:
@@ -182,11 +183,14 @@ class LocalDeploymentContext:
         return self.render_cache[path]
 
     def render(self, path, stack=()):
-        if path in stack or len(stack) >= 8:
+        self.render_steps += 1
+        if self.render_steps > 512 or path in stack or len(stack) >= 8:
             raise ContextUnknown("Deployment recursion budget")
         docs = self.documents(path)
         if len(docs) != 1 or not isinstance(docs[0], dict) or docs[0].get("kind") != "Kustomization":
-            return [Resource(deepcopy(doc), frozenset({path})) for doc in docs if isinstance(doc, dict)]
+            if not all(isinstance(doc, dict) for doc in docs):
+                raise ContextUnknown("Unsupported resource document")
+            return [Resource(deepcopy(doc), frozenset({path})) for doc in docs]
         cfg = docs[0]
         allowed = {"apiVersion", "kind", "namespace", "resources", "patches", "images"}
         if set(cfg) - allowed:

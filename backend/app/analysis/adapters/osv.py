@@ -148,7 +148,7 @@ class OSVScannerAdapter(BaseScannerAdapter):
                             source_tool="osv",
                             detector_id=vuln_id,
                             detector_kind="static_scanner",
-                            raw_details={"ecosystem": ecosystem, "aliases": aliases},
+                            raw_details={"ecosystem": ecosystem, "aliases": aliases, "pkg_name": pkg_name, "installed": pkg_ver},
                         )
                     )
 

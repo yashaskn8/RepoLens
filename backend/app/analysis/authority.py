@@ -110,6 +110,7 @@ def runtime_authorities(
         root / "analysis" / "service.py",
         root / "analysis" / "core.py",
         root / "analysis" / "config_context.py",
+        root / "analysis" / "dependency_context.py",
         root / "analysis" / "python_correctness.py",
         root / "analysis" / "indexed_correctness.py",
         root / "analysis" / "python_coroutine_flow.py",
@@ -162,7 +163,7 @@ def runtime_authorities(
     # Changes to specialist orchestration and verification must invalidate exact reuse.
     values["verifier"] = source_fingerprint(*(str(root / "agents" / name) for name in (
         "verifier.py", "graph.py", "state.py", "grounding.py", "revision.py", "investigator.py",
-    )), str(root / "agent_runtime" / "local_planner.py"), str(root / "analysis" / "config_context.py"))
+    )), str(root / "agent_runtime" / "local_planner.py"), str(root / "analysis" / "config_context.py"), str(root / "analysis" / "dependency_context.py"))
     values["detectors"] = source_fingerprint(*(str(root / "agents" / name) for name in (
         "deterministic.py", "architecture.py", "integration.py", "security.py", "bug.py", "mapper.py",
     )))
