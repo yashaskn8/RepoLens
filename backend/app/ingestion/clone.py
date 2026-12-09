@@ -752,8 +752,8 @@ def validate_git_branch_name(branch: str) -> str:
 
 def acquisition_byte_limits(settings) -> tuple[int, int, int]:
     """Return blob, aggregate and object-store bounds for the execution boundary."""
-    blob = int(getattr(settings, "MAX_ACQUIRED_BLOB_BYTES", settings.MAX_FILE_SIZE_BYTES))
-    total = int(getattr(settings, "MAX_ACQUIRED_REPOSITORY_BYTES", settings.MAX_TOTAL_SOURCE_BYTES))
+    blob = int(getattr(settings, "MAX_ACQUIRED_BLOB_BYTES", getattr(settings, "MAX_FILE_SIZE_BYTES", 1_048_576)))
+    total = int(getattr(settings, "MAX_ACQUIRED_REPOSITORY_BYTES", getattr(settings, "MAX_TOTAL_SOURCE_BYTES", 52_428_800)))
     objects = int(settings.MAX_GIT_OBJECT_BYTES)
     if os.environ.get("REPOLENS_STAGING_PUBLIC_GIT") == "1":
         # The independently qualified worker archive and filesystem profiles
@@ -779,10 +779,10 @@ def clone_repository(
     settings = get_settings()
     timeout = timeout_seconds or settings.CLONE_TIMEOUT_SECONDS
     normalized_url = validate_github_url(repo_url)
-    blob_limit, total_limit, object_limit = acquisition_byte_limits(settings)
     # The local object-store monitor is reactive, not a hard disk/network
     # quota. Never silently use it for production repository acquisition.
     require_local_acquisition(settings)
+    blob_limit, total_limit, object_limit = acquisition_byte_limits(settings)
 
     # A bad branch must fail before workspace allocation, otherwise the
     # exception escapes the clone cleanup block and leaks a temp directory.

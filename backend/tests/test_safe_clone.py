@@ -677,7 +677,7 @@ def test_large_asset_acquisition_keeps_source_analysis_budget(tmp_path):
     """The ordinary Git blob budget must not expand bounded source reads."""
     from app.core.config import Settings
 
-    settings = Settings()
+    settings = Settings(_env_file=None)
     assert settings.MAX_ACQUIRED_BLOB_BYTES == 100 * 1024 * 1024
     assert settings.MAX_ACQUIRED_REPOSITORY_BYTES == 1024 ** 3
     assert settings.MAX_FILE_SIZE_BYTES == 1024 ** 2
@@ -716,3 +716,20 @@ def test_worker_acquisition_preserves_qualified_limits(monkeypatch):
     assert acquisition_byte_limits(settings) == (100 * 1024**2, 1024**3, 512 * 1024**2)
     monkeypatch.setenv("REPOLENS_STAGING_PUBLIC_GIT", "1")
     assert acquisition_byte_limits(settings) == (1024**2, 50 * 1024**2, 64 * 1024**2)
+
+
+def test_acquisition_accepts_exact_hundred_mib_blob(tmp_path):
+    repo = tmp_path / "boundary"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "RepoLens test"], check=True)
+    size = 100 * 1024**2
+    with (repo / "asset.bin").open("wb") as stream:
+        stream.truncate(size)
+    subprocess.run(["git", "-C", str(repo), "add", "asset.bin"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "fixture"], check=True)
+    kwargs = dict(max_files=1, max_total_bytes=size, max_git_object_bytes=64 * 1024**2)
+    assert validate_repository_tree_budget(str(repo), "HEAD", max_file_bytes=size, **kwargs) == (1, size)
+    with pytest.raises(IngestionError, match="per-file"):
+        validate_repository_tree_budget(str(repo), "HEAD", max_file_bytes=size - 1, **kwargs)
