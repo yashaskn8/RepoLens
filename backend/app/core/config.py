@@ -381,6 +381,8 @@ class Settings(BaseSettings):
     REPORT_RECOVERY_INTERVAL_SECONDS: int = 30
 
     # Shared execution authority and resource governance
+    # Local process separation is opt-in; production retains its qualified broker.
+    EXECUTION_ROLE: Literal["embedded", "api", "worker"] = "embedded"
     EXECUTION_LEASE_SECONDS: int = 300
     EXECUTION_RECOVERY_INTERVAL_SECONDS: int = 30
     EXECUTION_MAX_ATTEMPTS: int = 3
@@ -458,6 +460,11 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_production_and_cookie_invariants(self) -> "Settings":
         """Enforce strict fail-closed production security and cookie invariants."""
+        if self.EXECUTION_ROLE != "embedded":
+            if self.is_production:
+                raise ValueError("Separate local execution roles are not qualified for production.")
+            if self.is_sqlite and (":memory:" in self.DATABASE_URL or self.DATABASE_URL.rstrip("/") in {"sqlite:", "sqlite+pysqlite:"} or "mode=memory" in self.DATABASE_URL.lower()):
+                raise ValueError("Separate execution roles require a persistent database.")
         if not 0.0 <= self.AI_SEMANTIC_CACHE_SIMILARITY_THRESHOLD <= 1.0:
             raise ValueError(
                 "AI_SEMANTIC_CACHE_SIMILARITY_THRESHOLD must be between 0 and 1"
