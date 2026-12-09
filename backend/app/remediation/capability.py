@@ -28,8 +28,15 @@ def remediation_capability(finding, *, mode):
         result.update(research=True, plan=True, patch=True, revision=True)
         return result
     plan = supports_model_free_plan(finding)
+    # Never synthesize an exact edit for an unsupported rule. Preserve recorded
+    # mitigation as guidance, not proof, and provide an explicit review path.
+    guidance = finding.mitigation_guidance
+    if not isinstance(guidance, str) or not guidance.strip():
+        guidance = ("Review the confirmed finding against the pinned repository revision and its recorded evidence. "
+                    "Establish the intended behavior, choose a minimal change, and validate affected callers and regression tests "
+                    "in a trusted environment. No detector-specific edit has been established.")
     result.update(research=plan, plan=plan, patch=supports_model_free_patch(finding),
-                  guidance=finding.mitigation_guidance)
+                  guidance=guidance)
     if not result["patch"]:
         result["reason"] = ("A source-bound plan is available, but no qualified automatic rewrite exists."
                             if plan else "No qualified automatic rewrite or structured plan exists for this detector. Review the recorded guidance and source manually.")

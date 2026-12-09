@@ -116,3 +116,34 @@ def test_mutable_default_candidate_is_source_attested_and_requires_review():
     assert proposal.model_metadata is None
     with pytest.raises(ValueError, match="No supported"):
         build_model_free_patch(finding, plan, {"main.py": source.replace("append(1)", "append(2)")}, manifest)
+
+
+@pytest.mark.parametrize("exception", ["Exception", "BaseException", None])
+def test_broad_handler_propagation_candidate(exception):
+    header = "except:" if exception is None else f"except {exception}:"
+    source = f"def run():\n    try:\n        work()\n    {header}\n        pass\n"
+    finding, manifest, _ = fixture(source)
+    finding.detector_id = "BROAD_EXCEPTION_SWALLOW"
+    finding.evidences[0].start_line = 4
+    finding.evidences[0].end_line = 4
+    plan = build_model_free_plan(finding, manifest=manifest)
+    proposal = build_model_free_patch(finding, plan, {"main.py": source}, manifest)
+    assert proposal.validation_report.is_valid
+    assert "+        raise" in proposal.unified_diff
+    assert "Previously swallowed exceptions" in proposal.expected_behavior_change
+    assert proposal.model_metadata is None
+
+
+@pytest.mark.parametrize("source", [
+    "def run():\n    try:\n        work()\n    except ValueError:\n        pass\n",
+    "def run():\n    try:\n        work()\n    except Exception:\n        pass # keep comment\n",
+    "def run():\n    try:\n        work()\n    except Exception:\n        pass\n        pass\n",
+])
+def test_handler_candidate_rejects_unsupported_source(source):
+    finding, manifest, _ = fixture(source)
+    finding.detector_id = "BROAD_EXCEPTION_SWALLOW"
+    finding.evidences[0].start_line = 4
+    finding.evidences[0].end_line = 4
+    plan = build_model_free_plan(finding, manifest=manifest)
+    with pytest.raises(ValueError, match="No supported"):
+        build_model_free_patch(finding, plan, {"main.py": source}, manifest)
