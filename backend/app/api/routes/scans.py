@@ -948,7 +948,7 @@ async def execute_background_scan(
             ),
         )
 
-    except LeaseLost:
+    except (LeaseLost, asyncio.CancelledError):
         db.rollback()
         raise
     except Exception as exc:

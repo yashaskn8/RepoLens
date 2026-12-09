@@ -45,6 +45,8 @@ def assert_current_claim(
     durable claim remain supported unless ``required`` is set.
     """
 
+    from app.execution.cooperative import check_stop_requested
+    check_stop_requested()
     claim = current_claim()
     if claim is None:
         if required:

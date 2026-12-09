@@ -19,6 +19,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from app.analysis.authority import source_fingerprint
+from app.execution.cooperative import check_stop_requested
 from app.ingestion.classification import CLASSIFICATION_VERSION, classify_file
 from app.ingestion.detector import detect_language
 from app.ingestion.git_inventory import GitInventory, InventoryBound
@@ -331,6 +332,7 @@ class PersistentIndex:
                 raise InventoryBound("index_writer_lease_lost")
 
     def _commit(self, *, force: bool = False) -> None:
+        check_stop_requested()
         # Bound SQLite writer tenure at existing cursor-safe boundaries as well
         # as by entry count. Under buffer pressure commit rather than flushing
         # rows and retaining the write lock during subsequent source parsing.
@@ -394,6 +396,7 @@ class PersistentIndex:
         return value
 
     def _check_budget(self):
+        check_stop_requested()
         if time.monotonic() >= self.deadline:
             raise InventoryBound("index_time_budget")
         if self.new_entries >= self.limits.max_files:

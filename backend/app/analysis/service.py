@@ -14,6 +14,7 @@ from app.analysis.schemas import ScannerResult, ToolStatus
 from app.analysis.store import EvidenceStore
 from app.ingestion.manifest import build_manifest
 from app.ingestion.schemas import RepositoryManifest
+from app.execution.cooperative import check_stop_requested
 
 logger = logging.getLogger(__name__)
 
@@ -46,11 +47,13 @@ class RepositoryIntelligenceService:
         One scanner failure is recorded per-tool without falsely reporting a clean result.
         """
         def start_stage(stage: str) -> float:
+            check_stop_requested()
             if on_stage is not None:
                 on_stage(stage, None)
             return monotonic()
 
         def finish_stage(stage: str, started: float) -> None:
+            check_stop_requested()
             if on_stage is not None:
                 on_stage(stage, (monotonic() - started) * 1000)
 
