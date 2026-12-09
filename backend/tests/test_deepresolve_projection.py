@@ -131,3 +131,58 @@ def test_hybrid_navigation_never_confirms_a_disconnected_cause():
     assert route["node_ref"] == "g:node:1"
     assert "GRAPH" not in route["channels"]
     assert "EXACT_METADATA" in route["channels"]
+
+
+def body_case():
+    args = case()
+    args['detector_id'] = 'contract:req'
+    args['locations'] = (Location('client.ts', 3, 3), Location('api.py', 8, 8))
+    shape = {'kind': 'object', 'keys': ['name']}
+    args['graph']['nodes'][0]['metadata'].update(http_method='POST', body_shape=shape)
+    args['graph']['nodes'][1]['metadata'].update(http_method='POST', request_schema='Item',
+        request_schema_fields={'name': {'required': True}, 'quantity': {'required': True},
+                               'note': {'required': False}})
+    args['contract']['contract_match_report']['matches'][0].update(frontend_method='POST',
+        matched_backend_methods=['POST'], status='REQUEST_BODY_MISSING_REQUIRED_FIELDS',
+        frontend_body_shape=deepcopy(shape), backend_request_schema='Item',
+        missing_required_fields=['quantity'], missing_item_fields={})
+    return args
+
+
+def test_recompute_required_field_mismatch():
+    result = investigate(**body_case())
+    assert result['status'] == 'RECORDED_STATIC_MISMATCH'
+    assert 'omits fields' in result['root_cause']
+    assert result['cause_evidence'] == ['c:match:0', 'g:edge:0']
+
+
+def test_body_mismatch_conflicting_report():
+    args = body_case()
+    args['contract']['contract_match_report']['matches'][0]['missing_required_fields'] = ['note']
+    assert investigate(**args)['root_cause'] is None
+
+
+def test_body_unknown_shape_and_ambiguous_fields():
+    args = body_case()
+    args['graph']['nodes'][0]['metadata']['body_shape'] = {'kind': 'unknown'}
+    assert investigate(**args)['root_cause'] is None
+    args = body_case()
+    args['graph']['nodes'][1]['metadata']['request_schema_fields']['quantity']['required'] = 'true'
+    assert investigate(**args)['root_cause'] is None
+
+
+def test_body_rule_rejects_alternate_same_path_route():
+    args = body_case()
+    alternate = deepcopy(args['graph']['nodes'][1])
+    alternate['id'] = 'other'
+    args['graph']['nodes'].append(alternate)
+    assert investigate(**args)['root_cause'] is None
+
+
+def test_body_rule_requires_paired_evidence_and_matching_edge():
+    args = body_case()
+    args['locations'] = (Location('client.ts', 3, 3),)
+    assert investigate(**args)['root_cause'] is None
+    args = body_case()
+    args['graph']['edges'] = []
+    assert investigate(**args)['root_cause'] is None

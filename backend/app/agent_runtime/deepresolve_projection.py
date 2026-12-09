@@ -4,6 +4,7 @@ The caller must establish artifact ownership, digest, revision, and lineage.
 Graph paths are navigation evidence, not proof of runtime causality.
 """
 from dataclasses import dataclass
+import re
 from typing import Any
 from unicodedata import category
 
@@ -171,7 +172,8 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
         limitations.add("AMBIGUOUS_CONTRACT")
         return finish()
     i, m, location = eligible[0]
-    if m.get("status") != "METHOD_MISMATCH":
+    body_mismatch = m.get("status") == "REQUEST_BODY_MISSING_REQUIRED_FIELDS"
+    if m.get("status") != "METHOD_MISMATCH" and not body_mismatch:
         limitations.add("NO_QUALIFIED_CAUSE_RULE")
         return finish()
     method, url = m.get("frontend_method"), m.get("frontend_url")
@@ -183,7 +185,7 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
     if (not isinstance(route_ids, list) or len(route_ids) != 1 or not isinstance(route_ids[0], str)
             or not isinstance(backend_methods, list) or len(backend_methods) != 1
             or not isinstance(backend_methods[0], str) or backend_methods[0] not in METHODS
-            or backend_methods[0] == method or m.get("matched_backend_paths") != [url]):
+            or (backend_methods[0] == method) != body_mismatch or m.get("matched_backend_paths") != [url]):
         limitations.add("AMBIGUOUS_CONTRACT")
         return finish()
     req_id = m.get("frontend_request_id")
@@ -192,7 +194,7 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
         return finish()
     canonical_detector = detector_id == f"contract:{req_id}"
     legacy_detector = detector_id == f"route_contract:{location.file_path}:{method}:{url}"
-    if not (canonical_detector or (legacy_detector and len(locations) == 1)):
+    if not (canonical_detector or (not body_mismatch and legacy_detector and len(locations) == 1)):
         limitations.add("DETECTOR_MISMATCH")
         return finish()
     if canonical_detector and (len(locations) != 2 or not any(
@@ -225,9 +227,41 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
     for other in by_id.values():
         other_meta = other.get("metadata")
         if (other["kind"] == "ROUTE" and isinstance(other_meta, dict)
-                and other_meta.get("path") == url and other_meta.get("http_method") == method):
+                and other_meta.get("path") == url and other_meta.get("http_method") == method
+                and (not body_mismatch or other["id"] != route_ids[0])):
             limitations.add("CONTRADICTORY_ROUTE_EVIDENCE")
             return finish()
+    if body_mismatch:
+        # Independently recompute a narrow positive mismatch from recorded facts.
+        # No free-form detector prose, inferred schema defaults, or dynamic keys.
+        shape, fields = fm.get("body_shape"), rm.get("request_schema_fields")
+        if (method not in {"POST", "PUT", "PATCH"}
+                or not re.fullmatch(r"/[A-Za-z0-9_/-]+", url)
+                or not isinstance(shape, dict) or shape.get("kind") != "object"
+                or shape != m.get("frontend_body_shape")
+                or not isinstance(fields, dict) or not 1 <= len(fields) <= 128
+                or not isinstance(rm.get("request_schema"), str) or not rm["request_schema"]
+                or rm["request_schema"] != m.get("backend_request_schema")
+                or m.get("missing_item_fields") != {}):
+            limitations.add("BODY_FACTS_UNAVAILABLE")
+            return finish()
+        keys = shape.get("keys")
+        def field_name(value):
+            return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", value))
+        if (not isinstance(keys, list) or len(keys) > 128 or not all(map(field_name, keys))
+                or len(set(keys)) != len(keys) or any(not field_name(name) or not isinstance(field, dict)
+                or type(field.get("required")) is not bool for name, field in fields.items())):
+            limitations.add("BODY_FACTS_UNAVAILABLE")
+            return finish()
+        missing = sorted(name for name, field in fields.items() if field["required"] and name not in keys)
+        if not missing or m.get("missing_required_fields") != missing:
+            limitations.add("CONTRADICTORY_BODY_EVIDENCE")
+            return finish()
+        result.update(status="RECORDED_STATIC_MISMATCH",
+                      root_cause="The recorded client object omits fields marked required by the recorded backend schema.",
+                      recommendation="Review the recorded body and schema together; validate the intended field mapping in trusted integration tests.",
+                      cause_evidence=[f"{contract_artifact_id}:match:{i}", matching_edges[0][0]])
+        return finish()
     result.update(status="RECORDED_STATIC_MISMATCH",
                   root_cause=f"The recorded client method {method} differs from the recorded backend method {backend_methods[0]} for the same path.",
                   recommendation="Review the intended request and response contract before changing either endpoint; validate in trusted integration tests.",

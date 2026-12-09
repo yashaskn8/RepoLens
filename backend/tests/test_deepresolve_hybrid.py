@@ -75,3 +75,26 @@ def test_retrieval_does_not_call_external_services(monkeypatch):
     docs = (Document("seed", "client/profile.ts", "userProfile"),
             Document("target", "server/profile.py", "userProfile"))
     assert "target" in dict(retrieve(docs, ("seed",), ("seed",)))
+
+
+def test_acronym_tokenization():
+    assert terms('parseHTTPResponse') == ('parse', 'response')
+    assert terms('XMLParser') == ('xml', 'parser')
+
+
+def test_rare_query_term_survives_budget(monkeypatch):
+    monkeypatch.setattr('app.agent_runtime.deepresolve_hybrid.MAX_QUERY_TERMS', 1)
+    docs = (Document('seed', 'seed.py', 'alpha zebra'),
+            Document('target', 'target.py', 'zebra'),
+            Document('common1', 'common1.py', 'alpha'),
+            Document('common2', 'common2.py', 'alpha'))
+    result = dict(retrieve(docs, ('seed',), ('seed',)))
+    assert 'BM25_METADATA' in result['target']
+    assert 'common1' not in result
+
+
+def test_file_diversity_before_channel_truncation():
+    docs = (Document('seed', 'seed.py', 'invoice'),) + tuple(
+        Document(f'a{i:03}', 'crowded.py', 'invoice') for i in range(100)) + (
+        Document('z', 'other.py', 'invoice'),)
+    assert 'z' in dict(retrieve(docs, ('seed',), ('seed',)))
