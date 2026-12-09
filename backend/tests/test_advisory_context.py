@@ -65,3 +65,21 @@ def test_catalog_must_be_independent_and_digest_pinned(tmp_path):
 def test_incomplete_requirements_do_not_establish_unique_pin():
     obs = observation("1.0")
     assert exact_pypi_pin_note("requirements.txt", "fixture-package==1.0\nother-package==2.0 \\", obs) is None
+
+
+def test_indexed_advisory_lookup_matches_direct_lookup_and_retains_ambiguity():
+    from app.analysis.advisory_context import AdvisoryIndex
+    records = [fixture(versions=["1.0"])]
+    index = AdvisoryIndex(records)
+    assert evaluate_advisory(index, records[0]["id"], observation("1.0")) == evaluate_advisory(records, records[0]["id"], observation("1.0"))
+    second = dict(records[0], id="SYNTHETIC-OTHER")
+    assert evaluate_advisory(AdvisoryIndex([records[0], second]), "SYNTHETIC-ALIAS-001", observation("1.0")) is None
+
+
+def test_reusable_pin_index_preserves_duplicate_and_variant_ambiguity():
+    from app.analysis.dependency_context import PythonPinIndex
+    pins = PythonPinIndex("requirements.txt", "fixture-package==1.0\nfixture-package==1.0+cpu")
+    assert "line 1" in pins.note(observation("1.0"))
+    assert "line 2" in pins.note(observation("1.0+cpu"))
+    duplicate = PythonPinIndex("requirements.txt", "fixture-package==1.0\nfixture-package==1.0")
+    assert duplicate.note(observation("1.0")) is None

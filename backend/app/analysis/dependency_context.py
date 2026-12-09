@@ -39,42 +39,50 @@ def _logical_requirements(source: str):
         raise ValueError("Incomplete requirement declaration")
 
 
-def exact_pypi_pin_note(path: str, source: str, observation: dict[str, str] | None) -> str | None:
-    obs = observation or {}
-    if str(obs.get("ecosystem", "")).lower() not in {"pypi", "pip", "pipenv"}:
-        return None
-    filename = PurePosixPath(path).name.lower()
-    if not (filename.startswith("requirements") and filename.endswith((".txt", ".in"))):
-        return None
-    if len(source.encode("utf-8")) > 1_048_576:
-        return None
-    name = obs.get("pkg_name")
-    raw_version = obs.get("installed")
-    if not name or not raw_version:
-        return None
-    try:
-        version = Version(raw_version)
-    except InvalidVersion:
-        return None
-    hits = []
-    try:
-        declarations = list(_logical_requirements(source))
-    except ValueError:
-        return None
-    for number, text in declarations:
+class PythonPinIndex:
+    """Parse one attested source file once, retaining only declaration metadata."""
+    def __init__(self, path: str, source: str):
+        self.pins = {}
+        filename = PurePosixPath(path).name.lower()
+        if not (filename.startswith("requirements") and filename.endswith((".txt", ".in"))):
+            return
+        if len(source.encode("utf-8")) > 1_048_576:
+            return
         try:
-            req = Requirement(text)
-            specs = list(req.specifier)
-            if canonicalize_name(req.name) != canonicalize_name(name) or len(specs) != 1 or specs[0].operator != "==":
+            declarations = list(_logical_requirements(source))
+        except ValueError:
+            return
+        if len(declarations) > 10_000:
+            return
+        for number, text in declarations:
+            try:
+                req = Requirement(text)
+                specs = list(req.specifier)
+                if req.url or len(specs) != 1 or specs[0].operator != "==":
+                    continue
+                key = (canonicalize_name(req.name), Version(specs[0].version))
+            except (InvalidRequirement, InvalidVersion):
                 continue
-            if Version(specs[0].version) != version:
-                continue
-        except (InvalidRequirement, InvalidVersion):
-            continue
-        hits.append((number, req.marker is not None))
-    if len(hits) != 1:
-        return None
-    line, conditional = hits[0]
-    return f"Exact declared Python package/version pin attested at line {line}." + (
-        " Environment marker applicability is unresolved." if conditional else " Installation and runtime applicability remain unresolved."
-    )
+            self.pins.setdefault(key, []).append((number, req.marker is not None))
+
+    def note(self, observation: dict[str, str] | None) -> str | None:
+        obs = observation or {}
+        if str(obs.get("ecosystem", "")).lower() not in {"pypi", "pip", "pipenv"}:
+            return None
+        name, raw_version = obs.get("pkg_name"), obs.get("installed")
+        if not name or not raw_version or not isinstance(name, str) or not isinstance(raw_version, str):
+            return None
+        try:
+            hits = self.pins.get((canonicalize_name(name), Version(raw_version)), ())
+        except InvalidVersion:
+            return None
+        if len(hits) != 1:
+            return None
+        line, conditional = hits[0]
+        return f"Exact declared Python package/version pin attested at line {line}." + (
+            " Environment marker applicability is unresolved." if conditional else " Installation and runtime applicability remain unresolved."
+        )
+
+
+def exact_pypi_pin_note(path: str, source: str, observation: dict[str, str] | None) -> str | None:
+    return PythonPinIndex(path, source).note(observation)

@@ -703,10 +703,17 @@ async def run_verifier_agent(
         (entry.path for entry in getattr(active_manifest, "files", []) if not entry.is_binary and not entry.skipped_reason),
         read_attested_config,
     )
-    from app.analysis.advisory_context import load_catalog, evaluate_advisory
+    from app.analysis.advisory_context import AdvisoryIndex, load_catalog, evaluate_advisory
+    from app.analysis.dependency_context import PythonPinIndex
     advisory_settings = get_settings()
-    catalog = load_catalog(getattr(advisory_settings, "INDEPENDENT_ADVISORY_CATALOG_PATH", ""),
-                           getattr(advisory_settings, "INDEPENDENT_ADVISORY_CATALOG_SHA256", ""), repo_dir)
+    catalog = AdvisoryIndex(load_catalog(
+        getattr(advisory_settings, "INDEPENDENT_ADVISORY_CATALOG_PATH", ""),
+        getattr(advisory_settings, "INDEPENDENT_ADVISORY_CATALOG_SHA256", ""), repo_dir,
+    ))
+    # Only derived, bounded diagnostic metadata is cached. The canonical
+    # publication path still independently attests evidence on every claim.
+    pin_indexes = {}
+    advisory_results = {}
     unresolved_without_model = False
     seen_signatures: Set[tuple] = set()
     attested_candidate_ids: Set[str] = set()
@@ -732,9 +739,11 @@ async def run_verifier_agent(
         # locate an exact source pin where supported, but never infer runtime
         # applicability, platform reachability or vulnerability confirmation.
         if candidate.source_tool in {"trivy", "osv"} and candidate.category in {"vulnerability", "dependency"}:
-            from app.analysis.dependency_context import exact_pypi_pin_note
-            source, _ = attest(file_path, 1, 1)
-            note = exact_pypi_pin_note(file_path, source.source_text, candidate.scanner_observation) if source is not None else None
+            if file_path not in pin_indexes and len(pin_indexes) < 32:
+                source, _ = attest(file_path, 1, 1)
+                pin_indexes[file_path] = PythonPinIndex(file_path, source.source_text) if source is not None else None
+            pin_index = pin_indexes.get(file_path)
+            note = pin_index.note(candidate.scanner_observation) if pin_index is not None else None
             reason = "Advisory observation requires independent affected-range and platform applicability verification."
             if note:
                 reason += " " + note
@@ -743,7 +752,14 @@ async def run_verifier_agent(
             unresolved_without_model = True
             record = _rejection_record(candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason)
             if note:
-                match = evaluate_advisory(catalog, candidate.detector_id, candidate.scanner_observation)
+                obs = candidate.scanner_observation or {}
+                key = (candidate.detector_id, obs.get("ecosystem"), obs.get("pkg_name"), obs.get("installed"))
+                if key in advisory_results:
+                    match = advisory_results[key]
+                else:
+                    match = evaluate_advisory(catalog, candidate.detector_id, obs)
+                    if len(advisory_results) < 2048:
+                        advisory_results[key] = match
                 if match is not None:
                     record["advisory_range_state"] = match.state
                     record["reason"] += " " + match.note

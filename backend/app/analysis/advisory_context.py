@@ -93,6 +93,25 @@ def _range_state(events, version):
         return None
 
 
+class AdvisoryIndex:
+    """Per-verifier lookup index; ambiguous aliases remain ambiguous."""
+    def __init__(self, records):
+        self.by_id = {}
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            aliases = record.get("aliases", [])
+            if not isinstance(aliases, list) or len(aliases) > 256:
+                continue
+            identities = {item for item in [record.get("id"), *aliases]
+                          if isinstance(item, str) and 0 < len(item) <= 256}
+            for identity in identities:
+                self.by_id.setdefault(identity, []).append(record)
+
+    def matching(self, advisory_id):
+        return self.by_id.get(advisory_id, ())
+
+
 def evaluate_advisory(records, advisory_id: str | None, observation: dict[str, str] | None):
     obs = observation or {}
     if str(obs.get("ecosystem", "")).lower() not in {"pypi", "pip", "pipenv"}:
@@ -104,11 +123,8 @@ def evaluate_advisory(records, advisory_id: str | None, observation: dict[str, s
         version = Version(raw)
     except InvalidVersion:
         return None
-    matches = []
-    for record in records:
-        aliases = record.get("aliases", [])
-        if record.get("id") == advisory_id or isinstance(aliases, list) and advisory_id in aliases:
-            matches.append(record)
+    index = records if isinstance(records, AdvisoryIndex) else AdvisoryIndex(records)
+    matches = index.matching(advisory_id)
     if len(matches) != 1 or matches[0].get("withdrawn"):
         return None
     entries = matches[0].get("affected")
