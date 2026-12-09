@@ -56,3 +56,34 @@ def test_role_routing_preserves_all_normalized_candidates():
     assert [candidate.category for candidate in candidates] == ["sast", "dependency", "misconfiguration"]
     assert set(groups) == {"security", "dependency", "infrastructure"}
     assert sum(map(len, groups.values())) == len(candidates)
+
+
+def test_receipts_require_actual_successful_trace():
+    report = build_agent_report({"completed_nodes": ["mapper", "verifier"],
+        "workflow_trace": [{"node": "mapper", "status": "COMPLETED", "duration_ms": 2.0},
+                           {"node": "verifier", "status": "COMPLETED_WITH_ERRORS", "duration_ms": 1.0}]},
+        {}, {})
+    assert report["agents"]["repository"]["status"] == "OBSERVED"
+    assert report["agents"]["repository"]["elapsed_ms"] == 2.0
+    assert report["agents"]["verification"]["status"] == "LIMITED"
+    assert report["agents"]["integrity"]["status"] == "LIMITED"
+
+
+def test_graph_metrics_do_not_claim_runtime_reachability():
+    from app.graph.schemas import RepositoryGraphData, GraphNode, GraphEdge, NodeKind, EdgeKind
+    from app.agent_runtime.deterministic_harness import graph_observations
+    nodes = [GraphNode(id="a", kind=NodeKind.FILE, label="a"),
+             GraphNode(id="b", kind=NodeKind.FILE, label="b")]
+    edge = GraphEdge(source="a", target="b", kind=EdgeKind.IMPORTS)
+    graph = RepositoryGraphData(nodes=nodes, edges=[edge], total_nodes=2, total_edges=1, complete=True)
+    result = graph_observations(graph)
+    assert result["status"] == "OBSERVED"
+    assert result["maximum_observed_import_fan_in"] == 1
+    assert result["runtime_reachability_proven"] is False
+    graph.complete = False
+    assert graph_observations(graph)["status"] == "LIMITED"
+
+
+def test_trace_model_provenance_disagrees_with_zero_model_count():
+    assert inference_evidence_conflicts({"model_executions": [],
+        "workflow_trace": [{"model_execution_count": 1}]})

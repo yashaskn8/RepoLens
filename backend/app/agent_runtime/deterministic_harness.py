@@ -5,6 +5,8 @@ sessions. An agent receipt records the actual engine observed and its
 limitations, not an assertion of full correctness. All inputs are trusted
 runtime projections, never repository instructions.
 """
+from collections import Counter
+from math import isfinite
 from app.schemas.static_finding import ToolStatus
 
 AGENT_IDS = frozenset({
@@ -20,24 +22,78 @@ def inference_evidence_conflicts(state):
     if state.get("model_executions"):
         return True
     budget = state.get("ai_cloud_budget") or {}
-    return any(budget.get(key, 0) != 0 for key in ("used_cloud_calls", "used_cloud_tokens"))
+    if not isinstance(budget, dict):
+        return True
+    if any(type(budget.get(key, 0)) is not int or budget.get(key, 0) != 0
+           for key in ("used_cloud_calls", "used_cloud_tokens")):
+        return True
+    for event in state.get("workflow_trace") or []:
+        if not isinstance(event, dict):
+            return True
+        if event.get("model_identities") or event.get("model_execution_count", 0) != 0:
+            return True
+    return False
 
 
-def build_agent_report(state, scanners, metadata):
+def graph_observations(graph):
+    """Bounded structural consistency check, not runtime reachability analysis."""
+    if graph is None:
+        return {"status": "NOT_OBSERVED"}
+    if len(graph.nodes) > 100_000 or len(graph.edges) > 500_000:
+        return {"status": "LIMITED", "reason": "Graph observation budget"}
+    nodes = {node.id: node for node in graph.nodes}
+    edges = set()
+    incoming = Counter()
+    outgoing = Counter()
+    dangling = 0
+    for edge in graph.edges:
+        if edge.source not in nodes or edge.target not in nodes:
+            dangling += 1
+            continue
+        key = (edge.source, edge.target, edge.kind)
+        if key in edges:
+            continue
+        edges.add(key)
+        if edge.kind.value == "IMPORTS":
+            outgoing[edge.source] += 1
+            incoming[edge.target] += 1
+    duplicate_nodes = len(graph.nodes) - len(nodes)
+    counts_match = graph.total_nodes == len(graph.nodes) and graph.total_edges == len(graph.edges)
+    return {"status": "OBSERVED" if graph.complete and not dangling and not duplicate_nodes and counts_match else "LIMITED",
+            "nodes": len(nodes), "distinct_relationships": len(edges),
+            "dangling_relationships": dangling, "duplicate_node_ids": duplicate_nodes,
+            "reported_counts_match": counts_match,
+            "maximum_observed_import_fan_in": max(incoming.values(), default=0),
+            "maximum_observed_import_fan_out": max(outgoing.values(), default=0),
+            "runtime_reachability_proven": False}
+
+
+def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, commit_sha=None):
     completed = set(state.get("completed_nodes") or ())
+    traces = {}
+    for event in state.get("workflow_trace") or []:
+        if isinstance(event, dict) and isinstance(event.get("node"), str):
+            traces.setdefault(event["node"], []).append(event)
     agents = {}
 
     def receipt(agent, engine, status, **metrics):
         agents[agent] = {"engine": engine, "status": status, **metrics}
 
     def node(agent, engine, name, **metrics):
-        receipt(agent, engine, "OBSERVED" if name in completed else "NOT_OBSERVED", **metrics)
+        events = traces.get(name, [])
+        durations = [event.get("duration_ms") for event in events]
+        valid_durations = all(type(value) in (int, float) and isfinite(value) and value >= 0 for value in durations)
+        status = "NOT_OBSERVED"
+        if name in completed:
+            status = "OBSERVED" if events and all(event.get("status") == "COMPLETED" for event in events) else "LIMITED"
+        receipt(agent, engine, status, trace_events=len(events),
+                elapsed_ms=sum(durations) if events and valid_durations else None, **metrics)
 
     def scanner_group(agent, engine, names):
         results = {}
         for name in names:
             result = scanners.get(name)
-            if result is not None:
+            if result is not None and result.tool == name:
                 results[name] = {"status": result.status.value,
                                  "diagnostic_present": bool(result.error_message),
                                  "observations": len(result.findings)}
@@ -54,22 +110,24 @@ def build_agent_report(state, scanners, metadata):
     scanner_group("security", "Core and external static checks", ("repolens-core", "semgrep", "trivy"))
     node("correctness", "Python correctness checks and indexed candidates", "bug",
          candidate_count=len(state.get("deterministic_correctness_candidates") or []))
-    node("architecture", "Relationship graph and structural candidate selection", "architecture",
-         candidate_count=len(state.get("deterministic_architecture_candidates") or []),
-         limitation="Structural candidates are not independently proven design defects.")
+    structure = graph_observations(graph)
+    receipt("architecture", "Relationship graph consistency and coupling metrics", structure["status"],
+            structural_metrics=structure,
+            candidate_count=len(state.get("deterministic_architecture_candidates") or []),
+            limitation="Structural relationships are not independently proven design defects.")
     scanner_group("dependency", "OSV, Trivy and ChainBrain", ("osv", "trivy", "chainbrain"))
     scanner_group("infrastructure", "Workflow and configuration checks", ("repolens-workflow-security", "trivy"))
     node("integration", "Deterministic route-contract matcher", "integration")
     # Reuse existing correctness observations; do not run another source pass.
     performance = concurrency = 0
-    for result in scanners.values():
-        if result.status != ToolStatus.COMPLETED:
+    for name, result in scanners.items():
+        if result.tool != name or result.status != ToolStatus.COMPLETED or result.error_message:
             continue
         for finding in result.findings:
             detector = finding.detector_id or finding.rule_id
             if detector == "ASYNC_BLOCKING_CALL":
                 performance += 1
-            if detector in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL"}:
+            if detector in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL", "python.correctness.cross-file-discarded-coroutine"}:
                 concurrency += 1
     receipt("performance", "Existing asynchronous correctness detectors", "LIMITED",
             blocking_delay_observations=performance, runtime_profile_executed=False)
@@ -79,8 +137,11 @@ def build_agent_report(state, scanners, metadata):
          unresolved=metadata.get("unresolved_verification", {}).get("count"))
     receipt("severity", "Scanner severity and supported contextual priority", "LIMITED",
             limitation="Universal contextual risk calibration is not established.")
-    receipt("integrity", "Canonical finding publication", "OBSERVED",
-            counts=metadata.get("verification_summary"))
+    summary = metadata.get("verification_summary")
+    receipt("integrity", "Canonical finding publication", "OBSERVED" if isinstance(summary, dict)
+            and type(summary.get("canonical_confirmed_findings")) is int
+            and summary.get("excluded_noncanonical_findings") == 0 else "LIMITED",
+            counts=summary)
     receipt("report", "Structured scan metadata", "OBSERVED",
             workflow_status=state.get("status"))
     receipt("remediation", "Model-free planning and patch validation", "NOT_REQUESTED",
@@ -88,7 +149,7 @@ def build_agent_report(state, scanners, metadata):
     receipt("resource", "Durable budgets and index coverage", "OBSERVED" if metadata.get("index_coverage") else "LIMITED",
             index_coverage_recorded=bool(metadata.get("index_coverage")))
     records = state.get("model_executions")
-    return {"schema": "deterministic-agents/1",
+    return {"schema": "deterministic-agents/2", "scan_id": scan_id, "commit_sha": commit_sha,
             "model_execution_records": len(records) if isinstance(records, list) else None,
             "inference_attempts_measured": False,
             "agents": agents}

@@ -325,16 +325,28 @@ def execute_inspect_agent_report_skill(db: Session, *, params: InspectAgentRepor
         raise InvalidSkillInputError("UNKNOWN_AGENT", "Unknown deterministic agent identifier.")
     metadata = scan.model_metadata or {}
     report = metadata.get("deterministic_agent_report")
-    if not isinstance(report, dict) or report.get("schema") != "deterministic-agents/1":
+    if (scan.status != ScanStatus.COMPLETED.value or not isinstance(report, dict)
+            or report.get("schema") != "deterministic-agents/2"
+            or report.get("scan_id") != scan.id or report.get("commit_sha") != scan.commit_hash):
         return {"skill_id": "inspect-deterministic-agents", "scan_id": scan.id,
                 "abstained": True, "reason": "No deterministic agent report recorded for this scan."}
-    agents = report.get("agents", {})
-    if params.agent_id:
-        agents = {params.agent_id: agents.get(params.agent_id)}
+    agents = report.get("agents")
+    if not isinstance(agents, dict) or set(agents) != AGENT_IDS:
+        return {"skill_id": "inspect-deterministic-agents", "scan_id": scan.id,
+                "abstained": True, "reason": "Incomplete agent receipt inventory."}
+    selected = [params.agent_id] if params.agent_id else sorted(AGENT_IDS)
+    statuses = {}
+    for agent in selected:
+        receipt = agents.get(agent)
+        status = receipt.get("status") if isinstance(receipt, dict) else None
+        statuses[agent] = status if status in ("OBSERVED", "LIMITED", "NOT_OBSERVED", "NOT_REQUESTED") else "NOT_OBSERVED"
+    # Flat, bounded projections survive the existing nested A2A redaction envelope.
+    records = report.get("model_execution_records")
     return {"skill_id": "inspect-deterministic-agents", "scan_id": scan.id,
             "commit_hash": scan.commit_hash, "abstained": True,
             "scope": "Recorded agent execution coverage, not vulnerability proof",
-            "model_execution_records": report.get("model_execution_records"), "agents": agents}
+            "model_execution_records": records if type(records) is int and records >= 0 else None,
+            "agent_statuses": statuses}
 
 
 def execute_verify_finding_skill(

@@ -5,3 +5,5 @@ RepoLens already uses a LangGraph DAG, durable execution and A2A SDK. This candi
 Set AI_EXECUTION_MODE=DETERMINISTIC and keep local LLM/embedding disabled. Router and capability gateway reject inference before routing. Deterministic resumes reject checkpoints without matching mode provenance. Incompatible recorded model execution prevents result publication. Zero recorded executions is not a measurement of every attempted entrypoint.
 
 The role report distinguishes OBSERVED, LIMITED, NOT_OBSERVED and NOT_REQUESTED. It does not prove universal semantic correctness, full runtime profiling, synchronization safety, comprehensive deployment resolution or arbitrary remediation. No new dependency or agent framework is needed.
+
+Version 2 receipts are bound to the scan ID and immutable commit, distinguish failed/missing execution traces, expose bounded structural graph metrics and return a flat A2A status projection to preserve existing serialization limits. Observed means a supported check ran, not that its entire domain is proven safe.

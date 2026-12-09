@@ -461,11 +461,10 @@ async def test_durable_task_store_survives_instance_recreation(client: TestClien
 async def test_deterministic_agent_report_a2a_interop(client, db_session):
     bearer, user = _mint_bearer_for_default_user(client, db_session)
     scan, _ = _create_completed_scan_with_finding(db_session, owner_user_id=user.id)
-    scan.model_metadata = {"deterministic_agent_report": {
-        "schema": "deterministic-agents/1", "model_execution_records": 0,
-        "agents": {"performance": {"engine": "fixture", "status": "LIMITED"},
-                   "remediation": {"engine": "fixture", "status": "NOT_REQUESTED"}},
-    }}
+    from app.agent_runtime.deterministic_harness import build_agent_report
+    scan.model_metadata = {"deterministic_agent_report": build_agent_report(
+        {"model_executions": []}, {}, {}, scan_id=scan.id, commit_sha=scan.commit_hash,
+    )}
     db_session.commit()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                  base_url="http://127.0.0.1:8000") as http_client:
@@ -478,6 +477,5 @@ async def test_deterministic_agent_report_a2a_interop(client, db_session):
         result = await rpc.get_task("http://127.0.0.1:8000", events[-1]["task_id"])
         data = result["artifacts"][0]["parts"][0]["data"]
         assert data["abstained"] is True
-        assert list(data["agents"]) == ["performance"]
-        assert data["agents"]["performance"]["status"] == "LIMITED"
+        assert data["agent_statuses"] == {"performance": "LIMITED"}
         assert data["model_execution_records"] == 0

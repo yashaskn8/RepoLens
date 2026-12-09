@@ -938,6 +938,7 @@ async def execute_background_scan(
             from app.agent_runtime.deterministic_harness import build_agent_report
             existing_meta["deterministic_agent_report"] = build_agent_report(
                 final_state, evidence_store.scanner_results, existing_meta,
+                graph=graph_data, scan_id=scan_id, commit_sha=commit_sha,
             )
         scan_model.model_metadata = existing_meta
         flag_modified(scan_model, "model_metadata")
