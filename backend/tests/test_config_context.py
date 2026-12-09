@@ -131,3 +131,11 @@ def test_duplicate_effective_resource_identity_is_unknown():
     files = {"kustomization.yaml": "kind: Kustomization\nresources: [base.yaml, base.yaml]",
              "base.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: fixture"}
     assert LocalDeploymentContext(files, files.get).rendered("kustomization.yaml") is None
+
+
+def test_hash_continuation_is_one_literal_declaration():
+    observation = {"pkg_name": "fixture-package", "installed": "1.0", "ecosystem": "PyPI"}
+    declaration = "fixture-package==1.0 \\\n    --hash=sha256:" + "a" * 64
+    assert "line 1" in exact_pypi_pin_note("requirements.txt", declaration, observation)
+    assert exact_pypi_pin_note("requirements.txt", "fixture-package==1.0 \\", observation) is None
+    assert exact_pypi_pin_note("requirements.txt", "fixture-package==1.0 --hash=invalid", observation) is None

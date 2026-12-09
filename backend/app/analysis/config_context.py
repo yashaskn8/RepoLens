@@ -319,6 +319,9 @@ def workload_fact(resource, rule_id: str) -> str | None:
     if rule_id == "KSV-0014":
         values = [(c.get("securityContext") or {}).get("readOnlyRootFilesystem") is True for c in containers]
         return "All workload containers specify read-only root filesystems." if all(values) else "At least one workload container lacks an explicit read-only root filesystem."
+    if rule_id == "KSV-0104":
+        profiles = [(context(c, "seccompProfile") or {}).get("type") for c in containers]
+        return "An explicit Unconfined seccomp profile is present." if "Unconfined" in profiles else "No explicit Unconfined profile was found in the supported workload fields; runtime policy remains unknown."
     if rule_id == "KSV-0030":
         values = [(context(c, "seccompProfile") or {}).get("type") in {"RuntimeDefault", "Localhost"} for c in containers]
         return "All workload containers have an explicit supported seccomp profile." if all(values) else "At least one workload container lacks an explicit supported seccomp profile; runtime defaults are unknown."
