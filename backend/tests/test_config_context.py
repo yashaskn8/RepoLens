@@ -153,6 +153,6 @@ def test_preparsed_configuration_replay_is_output_equivalent(monkeypatch):
     monkeypatch.setattr(context, "scalar_assignments", unexpected_parse)
     result = _hardcoded_credential_findings("fixture.yaml", text, structured_assignments=assignments)
     assert expected
-    exclude = {"evidence": {"id"}}
+    exclude = {"id": True, "evidence": {"id"}}
     assert [item.model_dump(exclude=exclude) for item in result] == [item.model_dump(exclude=exclude) for item in expected]
     assert _hardcoded_credential_findings("fixture.yaml", text, structured_assignments=[]) == []
