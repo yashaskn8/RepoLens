@@ -688,6 +688,10 @@ async def execute_background_scan(
             return
 
         # 7. Persist verified findings into database (idempotent, no duplicates on resume)
+        from app.services.detector_publication import DetectorPublicationIndex
+        detector_publication = DetectorPublicationIndex(
+            evidence_store.all_findings, getattr(graph_data.contract_report, "matches", []) or [], UUID(scan_id),
+        )
         existing_finding_models = (db.query(FindingModel)
             .options(selectinload(FindingModel.evidences))
             .filter(FindingModel.scan_id == scan_id).all())
@@ -706,6 +710,9 @@ async def execute_background_scan(
             try:
                 f = Finding.model_validate(item) if isinstance(item, dict) else item
                 verdict = getattr(f.verification_verdict, "value", f.verification_verdict)
+                if not detector_publication.supports(f):
+                    excluded_candidate_keys.add(str(f.id))
+                    continue
                 canonical_evidences = canonicalize_repository_evidences(
                     repo_dir=workspace_dir,
                     commit_sha=commit_sha,
@@ -925,20 +932,20 @@ async def execute_background_scan(
         flag_modified(scan_model, "model_metadata")
         _commit_scan_execution(db, scan_id=scan_id, tenant_id=tenant_id)
 
-        # Emit finding confirmed events and scan completed event independently
+        # Findings already committed under the execution fence. Persist their
+        # operational notifications in bounded batches, before the terminal event.
+        finding_notifications = []
         for f in newly_persisted_findings:
             sev_val = f.severity.value if hasattr(f.severity, "value") else str(f.severity)
-            WorkflowEventService.emit(
-                db=db,
-                event=WorkflowEventCreate(
-                    event_type=WorkflowEventType.FINDING_CONFIRMED,
-                    scan_id=UUID(scan_id),
-                    finding_id=UUID(str(f.id)),
-                    commit_sha=commit_sha,
-                    message=f"Confirmed grounded finding: {f.title} ({sev_val})",
-                    metadata_payload={"severity": sev_val, "category": f.category, "source_tool": getattr(f, "source_tool", None)},
-                ),
-            )
+            finding_notifications.append(WorkflowEventCreate(
+                event_type=WorkflowEventType.FINDING_CONFIRMED,
+                scan_id=UUID(scan_id),
+                finding_id=UUID(str(f.id)),
+                commit_sha=commit_sha,
+                message=f"Confirmed grounded finding: {f.title} ({sev_val})",
+                metadata_payload={"severity": sev_val, "category": f.category, "source_tool": getattr(f, "source_tool", None)},
+            ))
+        emitted_finding_notifications = WorkflowEventService.emit_scan_finding_batch(db, finding_notifications)
 
         WorkflowEventService.emit(
             db=db,
@@ -950,6 +957,8 @@ async def execute_background_scan(
                 metadata_payload={
                     "findings_count": existing_canonical_count + len(newly_persisted_findings),
                     "excluded_noncanonical_findings": len(excluded_candidate_keys),
+                    "finding_notifications_persisted": emitted_finding_notifications,
+                    "finding_notifications_expected": len(finding_notifications),
                 },
             ),
         )

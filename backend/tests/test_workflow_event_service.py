@@ -224,3 +224,21 @@ def test_operational_emit_error_does_not_raise(db_session: Session):
     # Using critical=True should propagate
     with pytest.raises(RuntimeError):
         WorkflowEventService.emit(db=mock_db, event=bad_event, critical=True)
+
+
+def test_scan_finding_notifications_batch_preserves_order_and_redaction(db_session):
+    scan_id = uuid4()
+    scan = ScanModel(id=str(scan_id), repository_url="https://github.com/example/fixture",
+                     status=ScanStatus.COMPLETED.value)
+    db_session.add(scan)
+    db_session.commit()
+    notifications = [WorkflowEventCreate(event_type=WorkflowEventType.FINDING_CONFIRMED,
+        scan_id=scan_id, message=f"Finding notification {i}",
+        metadata_payload={"safe_metric": i, "api_key": "fixture-only"}) for i in range(51)]
+    assert WorkflowEventService.emit_scan_finding_batch(db_session, notifications) == 51
+    rows = WorkflowEventService.list_for_scan(db_session, str(scan_id), limit=100)
+    assert [row.metadata_payload["safe_metric"] for row in rows] == list(range(51))
+    assert all("api_key" not in row.metadata_payload for row in rows)
+    with pytest.raises(ValueError):
+        WorkflowEventService.emit_scan_finding_batch(db_session, [
+            WorkflowEventCreate(event_type=WorkflowEventType.HUMAN_APPROVED, scan_id=scan_id)])

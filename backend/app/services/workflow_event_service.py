@@ -132,6 +132,30 @@ class WorkflowEventService:
                     pass
 
     @staticmethod
+    def emit_scan_finding_batch(db: Session, events: List[WorkflowEventCreate]) -> int:
+        """Persist bounded post-publication finding notifications, in order.
+
+        Only FINDING_CONFIRMED is accepted. The canonical finding transaction
+        has already committed; audit-critical transitions never enter here.
+        A failed batch is logged rather than retried ambiguously after commit.
+        """
+        if not all(event.event_type == WorkflowEventType.FINDING_CONFIRMED for event in events):
+            raise ValueError("Only post-publication finding events can be batched")
+        factory = sessionmaker(autocommit=False, autoflush=False, expire_on_commit=False,
+                               bind=db.get_bind())
+        persisted = 0
+        for offset in range(0, len(events), 50):
+            batch = events[offset:offset + 50]
+            try:
+                with factory() as session:
+                    session.add_all([_build_event_model(event) for event in batch])
+                    session.commit()
+                    persisted += len(batch)
+            except Exception as exc:
+                logger.warning("Finding notification batch persistence incomplete (%s).", type(exc).__name__)
+        return persisted
+
+    @staticmethod
     def emit(
         db: Optional[Session],
         event: WorkflowEventCreate,
