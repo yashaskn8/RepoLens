@@ -738,6 +738,9 @@ async def execute_background_scan(
             if str(verdict or "").upper() != VerificationVerdict.CONFIRMED.value or not canonical_evidences:
                 excluded_candidate_keys.add(str(f.id))
                 continue
+            if f.detector_kind in {"static_scanner", "deterministic_secret", "contract_matcher"} and len(canonical_evidences) != len(f.evidences):
+                excluded_candidate_keys.add(str(f.id))
+                continue
             if f.detector_id == CROSS_FILE_COROUTINE_DETECTOR and (
                 len(canonical_evidences) != len(f.evidences)
                 or len({ev.file_path for ev in canonical_evidences}) < 2
