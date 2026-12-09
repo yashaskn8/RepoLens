@@ -4,6 +4,8 @@ import operator
 import math
 from itertools import product
 
+from app.agent_runtime.deepresolve_affine import candidates
+
 MAX_VALUE = 1_000_000
 MAX_STEPS = 192
 MAX_SAMPLES = 128
@@ -79,8 +81,9 @@ def find_witness(source, anchor):
     except (SyntaxError, ValueError, RecursionError):
         return None
 
-    for indices in assignments:
-        values = tuple(samples[i] for i in indices)
+    guided = candidates(fn, names, anchor, MAX_VALUE)
+    sampled = (tuple(samples[i] for i in indices) for indices in assignments)
+    for values in dict.fromkeys((*guided, *sampled)):
         env = {n: (v, frozenset()) for n, v in zip(names, values)}
         steps, trace = 0, []
         conditions = set()
