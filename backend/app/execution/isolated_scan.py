@@ -52,6 +52,36 @@ def _bounded_file(path: Path, limit: int, *, root_owned: bool = False) -> bytes:
     return value
 
 
+def _copy_worker_artifact(path: Path, target: Path, limit: int, check) -> str:
+    """Copy a signed worker result without holding the entire archive in memory."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+            raise IsolationBrokerError("Invalid worker delivery size or file")
+        digest = sha256()
+        total = 0
+        with target.open("xb") as output:
+            try:
+                while True:
+                    check()
+                    block = source.read(min(1024 * 1024, limit - total + 1))
+                    if not block:
+                        break
+                    total += len(block)
+                    if total > limit:
+                        raise IsolationBrokerError("Invalid worker delivery size or file")
+                    digest.update(block)
+                    output.write(block)
+                if total != info.st_size:
+                    raise IsolationBrokerError("Worker delivery changed during read")
+            except BaseException:
+                output.close()
+                target.unlink(missing_ok=True)
+                raise
+    return digest.hexdigest()
+
+
 def production_worker_profiles(settings: Settings) -> frozenset[tuple[str, str | None]]:
     """Require a live peer and fresh readiness evidence from the operator authority."""
     from app.execution.worker_admission_socket import WorkerBrokerClient, probe_admission_capabilities
@@ -164,6 +194,20 @@ class IsolatedScanExecution:
                 sleep(0.25)
         raise IsolationBrokerError("Worker execution deadline exhausted")
 
+    def _copy_artifact(self, path, target, limit):
+        def check():
+            assert_current_claim(**self._lease_scope)
+            if monotonic() >= self._deadline:
+                raise IsolationBrokerError("Worker execution deadline exhausted")
+
+        while monotonic() < self._deadline:
+            check()
+            try:
+                return _copy_worker_artifact(path, target, limit, check)
+            except FileNotFoundError:
+                sleep(0.25)
+        raise IsolationBrokerError("Worker execution deadline exhausted")
+
     def _deliver(self, request, uid, phase):
         inbound = self._root / "delivery" / request.run_id
         try:
@@ -183,7 +227,7 @@ class IsolatedScanExecution:
         except (InvalidSignature, ValueError, KeyError, AttributeError, TypeError, RecursionError):
             raise IsolationBrokerError("Worker delivery failed independent verification") from None
 
-    def _run(self, request, result_limit):
+    def _run(self, request, result_limit, *, archive: Path | None = None):
         outbound = self._root / "requests"
         inbound = self._root / "delivery" / request.run_id
         assert_current_claim(**self._lease_scope)
@@ -237,8 +281,15 @@ class IsolatedScanExecution:
             if state != "COMPLETED" or "failed" in result:
                 raise IsolationBrokerError("Worker did not complete")
             require_digest(result.get("sha256"))
-            raw = self._wait(inbound / "artifact", result_limit)
-            if sha256(raw).hexdigest() != result["sha256"]:
+            if archive is None:
+                raw = self._wait(inbound / "artifact", result_limit)
+                actual_digest = sha256(raw).hexdigest()
+            else:
+                raw = None
+                actual_digest = self._copy_artifact(inbound / "artifact", archive, result_limit)
+            if actual_digest != result["sha256"]:
+                if archive is not None:
+                    archive.unlink(missing_ok=True)
                 raise IsolationBrokerError("Worker artifact digest mismatch")
         finally:
             self._broker.cancel(request, job.uid)
@@ -251,11 +302,10 @@ class IsolatedScanExecution:
         request = WorkerRequest(profile="acquisition", run_id=str(uuid4()), commit=commit,
                                 branch=branch, default_head=commit is None and branch is None,
                                 retain_snapshot=self._lease_scope["work_kind"] == "SCAN", **self._binding)
-        raw, result, _ = self._run(request, MAX_BUNDLE_BYTES)
+        _, result, _ = self._run(request, MAX_BUNDLE_BYTES, archive=archive)
         if result.keys() != {"commit", "sha256"} or (commit is not None and result["commit"] != commit):
             raise IsolationBrokerError("Worker returned a different commit")
         expected = identity(**self._binding, commit=result["commit"])
-        archive.write_bytes(raw)
         manifest = materialize_snapshot(archive, result["sha256"], expected, destination, restore_git=True)
         return AcquiredWorkspace(result["commit"], archive, result["sha256"], manifest["coverage"])
 

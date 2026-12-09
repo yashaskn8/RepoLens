@@ -40,7 +40,7 @@ class CloneFailedError(IngestionError):
 
 class RepositoryResourceLimitError(IngestionError):
     """Raised when Git tree metadata or source blob sizes exceed admission limits."""
-    pass
+    failure_code = "REPOSITORY_LIMIT_EXCEEDED"
 
 
 # Strict regex for public GitHub repository: https://github.com/owner/repo(.git)?
@@ -750,6 +750,21 @@ def validate_git_branch_name(branch: str) -> str:
     return branch
 
 
+def acquisition_byte_limits(settings) -> tuple[int, int, int]:
+    """Return blob, aggregate and object-store bounds for the execution boundary."""
+    blob = int(getattr(settings, "MAX_ACQUIRED_BLOB_BYTES", getattr(settings, "MAX_FILE_SIZE_BYTES", 1_048_576)))
+    total = int(getattr(settings, "MAX_ACQUIRED_REPOSITORY_BYTES", getattr(settings, "MAX_TOTAL_SOURCE_BYTES", 52_428_800)))
+    objects = int(settings.MAX_GIT_OBJECT_BYTES)
+    if os.environ.get("REPOLENS_STAGING_PUBLIC_GIT") == "1":
+        # The independently qualified worker archive and filesystem profiles
+        # are not expanded by the larger local development acquisition defaults.
+        from app.execution.snapshot_handoff import MAX_FILE_BYTES, MAX_SOURCE_BYTES
+        blob = min(blob, MAX_FILE_BYTES)
+        total = min(total, MAX_SOURCE_BYTES)
+        objects = min(objects, 64 * 1024 * 1024)
+    return blob, total, objects
+
+
 def clone_repository(
     repo_url: str,
     branch: Optional[str] = None,
@@ -767,6 +782,7 @@ def clone_repository(
     # The local object-store monitor is reactive, not a hard disk/network
     # quota. Never silently use it for production repository acquisition.
     require_local_acquisition(settings)
+    blob_limit, total_limit, object_limit = acquisition_byte_limits(settings)
 
     # A bad branch must fail before workspace allocation, otherwise the
     # exception escapes the clone cleanup block and leaks a temp directory.
@@ -806,7 +822,7 @@ def clone_repository(
             environment=env,
             repository_dir=dest_dir,
             timeout_seconds=timeout,
-            max_git_object_bytes=int(settings.MAX_GIT_OBJECT_BYTES),
+            max_git_object_bytes=object_limit,
         )
 
         if result.returncode != 0:
@@ -819,9 +835,9 @@ def clone_repository(
             dest_dir,
             "HEAD",
             max_files=int(settings.MAX_REPO_FILES),
-            max_file_bytes=int(settings.MAX_FILE_SIZE_BYTES),
-            max_total_bytes=int(settings.MAX_TOTAL_SOURCE_BYTES),
-            max_git_object_bytes=int(settings.MAX_GIT_OBJECT_BYTES),
+            max_file_bytes=blob_limit,
+            max_total_bytes=total_limit,
+            max_git_object_bytes=object_limit,
             timeout_seconds=min(timeout, 60),
         )
 
@@ -831,7 +847,7 @@ def clone_repository(
             repository_dir=dest_dir,
             cwd=dest_dir,
             timeout_seconds=timeout,
-            max_git_object_bytes=int(settings.MAX_GIT_OBJECT_BYTES),
+            max_git_object_bytes=object_limit,
         )
         if checkout_result.returncode != 0:
             if target_dir is None and os.path.exists(dest_dir):

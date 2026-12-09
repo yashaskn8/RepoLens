@@ -190,6 +190,11 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
   }, [findings]);
 
   const metadata = asRecord(scan?.model_metadata);
+  const scanFailureDescription = metadata.failure_code === 'REPOSITORY_LIMIT_EXCEEDED'
+    ? 'The repository exceeds configured acquisition resource limits. Review repository size and the operator resource profile. Findings are unverified.'
+    : metadata.failure_code === 'REPOSITORY_UNAVAILABLE'
+      ? 'The requested repository revision could not be acquired. Check repository availability and backend diagnostics. Findings are unverified.'
+      : 'This scan did not complete; no conclusion about findings can be made.';
   const indexCoverage = asRecord(metadata.index_coverage);
   const analysisScope = asRecord(metadata.analysis_scope);
   const graphCoverage = asRecord(metadata.graph_coverage);
@@ -448,7 +453,7 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
                     ? 'Findings unavailable'
                     : 'Waiting for scan results'}
                 description={scan?.status === 'FAILED'
-                  ? 'This scan did not complete; no conclusion about findings can be made.'
+                  ? scanFailureDescription
                   : scan?.status === 'COMPLETED'
                     ? 'The analysis reached completion, but the findings endpoint did not return usable results. Check service health and retry.'
                     : 'Analysis is still pending, or its status could not be retrieved. No findings conclusion is available.'}

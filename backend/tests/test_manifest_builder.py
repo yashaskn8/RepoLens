@@ -325,3 +325,16 @@ def test_direct_framework_detector_reads_only_regular_manifests(tmp_path):
         '{"dependencies":{"react":"19"}}', encoding="utf-8",
     )
     assert "React" in {f.name for f in detect_frameworks(str(tmp_path))}
+
+
+def test_large_binary_does_not_consume_source_budget(tmp_path, monkeypatch):
+    settings = SimpleNamespace(MAX_REPO_FILES=100, MAX_FILE_SIZE_BYTES=32, MAX_TOTAL_SOURCE_BYTES=64)
+    monkeypatch.setattr("app.ingestion.manifest.get_settings", lambda: settings)
+    (tmp_path / "asset.mp4").write_bytes(b"x" * 128)
+    (tmp_path / "main.py").write_text("pass\n", encoding="utf-8")
+    manifest = build_manifest(str(tmp_path), "https://github.com/org/repo", "a" * 40)
+    entries = {entry.path: entry for entry in manifest.files}
+    assert entries["asset.mp4"].is_binary
+    assert entries["asset.mp4"].skipped_reason == "exceeds_max_size"
+    assert entries["main.py"].skipped_reason is None
+    assert manifest.analysis_scope.truncated

@@ -208,3 +208,21 @@ def test_scan_job_fails_when_adapter_did_not_complete(tmp_path, monkeypatch, cap
     assert exit_code == (0 if status == ToolStatus.COMPLETED else 1)
     assert json.loads(output.read_text())["result"]["status"] == status.value
     assert json.loads(capsys.readouterr().out)["scanner_status"] == status.value
+
+
+def test_worker_artifact_copy_is_bounded_and_digest_checked(tmp_path):
+    import hashlib
+    import os
+    from app.execution.isolated_scan import _copy_worker_artifact
+    from app.execution.worker_contracts import IsolationBrokerError
+
+    if os.name != "posix":
+        pytest.skip("production exchange requires POSIX no-follow file descriptors")
+    source = tmp_path / "source"
+    source.write_bytes(b"1234")
+    target = tmp_path / "target"
+    assert _copy_worker_artifact(source, target, 4, lambda: None) == hashlib.sha256(b"1234").hexdigest()
+    assert target.read_bytes() == b"1234"
+    with pytest.raises(IsolationBrokerError, match="size"):
+        _copy_worker_artifact(source, tmp_path / "rejected", 3, lambda: None)
+    assert not (tmp_path / "rejected").exists()

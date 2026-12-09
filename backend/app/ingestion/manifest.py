@@ -175,6 +175,22 @@ def build_manifest(
                 if lang:
                     language_counts[lang] = language_counts.get(lang, 0) + 1
 
+                # Skip individual oversized files
+                if file_size > max_file_size:
+                    is_truncated = True
+                    truncation_reason = truncation_reason or "source_file_exceeds_max_size"
+                    file_entries.append(
+                        FileEntry(
+                            path=rel_path,
+                            language=lang,
+                            size_bytes=file_size,
+                            lines_count=0,
+                            is_binary=os.path.splitext(filename)[1].lower() in BINARY_EXTENSIONS,
+                            skipped_reason="exceeds_max_size",
+                        )
+                    )
+                    continue
+
                 # Check if adding this file's size exceeds total source byte budget
                 if processed_source_bytes + file_size > max_total_source_bytes:
                     is_truncated = True
@@ -186,21 +202,6 @@ def build_manifest(
                             size_bytes=file_size,
                             lines_count=0,
                             skipped_reason="total_source_byte_budget_exceeded",
-                        )
-                    )
-                    continue
-
-                # Skip individual oversized files
-                if file_size > max_file_size:
-                    is_truncated = True
-                    truncation_reason = truncation_reason or "source_file_exceeds_max_size"
-                    file_entries.append(
-                        FileEntry(
-                            path=rel_path,
-                            language=lang,
-                            size_bytes=file_size,
-                            lines_count=0,
-                            skipped_reason="exceeds_max_size",
                         )
                     )
                     continue

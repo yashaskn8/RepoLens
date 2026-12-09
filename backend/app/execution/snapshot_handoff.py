@@ -7,7 +7,6 @@ and the returned digest to its durable record before scheduling consumption.
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -196,6 +195,21 @@ def publish_snapshot(repository_dir: str, binding: dict, output: Path, *, includ
             temp.unlink(missing_ok=True)
 
 
+def copy_bounded_bundle(source, destination) -> str:
+    """Copy an archive in bounded chunks and return the digest of copied bytes."""
+    digest = hashlib.sha256()
+    total = 0
+    while True:
+        block = source.read(min(1024 * 1024, MAX_BUNDLE_BYTES - total + 1))
+        if not block:
+            return digest.hexdigest()
+        total += len(block)
+        if total > MAX_BUNDLE_BYTES:
+            raise HandoffError("Artifact digest or size mismatch")
+        digest.update(block)
+        destination.write(block)
+
+
 def materialize_snapshot(
     bundle: Path, digest: str, binding: dict, destination: Path, *, restore_git: bool = False,
 ) -> dict:
@@ -212,131 +226,143 @@ def materialize_snapshot(
     bundle = Path(bundle)
     if bundle.is_symlink() or not bundle.is_file():
         raise HandoffError("Artifact must be a regular file")
-    with bundle.open("rb") as f:
-        raw = f.read(MAX_BUNDLE_BYTES + 1)
-    if len(raw) > MAX_BUNDLE_BYTES or hashlib.sha256(raw).hexdigest() != digest:
-        raise HandoffError("Artifact digest or size mismatch")
-    try:
-        archive = ZipFile(io.BytesIO(raw))
-    except BadZipFile:
-        raise HandoffError("Malformed source archive") from None
-    with archive as z:
-        entries = z.infolist()
-        names = [entry.filename for entry in entries]
-        if len(entries) > MAX_FILES + MAX_TREE_ENTRIES + 2 or len(names) != len(set(names)):
-            raise HandoffError("Invalid artifact entry count")
-        for entry in entries:
-            if (entry.orig_filename != entry.filename or entry.is_dir()
-                    or entry.compress_type != ZIP_STORED
-                    or entry.flag_bits & 1
-                    or entry.file_size > (MAX_MANIFEST_BYTES if entry.filename == "manifest.json" or entry.filename.startswith("git/")
-                                          else MAX_FILE_BYTES)
-                    or (entry.external_attr >> 16) != 0o100400):
-                raise HandoffError("Unsupported artifact entry")
-        if "manifest.json" not in names:
-            raise HandoffError("Manifest missing")
+    # Use a private verified copy; both validation and extraction consume the
+    # same bytes even if the delivered archive changes after verification.
+    with tempfile.TemporaryFile(mode="w+b", dir=destination.parent) as private:
+        with bundle.open("rb") as source:
+            if copy_bounded_bundle(source, private) != digest:
+                raise HandoffError("Artifact digest or size mismatch")
+        private.seek(0)
         try:
-            manifest = json.loads(z.read("manifest.json"), object_pairs_hook=_unique_object)
-        except (ValueError, UnicodeError, BadZipFile, RuntimeError, RecursionError):
-            raise HandoffError("Invalid source manifest") from None
-        if (not isinstance(manifest, dict) or type(manifest.get("version")) is not int
-                or manifest["version"] not in (1, 2) or manifest.get("identity") != binding):
-            raise HandoffError("Artifact binding mismatch")
-        version = manifest["version"]
-        fields = {"version", "identity", "coverage", "omitted_entries", "files"}
-        if version == 2:
-            fields.add("git_objects")
-        if set(manifest) != fields:
-            raise HandoffError("Artifact binding mismatch")
-        if restore_git and version != 2:
-            raise HandoffError("Git provenance is required for the canonical workspace")
-        omitted = manifest.get("omitted_entries")
-        if (type(omitted) is not int or not 0 <= omitted <= MAX_TREE_ENTRIES
-                or manifest.get("coverage") != ("PARTIAL" if omitted else "REGULAR_BLOBS_ONLY")):
-            raise HandoffError("Invalid coverage metadata")
-        records = manifest.get("files")
-        if not isinstance(records, list) or len(records) > MAX_FILES:
-            raise HandoffError("Invalid manifest inventory")
-        expected = {"manifest.json"}
-        total = 0
-        paths, directories, spelling = set(), set(), {}
-        verified = []
-        for record in records:
-            if not isinstance(record, dict) or set(record) != {"path", "bytes", "sha256", "git_blob"}:
-                raise HandoffError("Invalid manifest record")
-            path = _path(record["path"])
-            name = "source/" + path
-            if name in expected or name not in names:
-                raise HandoffError("Duplicate or missing source")
-            expected.add(name)
-            _register_path(path, paths, directories, spelling)
+            archive = ZipFile(private)
+        except BadZipFile:
+            raise HandoffError("Malformed source archive") from None
+        with archive as z:
+            return _materialize_verified_archive(z, binding, destination, restore_git=restore_git)
+
+
+def _materialize_verified_archive(z, binding, destination, *, restore_git):
+    entries = z.infolist()
+    names = [entry.filename for entry in entries]
+    if len(entries) > MAX_FILES + MAX_TREE_ENTRIES + 2 or len(names) != len(set(names)):
+        raise HandoffError("Invalid artifact entry count")
+    for entry in entries:
+        if (entry.orig_filename != entry.filename or entry.is_dir()
+                or entry.compress_type != ZIP_STORED
+                or entry.flag_bits & 1
+                or entry.file_size > (MAX_MANIFEST_BYTES if entry.filename == "manifest.json" or entry.filename.startswith("git/")
+                                      else MAX_FILE_BYTES)
+                or (entry.external_attr >> 16) != 0o100400):
+            raise HandoffError("Unsupported artifact entry")
+    if "manifest.json" not in names:
+        raise HandoffError("Manifest missing")
+    try:
+        manifest = json.loads(z.read("manifest.json"), object_pairs_hook=_unique_object)
+    except (ValueError, UnicodeError, BadZipFile, RuntimeError, RecursionError):
+        raise HandoffError("Invalid source manifest") from None
+    if (not isinstance(manifest, dict) or type(manifest.get("version")) is not int
+            or manifest["version"] not in (1, 2) or manifest.get("identity") != binding):
+        raise HandoffError("Artifact binding mismatch")
+    version = manifest["version"]
+    fields = {"version", "identity", "coverage", "omitted_entries", "files"}
+    if version == 2:
+        fields.add("git_objects")
+    if set(manifest) != fields:
+        raise HandoffError("Artifact binding mismatch")
+    if restore_git and version != 2:
+        raise HandoffError("Git provenance is required for the canonical workspace")
+    omitted = manifest.get("omitted_entries")
+    if (type(omitted) is not int or not 0 <= omitted <= MAX_TREE_ENTRIES
+            or manifest.get("coverage") != ("PARTIAL" if omitted else "REGULAR_BLOBS_ONLY")):
+        raise HandoffError("Invalid coverage metadata")
+    records = manifest.get("files")
+    if not isinstance(records, list) or len(records) > MAX_FILES:
+        raise HandoffError("Invalid manifest inventory")
+    expected = {"manifest.json"}
+    total = 0
+    paths, directories, spelling = set(), set(), {}
+    verified = []
+    for record in records:
+        if not isinstance(record, dict) or set(record) != {"path", "bytes", "sha256", "git_blob"}:
+            raise HandoffError("Invalid manifest record")
+        path = _path(record["path"])
+        name = "source/" + path
+        if name in expected or name not in names:
+            raise HandoffError("Duplicate or missing source")
+        expected.add(name)
+        _register_path(path, paths, directories, spelling)
+        try:
+            data = z.read(name)
+        except (BadZipFile, RuntimeError, OSError):
+            raise HandoffError("Malformed source entry") from None
+        total += len(data)
+        if (total > MAX_SOURCE_BYTES or type(record["bytes"]) is not int
+                or len(data) != record["bytes"]
+                or hashlib.sha256(data).hexdigest() != record["sha256"]
+                or _blob_sha(data) != record["git_blob"]):
+            raise HandoffError("Source integrity mismatch")
+        verified.append((path, name, record["git_blob"]))
+    git_objects = {}
+    if version == 2:
+        object_types = manifest["git_objects"]
+        if (not isinstance(object_types, dict) or len(object_types) > MAX_TREE_ENTRIES + 1
+                or object_types.get(binding["commit"]) != "commit"):
+            raise HandoffError("Git provenance inventory does not match")
+        git_bytes = 0
+        for oid, kind in object_types.items():
+            if not _SHA.fullmatch(oid) or kind not in ("blob", "tree", "commit"):
+                raise HandoffError("Invalid Git provenance entry")
+            git_name = "git/" + oid
             try:
-                data = z.read(name)
-            except (BadZipFile, RuntimeError, OSError):
-                raise HandoffError("Malformed source entry") from None
-            total += len(data)
-            if (total > MAX_SOURCE_BYTES or type(record["bytes"]) is not int
-                    or len(data) != record["bytes"]
-                    or hashlib.sha256(data).hexdigest() != record["sha256"]
-                    or _blob_sha(data) != record["git_blob"]):
-                raise HandoffError("Source integrity mismatch")
-            verified.append((path, data, record["git_blob"]))
-        git_objects = {}
-        if version == 2:
-            object_types = manifest["git_objects"]
-            if (not isinstance(object_types, dict) or len(object_types) > MAX_TREE_ENTRIES + 1
-                    or object_types.get(binding["commit"]) != "commit"):
-                raise HandoffError("Git provenance inventory does not match")
-            git_bytes = 0
-            for oid, kind in object_types.items():
-                if not _SHA.fullmatch(oid) or kind not in ("blob", "tree", "commit"):
-                    raise HandoffError("Invalid Git provenance entry")
-                git_name = "git/" + oid
-                try:
-                    info = z.getinfo(git_name)
-                    git_bytes += info.file_size
-                    if git_bytes > MAX_GIT_OBJECT_BYTES:
-                        raise HandoffError("Git provenance exceeds its byte budget")
-                    object_bytes = _git_object(kind, z.read(info))
-                except (BadZipFile, KeyError, OSError, RuntimeError):
-                    raise HandoffError("Malformed Git provenance object") from None
-                if hashlib.sha1(object_bytes, usedforsecurity=False).hexdigest() != oid:
-                    raise HandoffError("Git provenance object digest does not match")
-                expected.add(git_name)
-                if restore_git:
-                    git_objects[oid] = object_bytes
-        if expected != set(names):
-            raise HandoffError("Undeclared artifact entries")
-        # Do not materialize any source until the entire inventory, bytes,
-        # coverage and name set have been verified.
-        if restore_git:
-            _restore_git(destination, binding["commit"], git_objects, verified, omitted)
-        for path, data, _ in verified:
-            target = destination / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("xb") as f:
-                f.write(data)
-            if os.name == "posix":
-                target.chmod(0o400)
+                info = z.getinfo(git_name)
+                git_bytes += info.file_size
+                if git_bytes > MAX_GIT_OBJECT_BYTES:
+                    raise HandoffError("Git provenance exceeds its byte budget")
+                object_bytes = _git_object(kind, z.read(info))
+            except (BadZipFile, KeyError, OSError, RuntimeError):
+                raise HandoffError("Malformed Git provenance object") from None
+            if hashlib.sha1(object_bytes, usedforsecurity=False).hexdigest() != oid:
+                raise HandoffError("Git provenance object digest does not match")
+            expected.add(git_name)
+            if restore_git:
+                git_objects[oid] = object_bytes
+    if expected != set(names):
+        raise HandoffError("Undeclared artifact entries")
+    # Do not materialize any source until the entire inventory, bytes,
+    # coverage and name set have been verified.
+    if restore_git:
+        _restore_git(destination, binding["commit"], git_objects, verified, omitted, z)
+    for path, name, _ in verified:
+        data = z.read(name)
+        target = destination / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as f:
+            f.write(data)
+        if os.name == "posix":
+            target.chmod(0o400)
     return manifest
 
 
-def _restore_git(destination, commit, git_objects, verified, expected_omitted):
+def _restore_git(destination, commit, git_objects, verified, expected_omitted, archive):
     """Restore data objects only. No inherited configuration, remotes, hooks or checkout."""
     git = destination / ".git"
     (git / "refs").mkdir(parents=True)
     (git / "objects").mkdir()
     (git / "HEAD").write_text(commit + "\n", encoding="ascii")
     (git / "shallow").write_text(commit + "\n", encoding="ascii")
-    blobs = {}
     paths = {}
-    for path, data, oid in verified:
-        blobs[oid] = _git_object("blob", data)
-        paths[path] = oid
-    for oid, data in {**git_objects, **blobs}.items():
+
+    def write_object(oid, data):
         target = git / "objects" / oid[:2] / oid[2:]
         target.parent.mkdir(exist_ok=True)
-        target.write_bytes(compress(data))
+        if not target.exists():
+            target.write_bytes(compress(data))
+
+    for oid, data in git_objects.items():
+        write_object(oid, data)
+    for path, name, oid in verified:
+        write_object(oid, _git_object("blob", archive.read(name)))
+        paths[path] = oid
 
     inventory = GitInventory(str(destination))
     remaining = MAX_TREE_ENTRIES

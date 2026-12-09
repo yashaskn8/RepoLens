@@ -377,8 +377,8 @@ def test_resource_bounds_exceeded_file_count():
 
 
 def test_resource_bounds_exceeded_total_size():
-    """Verify that exceeding MAX_TOTAL_SOURCE_BYTES raises ResourceLimitExceededError."""
-    custom_settings = Settings(MAX_TOTAL_SOURCE_BYTES=100)
+    """Verify that exceeding the acquisition budget raises ResourceLimitExceededError."""
+    custom_settings = Settings(MAX_ACQUIRED_REPOSITORY_BYTES=100)
     with tempfile.TemporaryDirectory() as ws:
         with open(os.path.join(ws, "big_file.py"), "w") as f:
             f.write("x" * 200)
@@ -683,3 +683,13 @@ def test_comparison_invalid_ref_errors_do_not_echo_untrusted_values():
         )
     assert payload not in str(failure.value)
     assert "sensitive-provider-canary" not in str(failure.value)
+
+
+def test_comparison_workspace_uses_independent_acquisition_budget(tmp_path):
+    settings = Settings(_env_file=None, MAX_FILE_SIZE_BYTES=16, MAX_TOTAL_SOURCE_BYTES=32,
+                        MAX_ACQUIRED_BLOB_BYTES=128, MAX_ACQUIRED_REPOSITORY_BYTES=256)
+    (tmp_path / "asset.bin").write_bytes(b"x" * 128)
+    validate_workspace_safety(str(tmp_path), settings)
+    (tmp_path / "asset.bin").write_bytes(b"x" * 129)
+    with pytest.raises(ResourceLimitExceededError, match="blob budget"):
+        validate_workspace_safety(str(tmp_path), settings)

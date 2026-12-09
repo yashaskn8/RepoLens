@@ -34,6 +34,7 @@ from app.ingestion.clone import (
     InvalidRepositoryURLError,
     RepositoryResourceLimitError,
     _run_clone_with_object_budget,
+    acquisition_byte_limits,
     safe_git_environment,
     validate_git_branch_name,
     validate_github_url,
@@ -119,7 +120,7 @@ class RepositorySnapshotService:
                     repository_dir=repository_dir or cwd or os.getcwd(),
                     cwd=cwd,
                     timeout_seconds=timeout,
-                    max_git_object_bytes=int(self.settings.MAX_GIT_OBJECT_BYTES),
+                    max_git_object_bytes=acquisition_byte_limits(self.settings)[2],
                 )
             except (CloneTimeoutError, RepositoryResourceLimitError) as exc:
                 raise SnapshotRehydrationError(
@@ -256,13 +257,14 @@ class RepositorySnapshotService:
                     raise SnapshotRehydrationError("Could not fetch the exact requested commit within the bounded ref policy.")
 
             try:
+                blob_limit, total_limit, object_limit = acquisition_byte_limits(self.settings)
                 validate_repository_tree_budget(
                     workspace_path,
                     cleaned_sha,
                     max_files=int(self.settings.MAX_REPO_FILES),
-                    max_file_bytes=int(self.settings.MAX_FILE_SIZE_BYTES),
-                    max_total_bytes=int(self.settings.MAX_TOTAL_SOURCE_BYTES),
-                    max_git_object_bytes=int(self.settings.MAX_GIT_OBJECT_BYTES),
+                    max_file_bytes=blob_limit,
+                    max_total_bytes=total_limit,
+                    max_git_object_bytes=object_limit,
                     timeout_seconds=min(int(timeout), 60),
                 )
             except RepositoryResourceLimitError as exc:
@@ -345,7 +347,7 @@ class RepositorySnapshotService:
         from app.artifacts.registry import ArtifactRegistry
         from app.artifacts.service import get_artifact_store
         from app.execution.context import current_claim
-        from app.execution.snapshot_handoff import MAX_BUNDLE_BYTES, identity, materialize_snapshot as extract_handoff
+        from app.execution.snapshot_handoff import copy_bounded_bundle, identity, materialize_snapshot as extract_handoff
         from app.models.execution import WorkAttemptModel, WorkItemModel
 
         metadata = scan.model_metadata if isinstance(scan.model_metadata, dict) else {}
@@ -387,11 +389,8 @@ class RepositorySnapshotService:
                         archive_dir = tempfile.mkdtemp(prefix="repolens_snapshot_zip_")
                         try:
                             archive_path = Path(archive_dir) / "source.zip"
-                            with store.get(record.payload_locator) as stream:
-                                raw = stream.read(MAX_BUNDLE_BYTES + 1)
-                            if len(raw) > MAX_BUNDLE_BYTES:
-                                raise SnapshotRehydrationError("Canonical source archive exceeds size bound.")
-                            archive_path.write_bytes(raw)
+                            with store.get(record.payload_locator) as stream, archive_path.open("xb") as output:
+                                copy_bounded_bundle(stream, output)
                             expected_binding = identity(
                                 tenant=tenant_id,
                                 job=str(attempt.id),
