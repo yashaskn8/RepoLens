@@ -71,3 +71,32 @@ async def test_intelligence_service_orchestration():
         symbols = evidence_store.get_symbols(file_path="app.py")
         assert len(symbols) == 1
         assert symbols[0].name == "compute"
+
+
+@pytest.mark.asyncio
+async def test_opt_in_passive_checks_overlap_and_preserve_outputs(tmp_path):
+    from threading import Barrier
+    barrier = Barrier(2)
+    (tmp_path / "app.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+    adapter = AsyncMock(spec=BaseScannerAdapter)
+    adapter.tool_name = "fixture"
+    adapter.scan.return_value = ScannerResult(tool="fixture", status=ToolStatus.COMPLETED)
+
+    def workflow(*args, **kwargs):
+        barrier.wait(timeout=5)
+        return ScannerResult(tool="repolens-workflow-security", status=ToolStatus.COMPLETED)
+
+    def supply(*args, **kwargs):
+        barrier.wait(timeout=5)
+        return ScannerResult(tool="chainbrain", status=ToolStatus.COMPLETED)
+
+    service = RepositoryIntelligenceService(scanner_adapters=[adapter])
+    with patch("app.analysis.service.analyze_workflow_repository", side_effect=workflow), patch(
+        "app.analysis.service.analyze_supply_chain_repository", side_effect=supply
+    ):
+        store = await service.analyze_repository(
+            str(tmp_path), "https://github.com/example/fixture", "a" * 40,
+            parallel_passive_checks=True,
+        )
+    assert store.scanner_results["repolens-workflow-security"].status == ToolStatus.COMPLETED
+    assert store.scanner_results["chainbrain"].status == ToolStatus.COMPLETED

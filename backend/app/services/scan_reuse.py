@@ -84,6 +84,19 @@ def exact_reuse_eligible(source: ScanModel, target: ScanModel) -> bool:
     )
 
 
+def _exact_finding_inventory_complete(source: ScanModel) -> bool:
+    metadata = source.model_metadata if isinstance(source.model_metadata, dict) else {}
+    summary = metadata.get("verification_summary")
+    if not isinstance(summary, dict):
+        return False
+    count = summary.get("canonical_confirmed_findings")
+    if type(count) is not int or count < 0:
+        return False
+    findings = list(source.findings or [])
+    canonical = sum(is_canonical_confirmed_finding(item, expected_commit_sha=source.commit_hash or "__missing_commit__") for item in findings)
+    return canonical == count
+
+
 def find_exact_reusable_scan(
     db: Session,
     *,
@@ -113,6 +126,7 @@ def find_exact_reusable_scan(
         if (
             metadata.get("analysis_authority_fingerprint") == authority_fingerprint
             and exact_reuse_eligible(scan, target_scan)
+            and _exact_finding_inventory_complete(scan)
         ):
             return scan
     return None
@@ -133,6 +147,7 @@ def copy_exact_verified_findings(
         or _recorded_authority(source_scan, "analysis_authority_fingerprint") != authority_fingerprint
         or _recorded_authority(target_scan, "analysis_authority_fingerprint") != authority_fingerprint
         or not exact_reuse_eligible(source_scan, target_scan)
+        or not _exact_finding_inventory_complete(source_scan)
     ):
         raise ValueError("Exact scan reuse requires matching recorded ownership, repository, commit and authority")
     copied = 0

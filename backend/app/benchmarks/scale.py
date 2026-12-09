@@ -15,7 +15,7 @@ import time
 import tracemalloc
 from typing import Iterable
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 
 from app.analysis.diff_engine import ChangeDiffEngine
@@ -227,6 +227,8 @@ def run_scale_benchmark(*, file_count: int, symbols_per_file: int = 1,
         "profile": {"symbols_per_file": symbols_per_file, "vendor_ratio": vendor_ratio,
                     "fanout": fanout, "scc_size": scc_size, "workspace_depth": workspace_depth,
                     "max_index_seconds": max_index_seconds}}
+    process_cpu_started = time.process_time()
+    total_started = time.perf_counter()
     tracemalloc.start()
     try:
         with _clock(metrics, "fixture_generation_seconds"):
@@ -242,6 +244,18 @@ def run_scale_benchmark(*, file_count: int, symbols_per_file: int = 1,
             inventory.close()
         metrics["discovery"] = {**discovery, "materialized_change_records": len(changes)}
         engine = create_engine("sqlite:///" + database.as_posix())
+        sql_stats = {"statements": 0, "completed_statements": 0, "execution_seconds": 0.0}
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def before_statement(conn, cursor, statement, parameters, context, executemany):
+            sql_stats["statements"] += 1
+            context._repolens_benchmark_started = time.perf_counter()
+
+        @event.listens_for(engine, "after_cursor_execute")
+        def after_statement(conn, cursor, statement, parameters, context, executemany):
+            sql_stats["completed_statements"] += 1
+            sql_stats["execution_seconds"] += time.perf_counter() - context._repolens_benchmark_started
+
         from app.models import Base
         Base.metadata.create_all(engine)
         session = sessionmaker(bind=engine)()
@@ -363,6 +377,12 @@ def run_scale_benchmark(*, file_count: int, symbols_per_file: int = 1,
         _, peak = tracemalloc.get_traced_memory()
         metrics["peak_python_allocation_bytes"] = peak
         metrics["peak_rss_bytes"] = _process_peak_rss_bytes()
+        metrics["resource_profile"] = {
+            "scope": "passive benchmark process only; subprocess CPU/RSS and SQL fetch time excluded",
+            "process_cpu_seconds": time.process_time() - process_cpu_started,
+            "wall_seconds": time.perf_counter() - total_started,
+            "sql": dict(sql_stats),
+        }
         warm.close()
         reopened.close()
         session.close()
