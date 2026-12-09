@@ -476,6 +476,10 @@ def _rejection_record(
         "file_path": file_path,
         "verdict": verdict.value,
         "reason": _bounded_text(reason, 2_000),
+        "source_tool": finding.source_tool,
+        "detector_id": finding.detector_id,
+        "reported_severity": finding.severity.value,
+        "category": finding.category,
     }
 
 
@@ -741,6 +745,46 @@ async def run_verifier_agent(
                     candidate, verdict=VerificationVerdict.REJECTED, reason=proof_error,
                 ))
                 continue
+
+        # Configuration checks require semantic deployment context; the
+        # scanner locator alone cannot establish effective configuration.
+        # Keep these observations visible but outside confirmed counts until
+        # a rule-specific proof engine is available.
+        if candidate.source_tool == "trivy" and candidate.category == "misconfiguration":
+            unresolved_without_model = True
+            reason = "Infrastructure scanner observation requires effective configuration and contextual severity verification."
+            candidate.verification_verdict = VerificationVerdict.POSSIBLE
+            candidate.verification_reason = reason
+            rejected_findings.append(_rejection_record(
+                candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason,
+            ))
+            continue
+
+        if (candidate.source_tool == "repolens-secret"
+                and str(candidate.detector_id or "").startswith("iac.security.hardcoded-")):
+            # Replay the exact lexical check over the attested source, not
+            # model-supplied prose or redacted evidence. This is not a test
+            # of whether a credential is currently valid or deployed.
+            from app.analysis.core import _hardcoded_credential_findings
+            matches = [
+                match for match in _hardcoded_credential_findings(
+                    attestation.file_path, attestation.code_snippet,
+                )
+                if match.detector_id == candidate.detector_id
+                and attestation.start_line + match.evidence.start_line - 1 == attestation.start_line
+            ]
+            if len(matches) != 1 or attestation.start_line != attestation.end_line:
+                rejected_findings.append(_rejection_record(
+                    candidate, verdict=VerificationVerdict.REJECTED,
+                    reason="Attested source does not establish the claimed fixed credential assignment.",
+                ))
+                continue
+            match = matches[0]
+            candidate.title = match.title
+            candidate.description = match.description
+            candidate.severity = match.severity
+            candidate.mitigation_guidance = match.mitigation
+            candidate.category = match.category
 
         # 2. Deduplicate against the canonical repository path/range so path
         # aliases cannot evade the publication boundary.
@@ -1066,7 +1110,7 @@ async def run_verifier_agent(
     verification_decision, revision_target_ids = resolve_verification_routing(
         rejected_findings,
         attested_candidate_ids,
-        has_infrastructure_failure=has_infrastructure_failure,
+        has_infrastructure_failure=has_infrastructure_failure or unresolved_without_model,
         has_missing_eval=has_missing_eval,
     )
 

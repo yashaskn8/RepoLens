@@ -868,3 +868,54 @@ async def test_unlocalized_scanner_observation_never_becomes_confirmed(
     assert result["rejected_findings"][0]["verdict"] == VerificationVerdict.POSSIBLE.value
     assert result["verification_decision"] == "uncertain"
     mock_router.generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["DETERMINISTIC", "HYBRID"])
+async def test_localized_infrastructure_observation_requires_semantic_proof(workspace_with_code, monkeypatch, mode):
+    from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "AI_EXECUTION_MODE", mode)
+    scan_id = str(uuid4())
+    finding = Finding(
+        scan_id=scan_id, title="Synthetic configuration observation",
+        description="A source location alone is not semantic proof",
+        severity=Severity.CRITICAL, category="misconfiguration",
+        evidences=[Evidence(file_path="auth.py", start_line=2, end_line=2)],
+        source_tool="trivy", detector_id="TEST-002", detector_kind="static_scanner",
+    )
+    router = AsyncMock()
+    router.generate.side_effect = AssertionError("Unsupported infrastructure claims must remain unresolved")
+    with patch("app.agents.verifier.get_llm_router", return_value=router):
+        result = await _run_verifier({
+            "scan_id": scan_id, "commit_hash": "feedface",
+            "repo_dir": workspace_with_code, "candidate_findings": [finding],
+        }, workspace_with_code)
+    assert not result["verified_findings"]
+    assert result["rejected_findings"][0]["verdict"] == "POSSIBLE"
+    assert result["rejected_findings"][0]["reported_severity"] == "CRITICAL"
+    assert result["verification_decision"] == "uncertain"
+    router.generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_core_secret_claim_is_replayed_against_attested_source(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text('SERVICE_API_KEY: "CHANGE_ME_SERVICE_API_KEY"\nDB_PASSWORD: "R7!zQ2mV9#kL4nT8"\n', encoding="utf-8")
+    scan_id = str(uuid4())
+    candidates = [
+        Finding(scan_id=scan_id, title="Synthetic secret claim", description="Fixture only",
+                severity=Severity.CRITICAL, category="secret",
+                evidences=[Evidence(file_path="config.yaml", start_line=line, end_line=line)],
+                source_tool="repolens-secret", detector_id=rule,
+                detector_kind="deterministic_secret")
+        for line, rule in [(1, "iac.security.hardcoded-service_api_key"),
+                           (2, "iac.security.hardcoded-db_password")]
+    ]
+    result = await _run_verifier({
+        "scan_id": scan_id, "commit_hash": "feedface", "repo_dir": str(tmp_path),
+        "candidate_findings": candidates,
+    }, str(tmp_path))
+    assert len(result["verified_findings"]) == 1
+    assert result["verified_findings"][0].detector_id == "iac.security.hardcoded-db_password"
+    assert result["verified_findings"][0].severity == Severity.HIGH
+    assert result["rejected_findings"][0]["verdict"] == "REJECTED"
