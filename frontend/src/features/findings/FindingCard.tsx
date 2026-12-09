@@ -1,4 +1,5 @@
 import React from 'react';
+import Link from 'next/link';
 import { Finding } from '@/types/domain';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
@@ -154,6 +155,9 @@ export const FindingCard: React.FC<FindingCardProps> = ({
 
       {/* Remediation Lifecycle Action Button */}
       <div style={{ display: 'flex', justifyContent: 'flex-end', paddingTop: '0.5rem', borderTop: '1px solid var(--border-subtle)' }}>
+        {process.env.NEXT_PUBLIC_DEEPRESOLVE_PREVIEW_ENABLED === 'true' && finding.verification_verdict === 'CONFIRMED' && (
+          <Link href={'/deepresolve?findingId=' + encodeURIComponent(finding.id)} style={{ marginRight: '0.75rem' }}>Resolve Issue (DeepResolve preview)</Link>
+        )}
         <Button
           variant={isExpanded ? 'secondary' : 'glow'}
           size="sm"

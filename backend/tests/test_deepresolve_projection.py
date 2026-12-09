@@ -81,3 +81,14 @@ def test_malformed_graph_kind_and_projection():
     args["graph"]["nodes"][0]["kind"] = []
     assert "INVALID_GRAPH" in investigate(**args)["limitations"]
     assert "INVALID_PROJECTION" in investigate(**{**case(), "graph": []})["limitations"]
+
+
+def test_current_detector_identity_and_both_grounded_locations():
+    args = case()
+    args["detector_id"] = "contract:req"
+    args["locations"] = (Location("api.py", 8, 8), Location("client.ts", 3, 3))
+    assert investigate(**args)["status"] == "RECORDED_STATIC_MISMATCH"
+    args["locations"] = (Location("api.py", 9, 9), Location("client.ts", 3, 3))
+    assert "BACKEND_EVIDENCE_MISMATCH" in investigate(**args)["limitations"]
+    args["locations"] = (Location("client.ts", 3, 3),)
+    assert investigate(**args)["root_cause"] is None

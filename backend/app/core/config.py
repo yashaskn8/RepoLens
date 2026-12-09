@@ -231,6 +231,7 @@ class Settings(BaseSettings):
     AI_ECONOMY_QUALITY_MAX_CLOUD_TOKENS: int = 100_000
 
     # Bounded Evidence Investigator rollout and hard v1 limits.
+    DEEPRESOLVE_PREVIEW_ENABLED: bool = False
     AGENT_INVESTIGATOR_ENABLED: bool = False
     AGENT_INVESTIGATOR_MAX_TARGETS: int = Field(default=4, ge=1, le=4)
     AGENT_INVESTIGATOR_MAX_STEPS: int = Field(default=6, ge=1, le=6)

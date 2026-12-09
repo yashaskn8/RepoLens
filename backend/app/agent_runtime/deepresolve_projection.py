@@ -130,28 +130,28 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
     if (contract.get("schema_version") != "1.0" or not isinstance(matches, list) or len(matches) > MAX_MATCHES):
         limitations.add("CONTRACT_UNAVAILABLE_OR_LIMITED")
         return finish()
-    if detector_kind != "contract_matcher" or source_tool != "route_contract" or len(locations) != 1:
+    if detector_kind != "contract_matcher" or source_tool != "route_contract" or len(locations) not in (1, 2):
         limitations.add("NO_QUALIFIED_CAUSE_RULE")
         return finish()
-    location = locations[0]
     eligible = []
     for i, m in enumerate(matches):
         if not isinstance(m, dict):
             limitations.add("INVALID_CONTRACT")
             return finish()
-        if (m.get("frontend_file") == location.file_path and type(m.get("frontend_line")) is int
-                and m["frontend_line"] == location.start_line):
-            eligible.append((i, m))
+        for location in locations:
+            if (m.get("frontend_file") == location.file_path and type(m.get("frontend_line")) is int
+                    and m["frontend_line"] == location.start_line and location.start_line == location.end_line):
+                eligible.append((i, m, location))
     if len(eligible) != 1:
         limitations.add("AMBIGUOUS_CONTRACT")
         return finish()
-    i, m = eligible[0]
+    i, m, location = eligible[0]
     if m.get("status") != "METHOD_MISMATCH":
         limitations.add("NO_QUALIFIED_CAUSE_RULE")
         return finish()
     method, url = m.get("frontend_method"), m.get("frontend_url")
     if (not isinstance(method, str) or method not in METHODS or not isinstance(url, str)
-            or len(url) > 512 or detector_id != f"route_contract:{location.file_path}:{method}:{url}"):
+            or len(url) > 512):
         limitations.add("DETECTOR_MISMATCH")
         return finish()
     route_ids, backend_methods = m.get("matched_route_ids"), m.get("matched_backend_methods")
@@ -164,6 +164,16 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
     req_id = m.get("frontend_request_id")
     if not isinstance(req_id, str):
         limitations.add("CONTRACT_GRAPH_MISMATCH")
+        return finish()
+    canonical_detector = detector_id == f"contract:{req_id}"
+    legacy_detector = detector_id == f"route_contract:{location.file_path}:{method}:{url}"
+    if not (canonical_detector or (legacy_detector and len(locations) == 1)):
+        limitations.add("DETECTOR_MISMATCH")
+        return finish()
+    if canonical_detector and (len(locations) != 2 or not any(
+            e != location and e.file_path == m.get("backend_file")
+            and e.start_line == e.end_line == m.get("backend_line") for e in locations)):
+        limitations.add("BACKEND_EVIDENCE_MISMATCH")
         return finish()
     req, route = by_id.get(req_id), by_id.get(route_ids[0])
     rm = route.get("metadata") if route else None

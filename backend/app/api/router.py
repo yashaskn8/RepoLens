@@ -6,6 +6,7 @@ from app.api.routes import (
     auth,
     change_analysis,
     deliveries,
+    deepresolve,
     findings,
     github_app,
     health,
@@ -27,6 +28,7 @@ api_router.include_router(scans.router)
 api_router.include_router(jobs.router)
 api_router.include_router(reports.router)
 api_router.include_router(findings.router)
+api_router.include_router(deepresolve.router)
 api_router.include_router(patches.router)
 api_router.include_router(deliveries.router)
 api_router.include_router(change_analysis.router)
