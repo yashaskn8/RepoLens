@@ -64,3 +64,54 @@ def test_certificate_rejects_bad_path_context_and_digest():
     bad = deepcopy(result)
     bad['sites'][0]['file_path'] = '../other.py'
     assert not validate_certificate(bad, 'main.py', 5, digest)
+
+
+def test_cross_module_branch_definitions_and_control_dependencies():
+    files = {'main.py': b'from helper import choose\ndef f(x):\n    y = choose(x)\n    return y\n',
+             'helper.py': b'def choose(x):\n    if x > 0:\n        y = x + 1\n    else:\n        y = x - 1\n    return y\n'}
+    result = slice_at(files, line=4)
+    assert result['control_flow'] == 'BOUNDED_BRANCH_UNION'
+    assert {s['line'] for s in result['sites'] if s['file_path'] == 'helper.py'} == {2, 3, 5, 6}
+    from app.agent_runtime.deepresolve_module_slice import validate_certificate
+    assert validate_certificate(result, 'main.py', 4, result['files']['main.py']['sha256'])
+    assert not validate_certificate({**result, 'control_flow': 'EXACT_RUNTIME_PATH'}, 'main.py', 4, result['files']['main.py']['sha256'])
+
+
+def test_early_return_excludes_later_definition_on_that_path():
+    files = {'main.py': b'from helper import inc\ndef f(x):\n    if x:\n        return inc(x)\n    y = inc(x)\n    return y\n',
+             'helper.py': FILES['helper.py']}
+    result = slice_at(files, line=6)
+    assert result['control_flow'] == 'BOUNDED_BRANCH_UNION'
+    assert {s['line'] for s in result['sites'] if s['file_path'] == 'main.py'} == {1, 3, 5, 6}
+    assert all(s['context'] == [['main.py', 5, 8]] for s in result['sites'] if s['file_path'] == 'helper.py')
+    result = slice_at(files, line=4)
+    assert {s['line'] for s in result['sites'] if s['file_path'] == 'main.py'} == {1, 3, 4}
+
+
+def test_callee_early_returns_preserve_both_return_dependencies():
+    files = {'main.py': b'from helper import inc\ndef f(x):\n    return inc(x)\n',
+             'helper.py': b'def inc(x):\n    if x:\n        return x + 1\n    return x - 1\n'}
+    result = slice_at(files, line=3)
+    assert {s['line'] for s in result['sites'] if s['file_path'] == 'helper.py'} == {2, 3, 4}
+
+
+def test_branch_condition_call_records_its_own_context():
+    files = {'main.py': b'from helper import inc\ndef f(x):\n    if inc(x) > 0:\n        y = 1\n    else:\n        y = 2\n    return y\n', 'helper.py': FILES['helper.py']}
+    result = slice_at(files, line=7)
+    assert {s['line'] for s in result['sites'] if s['file_path'] == 'main.py'} == {1, 3, 4, 6, 7}
+    assert all(s['context'] == [['main.py', 3, 7]] for s in result['sites'] if s['file_path'] == 'helper.py')
+
+
+def test_unbound_branch_and_unsupported_branch_abstain():
+    entry = b'from helper import inc\ndef f(x):\n    return inc(x)\n'
+    for helper in (b'def inc(x):\n    if x:\n        y = 1\n    return y\n',
+                   b'def inc(x):\n    if x:\n        return 1\n    return unknown(x)\n',
+                   b'def inc(x):\n    if x:\n        return 1\n    pass\n'):
+        assert not slice_at({'main.py': entry, 'helper.py': helper}, line=3)
+
+
+def test_cross_module_branch_budget_abstains(monkeypatch):
+    monkeypatch.setattr('app.agent_runtime.deepresolve_module_slice.MAX_BRANCH_STATES', 1)
+    files = {'main.py': b'from helper import inc\ndef f(x):\n    return inc(x)\n',
+             'helper.py': b'def inc(x):\n    if x:\n        return 1\n    return 2\n'}
+    assert not slice_at(files, line=3)

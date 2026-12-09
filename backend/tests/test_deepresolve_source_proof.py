@@ -106,3 +106,18 @@ def test_assertion_witness_is_conditional_and_assumptions_are_explicit():
     assert witness['code'] == 'ASSERTION_FAILED' and witness['inputs'][0] ** 2 == 18769
     assert 'ASSERTIONS_ENABLED_ASSUMPTION' in result['limitations']
     assert 'NO_INCIDENT_CAUSALITY' in result['limitations']
+
+
+def test_branch_union_certificate_is_explicitly_navigation_only():
+    files = {'a.py': b'from helper import inc\ndef f(x):\n    return inc(x)\n',
+             'helper.py': b'def inc(x):\n    if x:\n        return x + 1\n    return x - 1\n'}
+    ev = evidence()
+    ev.code_snippet = '    return inc(x)'
+    ev.context_notes = json.dumps({**json.loads(ev.context_notes), 'file_sha256': digest(files['a.py']),
+                                   'snippet_sha256': digest(ev.code_snippet.encode())})
+    record = build_proof(files['a.py'], ev, revision=REV, detector_kind='other', source_tool='other', detector_id='other',
+                         module_loader=files.get, module_exists=files.__contains__)
+    result = apply(record)
+    assert result['cross_module_slice']['control_flow'] == 'BOUNDED_BRANCH_UNION'
+    assert 'BRANCH_UNION_NOT_FEASIBILITY_PROOF' in result['limitations']
+    assert result['root_cause'] is None

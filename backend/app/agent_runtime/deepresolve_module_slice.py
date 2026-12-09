@@ -1,4 +1,4 @@
-"""Closed-world, bounded cross-module Python value-dependence navigation.
+"""Closed-world, bounded cross-module Python value/control-dependence navigation.
 
 The resolver assumes repository-root imports, not the runtime import environment.
 No target source is executed. Unsupported modules or bindings abstain.
@@ -13,6 +13,7 @@ from app.agent_runtime.deepresolve_slice import MAX_AST, MAX_DEPTH, MAX_SITES, M
 MAX_FILES = 8
 MAX_BYTES = 4 * MAX_SOURCE
 MAX_LOOKUPS = 32
+MAX_BRANCH_STATES = 32
 
 
 def valid_path(path):
@@ -36,7 +37,7 @@ def cross_module_slice(entry, anchor, *, load, exists):
     if not valid_path(entry) or type(anchor) is not int or anchor < 1:
         return None
     files, modules, presence = {}, {}, {}
-    steps = total_bytes = 0
+    steps = total_bytes = branch_states = 0
 
     def tick():
         nonlocal steps
@@ -148,6 +149,7 @@ def cross_module_slice(entry, anchor, *, load, exists):
         raise Unsupported()
 
     def run(path, fn, args, context, stack, target=None):
+        nonlocal branch_states
         tick()
         key = (path, fn.name)
         if key in stack or len(context) > MAX_DEPTH:
@@ -156,30 +158,36 @@ def cross_module_slice(entry, anchor, *, load, exists):
         names = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args)]
         if len(names) != len(args) or len(names) > 32 or len(set(names)) != len(names) or set(names) & bindings.keys():
             raise Unsupported()
-        env = dict(zip(names, args))
-        for stmt in fn.body:
+        statements = [stmt for stmt in ast.walk(fn) if isinstance(stmt, ast.stmt) and stmt is not fn]
+        if len({stmt.lineno for stmt in statements}) != len(statements):
+            raise Unsupported()
+        for stmt in statements:
             if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
                 if stmt.targets[0].id in bindings:
                     raise Unsupported()
+            elif isinstance(stmt, (ast.If, ast.Pass)):
+                pass
             elif isinstance(stmt, ast.Return) and stmt.value is not None:
                 pass
             elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
                 pass
             else:
                 raise Unsupported()
-        if not fn.body or not isinstance(fn.body[-1], ast.Return) or any(isinstance(s, ast.Return) for s in fn.body[:-1]):
-            raise Unsupported()
 
-        def value(node):
+        def value(node, env):
             tick()
             if isinstance(node, ast.Constant) and type(node.value) in (int, float, str, bool, type(None)):
                 return frozenset()
             if isinstance(node, ast.Name) and node.id in env:
                 return env[node.id]
             if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Not)):
-                return value(node.operand)
+                return value(node.operand, env)
             if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)):
-                return combine(value(node.left), value(node.right))
+                return combine(value(node.left, env), value(node.right, env))
+            if isinstance(node, ast.Compare) and all(isinstance(op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Is, ast.IsNot)) for op in node.ops):
+                return combine(*(value(child, env) for child in (node.left, *node.comparators)))
+            if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
+                return combine(*(value(child, env) for child in node.values))
             if isinstance(node, ast.Call) and not node.keywords:
                 if isinstance(node.func, ast.Name):
                     name, member = node.func.id, None
@@ -190,35 +198,62 @@ def cross_module_slice(entry, anchor, *, load, exists):
                 if name in env:
                     raise Unsupported()
                 dest, callee, trail = follow(path, name, member, context)
-                inputs = [value(arg) for arg in node.args]
+                inputs = [value(arg, env) for arg in node.args]
                 return combine(trail, run(dest, callee, inputs, (*context, (path, node.lineno, node.col_offset)),
                                           (*stack, key)), frozenset({ModuleSite(path, node.lineno, context)}))
             raise Unsupported()
 
-        for stmt in fn.body:
-            tick()
-            if isinstance(stmt, ast.Expr):
-                continue
-            deps = combine(value(stmt.value), frozenset({ModuleSite(path, stmt.lineno, context)}))
-            if stmt.lineno == target:
-                return deps
-            if isinstance(stmt, ast.Return):
-                if target is not None:
+        outcomes = []
+        pending = [(tuple(fn.body), dict(zip(names, args)), frozenset())]
+        while pending:
+            body, env, control = pending.pop()
+            while body:
+                tick()
+                stmt, body = body[0], body[1:]
+                site = frozenset({ModuleSite(path, stmt.lineno, context)})
+                if isinstance(stmt, ast.If):
+                    deps = combine(value(stmt.test, env), site, control)
+                    if stmt.lineno == target:
+                        outcomes.append(deps)
+                        break
+                    branch_states += 2
+                    if branch_states > MAX_BRANCH_STATES:
+                        raise Unsupported()
+                    # No feasibility proof: retain both syntactic branches.
+                    # Keeping separate environments avoids merging definitions
+                    # from an uninitialized or terminated predecessor.
+                    pending.append((tuple(stmt.orelse) + body, env.copy(), deps))
+                    body, control = tuple(stmt.body) + body, deps
+                    continue
+                if isinstance(stmt, (ast.Expr, ast.Pass)):
+                    if stmt.lineno == target:
+                        outcomes.append(combine(site, control))
+                        break
+                    continue
+                deps = combine(value(stmt.value, env), site, control)
+                if stmt.lineno == target or isinstance(stmt, ast.Return):
+                    if target is None or stmt.lineno == target:
+                        outcomes.append(deps)
+                    break
+                env[stmt.targets[0].id] = deps
+            else:
+                if target is None:
+                    # Implicit None returns are not modeled.
                     raise Unsupported()
-                return deps
-            env[stmt.targets[0].id] = deps
-        raise Unsupported()
+        if not outcomes:
+            raise Unsupported()
+        return combine(*outcomes)
 
     try:
         owners = [node for kind, node, _, _ in module(entry).values() if kind == 'function'
-                  and any(stmt.lineno == anchor for stmt in node.body)]
+                  and any(isinstance(stmt, ast.stmt) and stmt is not node and stmt.lineno == anchor for stmt in ast.walk(node))]
         if len(owners) != 1:
             return None
         fn = owners[0]
         sites = sorted(run(entry, fn, [frozenset()] * (len(fn.args.posonlyargs) + len(fn.args.args)), (), (), anchor))
         if not any(site.path != entry for site in sites):
             return None
-        return {'files': files, 'sites': [{'file_path': site.path, 'line': site.line,
+        return {**({'control_flow': 'BOUNDED_BRANCH_UNION'} if branch_states else {}), 'files': files, 'sites': [{'file_path': site.path, 'line': site.line,
                                           'context': [list(call) for call in site.context]} for site in sites]}
     except (Unsupported, OSError, RuntimeError, SyntaxError, ValueError, TypeError, KeyError, RecursionError):
         return None
@@ -227,6 +262,8 @@ def cross_module_slice(entry, anchor, *, load, exists):
 def validate_certificate(certificate, entry, anchor, digest):
     """Validate structure and call-site references before displaying recorded sites."""
     if not isinstance(certificate, dict):
+        return False
+    if 'control_flow' in certificate and certificate['control_flow'] != 'BOUNDED_BRANCH_UNION':
         return False
     files, sites = certificate.get('files'), certificate.get('sites')
     if not isinstance(files, dict) or not 2 <= len(files) <= MAX_FILES or not isinstance(sites, list) or not 1 <= len(sites) <= MAX_SITES:

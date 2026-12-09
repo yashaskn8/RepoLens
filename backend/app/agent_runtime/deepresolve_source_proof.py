@@ -168,6 +168,9 @@ def apply_proof(result, proof, *, expected, location, detector_kind, source_tool
     if validate_certificate(cross, location.file_path, location.start_line, proof["file_sha256"]):
         result["cross_module_slice"] = {"sites": cross["sites"], "ref": finding_ref + ":source_proof",
                                         "kind": "CLOSED_WORLD_PYTHON_VALUE_DEPENDENCE"}
+        if cross.get("control_flow") == "BOUNDED_BRANCH_UNION":
+            result["cross_module_slice"]["control_flow"] = cross["control_flow"]
+            result["limitations"] = sorted(set(result["limitations"]) | {"BRANCH_UNION_NOT_FEASIBILITY_PROOF"})
     witness = proof.get("path_witness")
     if valid_witness(witness, location.start_line, proof["line_count"]):
         result["conditional_failure"] = {**witness, "file_path": location.file_path,
