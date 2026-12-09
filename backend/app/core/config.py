@@ -385,6 +385,8 @@ class Settings(BaseSettings):
     # Shared execution authority and resource governance
     # Local process separation is opt-in; production retains its qualified broker.
     EXECUTION_ROLE: Literal["embedded", "api", "worker"] = "embedded"
+    # Opt-in two-way passive stage concurrency; no shared SQL session across tasks.
+    ANALYSIS_PARALLEL_PASSIVE_CHECKS: bool = False
     EXECUTION_LEASE_SECONDS: int = 300
     EXECUTION_RECOVERY_INTERVAL_SECONDS: int = 30
     EXECUTION_MAX_ATTEMPTS: int = 3

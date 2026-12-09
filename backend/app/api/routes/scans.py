@@ -37,6 +37,7 @@ from app.api.event_cursor import MAX_EVENT_CURSOR, parse_event_cursor
 from app.api.idempotency import idempotency_identity
 from app.context.runtime import ScanIntelligenceRuntime
 from app.core.config import get_settings
+from app.execution.cooperative import check_stop_requested
 from app.core.database import SessionLocal, get_db
 from app.core.schema_readiness import missing_scan_storage_tables
 from app.execution.application import (
@@ -337,6 +338,7 @@ async def execute_background_scan(
             resolved_branch_or_ref=resolved_branch,
             persistent_index=persistent_index,
             on_stage=report_analysis_stage,
+            **({"parallel_passive_checks": True} if get_settings().ANALYSIS_PARALLEL_PASSIVE_CHECKS else {}),
             **({"external_scanner_run": run_isolated_scanners} if isolated is not None else {}),
         )
         if evidence_store.persistent_index is persistent_index:
@@ -588,7 +590,7 @@ async def execute_background_scan(
             # Carry the source's recorded architecture and verification coverage;
             # the reuse path did not run the specialists again.
             source_meta = reusable_scan.model_metadata or {}
-            for key in ("architecture_overview", "architecture_intelligence", "languages", "frameworks", "candidate_selection_coverage", "index_authority"):
+            for key in ("architecture_overview", "architecture_intelligence", "languages", "frameworks", "candidate_selection_coverage", "index_authority", "unresolved_verification"):
                 if key in source_meta:
                     graph_meta[key] = source_meta[key]
             graph_meta["workflow_completion_status"] = "COMPLETED"
@@ -686,7 +688,9 @@ async def execute_background_scan(
             return
 
         # 7. Persist verified findings into database (idempotent, no duplicates on resume)
-        existing_finding_models = db.query(FindingModel).filter(FindingModel.scan_id == scan_id).all()
+        existing_finding_models = (db.query(FindingModel)
+            .options(selectinload(FindingModel.evidences))
+            .filter(FindingModel.scan_id == scan_id).all())
         existing_findings_by_id = {str(existing.id): existing for existing in existing_finding_models}
         existing_finding_ids = set(existing_findings_by_id)
         existing_canonical_count = sum(
@@ -698,6 +702,7 @@ async def execute_background_scan(
         newly_persisted_findings: list[Finding] = []
         excluded_candidate_keys: set[str] = set()
         for index, item in enumerate(raw_verified_findings):
+            check_stop_requested()
             try:
                 f = Finding.model_validate(item) if isinstance(item, dict) else item
                 verdict = getattr(f.verification_verdict, "value", f.verification_verdict)
@@ -853,6 +858,7 @@ async def execute_background_scan(
         unresolved_observations = []
         unresolved_identities = set()
         for index, item in enumerate(final_state.get("rejected_findings", []) or []):
+            check_stop_requested()
             if isinstance(item, dict):
                 candidate_id = item.get("finding_id") or item.get("id")
                 if item.get("verdict") == "POSSIBLE":

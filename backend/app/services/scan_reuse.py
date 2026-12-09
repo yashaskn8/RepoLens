@@ -49,7 +49,8 @@ def complete_scanner_observation(results: Any) -> str | None:
         return None
     observations = []
     for name, result in sorted(results.items()):
-        if getattr(result.status, "value", result.status) != "COMPLETED":
+        if (getattr(result.status, "value", result.status) != "COMPLETED"
+                or result.tool != name or result.error_message):
             return None
         findings = []
         for finding in result.findings:
@@ -65,6 +66,14 @@ def exact_reuse_eligible(source: ScanModel, target: ScanModel) -> bool:
     source_meta = source.model_metadata if isinstance(source.model_metadata, dict) else {}
     target_meta = target.model_metadata if isinstance(target.model_metadata, dict) else {}
     observed = source_meta.get("complete_scanner_observation")
+    # A completed workflow may still contain unresolved or excluded claims.
+    # Reuse must not turn incomplete verification into an apparently clean scan.
+    unresolved = source_meta.get("unresolved_verification")
+    summary = source_meta.get("verification_summary")
+    if unresolved is not None and (not isinstance(unresolved, dict) or unresolved.get("count") != 0 or unresolved.get("observations") or unresolved.get("truncated")):
+        return False
+    if summary is not None and (not isinstance(summary, dict) or summary.get("excluded_noncanonical_findings") != 0):
+        return False
     return bool(
         source_meta.get("workflow_completion_status") == "COMPLETED"
         and source_meta.get("graph_complete") is True
@@ -73,6 +82,19 @@ def exact_reuse_eligible(source: ScanModel, target: ScanModel) -> bool:
         and observed
         and observed == target_meta.get("complete_scanner_observation")
     )
+
+
+def _exact_finding_inventory_complete(source: ScanModel) -> bool:
+    metadata = source.model_metadata if isinstance(source.model_metadata, dict) else {}
+    summary = metadata.get("verification_summary")
+    if not isinstance(summary, dict):
+        return False
+    count = summary.get("canonical_confirmed_findings")
+    if type(count) is not int or count < 0:
+        return False
+    findings = list(source.findings or [])
+    canonical = sum(is_canonical_confirmed_finding(item, expected_commit_sha=source.commit_hash or "__missing_commit__") for item in findings)
+    return canonical == count
 
 
 def find_exact_reusable_scan(
@@ -104,6 +126,7 @@ def find_exact_reusable_scan(
         if (
             metadata.get("analysis_authority_fingerprint") == authority_fingerprint
             and exact_reuse_eligible(scan, target_scan)
+            and _exact_finding_inventory_complete(scan)
         ):
             return scan
     return None
@@ -124,6 +147,7 @@ def copy_exact_verified_findings(
         or _recorded_authority(source_scan, "analysis_authority_fingerprint") != authority_fingerprint
         or _recorded_authority(target_scan, "analysis_authority_fingerprint") != authority_fingerprint
         or not exact_reuse_eligible(source_scan, target_scan)
+        or not _exact_finding_inventory_complete(source_scan)
     ):
         raise ValueError("Exact scan reuse requires matching recorded ownership, repository, commit and authority")
     copied = 0

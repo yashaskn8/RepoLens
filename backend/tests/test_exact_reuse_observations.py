@@ -32,3 +32,28 @@ def test_complete_observation_rejects_unavailable_tools():
     assert complete_scanner_observation({"a": a, "b": b}) != complete_scanner_observation({"a": a})
     assert complete_scanner_observation({"a": ScannerResult(tool="a", status=ToolStatus.UNAVAILABLE)}) is None
     assert complete_scanner_observation({}) is None
+
+
+def test_partial_scanner_diagnostic_cannot_enter_exact_reuse():
+    result = ScannerResult(tool="a", status=ToolStatus.COMPLETED, error_message="Partial coverage")
+    assert complete_scanner_observation({"a": result}) is None
+    assert complete_scanner_observation({"different": ScannerResult(tool="a", status=ToolStatus.COMPLETED)}) is None
+
+
+def test_unresolved_or_excluded_claims_prevent_exact_reuse():
+    assert not exact_reuse_eligible(_scan(unresolved_verification={"count": 1, "observations": []}), _scan())
+    assert not exact_reuse_eligible(_scan(verification_summary={"excluded_noncanonical_findings": 1}), _scan())
+    assert not exact_reuse_eligible(_scan(unresolved_verification={"count": 0, "truncated": True}), _scan())
+    assert exact_reuse_eligible(_scan(unresolved_verification={"count": 0, "observations": [], "truncated": False},
+                                    verification_summary={"excluded_noncanonical_findings": 0}), _scan())
+
+
+def test_exact_reuse_requires_recorded_finding_inventory(monkeypatch):
+    from app.services import scan_reuse
+    monkeypatch.setattr(scan_reuse, "is_canonical_confirmed_finding", lambda *args, **kwargs: True)
+    scan = _scan(verification_summary={"canonical_confirmed_findings": 2})
+    scan.commit_hash = "a" * 40
+    scan.findings = [object()]
+    assert not scan_reuse._exact_finding_inventory_complete(scan)
+    scan.findings.append(object())
+    assert scan_reuse._exact_finding_inventory_complete(scan)

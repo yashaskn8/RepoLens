@@ -32,6 +32,7 @@ from app.atomic_claims import (
 )
 from langgraph.runtime import Runtime
 from app.core.config import get_settings
+from app.execution.cooperative import check_stop_requested
 
 
 _DETERMINISTIC_DETECTOR_KINDS = frozenset({
@@ -327,6 +328,7 @@ def _attest_repository_evidence(
     persistent_index=None,
     indexed_files: dict[str, tuple[FileEntry, bytes] | None] | None = None,
     tenant_id: str = "",
+    manifest_lookup: dict[str, FileEntry] | None = None,
 ) -> Tuple[Optional[_SourceAttestation], str]:
     """Validate a locator and bind it to exact bytes from the checked repository."""
     if not repo_dir or not rel_path or manifest is None:
@@ -345,12 +347,12 @@ def _attest_repository_evidence(
     manifest_revision = str(getattr(manifest, "commit_sha", None) or getattr(manifest, "commit_hash", ""))
     if not commit_hash or manifest_revision.casefold() != str(commit_hash).casefold():
         return None, "Repository evidence manifest does not match the active snapshot revision."
-    file_entry = next(
-        (
-            entry for entry in getattr(manifest, "files", [])
-            if str(getattr(entry, "path", "")).replace("\\", "/") == canonical_path
-        ),
-        None,
+    file_entry = (
+        manifest_lookup.get(canonical_path) if manifest_lookup is not None else next(
+            (entry for entry in getattr(manifest, "files", [])
+             if str(getattr(entry, "path", "")).replace("\\", "/") == canonical_path),
+            None,
+        )
     )
     max_file_bytes = int(get_settings().MAX_FILE_SIZE_BYTES)
     source_bytes = None
@@ -685,15 +687,20 @@ async def run_verifier_agent(
 
     persistent_index = _active_attestation_index(state, evidence_store, repo_dir, commit_hash)
     indexed_files: dict[str, tuple[FileEntry, bytes] | None] = {}
+    manifest_lookup = {}
+    for entry in getattr(active_manifest, "files", []):
+        # Retain the first matching entry, just as the previous linear lookup.
+        manifest_lookup.setdefault(str(entry.path).replace("\\", "/"), entry)
 
     def attest(path, start_line, end_line):
         return _attest_repository_evidence(
             repo_dir, path, start_line, end_line, commit_hash, active_manifest,
             persistent_index=persistent_index, indexed_files=indexed_files,
             tenant_id=str(state.get("tenant_id") or ""),
+            manifest_lookup=manifest_lookup,
         )
 
-    from app.analysis.config_context import LocalDeploymentContext, contextual_workload_note, normalize_rule_id
+    from app.analysis.config_context import ContextUnknown, LocalDeploymentContext, contextual_workload_note, normalize_rule_id
 
     def read_attested_config(path):
         source, _ = attest(path, 1, 1)
@@ -714,6 +721,8 @@ async def run_verifier_agent(
     # publication path still independently attests evidence on every claim.
     pin_indexes = {}
     advisory_results = {}
+    # Derived redacted observations only; fresh attestation remains required.
+    secret_replays = {}
     unresolved_without_model = False
     seen_signatures: Set[tuple] = set()
     attested_candidate_ids: Set[str] = set()
@@ -723,6 +732,7 @@ async def run_verifier_agent(
     # Phase 1: Deterministic Verification & Deduplication
     # =========================================================================
     for candidate in candidate_findings:
+        check_stop_requested()
         evidence = candidate.evidences[0] if candidate.evidences else None
         if not evidence or not evidence.file_path:
             rejected_findings.append({
@@ -836,21 +846,35 @@ async def run_verifier_agent(
             # model-supplied prose or redacted evidence. This is not a test
             # of whether a credential is currently valid or deployed.
             from app.analysis.core import _hardcoded_credential_findings
-            if Path(attestation.file_path).suffix.lower() in {".yaml", ".yml"}:
-                from app.analysis.config_context import ContextUnknown, scalar_assignments
+            replay_key = (attestation.file_path, hashlib.sha256(
+                attestation.source_text.encode("utf-8")
+            ).hexdigest())
+            if replay_key in secret_replays:
+                replay = secret_replays[replay_key]
+            else:
+                replay = None
                 try:
-                    scalar_assignments(attestation.source_text)
+                    assignments = None
+                    if Path(attestation.file_path).suffix.lower() in {".yaml", ".yml"}:
+                        from app.analysis.config_context import scalar_assignments
+                        assignments = scalar_assignments(attestation.source_text)
+                    replay = _hardcoded_credential_findings(
+                        attestation.file_path, attestation.source_text,
+                        structured_assignments=assignments,
+                    )
                 except ContextUnknown:
-                    unresolved_without_model = True
-                    rejected_findings.append(_rejection_record(
-                        candidate, verdict=VerificationVerdict.POSSIBLE,
-                        reason="Configuration syntax exceeds supported bounded verification; fixed credential claim remains unresolved.",
-                    ))
-                    continue
+                    pass
+                if len(secret_replays) < 16 and (replay is None or len(replay) <= 128):
+                    secret_replays[replay_key] = replay
+            if replay is None:
+                unresolved_without_model = True
+                rejected_findings.append(_rejection_record(
+                    candidate, verdict=VerificationVerdict.POSSIBLE,
+                    reason="Configuration syntax exceeds supported bounded verification; fixed credential claim remains unresolved.",
+                ))
+                continue
             matches = [
-                match for match in _hardcoded_credential_findings(
-                    attestation.file_path, attestation.source_text,
-                )
+                match for match in replay
                 if match.detector_id == candidate.detector_id
                 and match.evidence.start_line == attestation.start_line
                 and match.evidence.end_line == attestation.end_line
