@@ -220,6 +220,12 @@ async def test_preprovisioned_public_scan(e2e_client, tmp_path, monkeypatch, nam
                     "observed_inference_entrypoint_attempts": sum(attempts[k] - before[k] for k in before),
                     "independent_accuracy_measured": False,
                 }
+                from app.benchmarks.deepresolve_public_symbols import CASES as SYMBOL_CASES, evaluate
+                if name in SYMBOL_CASES:
+                    report["deepresolve_symbol_benchmark"] = evaluate(
+                        db, name=name, tenant=scan.owner_user_id, repository_url=repo_url,
+                        revision=revision, scan_id=scan_id)
+                    assert attempts == before, attempts
             if portfolio_target:
                 # This exploratory corpus has no independent finding labels.
                 # Publish only coverage and aggregate counts, not third-party issue details.

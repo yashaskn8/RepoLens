@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - 'backend/app/agent_runtime/deepresolve_*.py'
+      - 'backend/app/benchmarks/deepresolve_public_symbols.py'
       - 'backend/app/services/deepresolve_service.py'
       - 'backend/app/api/routes/deepresolve.py'
       - 'backend/tests/test_deepresolve_*.py'
@@ -69,6 +70,17 @@ jobs:
           assert sum(r["available"] for r in reports) > 0, reports
           assert sum(r["recorded_static_witness"] for r in reports) > 0, reports
           print(json.dumps(reports, indent=2))
+          symbols = [json.loads((root / (name + ".json")).read_text())["deepresolve_symbol_benchmark"]
+                     for name in ("humanize", "weaviate")]
+          cases = sum(r["cases"] for r in symbols)
+          hits = sum(r["hits_at_20"] for r in symbols)
+          assert cases == 8, symbols
+          print(json.dumps({"symbol_location_cases": cases, "hits_at_20": hits,
+                            "recall_at_20": hits / cases,
+                            "mrr_at_20": sum(r["reciprocal_rank_sum"] for r in symbols) / cases,
+                            "public_dev_observations": symbols}, indent=2))
+          assert hits >= 7, "Public development symbol-location recall gate below 7/8"
+
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
