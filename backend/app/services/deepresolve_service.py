@@ -88,7 +88,7 @@ def inspect_finding(db, *, finding, scan, tenant):
             payload = stream.read(row.payload_size_bytes + 1)
         return Record(row.artifact_id, row.tenant_id, row.repository_id, row.revision_id,
                       row.artifact_type.value, row.content_digest, row.payload_size_bytes,
-                      frozenset(edge.related_artifact_id for edge in row.lineage), payload)
+                      frozenset((edge.relation.value, edge.related_artifact_id) for edge in row.lineage), payload)
 
     expected = tuple({
         "evidence_id": str(ev.id), "file_path": ev.file_path, "start_line": ev.start_line, "end_line": ev.end_line,

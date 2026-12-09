@@ -46,3 +46,19 @@ def test_shallow_alternative_retained():
     graph = {"a": (Link("b", "CALLS", "1"), Link("c", "IMPORTS", "2")),
              "b": (Link("c", "CALLS", "3"),), "c": (Link("d", "CALLS", "4"),), "d": ()}
     assert "d" in {c.node for c in run(graph, max_depth=2).candidates}
+
+
+def test_dominated_cycles_do_not_consume_expansion_budget():
+    graph = {"a": (Link("b", "CALLS", "1"), Link("c", "IMPORTS", "2")),
+             "b": (Link("a", "CALLS", "3"), Link("c", "IMPORTS", "4")),
+             "c": (Link("d", "CALLS", "5"),), "d": ()}
+    result = run(graph, max_nodes=4)
+    assert {c.node for c in result.candidates} == {"a", "b", "c", "d"}
+    assert "NODE_BUDGET" not in result.limitations
+
+def test_seed_is_never_revisited_at_higher_cost():
+    graph = {"a": (Link("b", "CALLS", "1"),), "b": (Link("a", "CALLS", "2"),)}
+    result = search(snapshot="s1", expected_snapshot="s1", adjacency=graph,
+                    seeds=("a", "b"), max_nodes=2)
+    assert result.limitations == ()
+    assert result.edges_examined == 2

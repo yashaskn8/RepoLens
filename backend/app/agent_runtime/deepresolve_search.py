@@ -57,9 +57,13 @@ def search(*, snapshot: str, expected_snapshot: str,
     # shallower path which can still reach additional evidence.
     queue = []
     best = {}
+    # Non-dominated (depth, cost) labels per node. Positive edge costs mean
+    # a repeated node can never improve a path; no path-dependent pruning.
+    labels = {}
     serial = 0
     for seed in sorted(set(seeds)):
         best[(seed, 0)] = 0
+        labels[seed] = {0: 0}
         heappush(queue, (0, 0, seed, serial, seed, ()))
         serial += 1
     found = {}
@@ -91,12 +95,16 @@ def search(*, snapshot: str, expected_snapshot: str,
                     or link.relationship not in _COST):
                 limitations.add("UNSUPPORTED_LINK")
                 continue
-            if link.target == seed or any(p.target == link.target for p in trail):
-                continue
             new_cost = cost + _COST[link.relationship]
             state = (link.target, depth + 1)
-            if state in best and best[state] <= new_cost:
+            previous = labels.setdefault(link.target, {})
+            if any(d <= depth + 1 and c <= new_cost for d, c in previous.items()):
                 continue
+            for d, c in tuple(previous.items()):
+                if d >= depth + 1 and c >= new_cost:
+                    del previous[d]
+                    best.pop((link.target, d), None)
+            previous[depth + 1] = new_cost
             best[state] = new_cost
             heappush(queue, (new_cost, depth + 1, link.target, serial,
                              seed, trail + (link,)))

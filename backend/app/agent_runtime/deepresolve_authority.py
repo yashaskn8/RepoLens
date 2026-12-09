@@ -26,7 +26,7 @@ class Record:
     kind: str
     digest: str
     size: int
-    parents: frozenset[str]
+    parents: frozenset[tuple[str, str]]
     payload: bytes
 
 
@@ -101,7 +101,7 @@ def run(*, tenant: str, repository: str, revision: str, finding_id: str,
     ancestor, revision_data = read(revision_artifact_id, "REPOSITORY_REVISION")
     analyzer, analyzer_data = read(analyzer_id, "ANALYZER_RUN")
     repository_digest = revision_data.get("repository_url_digest")
-    if (ancestor.parents or analyzer.parents != {revision_artifact_id}
+    if (ancestor.parents or analyzer.parents != {("DERIVED_FROM", revision_artifact_id)}
             or revision_data.get("commit_sha") != revision
             or not isinstance(repository_digest, str)
             or not re.fullmatch(r"[0-9a-f]{64}", repository_digest)
@@ -114,10 +114,11 @@ def run(*, tenant: str, repository: str, revision: str, finding_id: str,
     claim, c = read(claim_id, "CLAIM")
     if (f.get("finding_id") != finding_id or c.get("finding_id") != finding_id
             or c.get("verification_verdict") not in ("CONFIRMED", "VerificationVerdict.CONFIRMED")
-            or finding.parents != {claim_id} or claim.parents != set(evidence_ids)):
+            or finding.parents != {("DERIVED_FROM", claim_id)}
+            or claim.parents != {("DERIVED_FROM", ident) for ident in evidence_ids}):
         raise AuthorityUnavailable("FINDING_LINEAGE_MISMATCH")
-    common_parents = {revision_artifact_id, analyzer_id}
-    if len(common_parents) != 2 or not all(common_parents):
+    common_parents = {("DERIVED_FROM", revision_artifact_id), ("PRODUCED_BY", analyzer_id)}
+    if revision_artifact_id == analyzer_id or not revision_artifact_id or not analyzer_id:
         raise AuthorityUnavailable("INVALID_ANALYSIS_LINEAGE")
     for ident, location, expected in zip(evidence_ids, locations, evidence_payloads):
         evidence, payload = read(ident, "EVIDENCE")
@@ -128,7 +129,7 @@ def run(*, tenant: str, repository: str, revision: str, finding_id: str,
             raise AuthorityUnavailable("EVIDENCE_MISMATCH")
     graph, g = read(graph_id, "SYMBOL_INDEX")
     contract, c = read(contract_id, "CONTRACT")
-    if graph.parents != common_parents or contract.parents != common_parents | {graph_id}:
+    if graph.parents != common_parents or contract.parents != common_parents | {("DERIVED_FROM", graph_id)}:
         raise AuthorityUnavailable("GRAPH_LINEAGE_MISMATCH")
     return investigate(snapshot=revision, expected_snapshot=revision, graph=g, contract=c,
                        locations=locations, detector_kind=detector_kind, source_tool=source_tool,

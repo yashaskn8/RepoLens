@@ -32,7 +32,8 @@ def fixture():
     def add(ident, kind, value, parents=()):
         data = json.dumps(value).encode()
         records[ident] = Record(ident, "t", repository, rev, kind, hashlib.sha256(data).hexdigest(),
-                                len(data), frozenset(parents), data)
+                                len(data), frozenset(("PRODUCED_BY" if parent == "analyzer" else "DERIVED_FROM", parent)
+                                          for parent in parents), data)
     evidence = {"file_path": "client.ts", "start_line": 3, "end_line": 3, "snippet_digest": "digest"}
     add("revision", "REPOSITORY_REVISION", {"commit_sha": rev, "repository_url_digest": "c" * 64})
     add("analyzer", "ANALYZER_RUN", {"manifest": {}, "scanners": []}, ["revision"])
@@ -138,4 +139,16 @@ def test_metadata_size_budget(monkeypatch):
     records, args = fixture()
     monkeypatch.setattr("app.agent_runtime.deepresolve_authority.MAX_METADATA_BYTES", 64)
     with pytest.raises(AuthorityUnavailable, match="ARTIFACT_INTEGRITY_FAILURE"):
+        run(**args)
+
+
+@pytest.mark.parametrize("ident,parent", [("analyzer", "revision"), ("f", "claim"),
+    ("claim", "e"), ("e", "analyzer"), ("g", "revision"), ("c", "g")])
+def test_typed_lineage_rejects_wrong_relation(ident, parent):
+    records, args = fixture()
+    row = records[ident]
+    records[ident] = replace(row, parents=frozenset(
+        ("INVALIDATES" if target == parent else relation, target)
+        for relation, target in row.parents))
+    with pytest.raises(AuthorityUnavailable):
         run(**args)
