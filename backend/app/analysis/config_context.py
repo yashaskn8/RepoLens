@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 import posixpath
+import re
 from typing import Callable
 
 import yaml
@@ -21,6 +22,7 @@ MAX_YAML_EVENTS = 30_000
 MAX_YAML_DEPTH = 48
 MAX_CONTEXT_FILES = 64
 MAX_CONTEXT_BYTES = 4_194_304
+MAX_RENDERED_NODES = 150_000
 
 
 class ContextUnknown(ValueError):
@@ -73,7 +75,9 @@ def _plain(node):
         if node.tag == "tag:yaml.org,2002:null":
             return None
         if node.tag == "tag:yaml.org,2002:bool":
-            return node.value.lower() in {"true", "yes", "on"}
+            if node.value.lower() not in {"true", "false"}:
+                raise ContextUnknown("Ambiguous YAML boolean spelling")
+            return node.value.lower() == "true"
         if node.tag not in {"tag:yaml.org,2002:str", "tag:yaml.org,2002:int", "tag:yaml.org,2002:float"}:
             raise ContextUnknown("Unsupported scalar")
         return node.value
@@ -104,7 +108,9 @@ def _identity(obj):
         raise ContextUnknown("Resource identity unavailable")
     kind = obj.get("kind")
     api = obj.get("apiVersion")
-    if not isinstance(kind, str) or not isinstance(api, str):
+    if not isinstance(kind, str) or not isinstance(api, str) or not kind or not api or not metadata["name"]:
+        raise ContextUnknown("Resource type unavailable")
+    if metadata.get("namespace") is not None and not isinstance(metadata["namespace"], str):
         raise ContextUnknown("Resource type unavailable")
     return api, kind, metadata["name"], metadata.get("namespace")
 
@@ -149,6 +155,7 @@ class LocalDeploymentContext:
         self.render_cache = {}
         self.bytes_read = 0
         self.render_steps = 0
+        self.rendered_nodes = 0
 
     def documents(self, path):
         if path not in self.paths:
@@ -182,6 +189,18 @@ class LocalDeploymentContext:
                 self.render_cache[path] = None
         return self.render_cache[path]
 
+    def _charge_nodes(self, value):
+        pending = [value]
+        while pending:
+            node = pending.pop()
+            self.rendered_nodes += 1
+            if self.rendered_nodes > MAX_RENDERED_NODES:
+                raise ContextUnknown("Rendered configuration node budget")
+            if isinstance(node, dict):
+                pending.extend(node.values())
+            elif isinstance(node, list):
+                pending.extend(node)
+
     def render(self, path, stack=()):
         self.render_steps += 1
         if self.render_steps > 512 or path in stack or len(stack) >= 8:
@@ -190,6 +209,9 @@ class LocalDeploymentContext:
         if len(docs) != 1 or not isinstance(docs[0], dict) or docs[0].get("kind") != "Kustomization":
             if not all(isinstance(doc, dict) for doc in docs):
                 raise ContextUnknown("Unsupported resource document")
+            for doc in docs:
+                _identity(doc)
+                self._charge_nodes(doc)
             return [Resource(deepcopy(doc), frozenset({path})) for doc in docs]
         cfg = docs[0]
         allowed = {"apiVersion", "kind", "namespace", "resources", "patches", "images"}
@@ -202,6 +224,9 @@ class LocalDeploymentContext:
             resources.extend(self.render(self._entry(_local_path(path, reference)), (*stack, path)))
             if len(resources) > 512:
                 raise ContextUnknown("Deployment resource budget")
+        identities = [_identity(resource.value) for resource in resources]
+        if len(identities) != len(set(identities)):
+            raise ContextUnknown("Duplicate resource identity")
         if not isinstance(cfg.get("patches", []), list):
             raise ContextUnknown("Unsupported patches")
         for spec in cfg.get("patches", []):
@@ -229,8 +254,12 @@ class LocalDeploymentContext:
                     raise ContextUnknown("Ambiguous delete patch")
                 resources.pop(i)
             else:
-                resources[i] = Resource(_merge(resources[i].value, patch), resources[i].origins | {patch_path})
+                merged = _merge(resources[i].value, patch)
+                self._charge_nodes(merged)
+                resources[i] = Resource(merged, resources[i].origins | {patch_path})
         if cfg.get("namespace") is not None:
+            if not isinstance(cfg["namespace"], str) or not cfg["namespace"]:
+                raise ContextUnknown("Invalid namespace")
             # Scope is known only for explicitly supported namespaced workload types.
             for i, resource in enumerate(resources):
                 if resource.value.get("kind") in {"Deployment", "StatefulSet", "DaemonSet", "Job", "Service", "ConfigMap", "Secret", "PersistentVolumeClaim", "Ingress"}:
@@ -241,6 +270,10 @@ class LocalDeploymentContext:
         for transform in images:
             if not isinstance(transform, dict) or set(transform) - {"name", "newName", "newTag", "digest"} or not isinstance(transform.get("name"), str):
                 raise ContextUnknown("Unsupported image transform")
+            if transform.get("digest") is not None and (not isinstance(transform["digest"], str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", transform["digest"])):
+                raise ContextUnknown("Image digest is not a concrete SHA-256 reference")
+            if transform.get("newName") is not None and (not isinstance(transform["newName"], str) or not transform["newName"]):
+                raise ContextUnknown("Invalid image name")
             for resource in resources:
                 template = resource.value.get("spec", {}).get("template", {})
                 pod = template.get("spec", {}) if isinstance(template, dict) else {}
@@ -260,17 +293,25 @@ class LocalDeploymentContext:
                                 container["image"] = new + ":" + transform["newTag"]
                             else:
                                 raise ContextUnknown("Image transform without tag or digest")
+        identities = [_identity(resource.value) for resource in resources]
+        if len(identities) != len(set(identities)):
+            raise ContextUnknown("Duplicate effective resource identity")
         return resources
+
+
+def normalize_rule_id(rule_id: str | None) -> str:
+    return str(rule_id or "").strip().upper().removeprefix("AVD-")
 
 
 def workload_fact(resource, rule_id: str) -> str | None:
     """Describe supported configuration facts, never infer exploitability."""
+    rule_id = normalize_rule_id(rule_id)
     obj = resource.value
     if obj.get("kind") not in {"Deployment", "StatefulSet", "DaemonSet", "Job"}:
         return None
     pod = obj.get("spec", {}).get("template", {}).get("spec", {})
     containers = [*pod.get("containers", []), *pod.get("initContainers", [])]
-    if not containers:
+    if not containers or not all(isinstance(c, dict) and isinstance(c.get("image"), str) and c["image"] for c in containers):
         return None
     shared = pod.get("securityContext") or {}
     def context(container, key):
@@ -278,7 +319,7 @@ def workload_fact(resource, rule_id: str) -> str | None:
     if rule_id == "KSV-0014":
         values = [(c.get("securityContext") or {}).get("readOnlyRootFilesystem") is True for c in containers]
         return "All workload containers specify read-only root filesystems." if all(values) else "At least one workload container lacks an explicit read-only root filesystem."
-    if rule_id in {"KSV-0104", "KSV-0030"}:
+    if rule_id == "KSV-0030":
         values = [(context(c, "seccompProfile") or {}).get("type") in {"RuntimeDefault", "Localhost"} for c in containers]
         return "All workload containers have an explicit supported seccomp profile." if all(values) else "At least one workload container lacks an explicit supported seccomp profile; runtime defaults are unknown."
     if rule_id == "KSV-0012":
@@ -310,10 +351,5 @@ def contextual_workload_note(path: str, rule_id: str, context: LocalDeploymentCo
             continue
     if notes:
         return " ".join(dict.fromkeys(notes))[:1200]
-    try:
-        docs = context.documents(path)
-        if docs and all(isinstance(doc, dict) and doc.get("$patch") == "delete" for doc in docs):
-            return "Source is a resource-deletion patch, not a standalone deployed workload."
-    except ContextUnknown:
-        pass
+    # A deletion-shaped source alone is not proof that any overlay uses it.
     return None

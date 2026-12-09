@@ -693,7 +693,7 @@ async def run_verifier_agent(
             tenant_id=str(state.get("tenant_id") or ""),
         )
 
-    from app.analysis.config_context import LocalDeploymentContext, contextual_workload_note
+    from app.analysis.config_context import LocalDeploymentContext, contextual_workload_note, normalize_rule_id
 
     def read_attested_config(path):
         source, _ = attest(path, 1, 1)
@@ -785,7 +785,7 @@ async def run_verifier_agent(
         if candidate.source_tool == "trivy" and candidate.category == "misconfiguration":
             unresolved_without_model = True
             reason = "Infrastructure scanner observation requires effective configuration and contextual severity verification."
-            if str(candidate.detector_id or "").startswith("KSV-"):
+            if normalize_rule_id(candidate.detector_id).startswith("KSV-"):
                 contextual_note = contextual_workload_note(attestation.file_path, candidate.detector_id, deployment_context)
                 if contextual_note:
                     reason += " Scoped configuration context: " + contextual_note
