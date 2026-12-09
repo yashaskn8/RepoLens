@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from app.agents.helpers import extract_json_block
@@ -261,7 +261,7 @@ class _SourceAttestation:
     code_snippet: str
     content_sha256: str
     context_notes: str
-    source_text: str = ""
+    source_text: str = field(default="", repr=False)
 
 
 def _active_attestation_index(state: AnalysisState, store, repo_dir: str, commit_hash: str):
@@ -484,6 +484,8 @@ def _rejection_record(
         "category": finding.category,
         "package_identity": (finding.scanner_observation or {}).get("pkg_name"),
         "package_version": (finding.scanner_observation or {}).get("installed"),
+        "start_line": finding.evidences[0].start_line if finding.evidences else None,
+        "end_line": finding.evidences[0].end_line if finding.evidences else None,
     }
 
 
@@ -702,7 +704,7 @@ async def run_verifier_agent(
         read_attested_config,
     )
     unresolved_without_model = False
-    seen_signatures: Set[Tuple[str, Optional[str], Optional[int]]] = set()
+    seen_signatures: Set[tuple] = set()
     attested_candidate_ids: Set[str] = set()
     candidates_for_llm: List[Tuple[Finding, str, TaskPolicy, str, str]] = []
 
@@ -787,11 +789,16 @@ async def run_verifier_agent(
                 contextual_note = contextual_workload_note(attestation.file_path, candidate.detector_id, deployment_context)
                 if contextual_note:
                     reason += " Scoped configuration context: " + contextual_note
+            from app.analysis.severity_context import terraform_priority
+            priority = terraform_priority(attestation.file_path, attestation.source_text,
+                                           candidate.detector_id, attestation.start_line, attestation.end_line)
             candidate.verification_verdict = VerificationVerdict.POSSIBLE
             candidate.verification_reason = reason
-            rejected_findings.append(_rejection_record(
-                candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason,
-            ))
+            record = _rejection_record(candidate, verdict=VerificationVerdict.POSSIBLE, reason=reason)
+            if priority is not None:
+                record["contextual_priority"] = priority.priority
+                record["reason"] += " " + priority.reason
+            rejected_findings.append(record)
             continue
 
         if (candidate.source_tool == "repolens-secret"
@@ -834,7 +841,11 @@ async def run_verifier_agent(
 
         # 2. Deduplicate against the canonical repository path/range so path
         # aliases cannot evade the publication boundary.
-        sig = (_normalize_title_key(candidate.title), attestation.file_path, attestation.start_line)
+        if candidate.detector_kind in _DETERMINISTIC_DETECTOR_KINDS and candidate.detector_id:
+            sig = (candidate.source_tool, candidate.detector_id, candidate.category, attestation.file_path,
+                   attestation.start_line, attestation.end_line)
+        else:
+            sig = (_normalize_title_key(candidate.title), attestation.file_path, attestation.start_line)
         if sig in seen_signatures:
             rejected_findings.append(_rejection_record(
                 candidate,

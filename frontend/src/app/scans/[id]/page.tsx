@@ -661,6 +661,7 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
                   <div>{String(observation.file_path || '')} · {String(observation.detector_id || '')}</div>
                   {Boolean(observation.package_identity) && <div>Reported package: {String(observation.package_identity)} @ {String(observation.package_version || 'Unknown')}</div>}
                   <div>Reported severity: {String(observation.reported_severity || 'Unknown')}</div>
+                  {Boolean(observation.contextual_priority) && <div>Configuration review priority: {String(observation.contextual_priority)} (not verified vulnerability severity)</div>}
                   <div>{String(observation.reason || 'Insufficient evidence')}</div>
                 </div>
               ))}

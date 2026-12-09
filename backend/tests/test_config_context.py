@@ -108,3 +108,13 @@ def test_exact_dependency_pin_preserves_package_variant_and_conditional_scope():
     note = exact_pypi_pin_note("requirements.txt", 'sample_package==2.6.0+cpu; python_version >= "3.12"', observation)
     assert note is not None and "line 1" in note and "marker applicability is unresolved" in note
     assert exact_pypi_pin_note("requirements.txt", "sample-package==2.6.0+cpu\nsample-package==2.6.0+cpu", observation) is None
+
+
+def test_egress_configuration_priority_requires_localized_actual_configuration():
+    from app.analysis.severity_context import terraform_priority
+    text = 'resource "aws_security_group" "fixture" {\n  egress {\n    cidr_blocks = ["0.0.0.0/0"]\n  }\n}\n'
+    result = terraform_priority("fixture.tf", text, "AWS-0104", 2, 4)
+    assert result is not None and result.priority == "MEDIUM"
+    assert terraform_priority("fixture.tf", text, "AWS-0104", 1, 1) is None
+    assert terraform_priority("fixture.tf", text.replace("egress", "ingress"), "AWS-0104", 2, 4) is None
+    assert terraform_priority("fixture.tf", text.replace('    cidr_blocks', '    # cidr_blocks'), "AWS-0104", 2, 4) is None

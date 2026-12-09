@@ -832,16 +832,30 @@ async def execute_background_scan(
 
         unresolved_count = 0
         unresolved_observations = []
+        unresolved_identities = set()
         for index, item in enumerate(final_state.get("rejected_findings", []) or []):
             if isinstance(item, dict):
                 candidate_id = item.get("finding_id") or item.get("id")
                 if item.get("verdict") == "POSSIBLE":
+                    # Only collapse identical localized observations or exact
+                    # advisory/package identities; unknown locators remain distinct.
+                    locator = item.get("start_line")
+                    package = item.get("package_identity")
+                    identity = (item.get("source_tool"), item.get("detector_id"),
+                                item.get("file_path"), locator, item.get("end_line"),
+                                package, item.get("package_version"))
+                    if (locator is not None or package) and item.get("source_tool") and item.get("detector_id"):
+                        if identity in unresolved_identities:
+                            excluded_candidate_keys.add(str(candidate_id or f"diagnostic:{index}"))
+                            continue
+                        unresolved_identities.add(identity)
                     unresolved_count += 1
                     if len(unresolved_observations) < 100:
                         unresolved_observations.append({
                             key: redact_secrets(str(item.get(key) or ""))[:512]
                             for key in ("title", "file_path", "reason", "source_tool",
-                                        "detector_id", "reported_severity", "category", "package_identity", "package_version")
+                                        "detector_id", "reported_severity", "category", "package_identity", "package_version",
+                                        "start_line", "end_line", "contextual_priority")
                         })
             else:
                 candidate_id = getattr(item, "finding_id", None) or getattr(item, "id", None)
