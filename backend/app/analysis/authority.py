@@ -37,7 +37,7 @@ def authority_digest(authorities: Mapping[str, Any]) -> str | None:
         key for key in REQUIRED_ANALYSIS_AUTHORITIES
         if normalized.get(key) in (None, "", "unknown", "UNVERIFIED")
     ]
-    if missing:
+    if missing or ("scanner_config" in normalized and not normalized["scanner_config"]):
         return None
     encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -57,7 +57,8 @@ def compatibility_digest(authorities: Mapping[str, Any]) -> str | None:
     """
     normalized = {str(key): value for key, value in authorities.items() if str(key) != "commit"}
     required = tuple(key for key in REQUIRED_ANALYSIS_AUTHORITIES if key != "commit")
-    if any(normalized.get(key) in (None, "", "unknown", "UNVERIFIED") for key in required):
+    if (any(normalized.get(key) in (None, "", "unknown", "UNVERIFIED") for key in required)
+            or ("scanner_config" in normalized and not normalized["scanner_config"])):
         return None
     encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -171,9 +172,11 @@ def runtime_authorities(
     )), str(root / "agent_runtime" / "local_planner.py"), str(root / "analysis" / "config_context.py"), str(root / "analysis" / "dependency_context.py"), str(root / "analysis" / "severity_context.py"))
     values["detectors"] = source_fingerprint(*(str(root / "agents" / name) for name in (
         "deterministic.py", "architecture.py", "integration.py", "security.py", "bug.py", "mapper.py",
-    )))
+    )), str(root / "services" / "detector_publication.py"), str(root / "services" / "finding_grounding.py"),
+        str(root / "services" / "scan_reuse.py"))
     if getattr(get_settings(), "INDEPENDENT_ADVISORY_CATALOG_PATH", ""):
         values["scanner_config"] = None
+        values["scanner"] = None
     return values
 
 
