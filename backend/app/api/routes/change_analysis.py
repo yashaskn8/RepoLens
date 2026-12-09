@@ -666,13 +666,13 @@ async def get_change_analysis_events(
         def poll_events(cursor: int):
             from app.schemas.workflow_event import WorkflowEventResponse
             with poll_sessions() as poll_db:
+                current_status = poll_db.query(ChangeAnalysisModel.status).filter(
+                    ChangeAnalysisModel.id == str(analysis_id)
+                ).scalar()
                 events = WorkflowEventService.list_after_id_for_change_analysis(
                     db=poll_db, change_analysis_id=str(analysis_id),
                     after_id=cursor, limit=100,
                 )
-                current_status = poll_db.query(ChangeAnalysisModel.status).filter(
-                    ChangeAnalysisModel.id == str(analysis_id)
-                ).scalar()
                 return [
                     (ev.id, ev.event_type, json.dumps(
                         WorkflowEventResponse.model_validate(ev).model_dump(mode="json")

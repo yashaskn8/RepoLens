@@ -310,6 +310,24 @@ async def execute_background_scan(
         async def run_isolated_scanners():
             return await asyncio.to_thread(isolated.scan, acquired)
 
+        def report_analysis_stage(stage: str, elapsed_ms: float | None) -> None:
+            # Only stage boundaries, not per-file writes, to avoid amplifying
+            # index/database contention. A finished stage is not a clean verdict.
+            assert_current_claim(
+                work_kind="SCAN", resource_type="SCAN", resource_id=scan_id,
+                tenant_id=tenant_id, required=settings.is_production,
+            )
+            WorkflowEventService.emit(
+                db=db,
+                event=WorkflowEventCreate(
+                    event_type=(WorkflowEventType.STAGE_STARTED if elapsed_ms is None
+                                else WorkflowEventType.STAGE_COMPLETED),
+                    scan_id=UUID(scan_id), commit_sha=commit_sha, stage=stage,
+                    message=f"{stage.replace('_', ' ')} {'started' if elapsed_ms is None else 'finished'}",
+                    metadata_payload={} if elapsed_ms is None else {"duration_ms": round(elapsed_ms, 1)},
+                ),
+            )
+
         evidence_store = await service.analyze_repository(
             repo_dir=workspace_dir,
             repository_url=repo_url,
@@ -318,6 +336,7 @@ async def execute_background_scan(
             requested_branch=requested_branch,
             resolved_branch_or_ref=resolved_branch,
             persistent_index=persistent_index,
+            on_stage=report_analysis_stage,
             **({"external_scanner_run": run_isolated_scanners} if isolated is not None else {}),
         )
         if evidence_store.persistent_index is persistent_index:
@@ -1312,12 +1331,12 @@ async def stream_scan_events(
     def poll_events(cursor: int):
         # Keep synchronous SQL and serialization outside the API event loop.
         with session_factory() as poll_db:
-            events = WorkflowEventService.list_after_id(
-                db=poll_db, scan_id=str(scan_id), after_id=cursor, limit=100,
-            )
             current_status = poll_db.query(ScanModel.status).filter(
                 ScanModel.id == str(scan_id)
             ).scalar()
+            events = WorkflowEventService.list_after_id(
+                db=poll_db, scan_id=str(scan_id), after_id=cursor, limit=100,
+            )
             frames = [
                 (evt.id, evt.event_type, json.dumps(
                     WorkflowEventResponse.model_validate(evt).model_dump(mode="json")

@@ -152,8 +152,9 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
   }, [scanId, findingsRetryKey]);
 
   // Live telemetry is supplementary; never block the authoritative status poll.
+  const scanStatus = scan?.status;
   useEffect(() => {
-    if (activeTab !== 'raw_details' || !scan || scan.status === 'COMPLETED' || scan.status === 'FAILED') return;
+    if (activeTab !== 'raw_details' || !scanStatus || scanStatus === 'COMPLETED' || scanStatus === 'FAILED') return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function pollTelemetry() {
@@ -171,7 +172,7 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [scanId, activeTab, scan?.status]);
+  }, [scanId, activeTab, scanStatus]);
 
   // Tab definitions conforming to task requirements
   const tabs = [

@@ -47,12 +47,18 @@ async def test_intelligence_service_orchestration():
         )
 
         service = RepositoryIntelligenceService(scanner_adapters=[mock_semgrep, mock_trivy])
+        stages = []
         evidence_store = await service.analyze_repository(
             repo_dir=tmp_dir,
             repository_url="https://github.com/org/test-repo",
             commit_hash="1234567890abcdef",
             branch="main",
+            on_stage=lambda name, elapsed: stages.append((name, elapsed)),
         )
+        expected = ["repository_index", "external_scanners", "core_analysis", "workflow_security", "supply_chain"]
+        assert [name for name, elapsed in stages if elapsed is None] == expected
+        assert [name for name, elapsed in stages if elapsed is not None] == expected
+        assert all(elapsed >= 0 for _, elapsed in stages if elapsed is not None)
 
         assert evidence_store.manifest.repository_url == "https://github.com/org/test-repo"
         assert evidence_store.manifest.total_files == 1

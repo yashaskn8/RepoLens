@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 import logging
+from time import monotonic
 from typing import Dict, List, Optional
 from app.analysis.adapters import OSVScannerAdapter, SemgrepAdapter, TrivyAdapter
 from app.analysis.base import BaseScannerAdapter
@@ -37,13 +38,24 @@ class RepositoryIntelligenceService:
         resolved_branch_or_ref: Optional[str] = None,
         persistent_index=None,
         external_scanner_run: Callable[[], Awaitable[dict[str, ScannerResult]]] | None = None,
+        on_stage: Callable[[str, float | None], None] | None = None,
     ) -> EvidenceStore:
         """Run structural ingestion parsing and all deterministic scanner adapters in parallel.
 
         Returns an initialized, queryable EvidenceStore.
         One scanner failure is recorded per-tool without falsely reporting a clean result.
         """
+        def start_stage(stage: str) -> float:
+            if on_stage is not None:
+                on_stage(stage, None)
+            return monotonic()
+
+        def finish_stage(stage: str, started: float) -> None:
+            if on_stage is not None:
+                on_stage(stage, (monotonic() - started) * 1000)
+
         # 1. Deterministic AST parsing and manifest building (CPU-bound)
+        started = start_stage("repository_index")
         if persistent_index is not None:
             manifest = await asyncio.to_thread(persistent_index.build_manifest, branch=branch)
             manifest.requested_branch = requested_branch
@@ -59,6 +71,8 @@ class RepositoryIntelligenceService:
                 resolved_branch_or_ref=resolved_branch_or_ref,
             )
 
+        finish_stage("repository_index", started)
+        started = start_stage("external_scanners")
         # 2. Run deterministic scanners concurrently — use return_exceptions=True
         #    so one scanner failure does not cancel the others.
         scanner_results: Dict[str, ScannerResult] = {}
@@ -78,6 +92,8 @@ class RepositoryIntelligenceService:
                 else:
                     scanner_results[result_or_exc.tool] = result_or_exc
 
+        finish_stage("external_scanners", started)
+        started = start_stage("core_analysis")
         # RepoLens-owned checks are always available and do not depend on an
         # external scanner executable or model provider.
         try:
@@ -92,10 +108,12 @@ class RepositoryIntelligenceService:
                 error_message="RepoLens core deterministic analysis failed.",
             )
         scanner_results[core_result.tool] = core_result
+        finish_stage("core_analysis", started)
         if persistent_index is not None and persistent_index.stats.get("manifest_truncated"):
             # The active manifest bounds graph/context memory, not the scope of
             # independently attested single-file correctness proofs.
             from app.analysis.indexed_correctness import analyze_omitted_python
+            started = start_stage("indexed_correctness")
 
             try:
                 omitted = await asyncio.to_thread(analyze_omitted_python, persistent_index, manifest)
@@ -119,6 +137,9 @@ class RepositoryIntelligenceService:
                     error_message="Indexed correctness analysis could not complete.",
                 )
 
+            finish_stage("indexed_correctness", started)
+
+        started = start_stage("workflow_security")
         # Passive GitHub Actions workflow checks use bounded read-only source inspection.
         # An incomplete workflow audit is never reported as a clean result.
         try:
@@ -130,6 +151,8 @@ class RepositoryIntelligenceService:
                 error_message="Workflow security inspection failed.",
             )
         scanner_results[workflow_result.tool] = workflow_result
+        finish_stage("workflow_security", started)
+        started = start_stage("supply_chain")
 
         # ChainBrain is a RepoLens-owned, no-network package risk analyzer.
         # Keep its status separate: incomplete metadata is INVALID_OUTPUT,
@@ -145,6 +168,7 @@ class RepositoryIntelligenceService:
                 error_message="ChainBrain package-risk analysis failed.",
             )
         scanner_results[supply_result.tool] = supply_result
+        finish_stage("supply_chain", started)
 
         # 3. Assemble unified EvidenceStore
         store = EvidenceStore(manifest=manifest, scanner_results=scanner_results)
