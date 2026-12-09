@@ -15,7 +15,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      CANDIDATE_SHA: 9cd8444de8e54652de914d8fa5dab71509619673
+      CANDIDATE_SHA: b0d03ed71118fe25d21b44344eaad832d3488626
       TESTING: "true"
       ENVIRONMENT: development
       GITHUB_DELIVERY_ENABLED: "false"
@@ -43,7 +43,7 @@ jobs:
           uv run --locked --extra dev --extra observability alembic upgrade head
       - name: Focused P0 and existing security regressions
         working-directory: backend
-        run: uv run --locked --extra dev --extra observability python -m pytest -q tests/test_cooperative_scan_lifecycle.py tests/test_local_execution_roles.py tests/test_persistent_intelligence.py tests/test_scale_benchmark.py tests/test_workflow_event_stream.py tests/test_intelligence_service.py tests/test_scan_recovery.py tests/test_durable_execution.py tests/test_advisory_context.py tests/test_config_context.py tests/test_p0_observation_boundaries.py tests/test_verifier_rigor.py tests/test_adversarial_qualification_regressions.py tests/test_verifier_attestation_bounds.py tests/test_finding_grounding.py tests/test_scanner_adapters.py tests/test_scanner_completeness.py tests/test_agent_security_harness.py --junitxml=../p0-qualification.xml
+        run: uv run --locked --extra dev --extra observability python -m pytest -q tests/test_exact_reuse_observations.py tests/test_scan_reuse_admission.py tests/test_cooperative_scan_lifecycle.py tests/test_local_execution_roles.py tests/test_persistent_intelligence.py tests/test_scale_benchmark.py tests/test_workflow_event_stream.py tests/test_intelligence_service.py tests/test_scan_recovery.py tests/test_durable_execution.py tests/test_advisory_context.py tests/test_config_context.py tests/test_p0_observation_boundaries.py tests/test_verifier_rigor.py tests/test_adversarial_qualification_regressions.py tests/test_verifier_attestation_bounds.py tests/test_finding_grounding.py tests/test_scanner_adapters.py tests/test_scanner_completeness.py tests/test_agent_security_harness.py --junitxml=../p0-qualification.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -55,7 +55,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: 9cd8444de8e54652de914d8fa5dab71509619673
+      candidate_sha: b0d03ed71118fe25d21b44344eaad832d3488626
 
   measured-regression:
     needs: focused
@@ -70,7 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 9cd8444de8e54652de914d8fa5dab71509619673
+          ref: b0d03ed71118fe25d21b44344eaad832d3488626
           path: candidate
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -90,11 +90,14 @@ jobs:
       - name: Verify exact revisions
         shell: bash
         run: |
-          test "$(git -C candidate rev-parse HEAD)" = 9cd8444de8e54652de914d8fa5dab71509619673
+          test "$(git -C candidate rev-parse HEAD)" = b0d03ed71118fe25d21b44344eaad832d3488626
           test "$(git -C wealthgenie rev-parse HEAD)" = 69a2470727f265d4303e4f8507eb0735a2a1ad90
       - name: Read-only historical regression and lookup latency
         working-directory: candidate/backend
         run: uv run --locked --extra dev --extra observability python -m app.cli.verification_regression ../../wealthgenie --output ../../measurements/regression.json
+      - name: Passive cold warm and incremental resource profile
+        working-directory: candidate/backend
+        run: uv run --locked --extra dev --extra observability python -m app.benchmarks.scale --files 128 --symbols-per-file 2 --vendor-ratio 0.25 --fanout 4 --scc-size 3 --workspace-depth 2 --max-index-seconds 120 --output ../../measurements/scale.json
       - name: Existing labelled development benchmark
         working-directory: candidate/backend
         run: uv run --locked --extra dev --extra observability python -m app.cli.run_benchmark --split DEV --output-dir ../../measurements/dev
