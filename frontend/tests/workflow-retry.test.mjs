@@ -46,3 +46,10 @@ test('workflow hook does not reset retries merely on EventSource open', () => {
 test('reject invalid retry limits', () => {
   assert.throws(() => new WorkflowRetryBudget(0), /positive integer/);
 });
+
+
+test('exhausted fast retries enter bounded slow recovery rather than abandoning the view', () => {
+  const hook = readFileSync(join(root, 'src/lib/useWorkflowStream.ts'), 'utf8');
+  assert.match(hook, /retryTimeoutRef\.current = setTimeout\(connect, 30000\)/);
+  assert.match(hook, /if \(!isMounted \|\| terminalReceivedRef\.current\) return;/);
+});

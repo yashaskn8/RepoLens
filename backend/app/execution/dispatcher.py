@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
 from app.execution.context import new_execution_session as SessionLocal
+from app.execution.cooperative import run_owned_scan_thread
 from app.execution.application import WorkSubmissionService
 from app.execution.engine import DurableExecutionEngine
 from app.execution.errors import LeaseLost
@@ -101,6 +102,9 @@ class DurableWorkDispatcher:
 
     @classmethod
     def start(cls) -> asyncio.Task | None:
+        # API-only local processes enqueue durable jobs but never claim them.
+        if getattr(get_settings(), "EXECUTION_ROLE", "embedded") == "api":
+            return None
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -1235,13 +1239,11 @@ class DurableWorkDispatcher:
             # coroutine on the API/dispatcher loop can starve lease heartbeats
             # and request handling, so the complete scan owns a worker event
             # loop while the dispatcher loop remains responsive.
-            await asyncio.to_thread(
-                lambda: asyncio.run(
-                    execute_background_scan(
-                        scan_id=claim.resource_id,
-                        repo_url=payload[0],
-                        branch=payload[1],
-                    )
+            await run_owned_scan_thread(
+                lambda: execute_background_scan(
+                    scan_id=claim.resource_id,
+                    repo_url=payload[0],
+                    branch=payload[1],
                 )
             )
             return await asyncio.to_thread(cls._scan_result, claim.resource_id)

@@ -19,6 +19,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from app.analysis.authority import source_fingerprint
+from app.execution.cooperative import check_stop_requested
 from app.ingestion.classification import CLASSIFICATION_VERSION, classify_file
 from app.ingestion.detector import detect_language
 from app.ingestion.git_inventory import GitInventory, InventoryBound
@@ -100,6 +101,7 @@ class IndexLimits:
     max_depth: int = 64
     max_path_bytes: int = 512
     page_size: int = 64
+    sqlite_commit_interval_seconds: float = 0.5
     manifest_files: int = 512
     manifest_bytes: int = 4_194_304
     min_free_disk_bytes: int = 67_108_864
@@ -168,6 +170,8 @@ class PersistentIndex:
                       "inventory_complete": False, "manifest_truncated": False}
         self.query_coverage = {}
         self.pending_entries = 0
+        self._last_catalog_commit = time.monotonic()
+        self._sqlite_catalog = db.get_bind().dialect.name == "sqlite"
         self._pending_projections: list[dict] = []
         self._pending_entries_rows: list[dict] = []
         self._pending_facts: list[dict] = []
@@ -328,8 +332,15 @@ class PersistentIndex:
                 raise InventoryBound("index_writer_lease_lost")
 
     def _commit(self, *, force: bool = False) -> None:
-        if not force and self.pending_entries < self.limits.page_size:
-            if len(self._pending_postings) >= 2048 or len(self._pending_facts) >= 1024:
+        check_stop_requested()
+        # Bound SQLite writer tenure at existing cursor-safe boundaries as well
+        # as by entry count. Under buffer pressure commit rather than flushing
+        # rows and retaining the write lock during subsequent source parsing.
+        pressure = len(self._pending_postings) >= 2048 or len(self._pending_facts) >= 1024
+        elapsed = time.monotonic() - self._last_catalog_commit
+        timed = self._sqlite_catalog and self.pending_entries > 0 and elapsed >= self.limits.sqlite_commit_interval_seconds
+        if not force and self.pending_entries < self.limits.page_size and not (self._sqlite_catalog and (pressure or timed)):
+            if pressure:
                 self._flush_pending_batches()
             return
         self._fence_writer()
@@ -352,6 +363,7 @@ class PersistentIndex:
                 raise InventoryBound("execution_admission_stopped")
         self.db.commit()
         self.pending_entries = 0
+        self._last_catalog_commit = time.monotonic()
 
     def _tree_id(self, object_id: str, path: str) -> str:
         component = self._component_identity((path + "/" if path else "") + "__component_probe__.py")
@@ -384,6 +396,7 @@ class PersistentIndex:
         return value
 
     def _check_budget(self):
+        check_stop_requested()
         if time.monotonic() >= self.deadline:
             raise InventoryBound("index_time_budget")
         if self.new_entries >= self.limits.max_files:
