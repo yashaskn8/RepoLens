@@ -13,9 +13,10 @@ type SourceCandidate = { file_path: string; start_line: number; end_line: number
 type SourceSlice = { file_path: string; sites: { line: number; context: number[][] }[]; ref: string; kind: string };
 type CrossModuleSlice = { sites: { file_path: string; line: number; context: [string, number, number][] }[]; ref: string; kind: string };
 type ConditionalFailure = { code: string; file_path: string; line: number; column: number; inputs: number[]; trace: number[]; dependency_lines: number[]; ref: string; kind: string };
+type ConcurrencyWitness = { code: string; file_path: string; line: number; schedule: number[]; blocked_lines: number[]; ref: string; kind: string };
 type Investigation = { finding_id: string; revision: string; analysis_mode: string;
   status: string; root_cause: string | null; recommendation: string | null;
-  candidates: Candidate[]; hybrid_candidates?: HybridCandidate[]; source_candidates?: SourceCandidate[]; source_slice?: SourceSlice; cross_module_slice?: CrossModuleSlice; conditional_failure?: ConditionalFailure; source_index_status?: string; source_index_limitations?: string[]; limitations: string[]; cause_evidence?: string[]; edges_examined: number };
+  candidates: Candidate[]; hybrid_candidates?: HybridCandidate[]; source_candidates?: SourceCandidate[]; source_slice?: SourceSlice; cross_module_slice?: CrossModuleSlice; conditional_failure?: ConditionalFailure; concurrency_witness?: ConcurrencyWitness; source_index_status?: string; source_index_limitations?: string[]; limitations: string[]; cause_evidence?: string[]; edges_examined: number };
 
 function Result({ findingId }: { findingId: string }) {
   const [result, setResult] = useState<Investigation | null>(null);
@@ -89,6 +90,13 @@ function Result({ findingId }: { findingId: string }) {
       <p>Interpreted statement path: {result.conditional_failure.trace.join(' → ')}</p>
       <p>Recorded value dependencies: {result.conditional_failure.dependency_lines.join(', ') || 'None'}</p>
       <p>{result.conditional_failure.ref}</p>
+    </section> : null}
+    {result.concurrency_witness ? <section><h2>Conditional lock-schedule witness</h2>
+      <p>{result.concurrency_witness.code} · {result.concurrency_witness.file_path}</p>
+      <p>Possible cycle under the recorded two-worker model, not evidence that a runtime incident occurred.</p>
+      <p>Blocked acquisition lines: {result.concurrency_witness.blocked_lines.join(', ')}</p>
+      <p>Completed operation order (worker indices): {result.concurrency_witness.schedule.join(' → ')}</p>
+      <p>{result.concurrency_witness.ref}</p>
     </section> : null}
     <section><h2>Limitations</h2><p>{result.limitations.join(', ')}</p>
       <p>Runtime behavior and repair correctness have not been established by this investigation. No code was modified.</p></section>
