@@ -5,7 +5,23 @@ from dataclasses import replace
 import pytest
 
 from app.agent_runtime.deepresolve_authority import AuthorityUnavailable, Record, run
-from test_deepresolve_projection import case
+from app.agent_runtime.deepresolve_projection import Location
+
+
+def case():
+    graph = {"schema_version": "1.0", "nodes": [
+        {"id": "req", "kind": "FRONTEND_REQUEST", "file_path": "client.ts", "start_line": 3, "end_line": 3,
+         "metadata": {"http_method": "GET", "url": "/items"}},
+        {"id": "route", "kind": "ROUTE", "file_path": "api.py", "start_line": 8, "end_line": 10,
+         "metadata": {"http_method": "HEAD", "path": "/items"}}],
+        "edges": [{"source": "req", "target": "route", "kind": "MATCHES_ROUTE"}]}
+    contract = {"schema_version": "1.0", "contract_match_report": {"matches": [{
+        "frontend_file": "client.ts", "frontend_line": 3, "frontend_request_id": "req", "frontend_method": "GET",
+        "frontend_url": "/items", "status": "METHOD_MISMATCH", "matched_route_ids": ["route"],
+        "matched_backend_methods": ["HEAD"], "matched_backend_paths": ["/items"], "backend_file": "api.py", "backend_line": 8}]}}
+    return dict(snapshot="rev", expected_snapshot="rev", graph=graph, contract=contract,
+                locations=(Location("client.ts", 3, 3),), detector_kind="contract_matcher", source_tool="route_contract",
+                detector_id="route_contract:client.ts:GET:/items", graph_artifact_id="g", contract_artifact_id="c")
 
 
 def fixture():
