@@ -85,21 +85,23 @@ def retrieve_source_locations(db, *, tenant, repository_url, revision, scan_id, 
     if not tenant or not re.fullmatch(r"[0-9a-f]{40}", revision or "") or not scan_id:
         return _result("UNAVAILABLE", limitation="SOURCE_INDEX_SCOPE")
     query = tuple(dict.fromkeys(word for value in anchor_texts[:8] for word in terms(value)))[:MAX_TERMS]
-    if not query:
+    exact = tuple(dict.fromkeys(value.lower() for value in anchor_texts[:8]
+                                if isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{1,127}", value)))
+    if not query and not exact:
         return _result("UNAVAILABLE", limitation="SOURCE_INDEX_NO_TERMS")
     repository = hashlib.sha256(json.dumps((repository_url,), ensure_ascii=False,
                                             separators=(",", ":")).encode()).hexdigest()
     reader = BoundedRead(db)
     try:
         with db.no_autoflush:
-            return _search(reader, tenant, repository, revision, str(scan_id), query)
+            return _search(reader, tenant, repository, revision, str(scan_id), query, exact)
     except Unavailable as exc:
         return _result("UNAVAILABLE", limitation=str(exc))
     except (DBAPIError, TypeError, ValueError, RecursionError):
         return _result("UNAVAILABLE", limitation="SOURCE_INDEX_READ_FAILED")
 
 
-def _search(reader, tenant, repository, revision, scan_id, query):
+def _search(reader, tenant, repository, revision, scan_id, query, exact=()):
     snapshots = reader.rows(select(IndexSnapshotModel.id, IndexSnapshotModel.root_tree_id,
         IndexSnapshotModel.policy_digest, IndexSnapshotModel.coverage).join(
             IndexPinModel, IndexPinModel.snapshot_id == IndexSnapshotModel.id).where(
@@ -162,6 +164,39 @@ def _search(reader, tenant, repository, revision, scan_id, query):
                             result = rows[0].id
         projections[path] = result
         return result
+
+    # Seek whole identifiers before broad token postings can exhaust the budget.
+    # Historical facts never authorize a location: resolve each active projection.
+    if exact:
+        logical_exact = reader.rows(select(IndexFactModel.path, IndexFactModel.fact_id, IndexFactModel.lookup).where(
+            IndexFactModel.tenant_id == tenant, IndexFactModel.repository_id == repository,
+            IndexFactModel.kind == "CHUNK", IndexFactModel.lookup.in_(exact)).distinct().order_by(
+            IndexFactModel.lookup, IndexFactModel.path, IndexFactModel.fact_id).limit(MAX_ROWS_PER_TERM))
+        current = {}
+        for path, key, lookup in logical_exact:
+            if valid_location(path, 1, 1) and isinstance(key, str) and re.fullmatch(r"[0-9a-f]{16}", key):
+                pid = projection(path)
+                if pid:
+                    current[(pid, key)] = (path, lookup)
+        if current:
+            fact_key = (IndexFactModel.projection_id, IndexFactModel.fact_id)
+            rows = reader.rows(select(*fact_key, IndexFactModel.path, IndexFactModel.lookup, IndexFactModel.payload).where(
+                tuple_(*fact_key).in_(sorted(current)), IndexFactModel.tenant_id == tenant,
+                IndexFactModel.repository_id == repository, IndexFactModel.kind == "CHUNK"))
+            candidates = []
+            for pid, key, path, lookup, payload in sorted(rows, key=lambda row: (row[3], row[2], row[1])):
+                if (current.get((pid, key)) != (path, lookup) or not isinstance(payload, dict)
+                        or payload.get("file_path") != path or not isinstance(payload.get("symbol"), str)
+                        or payload["symbol"].lower() != lookup
+                        or not valid_location(path, payload.get("start_line"), payload.get("end_line"))
+                        or not isinstance(payload.get("content_hash"), str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", payload["content_hash"])):
+                    continue
+                candidates.append({"file_path": path, "start_line": payload["start_line"],
+                                   "end_line": payload["end_line"], "chunk_ref": f"idx:{snapshot}:{pid}:{key}",
+                                   "channel": "SOURCE_EXACT_SYMBOL"})
+            if candidates:
+                return _result("AVAILABLE_PARTIAL", candidates[:MAX_RESULTS])
 
     # Read logical paths first so historical versions cannot multiply votes.
     # Exact current-projection membership is established before scoring.

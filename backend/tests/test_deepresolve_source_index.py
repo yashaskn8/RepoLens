@@ -98,3 +98,25 @@ def test_unsealed_snapshot_abstains(catalog):
     catalog.get(IndexSnapshotModel, "snap").status = "BUILDING"
     catalog.commit()
     assert retrieve(catalog)["source_index_status"] == "UNAVAILABLE"
+
+
+def test_exact_symbol_without_posting_and_historical_exclusion(catalog):
+    fact = catalog.get(IndexFactModel, ("active", KEY))
+    fact.lookup = "get_restore_status"
+    fact.payload = {**fact.payload, "symbol": "get_restore_status"}
+    stale = catalog.get(IndexFactModel, ("historical", KEY))
+    stale.lookup = "get_restore_status"
+    stale.payload = {**stale.payload, "symbol": "get_restore_status", "start_line": 80, "end_line": 90}
+    catalog.commit()
+    result = retrieve(catalog, anchor_texts=("get_restore_status",))
+    assert result["source_candidates"] == [{"file_path": "actual.py", "start_line": 5,
+        "end_line": 10, "chunk_ref": f"idx:snap:active:{KEY}", "channel": "SOURCE_EXACT_SYMBOL"}]
+    assert not retrieve(catalog, tenant="other", anchor_texts=("get_restore_status",))["source_candidates"]
+
+
+def test_exact_lookup_requires_payload_agreement(catalog):
+    fact = catalog.get(IndexFactModel, ("active", KEY))
+    fact.lookup = "target"
+    fact.payload = {**fact.payload, "symbol": "different"}
+    catalog.commit()
+    assert not retrieve(catalog, anchor_texts=("target",))["source_candidates"]
