@@ -76,11 +76,34 @@ def test_preview_replays_real_parser_artifacts(client, db_session, tmp_path, mon
             context_notes=evidence.context_notes))
     db_session.flush()
 
+    # Fail on attempted inference rather than returning mock model responses.
+    from app.llm.router import LLMRouter
+    from app.llm.gateway import CapabilityAIGateway
+    from app.embeddings.service import LocalEmbeddingService
+    from app.embeddings.adapter import LocalEmbeddingAdapter
+    from app.indexing.embeddings import NvidiaEmbeddingAdapter, HuggingFaceEmbeddingAdapter, CohereEmbeddingAdapter
+
+    attempts = []
+
+    def forbidden(*args, **kwargs):
+        attempts.append("inference")
+        raise AssertionError("DeepResolve must not attempt inference")
+
+    for cls, method in ((LLMRouter, "generate"), (CapabilityAIGateway, "generate"),
+                        (LocalEmbeddingService, "_ensure_loaded"),
+                        (LocalEmbeddingAdapter, "embed"), (NvidiaEmbeddingAdapter, "embed"),
+                        (HuggingFaceEmbeddingAdapter, "embed"), (CohereEmbeddingAdapter, "embed")):
+        monkeypatch.setattr(cls, method, forbidden)
+
     result = client.get(f"/api/v1/deepresolve/{model.id}")
     assert result.status_code == 200, result.text
     assert result.json()["status"] == "RECORDED_STATIC_MISMATCH"
     assert result.json()["revision"] == rev
     assert result.headers["cache-control"] == "private, no-store"
+    repeated = client.get(f"/api/v1/deepresolve/{model.id}")
+    assert repeated.status_code == 200
+    assert repeated.json() == result.json()
+    assert attempts == []
     # Tampering with the persisted evidence must not produce an explanation.
     evidence_row = db_session.query(EvidenceModel).filter_by(finding_id=model.id).first()
     evidence_row.code_snippet = "different"

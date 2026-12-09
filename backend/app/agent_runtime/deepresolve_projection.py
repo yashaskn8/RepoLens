@@ -172,7 +172,7 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
         limitations.add("AMBIGUOUS_CONTRACT")
         return finish()
     i, m, location = eligible[0]
-    body_mismatch = m.get("status") == "REQUEST_BODY_MISSING_REQUIRED_FIELDS"
+    body_mismatch = m.get("status") in ("REQUEST_BODY_MISSING_REQUIRED_FIELDS", "REQUEST_BODY_TYPE_MISMATCH")
     if m.get("status") != "METHOD_MISMATCH" and not body_mismatch:
         limitations.add("NO_QUALIFIED_CAUSE_RULE")
         return finish()
@@ -237,28 +237,75 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
         shape, fields = fm.get("body_shape"), rm.get("request_schema_fields")
         if (method not in {"POST", "PUT", "PATCH"}
                 or not re.fullmatch(r"/[A-Za-z0-9_/-]+", url)
-                or not isinstance(shape, dict) or shape.get("kind") != "object"
+                or not isinstance(shape, dict) or shape.get("kind") not in ("object", "array")
                 or shape != m.get("frontend_body_shape")
                 or not isinstance(fields, dict) or not 1 <= len(fields) <= 128
                 or not isinstance(rm.get("request_schema"), str) or not rm["request_schema"]
-                or rm["request_schema"] != m.get("backend_request_schema")
-                or m.get("missing_item_fields") != {}):
+                or rm["request_schema"] != m.get("backend_request_schema")):
             limitations.add("BODY_FACTS_UNAVAILABLE")
             return finish()
-        keys = shape.get("keys")
         def field_name(value):
             return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", value))
-        if (not isinstance(keys, list) or len(keys) > 128 or not all(map(field_name, keys))
-                or len(set(keys)) != len(keys) or any(not field_name(name) or not isinstance(field, dict)
-                or type(field.get("required")) is not bool for name, field in fields.items())):
+
+        def required_fields(schema):
+            if (not isinstance(schema, dict) or len(schema) > 128
+                    or any(not field_name(name) or not isinstance(field, dict)
+                           or type(field.get("required")) is not bool for name, field in schema.items())):
+                return None
+            return {name for name, field in schema.items() if field["required"]}
+
+        def object_keys(value):
+            keys = value.get("keys")
+            if (not isinstance(keys, list) or len(keys) > 128 or not all(map(field_name, keys))
+                    or len(set(keys)) != len(keys)):
+                return None
+            return set(keys)
+
+        required = required_fields(fields)
+        if required is None:
             limitations.add("BODY_FACTS_UNAVAILABLE")
             return finish()
-        missing = sorted(name for name, field in fields.items() if field["required"] and name not in keys)
-        if not missing or m.get("missing_required_fields") != missing:
+        if shape["kind"] == "array":
+            expected_status = "REQUEST_BODY_TYPE_MISMATCH"
+            missing, missing_items = sorted(required), {}
+            cause = "The recorded client body has an array shape, while the recorded backend schema requires object fields."
+        else:
+            expected_status = "REQUEST_BODY_MISSING_REQUIRED_FIELDS"
+            keys = object_keys(shape)
+            properties = shape.get("properties", {})
+            if keys is None or not isinstance(properties, dict) or not set(properties).issubset(keys):
+                limitations.add("BODY_FACTS_UNAVAILABLE")
+                return finish()
+            missing, missing_items = sorted(required - keys), {}
+            for name in sorted(keys.intersection(fields)):
+                item_fields = fields[name].get("item_fields")
+                if item_fields is None:
+                    continue
+                item_required = required_fields(item_fields)
+                prop = properties.get(name)
+                item = prop.get("item") if isinstance(prop, dict) and prop.get("kind") == "array" else None
+                if item_required is None:
+                    limitations.add("BODY_FACTS_UNAVAILABLE")
+                    return finish()
+                if not isinstance(item, dict) or item.get("kind") != "object":
+                    continue
+                item_keys = object_keys(item)
+                if item_keys is None:
+                    limitations.add("BODY_FACTS_UNAVAILABLE")
+                    return finish()
+                absent = sorted(item_required - item_keys)
+                if absent:
+                    missing_items[name] = absent
+            cause = ("The recorded client object omits fields marked required by the recorded backend schema."
+                     if missing else "A recorded representative array-item object omits fields marked required by the recorded backend schema.")
+            if missing_items:
+                limitations.add("REPRESENTATIVE_ITEM_ONLY")
+        if (not (missing or missing_items) or m.get("status") != expected_status
+                or m.get("missing_required_fields") != missing or m.get("missing_item_fields") != missing_items):
             limitations.add("CONTRADICTORY_BODY_EVIDENCE")
             return finish()
         result.update(status="RECORDED_STATIC_MISMATCH",
-                      root_cause="The recorded client object omits fields marked required by the recorded backend schema.",
+                      root_cause=cause,
                       recommendation="Review the recorded body and schema together; validate the intended field mapping in trusted integration tests.",
                       cause_evidence=[f"{contract_artifact_id}:match:{i}", matching_edges[0][0]])
         return finish()

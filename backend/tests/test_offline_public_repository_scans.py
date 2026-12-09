@@ -184,6 +184,40 @@ async def test_preprovisioned_public_scan(e2e_client, tmp_path, monkeypatch, nam
                     } for f in findings
                 ],
             }
+            if os.environ.get("REPOLENS_DEEPRESOLVE_QUALIFICATION") == "1":
+                # This measures behavior on real repositories, not independent
+                # ground-truth accuracy. Do not treat confirmed scan findings
+                # as independent retrieval labels or expose third-party details.
+                from app.api.routes import deepresolve
+                from types import SimpleNamespace
+
+                monkeypatch.setattr(deepresolve, "get_settings", lambda: SimpleNamespace(
+                    DEEPRESOLVE_PREVIEW_ENABLED=True, is_production=False))
+                selected = sorted(findings, key=lambda f: f.id)[:12]
+                counts = {"selected": len(selected), "available": 0, "unavailable": 0,
+                          "recorded_static_mismatch": 0, "unknown": 0, "source_available": 0}
+                before = dict(attempts)
+                start_investigation = time.perf_counter()
+                for finding in selected:
+                    response = e2e_client.get(f"/api/v1/deepresolve/{finding.id}")
+                    assert response.status_code in (200, 409), response.status_code
+                    if response.status_code == 409:
+                        counts["unavailable"] += 1
+                        continue
+                    data = response.json()
+                    assert data["finding_id"] == finding.id and data["revision"] == revision
+                    assert data["analysis_mode"] == "DETERMINISTIC_PREVIEW"
+                    assert data["status"] in ("UNKNOWN", "RECORDED_STATIC_MISMATCH")
+                    assert (data["root_cause"] is None) == (data["status"] == "UNKNOWN")
+                    counts["available"] += 1
+                    counts[data["status"].lower()] += 1
+                    counts["source_available"] += data.get("source_index_status") == "AVAILABLE_PARTIAL"
+                assert attempts == before, attempts
+                report["deepresolve"] = {
+                    **counts, "elapsed_ms": (time.perf_counter() - start_investigation) * 1000,
+                    "observed_inference_entrypoint_attempts": sum(attempts[k] - before[k] for k in before),
+                    "independent_accuracy_measured": False,
+                }
             if portfolio_target:
                 # This exploratory corpus has no independent finding labels.
                 # Publish only coverage and aggregate counts, not third-party issue details.

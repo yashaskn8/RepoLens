@@ -186,3 +186,50 @@ def test_body_rule_requires_paired_evidence_and_matching_edge():
     args = body_case()
     args['graph']['edges'] = []
     assert investigate(**args)['root_cause'] is None
+
+
+def test_array_body_type_is_recomputed():
+    args = body_case()
+    shape = {'kind': 'array', 'item': {'kind': 'unknown'}}
+    args['graph']['nodes'][0]['metadata']['body_shape'] = shape
+    args['contract']['contract_match_report']['matches'][0].update(
+        status='REQUEST_BODY_TYPE_MISMATCH', frontend_body_shape=deepcopy(shape),
+        missing_required_fields=['name', 'quantity'])
+    result = investigate(**args)
+    assert result['status'] == 'RECORDED_STATIC_MISMATCH'
+    assert 'array shape' in result['root_cause']
+    args['contract']['contract_match_report']['matches'][0]['status'] = 'REQUEST_BODY_MISSING_REQUIRED_FIELDS'
+    assert investigate(**args)['root_cause'] is None
+
+
+def test_representative_array_item_is_not_runtime_proof():
+    args = body_case()
+    shape = {'kind': 'object', 'keys': ['name', 'quantity', 'items'], 'properties': {
+        'items': {'kind': 'array', 'item': {'kind': 'object', 'keys': ['sku']}}}}
+    args['graph']['nodes'][0]['metadata']['body_shape'] = shape
+    args['graph']['nodes'][1]['metadata']['request_schema_fields']['items'] = {
+        'required': True, 'item_fields': {'sku': {'required': True}, 'count': {'required': True}}}
+    report = args['contract']['contract_match_report']['matches'][0]
+    report.update(frontend_body_shape=deepcopy(shape), missing_required_fields=[],
+                  missing_item_fields={'items': ['count']})
+    result = investigate(**args)
+    assert 'representative array-item' in result['root_cause']
+    assert 'REPRESENTATIVE_ITEM_ONLY' in result['limitations']
+    report['missing_item_fields'] = {'items': ['sku']}
+    assert investigate(**args)['root_cause'] is None
+
+
+def test_array_body_no_required_fields_abstains():
+    args = body_case()
+    shape = {'kind': 'array'}
+    args['graph']['nodes'][0]['metadata']['body_shape'] = shape
+    args['graph']['nodes'][1]['metadata']['request_schema_fields'] = {'name': {'required': False}}
+    args['contract']['contract_match_report']['matches'][0].update(
+        status='REQUEST_BODY_TYPE_MISMATCH', frontend_body_shape=deepcopy(shape), missing_required_fields=[])
+    assert investigate(**args)['root_cause'] is None
+
+
+def test_invalid_item_fact_cannot_confirm_top_level_claim():
+    args = body_case()
+    args['graph']['nodes'][1]['metadata']['request_schema_fields']['name']['item_fields'] = {'x': {}}
+    assert investigate(**args)['root_cause'] is None
