@@ -25,11 +25,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: b6d9c7a55d9c25203ce391917268154177c9d941
+          ref: 2b35b63400557cec4486546a633ce2df12b2c987
           persist-credentials: false
       - name: Verify exact revision
         shell: bash
-        run: test "$(git rev-parse HEAD)" = b6d9c7a55d9c25203ce391917268154177c9d941
+        run: test "$(git rev-parse HEAD)" = 2b35b63400557cec4486546a633ce2df12b2c987
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: "3.12"
@@ -65,11 +65,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: b6d9c7a55d9c25203ce391917268154177c9d941
+          ref: 2b35b63400557cec4486546a633ce2df12b2c987
           persist-credentials: false
       - name: Verify exact revision
         shell: bash
-        run: test "$(git rev-parse HEAD)" = b6d9c7a55d9c25203ce391917268154177c9d941
+        run: test "$(git rev-parse HEAD)" = 2b35b63400557cec4486546a633ce2df12b2c987
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: "3.12"
@@ -99,4 +99,4 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      candidate_sha: b6d9c7a55d9c25203ce391917268154177c9d941
+      candidate_sha: 2b35b63400557cec4486546a633ce2df12b2c987
