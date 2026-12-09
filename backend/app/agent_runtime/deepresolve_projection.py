@@ -39,7 +39,7 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
                 detector_kind: str | None, source_tool: str | None,
                 detector_id: str | None, graph_artifact_id: str,
                 contract_artifact_id: str) -> dict:
-    result = {"status": "UNKNOWN", "root_cause": None, "recommendation": None,
+    result = {"status": "UNKNOWN", "cause_code": None, "root_cause": None, "recommendation": None,
               "candidates": [], "hybrid_candidates": [], "limitations": ["STATIC_EVIDENCE_ONLY"], "edges_examined": 0}
     limitations = set(result["limitations"])
 
@@ -178,7 +178,7 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
         return finish()
     method, url = m.get("frontend_method"), m.get("frontend_url")
     if (not isinstance(method, str) or method not in METHODS or not isinstance(url, str)
-            or len(url) > 512):
+            or len(url) > 512 or not re.fullmatch(r"/[A-Za-z0-9_/-]*", url)):
         limitations.add("DETECTOR_MISMATCH")
         return finish()
     route_ids, backend_methods = m.get("matched_route_ids"), m.get("matched_backend_methods")
@@ -226,9 +226,21 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
         return finish()
     for other in by_id.values():
         other_meta = other.get("metadata")
-        if (other["kind"] == "ROUTE" and isinstance(other_meta, dict)
-                and other_meta.get("path") == url and other_meta.get("http_method") == method
-                and (not body_mismatch or other["id"] != route_ids[0])):
+        if other["kind"] != "ROUTE" or other["id"] == route_ids[0]:
+            continue
+        if (not isinstance(other_meta, dict) or not isinstance(other_meta.get("http_method"), str)
+                or other_meta["http_method"] not in METHODS):
+            limitations.add("UNRESOLVED_ROUTE_FACTS")
+            return finish()
+        if other_meta["http_method"] != method:
+            continue
+        other_path = other_meta.get("path")
+        if not isinstance(other_path, str) or not re.fullmatch(r"/[A-Za-z0-9_/-]*", other_path):
+            # No general router matching semantics are proven here. Dynamic
+            # or otherwise nonliteral alternatives cannot be excluded.
+            limitations.add("UNRESOLVED_ROUTE_FACTS")
+            return finish()
+        if other_path.rstrip("/") == url.rstrip("/"):
             limitations.add("CONTRADICTORY_ROUTE_EVIDENCE")
             return finish()
     if body_mismatch:
@@ -304,12 +316,14 @@ def investigate(*, snapshot: str, expected_snapshot: str, graph: dict,
                 or m.get("missing_required_fields") != missing or m.get("missing_item_fields") != missing_items):
             limitations.add("CONTRADICTORY_BODY_EVIDENCE")
             return finish()
-        result.update(status="RECORDED_STATIC_MISMATCH",
+        code = ("BODY_SHAPE_MISMATCH" if shape["kind"] == "array" else
+                "MISSING_REQUIRED_BODY_FIELDS" if missing else "MISSING_REQUIRED_ITEM_FIELDS")
+        result.update(status="RECORDED_STATIC_MISMATCH", cause_code=code,
                       root_cause=cause,
                       recommendation="Review the recorded body and schema together; validate the intended field mapping in trusted integration tests.",
                       cause_evidence=[f"{contract_artifact_id}:match:{i}", matching_edges[0][0]])
         return finish()
-    result.update(status="RECORDED_STATIC_MISMATCH",
+    result.update(status="RECORDED_STATIC_MISMATCH", cause_code="HTTP_METHOD_MISMATCH",
                   root_cause=f"The recorded client method {method} differs from the recorded backend method {backend_methods[0]} for the same path.",
                   recommendation="Review the intended request and response contract before changing either endpoint; validate in trusted integration tests.",
                   cause_evidence=[f"{contract_artifact_id}:match:{i}", matching_edges[0][0]])

@@ -149,7 +149,7 @@ def apply_proof(result, proof, *, expected, location, detector_kind, source_tool
     rule = proof.get("replay_rule")
     if (result.get("status") == "UNKNOWN" and isinstance(rule, str) and rule in EXPLANATIONS
             and detector_kind == "static_scanner" and source_tool == SOURCE and rule == detector_id == rule_id):
-        result.update(status="RECORDED_STATIC_WITNESS", root_cause=EXPLANATIONS[rule],
+        result.update(status="RECORDED_STATIC_WITNESS", cause_code=rule, root_cause=EXPLANATIONS[rule],
                       recommendation="Review the reproduced source condition and validate intended behavior in trusted tests.",
                       cause_evidence=[finding_ref + ":source_proof", evidence_ref])
         result["limitations"] = sorted((set(result["limitations"]) - {"NO_QUALIFIED_CAUSE_RULE"}) | {"SCAN_TIME_DETECTOR_REPLAY", "NO_RUNTIME_PROOF"})
