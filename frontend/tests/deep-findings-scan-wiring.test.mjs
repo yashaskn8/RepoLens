@@ -31,7 +31,7 @@ test('status and telemetry readers reject another scan identity', async () => {
 test('findings pagination has a total deadline and validates ownership identity', () => {
   const api = read('src/lib/api.ts');
   const body = api.slice(api.indexOf('export async function fetchScanFindings('), api.indexOf('export async function listScans('));
-  assert.match(body, /const signal = AbortSignal.timeout\(60000\)/);
+  assert.match(body, /fetchScanFindings\(scanId: string, signal = AbortSignal\.timeout\(60000\)\)/);
   assert.match(body, /finding.scan_id !== scanId/);
   assert.match(body, /cache: 'no-store', signal/);
 });

@@ -76,10 +76,11 @@ def _result(status, candidates=(), limitation=None):
             "source_index_limitations": limits}
 
 
-def retrieve_source_locations(db, *, tenant, repository_url, revision, scan_id, anchor_texts):
+def retrieve_source_locations(db, *, tenant, repository_url, revision, scan_id, anchor_texts, dependency_paths=()):
     """Search redacted source-derived terms under the exact scan's active pin.
 
-    The caller must first authorize the scan and validate the finding artifacts.
+    The caller must first authorize the scan. A finding investigation must also
+    validate its finding artifacts before using this navigation-only lookup.
     The index cannot change the finding's verdict, root cause or patch state.
     """
     if not tenant or not re.fullmatch(r"[0-9a-f]{40}", revision or "") or not scan_id:
@@ -94,14 +95,14 @@ def retrieve_source_locations(db, *, tenant, repository_url, revision, scan_id, 
     reader = BoundedRead(db)
     try:
         with db.no_autoflush:
-            return _search(reader, tenant, repository, revision, str(scan_id), query, exact)
+            return _search(reader, tenant, repository, revision, str(scan_id), query, exact, dependency_paths)
     except Unavailable as exc:
         return _result("UNAVAILABLE", limitation=str(exc))
     except (DBAPIError, TypeError, ValueError, RecursionError):
         return _result("UNAVAILABLE", limitation="SOURCE_INDEX_READ_FAILED")
 
 
-def _search(reader, tenant, repository, revision, scan_id, query, exact=()):
+def _search(reader, tenant, repository, revision, scan_id, query, exact=(), dependency_paths=()):
     snapshots = reader.rows(select(IndexSnapshotModel.id, IndexSnapshotModel.root_tree_id,
         IndexSnapshotModel.policy_digest, IndexSnapshotModel.coverage).join(
             IndexPinModel, IndexPinModel.snapshot_id == IndexSnapshotModel.id).where(
@@ -164,6 +165,36 @@ def _search(reader, tenant, repository, revision, scan_id, query, exact=()):
                             result = rows[0].id
         projections[path] = result
         return result
+
+    if dependency_paths:
+        scoped_projections = [current for path in dependency_paths[:4] if (current := projection(path))]
+        nodes = reader.rows(select(IndexFactModel.lookup, IndexFactModel.payload).where(
+            IndexFactModel.tenant_id == tenant, IndexFactModel.repository_id == repository,
+            IndexFactModel.kind == "NODE", IndexFactModel.projection_id.in_(scoped_projections),
+        ).order_by(IndexFactModel.lookup, IndexFactModel.fact_id).limit(48))
+        names = set(exact)
+        targets = {node_id for node_id, payload in nodes if isinstance(payload, dict)
+                   and (not names or str(payload.get("label", "")).lower() in names)}
+        edges = reader.rows(select(IndexFactModel.path, IndexFactModel.projection_id, IndexFactModel.fact_id,
+            IndexFactModel.payload).where(IndexFactModel.tenant_id == tenant, IndexFactModel.repository_id == repository,
+            IndexFactModel.kind == "EDGE", IndexFactModel.target.in_(targets),
+        ).order_by(IndexFactModel.path, IndexFactModel.fact_id).limit(32))
+        candidates = []
+        for path, pid, fact_id, payload in edges:
+            if projection(path) != pid or not isinstance(payload, dict):
+                continue
+            relationship = payload.get("kind")
+            if relationship not in {"CALLS", "IMPORTS", "DEPENDS_ON"}:
+                continue
+            candidate = {"file_path": path, "chunk_ref": f"idx:{snapshot}:{pid}:{fact_id}",
+                         "channel": "RECORDED_INCOMING_EDGE", "relationship": relationship}
+            metadata = payload.get("metadata")
+            if isinstance(metadata, dict) and metadata.get("call_site_file") == path:
+                line = metadata.get("call_site_line")
+                if valid_location(path, line, line):
+                    candidate.update(start_line=line, end_line=line)
+            candidates.append(candidate)
+        return _result("AVAILABLE_PARTIAL", candidates, "INCOMING_EDGES_BOUNDED")
 
     # Seek whole identifiers before broad token postings can exhaust the budget.
     # Historical facts never authorize a location: resolve each active projection.

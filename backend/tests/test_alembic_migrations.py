@@ -529,7 +529,8 @@ def test_publication_intent_migration_allows_downgrade_without_unresolved_intent
         with engine.connect() as connection:
             revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
             assert "artifact_publication_intents" in inspect(connection).get_table_names()
-        assert revision == "25c8f1a2b3c4"
+            assert "repository_chats" in inspect(connection).get_table_names()
+        assert revision == "26d935a83810"
     finally:
         engine.dispose()
 

@@ -62,6 +62,20 @@ def test_exact_scan_pinned_source_posting(catalog):
     assert "SOURCE_BYTES_NOT_REREAD" in result["source_index_limitations"]
 
 
+def test_dependency_lookup_keeps_only_active_graph_facts(catalog):
+    catalog.add(IndexFactModel(projection_id="active", fact_id="node-one", tenant_id="t", repository_id=REPOSITORY,
+        kind="NODE", lookup="invoice", path="actual.py", payload={"id": "invoice", "label": "invoice"}))
+    for pid in ("active", "historical"):
+        catalog.add(IndexFactModel(projection_id=pid, fact_id="edge-one", tenant_id="t", repository_id=REPOSITORY,
+            kind="EDGE", lookup="caller", target="invoice", path="actual.py",
+            payload={"kind": "CALLS", "metadata": {"call_site_file": "actual.py", "call_site_line": 14}}))
+    catalog.commit()
+    result = retrieve(catalog, anchor_texts=("invoice",), dependency_paths=("actual.py",))
+    assert result["source_candidates"] == [{"file_path": "actual.py", "chunk_ref": "idx:snap:active:edge-one",
+                                            "channel": "RECORDED_INCOMING_EDGE", "relationship": "CALLS",
+                                            "start_line": 14, "end_line": 14}]
+
+
 @pytest.mark.parametrize("overrides", [{"tenant": "other"}, {"scan_id": "wrong"},
     {"revision": "b" * 40}, {"repository_url": URL + "-other"}])
 def test_scope_mismatch(catalog, overrides):

@@ -49,6 +49,7 @@ from app.models.platform import (
 )
 from app.models.review_publication import PullRequestReviewPublicationModel
 from app.models.report import ReportModel
+from app.models.repository_chat import RepositoryChatModel
 from app.models.scan import ScanModel
 from app.models.user import UsageCounterModel, UserModel, UserSessionModel
 from app.models.workflow_event import WorkflowEventModel
@@ -98,6 +99,7 @@ __all__ = [
     "GitHubAppPullRequestHeadModel",
     "PullRequestReviewPublicationModel",
     "ReportModel",
+    "RepositoryChatModel",
     "UserModel",
     "UserSessionModel",
     "UsageCounterModel",

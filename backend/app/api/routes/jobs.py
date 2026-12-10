@@ -61,10 +61,15 @@ def _owned_job(db: Session, job_id: str, user: CurrentUser) -> WorkItemModel:
     ).first()
     if model is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    if model.work_kind == "SOURCE_REVIEW":
+        from app.services.source_review import source_review_scope
+
+        if source_review_scope(db, model) is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
     return model
 
 
-def _resource(db: Session, model: WorkItemModel, *, include_failures: bool = True) -> JobResource:
+def _resource(db: Session, model: WorkItemModel, *, include_failures: bool = True, include_outcome: bool = True) -> JobResource:
     failures: list[dict[str, Any]] = []
     if include_failures:
         rows = db.query(FailureRecordModel).filter(
@@ -90,7 +95,7 @@ def _resource(db: Session, model: WorkItemModel, *, include_failures: bool = Tru
         state=model.state,
         domain_outcome=model.domain_outcome,
         coverage_summary=model.coverage_summary or {},
-        outcome_detail=model.outcome_detail or {},
+        outcome_detail=(model.outcome_detail or {}) if include_outcome else {},
         attempt_count=model.attempt_count,
         max_attempts=model.max_attempts,
         cancel_requested=model.cancel_requested_at is not None,
@@ -159,7 +164,7 @@ def list_jobs(
     has_more = len(rows) > limit
     page = rows[:limit]
     return JobCollection(
-        items=[_resource(db, row, include_failures=False) for row in page],
+        items=[_resource(db, row, include_failures=False, include_outcome=row.work_kind != "SOURCE_REVIEW") for row in page],
         next_cursor=_encode_cursor(page[-1]) if has_more and page else None,
     )
 
@@ -185,6 +190,10 @@ def get_job_result(
             status_code=status.HTTP_409_CONFLICT,
             detail={"error_code": "JOB_NOT_COMPLETE", "message": "The job result is not ready."},
         )
+    if model.work_kind == "SOURCE_REVIEW":
+        from app.services.source_review import SourceReview
+
+        return SourceReview.model_validate(model.outcome_detail).model_dump(mode="json")
     if model.work_kind not in {"RESEARCH", "FIX_PLAN", "PATCH_GENERATION"} or not model.output_artifact_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

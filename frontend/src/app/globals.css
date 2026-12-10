@@ -650,14 +650,14 @@ a:focus-visible,
     animation: slideInLeft 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
   }
 
-  main {
+  main:not([data-immersive]) {
     padding-left: 1rem !important;
     padding-right: 1rem !important;
   }
 }
 
 @media (max-width: 1023px) and (min-width: 768px) {
-  main {
+  main:not([data-immersive]) {
     padding-left: 1.25rem !important;
     padding-right: 1.25rem !important;
   }

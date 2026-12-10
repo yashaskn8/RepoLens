@@ -8,6 +8,7 @@ import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Skeleton } from '@/components/ui/Skeleton';
+import { OperationsDiagnostics } from './OperationsDiagnostics';
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -75,6 +76,7 @@ function OperationsWorkspace() {
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '1rem' }}>
           {metrics.map(([label, value]) => <Card key={label}><div className="metric-label">{label}</div><div className="metric-value">{value}</div></Card>)}
         </div>}
+      <OperationsDiagnostics />
     </div>
   );
 }

@@ -3,6 +3,7 @@
 import React from 'react';
 import { HealthResponse } from '@/types/domain';
 import { ServiceStatus } from './ServiceStatus';
+import styles from './WorkspaceChrome.module.css';
 
 export interface AppFooterProps {
   health?: HealthResponse | null;
@@ -11,8 +12,8 @@ export interface AppFooterProps {
 export const AppFooter: React.FC<AppFooterProps> = ({ health }) => {
 
   return (
-    <footer className="footer-glass" style={{ padding: '1.25rem', borderTop: '1px solid var(--border-subtle)' }} role="contentinfo">
-      <div className="flex flex-col md:flex-row items-center justify-between gap-6 pb-6 border-b border-white/5">
+    <footer className={'footer-glass ' + styles.footer} style={{ padding: '1.25rem', borderTop: '1px solid var(--border-subtle)' }} role="contentinfo">
+      <div className={styles.footerTop}>
         {/* Brand */}
         <div className="flex items-center gap-3">
           <div className="brand-icon w-8 h-8 text-sm" aria-hidden="true">
@@ -25,7 +26,7 @@ export const AppFooter: React.FC<AppFooterProps> = ({ health }) => {
         </div>
 
         {/* Tech Stack Pills */}
-        <div className="flex items-center gap-2 flex-wrap justify-center">
+        <div className={styles.footerTools}>
           <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-900/60 border border-slate-800 text-slate-400">
             Tree-sitter AST
           </span>
@@ -49,7 +50,7 @@ export const AppFooter: React.FC<AppFooterProps> = ({ health }) => {
         </div>
       </div>
 
-      <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 text-[11px] text-slate-500">
+      <div className={styles.footerBottom}>
         <p>© {new Date().getFullYear()} RepoLens. Deterministic Multi-Agent Code Intelligence.</p>
         <p className="font-mono">Evidence-first analysis • Verification has limits</p>
       </div>

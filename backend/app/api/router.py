@@ -14,6 +14,7 @@ from app.api.routes import (
     operations,
     patches,
     reports,
+    repository_chat,
     review_publication,
     scans,
 )
@@ -35,3 +36,4 @@ api_router.include_router(change_analysis.router)
 api_router.include_router(review_publication.router)
 api_router.include_router(github_app.router)
 api_router.include_router(operations.router)
+api_router.include_router(repository_chat.router)

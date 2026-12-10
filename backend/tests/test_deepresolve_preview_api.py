@@ -103,9 +103,29 @@ def test_preview_replays_real_parser_artifacts(client, db_session, tmp_path, mon
     repeated = client.get(f"/api/v1/deepresolve/{model.id}")
     assert repeated.status_code == 200
     assert repeated.json() == result.json()
+
+    monkeypatch.setattr("app.services.repository_chat.get_settings",
+                        lambda: SimpleNamespace(DEEPRESOLVE_PREVIEW_ENABLED=True, is_production=False))
+    chats = "/api/v1/repository-chat/conversations"
+    session = client.post(chats, json={"scan_id": str(scan_id), "revision": rev})
+    assert session.status_code == 201
+    turns = f"{chats}/{session.json()['id']}/turns"
+    chat = client.post(turns, json={"request_id": str(uuid4()), "version": 0,
+                                    "question": f"Explain finding {model.id}"})
+    assert chat.status_code == 200, chat.text
+    saved = chat.json()["turns"][0]["answer"]
+    assert saved["status"] == "RECORDED"
+    assert saved["markdown"] == result.json()["root_cause"]
+    assert any(item["href"] == f"/deepresolve/evidence?findingId={model.id}" for item in saved["citations"])
     assert attempts == []
     # Tampering with the persisted evidence must not produce an explanation.
     evidence_row = db_session.query(EvidenceModel).filter_by(finding_id=model.id).first()
     evidence_row.code_snippet = "different"
     db_session.flush()
     assert client.get(f"/api/v1/deepresolve/{model.id}").status_code == 409
+    chat = client.post(turns, json={"request_id": str(uuid4()), "version": 1,
+                                    "question": "What evidence supports your conclusion?"})
+    assert chat.status_code == 200
+    assert chat.json()["turns"][-1]["answer"]["status"] == "UNKNOWN"
+    assert all(item["snippet"] is None for item in chat.json()["turns"][-1]["answer"]["citations"])
+    assert attempts == []

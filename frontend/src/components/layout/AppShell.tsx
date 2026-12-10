@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 
 export interface AppShellProps {
+  immersive?: boolean;
   children: React.ReactNode;
   breadcrumbs?: { label: string; href?: string }[];
   title?: string;
@@ -55,6 +56,7 @@ const navItems = [
     href: '/findings',
     icon: <ShieldAlert size={18} />,
   },
+  { label: 'DeepResolve', href: '/deepresolve', icon: <Layers size={18} /> },
   {
     label: 'Suggested Fixes',
     href: '/remediation',
@@ -62,8 +64,8 @@ const navItems = [
   },
 ];
 
-export function AppShell({ children, breadcrumbs = [], title }: AppShellProps) {
-  const [isCollapsed, setIsCollapsed] = useState(false);
+export function AppShell({ children, breadcrumbs = [], title, immersive = false }: AppShellProps) {
+  const [isCollapsed, setIsCollapsed] = useState(immersive);
   const [isMobileOpen, setIsMobileOpen] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -350,15 +352,17 @@ export function AppShell({ children, breadcrumbs = [], title }: AppShellProps) {
           onToggleSidebar={() => setIsMobileOpen(!isMobileOpen)}
           breadcrumbs={breadcrumbs}
           title={title}
+          hideTitle={immersive}
         />
 
         <main
           className="page-enter"
-          style={{ flex: 1, padding: '1.5rem', width: '100%', maxWidth: '88rem', margin: '0 auto' }}
+          data-immersive={immersive || undefined}
+          style={{ flex: 1, padding: immersive ? 0 : '1.5rem', width: '100%', maxWidth: immersive ? undefined : '88rem', margin: '0 auto', minWidth: 0 }}
         >
           {children}
         </main>
-        <AppFooter health={health} />
+        {!immersive && <AppFooter health={health} />}
       </div>
     </div>
   );

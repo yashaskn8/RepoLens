@@ -1,0 +1,46 @@
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .55rem;
+  min-width: 0;
+  min-height: 4rem;
+  padding: .45rem 1.5rem;
+  position: sticky;
+  top: 0;
+  z-index: 40;
+}
+
+.location, .actions, .profileGroup {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  min-width: 0;
+}
+
+.location { flex: 1; }
+.location nav { min-width: 0; overflow: hidden; white-space: nowrap; }
+.location nav :is(a,span), .location h1 { overflow: hidden; text-overflow: ellipsis; }
+.actions { flex: 0 0 auto; }
+.toggle, .quick { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; min-width: 2.5rem; min-height: 2.5rem; }
+.toggle { display: none; }
+.health { display: flex; align-items: center; white-space: nowrap; }
+.quickLabel, .shortcut, .profileName, .role { white-space: nowrap; }
+.profileName { display: inline-block; max-width: 12ch; overflow: hidden; text-overflow: ellipsis; }
+.authError { position: absolute; inset: 100% 1rem auto auto; max-width: min(25rem, calc(100vw - 2rem)); padding: .5rem .7rem; border: 1px solid var(--error-border); background: var(--bg-primary); color: var(--error-text); }
+
+.footer { overflow-wrap: anywhere; }
+.footerTop, .footerBottom { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .75rem 1.2rem; }
+.footerTop { padding-block-end: .8rem; }
+.footerBottom { padding-block-start: .8rem; border-top: 1px solid var(--border-subtle); }
+.footerTools { display: flex; flex-wrap: wrap; gap: .35rem .75rem; min-width: 0; }
+
+@media (max-width: 64rem) {
+  .header { padding-inline: .75rem; }
+  .location, .actions, .profileGroup { gap: .35rem; }
+  .quickLabel, .shortcut, .health, .profileName, .role { display: none; }
+}
+@media (max-width: 47.999rem) {
+  .toggle { display: inline-flex; }
+  .header { min-height: 3.7rem; }
+}

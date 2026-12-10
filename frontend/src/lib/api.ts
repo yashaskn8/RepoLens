@@ -328,9 +328,9 @@ export async function explainChainBrainSignal(scanId: string, signalIndex: numbe
   return res.json();
 }
 
-export async function fetchScan(scanId: string): Promise<Scan> {
+export async function fetchScan(scanId: string, signal = AbortSignal.timeout(15000)): Promise<Scan> {
   const response = await apiFetch(`/api/v1/scans/${scanId}`, {
-    cache: 'no-store', signal: AbortSignal.timeout(15000),
+    cache: 'no-store', signal,
   });
 
   if (!response.ok) {
@@ -411,14 +411,13 @@ export async function downloadScanDataReport(
   return response.blob();
 }
 
-export async function fetchScanFindings(scanId: string): Promise<Finding[]> {
+export async function fetchScanFindings(scanId: string, signal = AbortSignal.timeout(60000)): Promise<Finding[]> {
   // The server caps a page at 500. A single default request (100 findings)
   // silently discarded later verified results on large scans.
   const pageSize = 500;
   const maxPages = 20;
   const all: Finding[] = [];
   const seen = new Set<string>();
-  const signal = AbortSignal.timeout(60000);
 
   for (let page = 0; page < maxPages; page += 1) {
     const params = new URLSearchParams({
@@ -451,10 +450,10 @@ export async function fetchScanFindings(scanId: string): Promise<Finding[]> {
   );
 }
 
-export async function listScans(limit = 20, offset = 0): Promise<Scan[]> {
+export async function listScans(limit = 20, offset = 0, signal = AbortSignal.timeout(15000)): Promise<Scan[]> {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   const response = await apiFetch(`/api/v1/scans?${params.toString()}`, {
-    cache: 'no-store', signal: AbortSignal.timeout(15000),
+    cache: 'no-store', signal,
   });
 
   if (!response.ok) {
@@ -482,9 +481,9 @@ export async function fetchScanTelemetry(scanId: string): Promise<ScanTelemetry>
 /* Findings & Remediation API                                                */
 /* ========================================================================= */
 
-export async function fetchFinding(findingId: string): Promise<Finding> {
+export async function fetchFinding(findingId: string, signal?: AbortSignal): Promise<Finding> {
   const response = await apiFetch(`/api/v1/findings/${findingId}`, {
-    cache: 'no-store',
+    cache: 'no-store', signal,
   });
 
   if (!response.ok) {
