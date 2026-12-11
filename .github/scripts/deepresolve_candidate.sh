@@ -15,7 +15,7 @@ account=repolens-qualifier
 seal_reports() {
   local saved=$?
   trap - EXIT
-  for name in native.xml backend.xml backend-focused.xml integration.xml causal-postgres.xml humanize.json weaviate.json accuracy.json; do
+  for name in native.xml backend.xml backend-focused.xml integration.xml causal-postgres.xml humanize.json weaviate.json accuracy.json smt-probe.json; do
     if [[ -f "$reports/$name" && ! -L "$reports/$name" ]]; then
       cp "$reports/$name" "$private/$name"
     fi
@@ -36,6 +36,9 @@ if [[ "$QUALIFICATION_SUITE" == all ]]; then
   rsync -a "$RUNNER_TEMP/repolens-accuracy-corpus/" "$root/accuracy-corpus/"
   cp "$RUNNER_TEMP/deepresolve-trusted/deepresolve_accuracy.py" "$root/accuracy.py"
   sudo chown -R "$account:$account" "$root/public-corpus" "$root/accuracy-corpus"
+fi
+if [[ "$QUALIFICATION_SUITE" == smt ]]; then
+  cp "$RUNNER_TEMP/deepresolve-trusted/deepresolve_smt_probe.py" "$root/smt-probe.py"
 fi
 cp "$RUNNER_TEMP/deepresolve-trusted/deepresolve_services.sh" "$root/services.sh"
 sudo chown -R "$account:$account" "$root/source" "$root/home" "$reports"
@@ -74,6 +77,13 @@ stage() {
 backend="$root/source/backend"
 frontend="$root/source/frontend"
 python="$backend/.venv/bin/python"
+if [[ "$QUALIFICATION_SUITE" == smt ]]; then
+  stage native "$backend" DETERMINISTIC 180 "$python" -m pytest -q tests/test_deepresolve_smt.py \
+    --junitxml="$reports/native.xml"
+  stage smt-probe "$backend" DETERMINISTIC 180 "$python" -I "$root/smt-probe.py" "$backend" \
+    "$reports/smt-probe.json"
+  exit "$failures"
+fi
 if [[ "$QUALIFICATION_SUITE" == all ]]; then
   native_tests=("$backend"/tests/test_deepresolve_*.py)
   stage native "$backend" DETERMINISTIC 360 "$python" -m pytest -q "${native_tests[@]}" \

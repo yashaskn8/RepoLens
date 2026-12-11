@@ -40,7 +40,7 @@ on:
       suite:
         description: Candidate tests to run. Select all for initial qualification
         type: choice
-        options: [all, backend, services, windows]
+        options: [all, backend, services, smt, windows]
         default: all
 run-name: ${{ inputs.candidate_sha256 && format('DeepResolve {0} overlay {1}', inputs.suite, inputs.candidate_sha256) || 'DeepResolve model-free qualification' }}
 permissions:
@@ -73,12 +73,12 @@ jobs:
             exit 0
           fi
           test "$GITHUB_REF" = refs/heads/main
-          [[ "$QUALIFICATION_SUITE" =~ ^(all|backend|services)$ ]]
+          [[ "$QUALIFICATION_SUITE" =~ ^(all|backend|services|smt)$ ]]
           [[ "$BASE_COMMIT" =~ ^[a-f0-9]{40}$ && "$CANDIDATE_SHA" =~ ^[a-f0-9]{64}$ && "$ARCHIVE_SHA" =~ ^[a-f0-9]{64}$ ]]
           [[ "$FILE_COUNT" =~ ^[0-9]{1,3}$ && -n "$RECIPIENT" && ${#RECIPIENT} -le 5000 ]]
           git merge-base --is-ancestor "$BASE_COMMIT" "$GITHUB_SHA"
           mkdir -p "$RUNNER_TEMP/deepresolve-trusted" "$RUNNER_TEMP/deepresolve-candidate"
-          cp .github/scripts/deepresolve_{overlay.py,accuracy.py,candidate.sh,services.sh} "$RUNNER_TEMP/deepresolve-trusted/"
+          cp .github/scripts/deepresolve_{overlay.py,accuracy.py,candidate.sh,services.sh,smt_probe.py} "$RUNNER_TEMP/deepresolve-trusted/"
           printf '%s' "$RECIPIENT" | base64 -d > "$RUNNER_TEMP/deepresolve-recipient.pem"
           openssl x509 -in "$RUNNER_TEMP/deepresolve-recipient.pem" -noout -checkend 0
           git -c core.autocrlf=false checkout --detach "$BASE_COMMIT"
@@ -114,7 +114,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libz3-4=4.8.12-3.1build1
           dpkg-query -W libz3-4
       - name: Provision native PostgreSQL, pgvector and Redis binaries
-        if: ${{ inputs.archive_sha256 }}
+        if: ${{ inputs.archive_sha256 && inputs.suite != 'smt' }}
         run: sudo apt-get install -y --no-install-recommends postgresql-16-pgvector redis-server
       - name: Provision existing public corpus at exact revisions
         if: ${{ !inputs.archive_sha256 || inputs.suite == 'all' }}
@@ -158,7 +158,7 @@ jobs:
         if: ${{ inputs.archive_sha256 }}
         run: bash "$RUNNER_TEMP/deepresolve-trusted/deepresolve_candidate.sh"
       - name: Require confirmed functional accuracy for release
-        if: ${{ inputs.archive_sha256 && inputs.suite == 'all' }}
+        if: ${{ !cancelled() && inputs.archive_sha256 && inputs.suite == 'all' }}
         run: |
           python -I "$RUNNER_TEMP/deepresolve-trusted/deepresolve_accuracy.py" \
             --release-report "$RUNNER_TEMP/deepresolve-candidate/results-summary.json"
