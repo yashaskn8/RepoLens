@@ -40,13 +40,14 @@ on:
       suite:
         description: Candidate tests to run. Select all for initial qualification
         type: choice
-        options: [all, backend, services]
+        options: [all, backend, services, windows]
         default: all
 run-name: ${{ inputs.candidate_sha256 && format('DeepResolve {0} overlay {1}', inputs.suite, inputs.candidate_sha256) || 'DeepResolve model-free qualification' }}
 permissions:
   contents: read
 jobs:
   qualify:
+    if: ${{ inputs.suite != 'windows' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -218,9 +219,13 @@ jobs:
           if-no-files-found: error
 
   windows-candidate:
-    if: ${{ inputs.archive_sha256 && inputs.suite == 'all' }}
+    if: ${{ inputs.archive_sha256 && (inputs.suite == 'all' || inputs.suite == 'windows') }}
     runs-on: windows-2025
     timeout-minutes: 18
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
