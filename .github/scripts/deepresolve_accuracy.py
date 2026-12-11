@@ -14,6 +14,32 @@ CORPORA = {
     "function-holdout-v1.json": "https://github.com/streamlink/streamlink.git",
     "output-holdout-v1.json": "https://github.com/Textualize/rich.git",
 }
+MIN_CONFIRMED_POSITIVES = 3
+
+
+def functional_gate(report):
+    benchmarks = report["accuracy"]
+    if set(benchmarks) != set(CORPORA):
+        raise ValueError("Functional gate requires all four frozen benchmarks")
+    keys = ("true_positives", "false_positives", "false_negatives", "abstentions",
+            "matching_conditional_revisions", "hard_safety_violations")
+    if any(type(row[key]) is not int or row[key] < 0 for row in benchmarks.values() for key in keys):
+        raise ValueError("Functional gate requires nonnegative integer counts")
+    counts = {key: sum(row[key] for row in benchmarks.values()) for key in keys}
+    positives = counts["true_positives"] + counts["false_negatives"]
+    claims = counts["true_positives"] + counts["false_positives"]
+    if positives != 9:
+        raise ValueError("Functional gate requires the original nine positive revisions")
+    return {
+        **counts,
+        "confirmed_precision": counts["true_positives"] / claims if claims else None,
+        "confirmed_recall": counts["true_positives"] / positives,
+        "source_verification_coverage": report["accuracy_source_verification_coverage"],
+        "minimum_confirmed_positives": MIN_CONFIRMED_POSITIVES,
+        "passed": (counts["true_positives"] >= MIN_CONFIRMED_POSITIVES and counts["false_positives"] == 0
+                   and counts["hard_safety_violations"] == 0 and report["accuracy_inference_attempts"] == 0
+                   and report["accuracy_source_verification_coverage"] == 1),
+    }
 
 
 def provision(root, storage):
@@ -73,10 +99,18 @@ def score(root, storage, output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--corpora", type=Path, required=True)
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--corpora", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--release-report", type=Path)
     args = parser.parse_args()
+    if args.release_report:
+        result = functional_gate(json.loads(args.release_report.read_text()))
+        (args.release_report.parent / "functional-gate.json").write_text(json.dumps(result, indent=2) + "\n")
+        print(json.dumps(result))
+        sys.exit(0 if result["passed"] else 1)
+    if args.root is None or args.corpora is None:
+        parser.error("--root and --corpora are required for provisioning or scoring")
     if args.output:
         score(args.root.resolve(), args.corpora.resolve(), args.output)
     else:

@@ -159,6 +159,8 @@ if accuracy:
                            for name in ("v1.json", "holdout-v1.json", "function-holdout-v1.json", "output-holdout-v1.json")}
     summary["unscoped_streamlink"] = [int(row["cause_match_count"]) for row in accuracy["unscoped_streamlink"]]
     summary["accuracy_inference_attempts"] = int(accuracy["monitored_inference_attempts"])
+    summary["accuracy_source_verification_coverage"] = min(
+        float(report["metrics"]["source_verification_coverage"]) for report in accuracy["benchmarks"].values())
 unit_log = private / "frontend-test-unit.log"
 if unit_log.is_file():
     summary["frontend_unit"] = {key: int(value) for key, value in re.findall(

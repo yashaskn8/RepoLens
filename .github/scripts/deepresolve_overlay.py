@@ -13,6 +13,12 @@ from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
 WORKFLOW = ".github/workflows/deepresolve-qualification.yml"
+FRONTEND_FILES = {
+    "frontend/src/app/deepresolve/ChatMessage.tsx",
+    "frontend/src/app/deepresolve/ConversationWorkspace.tsx",
+    "frontend/src/app/deepresolve/SourceReviewProgress.tsx",
+    "frontend/src/lib/repositoryChat.ts",
+}
 MAX_ZIP = 216_000
 MAX_CONTENT = 8 * 1024 * 1024
 PARTS = tuple(f"REPOLENS_QUAL_OVERLAY_{part}" for part in range(1, 7))
@@ -37,7 +43,7 @@ def allowed(name):
                                       for i, part in enumerate(path.parts)):
         return False
     return (
-        name in {WORKFLOW, ".github/workflows/ci.yml"}
+        name in {WORKFLOW, ".github/workflows/ci.yml"} or name in FRONTEND_FILES
         or name.startswith(("backend/app/", "backend/tests/")) and path.suffix == ".py"
         or name.startswith("backend/evaluation_data/causal_history/") and path.suffix in {".json", ".md"}
     )

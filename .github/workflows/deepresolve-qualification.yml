@@ -19,6 +19,7 @@ on:
       - 'backend/tests/test_offline_public_repository_scans.py'
       - 'frontend/src/app/deepresolve/**'
       - '.github/workflows/deepresolve-qualification.yml'
+      - '.github/scripts/deepresolve_*'
   workflow_dispatch:
     inputs:
       base_commit:
@@ -155,6 +156,11 @@ jobs:
       - name: Qualify the exact overlay without network or credentials
         if: ${{ inputs.archive_sha256 }}
         run: bash "$RUNNER_TEMP/deepresolve-trusted/deepresolve_candidate.sh"
+      - name: Require confirmed functional accuracy for release
+        if: ${{ inputs.archive_sha256 && inputs.suite == 'all' }}
+        run: |
+          python -I "$RUNNER_TEMP/deepresolve-trusted/deepresolve_accuracy.py" \
+            --release-report "$RUNNER_TEMP/deepresolve-candidate/results-summary.json"
       - name: Run model-free API and offline repository qualification
         if: ${{ !inputs.archive_sha256 }}
         working-directory: backend
@@ -208,5 +214,71 @@ jobs:
         with:
           name: deepresolve-candidate-evidence
           path: ${{ runner.temp }}/deepresolve-candidate/
+          retention-days: 7
+          if-no-files-found: error
+
+  windows-candidate:
+    if: ${{ inputs.archive_sha256 && inputs.suite == 'all' }}
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: 0.12.10
+      - name: Prepare trusted Windows verifier and locked base
+        shell: pwsh
+        env:
+          BASE_COMMIT: ${{ inputs.base_commit }}
+          RECIPIENT: ${{ inputs.report_recipient }}
+        run: |
+          if ($env:GITHUB_REF -ne 'refs/heads/main' -or $env:BASE_COMMIT -cnotmatch '^[a-f0-9]{40}$') { throw 'Unexpected checkout identity' }
+          git merge-base --is-ancestor $env:BASE_COMMIT $env:GITHUB_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $trusted = Join-Path $env:RUNNER_TEMP 'deepresolve-trusted'
+          $bundle = Join-Path $env:RUNNER_TEMP 'deepresolve-windows-evidence'
+          New-Item -ItemType Directory -Path $trusted, $bundle | Out-Null
+          Copy-Item .github/scripts/deepresolve_overlay.py, .github/scripts/deepresolve_windows.ps1 -Destination $trusted
+          if (-not $env:RECIPIENT -or $env:RECIPIENT.Length -gt 5000) { throw 'Expected a public report certificate' }
+          [IO.File]::WriteAllBytes((Join-Path $env:RUNNER_TEMP 'deepresolve-recipient.pem'), [Convert]::FromBase64String($env:RECIPIENT))
+          & (Join-Path $env:ProgramFiles 'Git/usr/bin/openssl.exe') x509 -in "$env:RUNNER_TEMP/deepresolve-recipient.pem" -noout -checkend 0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -c core.autocrlf=false checkout --detach $env:BASE_COMMIT
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location backend
+          uv sync --locked --python (Get-Command python).Source --extra dev --extra observability
+          exit $LASTEXITCODE
+      - name: Apply verified frozen overlay on Windows
+        shell: pwsh
+        env:
+          BASE_COMMIT: ${{ inputs.base_commit }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha256 }}
+          ARCHIVE_SHA: ${{ inputs.archive_sha256 }}
+          FILE_COUNT: ${{ inputs.file_count }}
+          REPOLENS_QUAL_OVERLAY_1: ${{ secrets.REPOLENS_QUAL_OVERLAY_1 }}
+          REPOLENS_QUAL_OVERLAY_2: ${{ secrets.REPOLENS_QUAL_OVERLAY_2 }}
+          REPOLENS_QUAL_OVERLAY_3: ${{ secrets.REPOLENS_QUAL_OVERLAY_3 }}
+          REPOLENS_QUAL_OVERLAY_4: ${{ secrets.REPOLENS_QUAL_OVERLAY_4 }}
+          REPOLENS_QUAL_OVERLAY_5: ${{ secrets.REPOLENS_QUAL_OVERLAY_5 }}
+          REPOLENS_QUAL_OVERLAY_6: ${{ secrets.REPOLENS_QUAL_OVERLAY_6 }}
+        run: |
+          python -I "$env:RUNNER_TEMP/deepresolve-trusted/deepresolve_overlay.py" --workspace $env:GITHUB_WORKSPACE `
+            --base $env:BASE_COMMIT --archive-sha $env:ARCHIVE_SHA --candidate-sha $env:CANDIDATE_SHA --count $env:FILE_COUNT `
+            --receipt "$env:RUNNER_TEMP/deepresolve-windows-evidence/overlay.json"
+          exit $LASTEXITCODE
+      - name: Qualify Windows lifecycle and reparse-point behavior
+        shell: pwsh
+        run: '& "$env:RUNNER_TEMP/deepresolve-trusted/deepresolve_windows.ps1"'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: deepresolve-windows-evidence
+          path: ${{ runner.temp }}/deepresolve-windows-evidence/
           retention-days: 7
           if-no-files-found: error
