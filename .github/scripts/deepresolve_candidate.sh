@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(mktemp -d /tmp/repolens-qualification.XXXXXX)
+chmod 755 "$root"
+reports="$root/results"
+bundle="$RUNNER_TEMP/deepresolve-candidate"
+private=$(mktemp -d "$RUNNER_TEMP/deepresolve-private.XXXXXX")
+mkdir -p "$bundle" "$root/source" "$root/home" "$reports"
+test -f "$bundle/overlay.json"
+node_bin=$(dirname "$(command -v node)")
+account=repolens-qualifier
+
+seal_reports() {
+  local saved=$?
+  trap - EXIT
+  for name in native.xml backend.xml humanize.json weaviate.json accuracy.json; do
+    if [[ -f "$reports/$name" && ! -L "$reports/$name" ]]; then
+      cp "$reports/$name" "$private/$name"
+    fi
+  done
+  if ! tar -C "$private" -czf - . | openssl cms -encrypt -aes256 -binary -outform DER \
+      -out "$bundle/reports.tar.gz.cms" "$RUNNER_TEMP/deepresolve-recipient.pem"; then
+    echo 'Could not encrypt qualification reports' >&2
+    exit 1
+  fi
+  exit "$saved"
+}
+trap seal_reports EXIT
+
+sudo useradd --system --no-create-home --home-dir "$root/home" --shell /usr/sbin/nologin "$account"
+rsync -a "$GITHUB_WORKSPACE/" "$root/source/"
+rsync -a "$RUNNER_TEMP/repolens-corpus/" "$root/public-corpus/"
+rsync -a "$RUNNER_TEMP/repolens-accuracy-corpus/" "$root/accuracy-corpus/"
+cp "$RUNNER_TEMP/deepresolve-trusted/deepresolve_accuracy.py" "$root/accuracy.py"
+sudo chown -R "$account:$account" "$root/source" "$root/home" "$reports" "$root/public-corpus" "$root/accuracy-corpus"
+
+failures=0
+stage() {
+  local label=$1 workdir=$2 mode=$3 seconds=$4 code=0 corpus=
+  shift 4
+  if [[ "$label" == native ]]; then corpus="$root/public-corpus"; fi
+  sudo timeout -k 10 "$seconds" unshare --net -- bash -euc '
+    ip link set lo up
+    test "$(ip -o link show | wc -l)" -eq 1
+    test -z "$(ip route show)"
+    test -z "$(ip -6 route show default)"
+    account=$1; home=$2; corpus=$3; reports=$4; workdir=$5; mode=$6; node_bin=$7
+    shift 7
+    cd "$workdir"
+    exec runuser -u "$account" -- env -i HOME="$home" PATH="$node_bin:/usr/bin:/bin" CI=true \
+      TESTING=true ENVIRONMENT=development AI_EXECUTION_MODE="$mode" LOCAL_LLM_ENABLED=false \
+      LOCAL_EMBEDDING_ENABLED=false SEMGREP_ENABLED=false TRIVY_ENABLED=false OSV_SCANNER_ENABLED=false \
+      GITHUB_DELIVERY_ENABLED=false GITHUB_PR_REVIEW_WRITE_ENABLED=false GIT_TERMINAL_PROMPT=0 \
+      REPOLENS_OFFLINE_CORPUS="$corpus" REPOLENS_OFFLINE_REPORT_DIR="$reports" \
+      REPOLENS_DEEPRESOLVE_QUALIFICATION=1 REPOLENS_REQUIRE_NATIVE_SMT=1 DEEPRESOLVE_PREVIEW_ENABLED=true \
+      NEXT_PUBLIC_API_BASE_URL=https://api.example.com NEXT_TELEMETRY_DISABLED=1 "$@"
+  ' qualification "$account" "$root/home" "$corpus" "$reports" "$workdir" "$mode" "$node_bin" "$@" \
+    > "$private/$label.log" 2>&1 || code=$?
+  printf '%s exit=%s\n' "$label" "$code" | tee -a "$bundle/stages.txt"
+  if (( code != 0 )); then failures=1; fi
+}
+
+backend="$root/source/backend"
+frontend="$root/source/frontend"
+python="$backend/.venv/bin/python"
+native_tests=("$backend"/tests/test_deepresolve_*.py)
+stage native "$backend" DETERMINISTIC 360 "$python" -m pytest -q "${native_tests[@]}" \
+  tests/test_offline_public_repository_scans.py tests/test_source_review.py tests/test_repository_chat.py \
+  tests/test_causal_investigation.py --junitxml="$reports/native.xml"
+stage accuracy "$backend" DETERMINISTIC 360 "$python" -I "$root/accuracy.py" \
+  --root "$root/source" --corpora "$root/accuracy-corpus" --output "$reports/accuracy.json"
+stage migration "$backend" DETERMINISTIC 120 "$python" -m alembic upgrade head
+# Existing legacy-provider tests exercise their scripted mocks with HYBRID mode.
+# This phase remains network-isolated, with no provider secrets or local services.
+stage backend "$backend" HYBRID 600 "$python" -m pytest -q tests --junitxml="$reports/backend.xml"
+for task in type-check lint test:unit build; do
+  stage "frontend-${task//:/-}" "$frontend" DETERMINISTIC 150 npm run "$task"
+done
+
+python - "$reports" "$bundle" "$private" <<'PY' || failures=1
+import json
+import pathlib
+import platform
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+reports, bundle, private = map(pathlib.Path, sys.argv[1:])
+summary = {"z3": subprocess.check_output(["dpkg-query", "-W", "-f=${Version}", "libz3-4"], text=True),
+           "os": platform.freedesktop_os_release()["PRETTY_NAME"],
+           "native_test_network": "isolated loopback only"}
+assert summary["z3"] == "4.8.12-3.1build1"
+for label in ("native", "backend"):
+    file = reports / f"{label}.xml"
+    if file.is_symlink() or not file.is_file() or file.stat().st_size > 32 * 1024 * 1024:
+        continue
+    cases = list(ET.parse(file).iter("testcase"))
+    counts = {"executed": len(cases), **{name: sum(row.find(name) is not None for row in cases)
+                                        for name in ("failure", "error", "skipped")}}
+    counts["passed"] = len(cases) - sum(counts[status] for status in ("failure", "error", "skipped"))
+    summary[label] = counts
+    if label == "native":
+        solver = [row for row in cases if row.get("classname", "").endswith("test_deepresolve_smt")]
+        summary["native_solver_tests"] = {"total": len(solver), "passed": sum(
+            all(row.find(status) is None for status in ("error", "failure", "skipped")) for row in solver),
+                                          "skipped": sum(row.find("skipped") is not None for row in solver)}
+
+def data(name):
+    path = reports / name
+    return json.loads(path.read_text()) if path.is_file() and not path.is_symlink() else None
+
+observations = [data(name + ".json") for name in ("humanize", "weaviate")]
+gate = all(observations)
+if gate:
+    lanes = [item["deepresolve"] for item in observations]
+    symbols = [item["deepresolve_symbol_benchmark"] for item in observations]
+    summary["public_corpus"] = {"selected": sum(item["selected"] for item in lanes),
+                                "available": sum(item["available"] for item in lanes),
+                                "witnesses": sum(item["recorded_static_witness"] for item in lanes),
+                                "inference_attempts": sum(item["observed_inference_entrypoint_attempts"] for item in lanes),
+                                "symbol_hits": sum(item["hits_at_20"] for item in symbols),
+                                "symbol_cases": sum(item["cases"] for item in symbols)}
+    gate = (all(item["selected"] > 0 and item["observed_inference_entrypoint_attempts"] == 0 for item in lanes)
+            and summary["public_corpus"]["available"] > 0 and summary["public_corpus"]["witnesses"] > 0
+            and summary["public_corpus"]["symbol_cases"] == 8 and summary["public_corpus"]["symbol_hits"] >= 7)
+accuracy = data("accuracy.json")
+if accuracy:
+    summary["accuracy"] = {name: {metric: int(accuracy["benchmarks"][name]["metrics"][metric])
+                                  for metric in ("true_positives", "false_positives", "false_negatives", "abstentions",
+                                                 "matching_conditional_revisions", "hard_safety_violations")}
+                           for name in ("v1.json", "holdout-v1.json", "function-holdout-v1.json", "output-holdout-v1.json")}
+    summary["unscoped_streamlink"] = [int(row["cause_match_count"]) for row in accuracy["unscoped_streamlink"]]
+    summary["accuracy_inference_attempts"] = int(accuracy["monitored_inference_attempts"])
+unit_log = (private / "frontend-test-unit.log").read_text(errors="replace")
+summary["frontend_unit"] = {key: int(value) for key, value in re.findall(r"(?m)^# (tests|pass|fail|skipped) (\d+)$", unit_log)}
+(bundle / "results-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+print(json.dumps(summary))
+solver_counts = summary.get("native_solver_tests", {})
+assert gate and solver_counts.get("total", 0) > 0 and solver_counts["passed"] == solver_counts["total"]
+assert solver_counts["skipped"] == 0
+assert summary["native"]["skipped"] == 0
+PY
+exit "$failures"
