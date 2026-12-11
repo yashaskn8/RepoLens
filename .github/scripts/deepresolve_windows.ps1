@@ -33,7 +33,8 @@ function Invoke-IsolatedPython($Log, $Seconds, [string[]] $Arguments) {
     foreach ($entry in @{
         SystemRoot = $system; WINDIR = $system; COMSPEC = "$system\System32\cmd.exe";
         TEMP = $scratch; TMP = $scratch; USERPROFILE = $scratch; PATH = $testPath;
-        TESTING = 'true'; ENVIRONMENT = 'development'; AI_EXECUTION_MODE = 'DETERMINISTIC';
+        # The existing legacy tests exercise their scripted mocks in HYBRID.
+        TESTING = 'true'; ENVIRONMENT = 'development'; AI_EXECUTION_MODE = 'HYBRID';
         LOCAL_LLM_ENABLED = 'false'; LOCAL_EMBEDDING_ENABLED = 'false'; GIT_TERMINAL_PROMPT = '0';
         GITHUB_DELIVERY_ENABLED = 'false'; GITHUB_PR_REVIEW_WRITE_ENABLED = 'false';
         PYTHONIOENCODING = 'utf-8'; SYSTEMDRIVE = $env:SystemDrive
@@ -112,10 +113,18 @@ except OSError:
 } finally {
     Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue
     Remove-LocalUser -Name $account -ErrorAction SilentlyContinue
-    $archive = Join-Path $env:RUNNER_TEMP 'deepresolve-windows-reports.tar.gz'
-    tar.exe -C $scratch -czf $archive .
-    if ($LASTEXITCODE) { throw 'Cannot bundle Windows qualification reports' }
-    & $openssl cms -encrypt -aes256 -binary -outform DER -in $archive `
-        -out (Join-Path $bundle 'windows-reports.tar.gz.cms') $cert
-    if ($LASTEXITCODE) { throw 'Cannot encrypt Windows qualification reports' }
+    $reports = @('network-before.log', 'network-blocked.log', 'migration.log', 'windows.log', 'windows.xml' |
+        Where-Object { Test-Path -LiteralPath (Join-Path $scratch $_) -PathType Leaf })
+    if ($reports.Count -gt 0) {
+        foreach ($name in $reports) {
+            $item = Get-Item -LiteralPath (Join-Path $scratch $name)
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint -or $item.Length -gt 16MB) { throw 'Unsafe Windows report' }
+        }
+        $archive = Join-Path $env:RUNNER_TEMP 'deepresolve-windows-reports.tar.gz'
+        tar.exe -C $scratch -czf $archive @reports
+        if ($LASTEXITCODE) { throw 'Cannot bundle Windows qualification reports' }
+        & $openssl cms -encrypt -aes256 -binary -outform DER -in $archive `
+            -out (Join-Path $bundle 'windows-reports.tar.gz.cms') $cert
+        if ($LASTEXITCODE) { throw 'Cannot encrypt Windows qualification reports' }
+    }
 }
