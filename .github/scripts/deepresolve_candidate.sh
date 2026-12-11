@@ -15,7 +15,7 @@ account=repolens-qualifier
 seal_reports() {
   local saved=$?
   trap - EXIT
-  for name in native.xml backend.xml backend-focused.xml integration.xml causal-postgres.xml humanize.json weaviate.json accuracy.json smt-probe.json; do
+  for name in native.xml backend.xml backend-focused.xml integration.xml causal-postgres.xml humanize.json weaviate.json accuracy.json smt-probe.json smt-focused.xml; do
     if [[ -f "$reports/$name" && ! -L "$reports/$name" ]]; then
       cp "$reports/$name" "$private/$name"
     fi
@@ -78,8 +78,6 @@ backend="$root/source/backend"
 frontend="$root/source/frontend"
 python="$backend/.venv/bin/python"
 if [[ "$QUALIFICATION_SUITE" == smt ]]; then
-  stage native "$backend" DETERMINISTIC 180 "$python" -m pytest -q tests/test_deepresolve_smt.py \
-    --junitxml="$reports/native.xml"
   stage smt-probe "$backend" DETERMINISTIC 180 "$python" -I "$root/smt-probe.py" "$backend" \
     "$reports/smt-probe.json"
   exit "$failures"
