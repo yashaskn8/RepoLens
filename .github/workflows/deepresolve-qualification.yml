@@ -36,6 +36,10 @@ on:
       report_recipient:
         description: Base64 of the public PEM certificate for encrypted reports
         type: string
+      backend_recheck:
+        description: Run only the backend and native service gates for an already tested overlay
+        type: boolean
+        default: false
 run-name: ${{ inputs.candidate_sha256 && format('DeepResolve overlay {0}', inputs.candidate_sha256) || 'DeepResolve model-free qualification' }}
 permissions:
   contents: read
@@ -43,6 +47,8 @@ jobs:
   qualify:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      BACKEND_RECHECK: ${{ inputs.backend_recheck && '1' || '0' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -60,6 +66,7 @@ jobs:
           set -euo pipefail
           if [[ -z "$ARCHIVE_SHA" ]]; then
             test -z "$BASE_COMMIT$CANDIDATE_SHA$FILE_COUNT$RECIPIENT"
+            test "$BACKEND_RECHECK" = 0
             exit 0
           fi
           test "$GITHUB_REF" = refs/heads/main
@@ -67,7 +74,7 @@ jobs:
           [[ "$FILE_COUNT" =~ ^[0-9]{1,3}$ && -n "$RECIPIENT" && ${#RECIPIENT} -le 5000 ]]
           git merge-base --is-ancestor "$BASE_COMMIT" "$GITHUB_SHA"
           mkdir -p "$RUNNER_TEMP/deepresolve-trusted" "$RUNNER_TEMP/deepresolve-candidate"
-          cp .github/scripts/deepresolve_{overlay.py,accuracy.py,candidate.sh} "$RUNNER_TEMP/deepresolve-trusted/"
+          cp .github/scripts/deepresolve_{overlay.py,accuracy.py,candidate.sh,services.sh} "$RUNNER_TEMP/deepresolve-trusted/"
           printf '%s' "$RECIPIENT" | base64 -d > "$RUNNER_TEMP/deepresolve-recipient.pem"
           openssl x509 -in "$RUNNER_TEMP/deepresolve-recipient.pem" -noout -checkend 0
           git -c core.autocrlf=false checkout --detach "$BASE_COMMIT"
@@ -82,13 +89,19 @@ jobs:
           cache-dependency-glob: backend/uv.lock
       - name: Install locked dependencies
         working-directory: backend
-        run: uv sync --locked --python "$(command -v python)" --extra dev --extra observability
+        env:
+          ARCHIVE_SHA: ${{ inputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          extras=(--extra dev --extra observability)
+          if [[ -n "$ARCHIVE_SHA" ]]; then extras+=(--extra production); fi
+          uv sync --locked --python "$(command -v python)" "${extras[@]}"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        if: ${{ inputs.archive_sha256 }}
+        if: ${{ inputs.archive_sha256 && !inputs.backend_recheck }}
         with:
           node-version: '20'
       - name: Install locked frontend dependencies from the base
-        if: ${{ inputs.archive_sha256 }}
+        if: ${{ inputs.archive_sha256 && !inputs.backend_recheck }}
         working-directory: frontend
         run: npm ci
       - name: Provision required native SMT runtime
@@ -96,7 +109,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libz3-4=4.8.12-3.1build1
           dpkg-query -W libz3-4
+      - name: Provision native PostgreSQL, pgvector and Redis binaries
+        if: ${{ inputs.archive_sha256 }}
+        run: sudo apt-get install -y --no-install-recommends postgresql-16-pgvector redis-server
       - name: Provision existing public corpus at exact revisions
+        if: ${{ !inputs.backend_recheck }}
         shell: bash
         run: |
           set -euo pipefail
@@ -129,7 +146,7 @@ jobs:
             --base "$BASE_COMMIT" --archive-sha "$ARCHIVE_SHA" --candidate-sha "$CANDIDATE_SHA" --count "$FILE_COUNT" \
             --receipt "$RUNNER_TEMP/deepresolve-candidate/overlay.json"
       - name: Provision immutable accuracy corpus
-        if: ${{ inputs.archive_sha256 }}
+        if: ${{ inputs.archive_sha256 && !inputs.backend_recheck }}
         run: |
           python -I "$RUNNER_TEMP/deepresolve-trusted/deepresolve_accuracy.py" \
             --root "$GITHUB_WORKSPACE" --corpora "$RUNNER_TEMP/repolens-accuracy-corpus"
