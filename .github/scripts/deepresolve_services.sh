@@ -15,9 +15,10 @@ stop_services() {
 }
 trap stop_services EXIT
 
-initdb -D "$data" --no-locale --auth=trust --username="$PGUSER"
+initdb -D "$data" --no-locale --encoding=UTF8 --auth=trust --username="$PGUSER"
 pg_ctl -D "$data" -l "$HOME/postgres.log" -o "-h $PGHOST -p $PGPORT -k $HOME" -w start
 createdb repolens_ci
+test "$(psql -X -v ON_ERROR_STOP=1 -d repolens_ci -Atc 'SHOW server_encoding')" = UTF8
 psql -X -v ON_ERROR_STOP=1 -d repolens_ci -c 'CREATE EXTENSION vector' \
   -c "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
 redis-server --bind 127.0.0.1 --port "$redis_port" --save '' --appendonly no \

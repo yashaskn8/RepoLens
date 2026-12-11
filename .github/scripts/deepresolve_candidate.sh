@@ -9,7 +9,7 @@ private=$(mktemp -d "$RUNNER_TEMP/deepresolve-private.XXXXXX")
 mkdir -p "$bundle" "$root/source" "$root/home" "$reports"
 test -f "$bundle/overlay.json"
 test_path=/usr/bin:/bin
-if [[ "$BACKEND_RECHECK" == 0 ]]; then test_path="$(dirname "$(command -v node)"):$test_path"; fi
+if [[ "$QUALIFICATION_SUITE" == all ]]; then test_path="$(dirname "$(command -v node)"):$test_path"; fi
 account=repolens-qualifier
 
 seal_reports() {
@@ -31,7 +31,7 @@ trap seal_reports EXIT
 
 sudo useradd --system --no-create-home --home-dir "$root/home" --shell /usr/sbin/nologin "$account"
 rsync -a "$GITHUB_WORKSPACE/" "$root/source/"
-if [[ "$BACKEND_RECHECK" == 0 ]]; then
+if [[ "$QUALIFICATION_SUITE" == all ]]; then
   rsync -a "$RUNNER_TEMP/repolens-corpus/" "$root/public-corpus/"
   rsync -a "$RUNNER_TEMP/repolens-accuracy-corpus/" "$root/accuracy-corpus/"
   cp "$RUNNER_TEMP/deepresolve-trusted/deepresolve_accuracy.py" "$root/accuracy.py"
@@ -74,7 +74,7 @@ stage() {
 backend="$root/source/backend"
 frontend="$root/source/frontend"
 python="$backend/.venv/bin/python"
-if [[ "$BACKEND_RECHECK" == 0 ]]; then
+if [[ "$QUALIFICATION_SUITE" == all ]]; then
   native_tests=("$backend"/tests/test_deepresolve_*.py)
   stage native "$backend" DETERMINISTIC 360 "$python" -m pytest -q "${native_tests[@]}" \
     tests/test_offline_public_repository_scans.py tests/test_source_review.py tests/test_repository_chat.py \
@@ -84,15 +84,17 @@ if [[ "$BACKEND_RECHECK" == 0 ]]; then
 fi
 stage migration "$backend" DETERMINISTIC 120 "$python" -m alembic upgrade head
 # Use the regression suite's scanner defaults and scripted provider mocks.
-stage backend-focused "$backend" HYBRID 120 "$python" -m pytest -q \
-  tests/test_scanner_adapters.py tests/test_scanner_completeness.py \
-  tests/test_worker_admission_service.py::test_live_peer_authenticated_broker_does_not_certify_production_execution \
-  --junitxml="$reports/backend-focused.xml"
-if (( last_stage_status == 0 )); then
-  stage backend "$backend" HYBRID 600 "$python" -m pytest -q tests --junitxml="$reports/backend.xml"
+if [[ "$QUALIFICATION_SUITE" != services ]]; then
+  stage backend-focused "$backend" HYBRID 120 "$python" -m pytest -q \
+    tests/test_scanner_adapters.py tests/test_scanner_completeness.py \
+    tests/test_worker_admission_service.py::test_live_peer_authenticated_broker_does_not_certify_production_execution \
+    --junitxml="$reports/backend-focused.xml"
+  if (( last_stage_status == 0 )); then
+    stage backend "$backend" HYBRID 600 "$python" -m pytest -q tests --junitxml="$reports/backend.xml"
+  fi
 fi
 stage services "$backend" HYBRID 300 bash "$root/services.sh" "$python" "$reports"
-if [[ "$BACKEND_RECHECK" == 0 ]]; then
+if [[ "$QUALIFICATION_SUITE" == all ]]; then
   for task in type-check lint test:unit build; do
     stage "frontend-${task//:/-}" "$frontend" DETERMINISTIC 150 npm run "$task"
   done
@@ -111,7 +113,7 @@ import xml.etree.ElementTree as ET
 reports, bundle, private = map(pathlib.Path, sys.argv[1:])
 summary = {"z3": subprocess.check_output(["dpkg-query", "-W", "-f=${Version}", "libz3-4"], text=True),
            "os": platform.freedesktop_os_release()["PRETTY_NAME"],
-           "backend_recheck": os.environ["BACKEND_RECHECK"] == "1",
+           "suite": os.environ["QUALIFICATION_SUITE"],
            "native_test_network": "isolated loopback only"}
 assert summary["z3"] == "4.8.12-3.1build1"
 summary["service_packages"] = {package: subprocess.check_output(["dpkg-query", "-W", "-f=${Version}", package], text=True)
@@ -163,11 +165,14 @@ if unit_log.is_file():
         r"(?m)^# (tests|pass|fail|skipped) (\d+)$", unit_log.read_text(errors="replace"))}
 (bundle / "results-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 print(json.dumps(summary))
-if not summary["backend_recheck"]:
+if summary["suite"] == "all":
     solver_counts = summary.get("native_solver_tests", {})
     assert gate and solver_counts.get("total", 0) > 0 and solver_counts["passed"] == solver_counts["total"]
     assert summary["native"]["skipped"] == 0
-for lane in ("backend-focused", "integration", "causal-postgres"):
+mandatory = ["integration", "causal-postgres"]
+if summary["suite"] != "services":
+    mandatory.append("backend-focused")
+for lane in mandatory:
     counts = summary[lane]
     assert counts["executed"] > 0 and counts["passed"] == counts["executed"]
 PY
