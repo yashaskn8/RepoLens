@@ -398,8 +398,16 @@ def build_repository_graph(
                             tf = _resolve_python_module_to_file(mod_name, clean_path, all_file_paths)
                             if tf and tf != clean_path:
                                 resolved_targets.add(tf)
+                        if not resolved_targets and not imp_details and sym.name:
+                            tf = _resolve_python_module_to_file(sym.name, clean_path, all_file_paths)
+                            if tf and tf != clean_path:
+                                resolved_targets.add(tf)
                     elif "source" in imp_details:
                         tf = _resolve_js_ts_module_to_file(str(imp_details["source"]), clean_path, all_file_paths)
+                        if tf and tf != clean_path:
+                            resolved_targets.add(tf)
+                    elif not imp_details and sym.name:
+                        tf = _resolve_js_ts_module_to_file(sym.name, clean_path, all_file_paths)
                         if tf and tf != clean_path:
                             resolved_targets.add(tf)
                     for target_f in sorted(resolved_targets):

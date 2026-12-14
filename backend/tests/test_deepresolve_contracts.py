@@ -199,3 +199,285 @@ def test_causal_investigation_rejects_unattested_contract_proofs():
     report = CausalInvestigation(investigation_id="unattested", revision="a" * 40)
     _python(ref, raw, report)
     assert not any(h.state == "VERIFIED_STATIC_DEFECT" for h in report.hypotheses)
+
+
+# =============================================================================
+# Adversarial Red-Team Controls: False-Disproval & False-Confirmation Attacks
+# =============================================================================
+
+@pytest.mark.parametrize("case_name,source", [
+    (
+        "compound_and_guard_in_if_leaves_else_vulnerable",
+        "class Meter:\n"
+        "    def update(self, now, history, flag):\n"
+        "        if now == history[0][0] and flag:\n"
+        "            return 0.0\n"
+        "        else:\n"
+        "            return 10.0 / (now - history[0][0])\n",
+    ),
+    (
+        "negated_equality_in_if_runs_else_when_equal",
+        "class Meter:\n"
+        "    def update(self, now, history):\n"
+        "        if not (now == history[0][0]):\n"
+        "            return 0.0\n"
+        "        else:\n"
+        "            return 10.0 / (now - history[0][0])\n",
+    ),
+    (
+        "variable_reassigned_after_valid_guard",
+        "class Meter:\n"
+        "    def update(self, now, history):\n"
+        "        if now == history[0][0]:\n"
+        "            return 0.0\n"
+        "        else:\n"
+        "            now = history[0][0]\n"
+        "            return 10.0 / (now - history[0][0])\n",
+    ),
+    (
+        "container_mutated_after_valid_guard",
+        "class Meter:\n"
+        "    def update(self, now, history):\n"
+        "        if now == history[0][0]:\n"
+        "            return 0.0\n"
+        "        else:\n"
+        "            history.popleft()\n"
+        "            return 10.0 / (now - history[0][0])\n",
+    ),
+    (
+        "reassigned_after_early_return_guard",
+        "class Meter:\n"
+        "    def update(self, now, history):\n"
+        "        if now == history[0][0]:\n"
+        "            return 0.0\n"
+        "        now = history[0][0]\n"
+        "        return 10.0 / (now - history[0][0])\n",
+    ),
+])
+def test_adversarial_clock_history_controls_never_falsely_disprove(case_name, source):
+    ref, raw = _ref(f"{case_name}.py", source)
+    _, disprovals = attested_contract_analysis(raw, ref, "a" * 40)
+    assert not any(d.code == "ZERO_DIVISOR" for d in disprovals), f"False disproval on {case_name}: {disprovals}"
+
+
+def test_sound_clock_history_guards_disprove_valid_cases():
+    valid_else = (
+        "class Meter:\n"
+        "    def update(self, now, history):\n"
+        "        if len(history) == 0 or now == history[0][0]:\n"
+        "            return 0.0\n"
+        "        else:\n"
+        "            return 10.0 / (now - history[0][0])\n"
+    )
+    ref, raw = _ref("valid_else.py", valid_else)
+    _, disprovals = attested_contract_analysis(raw, ref, "a" * 40)
+    assert [d.code for d in disprovals] == ["ZERO_DIVISOR"]
+
+    valid_then = (
+        "class Meter:\n"
+        "    def update(self, now, history, flag):\n"
+        "        if flag and now != history[0][0]:\n"
+        "            return 10.0 / (now - history[0][0])\n"
+        "        return 0.0\n"
+    )
+    ref, raw = _ref("valid_then.py", valid_then)
+    _, disprovals = attested_contract_analysis(raw, ref, "a" * 40)
+    assert [d.code for d in disprovals] == ["ZERO_DIVISOR"]
+
+
+def test_adversarial_shadowed_builtins_and_reassignments_block_false_disprovals():
+    # 1. Shadowed max() cannot disprove NEGATIVE_FORMAT_PRECISION
+    shadowed_max = (
+        'def max(a, b):\n    return b\n'
+        'def fmt(value: float, precision: int = 1) -> str:\n'
+        '    """Format.\n\n    Args:\n        value: v\n        precision: p\n    Returns:\n        s\n    """\n'
+        '    return format(value, ".%if" % max(0, precision - 3))\n'
+    )
+    ref, raw = _ref("shadow_max.py", shadowed_max)
+    _, disprovals = attested_contract_analysis(raw, ref, "a" * 40)
+    assert not any(d.code == "NEGATIVE_FORMAT_PRECISION" for d in disprovals)
+
+    # 2. Try/except ValueError prevents false proof of uncaught ValueError
+    caught_fmt = (
+        'def fmt(value: float, precision: int = 1) -> str:\n'
+        '    """Format.\n\n    Args:\n        value: v\n        precision: p\n    Returns:\n        s\n    """\n'
+        '    try:\n'
+        '        return format(value, ".%if" % (precision - 3))\n'
+        '    except ValueError:\n'
+        '        return str(value)\n'
+    )
+    ref, raw = _ref("caught_fmt.py", caught_fmt)
+    proofs, _ = attested_contract_analysis(raw, ref, "a" * 40)
+    assert proofs == []
+
+    # 3. Reassigning delta after abs(delta) blocks NEGATIVE_TIMEDELTA_NORMALIZATION disproval
+    reassigned_delta = (
+        "def naturaldelta(delta, orig):\n"
+        "    delta = abs(delta)\n"
+        "    delta = orig\n"
+        "    return delta.days, delta.seconds\n"
+    )
+    ref, raw = _ref("reassigned_delta.py", reassigned_delta)
+    _, disprovals = attested_contract_analysis(raw, ref, "a" * 40)
+    assert not any(d.code == "NEGATIVE_TIMEDELTA_NORMALIZATION" for d in disprovals)
+
+    # 4. Shadowed abs() blocks NEGATIVE_TIMEDELTA_NORMALIZATION disproval
+    shadowed_abs = (
+        "def abs(x):\n    return x\n"
+        "def naturaldelta(delta):\n"
+        "    delta = abs(delta)\n"
+        "    return delta.days, delta.seconds\n"
+    )
+    ref, raw = _ref("shadow_abs.py", shadowed_abs)
+    _, disprovals = attested_contract_analysis(raw, ref, "a" * 40)
+    assert not any(d.code == "NEGATIVE_TIMEDELTA_NORMALIZATION" for d in disprovals)
+
+    # 5. Reassigning value inside isinstance(value, str) blocks LARGE_INTEGER_ROUNDING disproval
+    reassigned_int = (
+        'def naturalsize(value) -> str:\n'
+        '    """Format integer bytes.\n\n    Args:\n        value: int bytes\n    Returns:\n        str\n    """\n'
+        '    if isinstance(value, str):\n'
+        '        value = 10**20\n'
+        '        value = float(value)\n'
+        '    return str(value)\n'
+    )
+    ref, raw = _ref("reassigned_int.py", reassigned_int)
+    _, disprovals = attested_contract_analysis(raw, ref, "a" * 40)
+    assert not any(d.code == "LARGE_INTEGER_ROUNDING" for d in disprovals)
+
+
+def test_adversarial_output_lifecycle_and_prefix_controls():
+    # 1. splitlines(keepends=False) is LOSSY -> must prove defect, NEVER disprove!
+    lossy_explicit = (
+        "class AnsiDecoder:\n"
+        '    """Translate ANSI."""\n'
+        "    def decode(self, text: str):\n"
+        '        """Decode ANSI."""\n'
+        "        for line in text.splitlines(keepends=False):\n"
+        "            yield self.decode_line(line)\n"
+        "    def decode_line(self, line: str):\n"
+        "        return line\n"
+    )
+    ref, raw = _ref("lossy_explicit.py", lossy_explicit)
+    proofs, disprovals = attested_contract_analysis(raw, ref, "a" * 40)
+    assert [p.code for p in proofs] == ["OUTPUT_CONTRACT_VIOLATION"]
+    assert disprovals == []
+
+    # 2. splitlines(flag) with unknown dynamic flag -> neither prove nor disprove!
+    dynamic_flag = lossy_explicit.replace("keepends=False", "keepends=flag")
+    ref, raw = _ref("dyn_flag.py", dynamic_flag)
+    proofs, disprovals = attested_contract_analysis(raw, ref, "a" * 40)
+    assert proofs == [] and disprovals == []
+
+    # 3. Empty-prefix IfExp whose orelse STILL starts with space -> must NOT disprove!
+    bad_orelse = (
+        'def render_help(raw, flag):\n'
+        '    if raw:\n'
+        '        text = raw\n'
+        '    else:\n'
+        '        text = ""\n'
+        '    if flag:\n'
+        '        text = f"{text} [OLD]" if text else " [OLD]"\n'
+        '    return text\n'
+    )
+    ref, raw = _ref("bad_orelse.py", bad_orelse)
+    _, disprovals = attested_contract_analysis(raw, ref, "a" * 40)
+    assert not any(d.code == "EMPTY_PREFIX_SEPARATOR" for d in disprovals)
+
+    # 4. Terminating empty branch -> "" never reaches formatting -> must NOT false-confirm!
+    terminating_empty = (
+        'def render_help(raw, flag):\n'
+        '    if raw:\n'
+        '        text = raw\n'
+        '    else:\n'
+        '        text = ""\n'
+        '        return text\n'
+        '    if flag:\n'
+        '        text = f"{text} [OLD]"\n'
+        '    return text\n'
+    )
+    ref, raw = _ref("term_empty.py", terminating_empty)
+    proofs, _ = attested_contract_analysis(raw, ref, "a" * 40)
+    assert proofs == []
+
+    # 5. Stream wrapper checking `.closed` before `.flush()` -> must NOT false-confirm!
+    guarded_wrapper = (
+        "import io\n"
+        "class SafeMirror(io.BytesIO):\n"
+        "    def __init__(self, target):\n"
+        "        self._target = target\n"
+        "    def flush(self):\n"
+        "        if not self._target.closed:\n"
+        "            self._target.flush()\n"
+        "class Bundle:\n"
+        "    def __init__(self):\n"
+        "        self.base = io.BytesIO()\n"
+        "        self.mirror = SafeMirror(self.base)\n"
+    )
+    ref, raw = _ref("safe_mirror.py", guarded_wrapper)
+    proofs, _ = attested_contract_analysis(raw, ref, "a" * 40)
+    assert proofs == []
+
+    # 6. Lifecycle flag overwritten True in __init__ or close() -> must NOT falsely disprove!
+    broken_flag = (
+        "class Worker:\n"
+        "    def start(self): pass\n"
+        "    def close(self): pass\n"
+        "class Pipeline:\n"
+        "    def __init__(self):\n"
+        "        self._opened = False\n"
+        "        self._opened = True\n"
+        "        self.worker = Worker()\n"
+        "    def open(self):\n"
+        "        self.worker.start()\n"
+        "        self._opened = True\n"
+        "    def close(self):\n"
+        "        if not self._opened:\n"
+        "            return\n"
+        "        self.worker.close()\n"
+    )
+    ref, raw = _ref("broken_flag.py", broken_flag)
+    proofs, disprovals = attested_contract_analysis(raw, ref, "a" * 40)
+    assert not any(d.code == "RESOURCE_CLOSE_BEFORE_OPEN" for d in disprovals)
+    assert [p.code for p in proofs] == ["RESOURCE_CLOSE_BEFORE_OPEN"]
+
+    # 7. Compound AND on early-return guard (`if not self._opened and extra: return`) -> must NOT falsely disprove!
+    compound_and_lifecycle = (
+        "class Worker:\n"
+        "    def start(self): pass\n"
+        "    def close(self): pass\n"
+        "class Pipeline:\n"
+        "    def __init__(self):\n"
+        "        self._opened = False\n"
+        "        self.worker = Worker()\n"
+        "    def open(self):\n"
+        "        self.worker.start()\n"
+        "        self._opened = True\n"
+        "    def close(self, extra=False):\n"
+        "        if not self._opened and extra:\n"
+        "            return\n"
+        "        self.worker.close()\n"
+    )
+    ref, raw = _ref("compound_and_lifecycle.py", compound_and_lifecycle)
+    proofs, disprovals = attested_contract_analysis(raw, ref, "a" * 40)
+    assert not any(d.code == "RESOURCE_CLOSE_BEFORE_OPEN" for d in disprovals)
+    assert [p.code for p in proofs] == ["RESOURCE_CLOSE_BEFORE_OPEN"]
+
+    # 8. Empty-print `else` still emitting marker `NewLine()` -> must NOT falsely disprove!
+    bad_print_else = (
+        "class NewLine:\n"
+        "    pass\n"
+        "class Console:\n"
+        "    def print(self, *objects, end='\\n'):\n"
+        '        """Print."""\n'
+        "        if not objects:\n"
+        "            if end == '\\n':\n"
+        "                objects = (NewLine(),)\n"
+        "            else:\n"
+        "                objects = (NewLine(),)\n"
+        "        return objects\n"
+    )
+    ref, raw = _ref("bad_print_else.py", bad_print_else)
+    _, disprovals = attested_contract_analysis(raw, ref, "a" * 40)
+    assert not any(d.code == "OUTPUT_CONTRACT_VIOLATION" for d in disprovals)
+

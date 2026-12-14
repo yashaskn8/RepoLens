@@ -432,10 +432,45 @@ def _normalize_python_type_name(raw_type: str) -> Optional[str]:
     return None
 
 
-def _infer_python_expr_type(val_node: Optional[Node], source_bytes: bytes) -> Optional[str]:
-    if val_node is None:
+_BUILTIN_METHOD_RETURN_TYPES: Dict[Tuple[str, str], str] = {
+    **{("str", m): "str" for m in (
+        "replace", "strip", "lstrip", "rstrip", "lower", "upper", "title", "capitalize",
+        "casefold", "swapcase", "format", "format_map", "join", "removeprefix",
+        "removesuffix", "zfill", "ljust", "rjust", "center", "expandtabs", "translate",
+    )},
+    ("str", "encode"): "bytes",
+    ("str", "split"): "list",
+    ("str", "rsplit"): "list",
+    ("str", "splitlines"): "list",
+    ("str", "partition"): "tuple",
+    ("str", "rpartition"): "tuple",
+    ("bytes", "decode"): "str",
+    **{("bytes", m): "bytes" for m in ("replace", "strip", "lstrip", "rstrip", "lower", "upper", "join")},
+    ("bytes", "split"): "list",
+    ("bytes", "splitlines"): "list",
+    ("list", "copy"): "list",
+    ("dict", "copy"): "dict",
+    **{("set", m): "set" for m in ("copy", "union", "intersection", "difference", "symmetric_difference")},
+}
+
+
+def _infer_python_expr_type(
+    val_node: Optional[Node],
+    source_bytes: bytes,
+    type_env: Optional[Dict[str, str]] = None,
+    self_env: Optional[Dict[str, str]] = None,
+    fn_returns: Optional[Dict[str, str]] = None,
+    *,
+    depth: int = 0,
+) -> Optional[str]:
+    if val_node is None or depth > 4:
         return None
     ntype = val_node.type
+    if ntype == "parenthesized_expression":
+        for c in val_node.children:
+            if c.type not in ("(", ")"):
+                return _infer_python_expr_type(c, source_bytes, type_env, self_env, fn_returns, depth=depth + 1)
+        return None
     if ntype in ("list", "list_comprehension"):
         return "list"
     if ntype in ("dictionary", "dictionary_comprehension"):
@@ -451,13 +486,44 @@ def _infer_python_expr_type(val_node: Optional[Node], source_bytes: bytes) -> Op
         return "int"
     if ntype == "float":
         return "float"
+    if ntype == "identifier" and type_env:
+        return type_env.get(_node_text(val_node, source_bytes).strip())
+    if ntype == "attribute" and self_env:
+        txt = _node_text(val_node, source_bytes).strip()
+        if txt.startswith("self.") and txt[5:] in self_env:
+            return self_env[txt[5:]]
+    if ntype == "binary_operator":
+        left = val_node.child_by_field_name("left")
+        right = val_node.child_by_field_name("right")
+        op = val_node.child_by_field_name("operator")
+        op_txt = _node_text(op, source_bytes).strip() if op else ""
+        if op_txt == "%":
+            lt = _infer_python_expr_type(left, source_bytes, type_env, self_env, fn_returns, depth=depth + 1)
+            if lt in ("str", "bytes"):
+                return lt
+        elif op_txt == "+":
+            lt = _infer_python_expr_type(left, source_bytes, type_env, self_env, fn_returns, depth=depth + 1)
+            rt = _infer_python_expr_type(right, source_bytes, type_env, self_env, fn_returns, depth=depth + 1)
+            if lt == "str" or rt == "str":
+                return "str"
+            if lt == "list" and rt == "list":
+                return "list"
     if ntype == "call":
         fn_node = val_node.child_by_field_name("function")
         if fn_node is None:
             return None
+        if fn_node.type == "attribute":
+            obj_node = fn_node.child_by_field_name("object")
+            attr_node = fn_node.child_by_field_name("attribute")
+            attr_text = _node_text(attr_node, source_bytes).strip() if attr_node else ""
+            obj_type = _infer_python_expr_type(obj_node, source_bytes, type_env, self_env, fn_returns, depth=depth + 1)
+            if obj_type and (obj_type, attr_text) in _BUILTIN_METHOD_RETURN_TYPES:
+                return _BUILTIN_METHOD_RETURN_TYPES[(obj_type, attr_text)]
         fn_text = _node_text(fn_node, source_bytes).strip()
         if fn_text in _STD_CONSTRUCTORS:
             return _BUILTIN_COLLECTION_TYPE_MAP.get(fn_text, fn_text)
+        if fn_returns and fn_text in fn_returns:
+            return fn_returns[fn_text]
         leaf = fn_text.rsplit(".", 1)[-1]
         if leaf in _STD_CONSTRUCTORS:
             return _BUILTIN_COLLECTION_TYPE_MAP.get(leaf, leaf)
@@ -484,7 +550,11 @@ def _extract_param_types(params_node: Optional[Node], source_bytes: bytes) -> Di
 
 
 def _record_python_assignment_types(
-    node: Node, source_bytes: bytes, type_env: Dict[str, str], self_env: Optional[Dict[str, str]]
+    node: Node,
+    source_bytes: bytes,
+    type_env: Dict[str, str],
+    self_env: Optional[Dict[str, str]],
+    fn_returns: Optional[Dict[str, str]] = None,
 ) -> None:
     left_node = node.child_by_field_name("left")
     if left_node is None:
@@ -494,7 +564,7 @@ def _record_python_assignment_types(
     inferred = (
         _normalize_python_type_name(_node_text(type_node, source_bytes))
         if type_node is not None else None
-    ) or _infer_python_expr_type(val_node, source_bytes)
+    ) or _infer_python_expr_type(val_node, source_bytes, type_env, self_env, fn_returns)
     if not inferred:
         return
     lhs = _node_text(left_node, source_bytes).strip()
@@ -516,6 +586,15 @@ def _extract_python_symbols_and_calls(
     except (SyntaxError, ValueError):
         tree = ast.Module(body=[], type_ignores=[])
     router_prefixes, schema_contracts, handler_contracts = _python_contract_metadata(tree)
+    fn_return_types: Dict[str, str] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.returns is not None:
+            try:
+                norm = _normalize_python_type_name(ast.unparse(stmt.returns))
+            except Exception:
+                norm = None
+            if norm:
+                fn_return_types[stmt.name] = norm
     module_bindings = python_scope_bindings(tree.body)
     dynamic_globals = {name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names}
     unique_bindings = {name for name, count in module_bindings.items() if count == 1 and name not in dynamic_globals}
@@ -785,7 +864,7 @@ def _extract_python_symbols_and_calls(
                                     if stmt.type == "expression_statement":
                                         for sub in stmt.children:
                                             if sub.type in ("assignment", "annotated_assignment"):
-                                                _record_python_assignment_types(sub, source_bytes, init_env, class_self_env)
+                                                _record_python_assignment_types(sub, source_bytes, init_env, class_self_env, fn_return_types)
             new_ctx = {"name": name, "kind": "CLASS", "start_line": start_l}
             for child in node.children:
                 visit(child, new_ctx, dict(type_env), class_self_env)
@@ -813,7 +892,7 @@ def _extract_python_symbols_and_calls(
 
         # 4b. Track sound local / self type bindings from annotations and literals
         elif node.type in ("assignment", "annotated_assignment"):
-            _record_python_assignment_types(node, source_bytes, type_env, self_env)
+            _record_python_assignment_types(node, source_bytes, type_env, self_env, fn_return_types)
 
         # 5. Call expressions
         elif node.type == "call":
@@ -842,12 +921,7 @@ def _extract_python_symbols_and_calls(
                     attr_node = fn_node.child_by_field_name("attribute")
                     obj_text = _node_text(obj_node, source_bytes)
                     attr_text = _node_text(attr_node, source_bytes)
-                    rec_type = _infer_python_expr_type(obj_node, source_bytes)
-                    if rec_type is None and obj_text:
-                        if obj_text in type_env:
-                            rec_type = type_env[obj_text]
-                        elif self_env is not None and obj_text.startswith("self.") and obj_text[5:] in self_env:
-                            rec_type = self_env[obj_text[5:]]
+                    rec_type = _infer_python_expr_type(obj_node, source_bytes, type_env, self_env, fn_return_types)
                     calls.append(
                         ParsedCall(
                             callee=f"{obj_text}.{attr_text}" if obj_text and attr_text else attr_text,

@@ -238,7 +238,7 @@ def candidates(fn, names, anchor, bound, *, on_engine=None):
         worker = Path(__file__).resolve().with_name('deepresolve_smt_worker.py')
         proc = subprocess.run([sys.executable, '-I', '-S', str(worker)], input=request,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=str(worker.parent),
-                              env={'PATH': '/usr/bin:/bin', 'LANG': 'C'}, timeout=2, check=False)
+                              env={'PATH': '/usr/bin:/bin', 'LANG': 'C'}, timeout=5, check=False)
         if proc.returncode:
             emit('WORKER_FAILURE')
             return ()

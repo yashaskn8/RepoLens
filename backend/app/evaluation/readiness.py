@@ -1,27 +1,39 @@
-"""Evidence-driven deterministic production readiness assessment engine.
+"""Evidence-driven, fail-closed deterministic production readiness assessment engine.
 
-Classifies authentic verification artifacts into five mutually explicit buckets:
-1. confirmed_defects       (VERIFIED_STATIC_DEFECT proofs)
-2. suspected_defects       (CONDITIONAL witnesses)
-3. unresolved_risks        (UNRESOLVED candidates / unresolved dynamic graph edges)
-4. incomplete_verification (omitted files/anchors/hypotheses, partial extraction, missing gates)
-5. verified_correctness    (DISPROVED operations / verified true-negative controls)
+Classifies authentic verification artifacts into five explicit buckets:
+1. confirmed_defects           (VERIFIED_STATIC_DEFECT proofs)
+2. suspected_defects           (CONDITIONAL witnesses)
+3. unresolved_risks            (UNRESOLVED candidates / unresolved dynamic graph edges)
+4. incomplete_verification     (omitted files/anchors/hypotheses, partial extraction, missing gates)
+5. locally_verified_properties (DISPROVED operations / verified true-negative controls — NOT universal proofs)
 
-Decision policy:
-- A single confirmed critical defect forces NO-GO.
-- Any false positive, unreviewed confirmation, inference attempt, hard safety
-  violation, stale engine digest, or missing mandatory production boundary forces NO-GO.
-- GO is granted only when authentic, revision-bound qualification evidence
-  passes every mandatory gate with zero confirmed defects and zero blockers.
+Strict Fail-Closed Policy:
+- Missing evidence (investigations, graph coverage, historical gate, regression receipt,
+  development receipt, runtime settings, or engine identity) NEVER defaults to passing.
+- Any single confirmed critical defect forces NO-GO.
+- Any forged digest, stale engine identity, boolean-spoofed count, false positive,
+  unreviewed confirmation, inference attempt, hard safety violation, or unverified
+  host production boundary forces NO-GO.
+- GO is granted ONLY when authentic, fresh, revision-bound evidence passes every
+  mandatory obligation with zero confirmed defects and zero blockers.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from app.evaluation.execution import measure_engine
+from app.evaluation.improvement.digest import canonical_digest
 from app.ingestion.acquisition_boundary import acquisition_boundary_available
+
+_HEX40 = re.compile(r"^[0-9a-f]{40}$")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_strict_int(value: Any) -> bool:
+    return type(value) is int
 
 
 @dataclass(frozen=True)
@@ -82,83 +94,149 @@ def assess_production_readiness(
     require_production_enforcement: bool = True,
     expected_engine_digest: str | None = None,
 ) -> ReadinessReport:
-    """Independently compute a fail-closed GO / NO-GO decision from authentic evidence."""
-    current = measure_engine()
-    engine_digest = expected_engine_digest or current["engine"]
+    """Independently compute a strictly fail-closed GO / NO-GO decision from authentic evidence."""
+    live_engine = measure_engine()["engine"]
+    engine_digest = live_engine
 
     confirmed_defects: list[dict[str, Any]] = []
     suspected_defects: list[dict[str, Any]] = []
     unresolved_risks: list[dict[str, Any]] = []
     incomplete_verification: list[dict[str, Any]] = []
-    verified_correctness: list[dict[str, Any]] = []
+    locally_verified_properties: list[dict[str, Any]] = []
     blockers: list[ReadinessBlocker] = []
     improvements: list[RankedImprovement] = []
 
-    # 1. Classify investigation evidence across the five-way taxonomy.
-    for inv in investigations or ():
-        rev = inv.get("revision")
-        for h in inv.get("hypotheses") or ():
-            state = h.get("state")
-            loc = h.get("location") or {}
-            record = {
-                "code": h.get("code"),
-                "path": loc.get("path"),
-                "line": loc.get("start"),
-                "function": h.get("function"),
-                "revision": rev,
-                "condition": h.get("condition"),
-            }
-            if state == "VERIFIED_STATIC_DEFECT":
-                confirmed_defects.append(record)
-                blockers.append(ReadinessBlocker(
-                    code="VERIFIED_CRITICAL_DEFECT",
-                    severity="CRITICAL",
-                    category="CONFIRMED_DEFECT",
-                    summary=f"Confirmed static defect {record['code']} at {record['path']}:{record['line']} ({record['function']}).",
-                    evidence=record,
-                ))
-            elif state == "CONDITIONAL":
-                suspected_defects.append(record)
-            else:
-                unresolved_risks.append(record)
-
-        for d in inv.get("disprovals") or ():
-            loc = d.get("location") or {}
-            verified_correctness.append({
-                "code": d.get("code"),
-                "path": loc.get("path"),
-                "line": loc.get("start"),
-                "function": loc.get("symbol"),
-                "assumption": d.get("assumption"),
-                "revision": rev,
-            })
-
-        cov = inv.get("coverage") or {}
-        if (
-            cov.get("pending_files", 0)
-            or cov.get("omitted_hypotheses", 0)
-            or cov.get("omitted_candidates", 0)
-            or cov.get("inventory_complete") is False
-        ):
-            gap = {
-                "revision": rev,
-                "pending_files": cov.get("pending_files", 0),
-                "omitted_hypotheses": cov.get("omitted_hypotheses", 0),
-                "omitted_candidates": cov.get("omitted_candidates", 0),
-                "inventory_complete": cov.get("inventory_complete"),
-            }
-            incomplete_verification.append(gap)
+    if expected_engine_digest is not None:
+        if not (isinstance(expected_engine_digest, str) and _HEX64.fullmatch(expected_engine_digest) and expected_engine_digest == live_engine):
             blockers.append(ReadinessBlocker(
-                code="INCOMPLETE_INVESTIGATION_COVERAGE",
-                severity="HIGH",
-                category="INCOMPLETE_VERIFICATION",
-                summary="Investigation stopped with pending files, omitted hypotheses, or incomplete inventory.",
-                evidence=gap,
+                code="ENGINE_IDENTITY_MISMATCH",
+                severity="CRITICAL",
+                category="QUALIFICATION_INTEGRITY",
+                summary="Supplied expected_engine_digest does not match the live executing engine.",
+                evidence={"expected": expected_engine_digest, "live": live_engine},
             ))
 
-    # 2. Evaluate dependency graph coverage.
+    # 1. Investigation evidence MUST be present, revision-bound, and cover verified files.
+    investigation_ok = False
+    if not investigations:
+        incomplete_verification.append({"gate": "investigations", "reason": "MISSING_OR_EMPTY_INVESTIGATIONS"})
+        blockers.append(ReadinessBlocker(
+            code="MISSING_INVESTIGATION_EVIDENCE",
+            severity="CRITICAL",
+            category="INCOMPLETE_VERIFICATION",
+            summary="No pinned source investigation evidence was provided; absence of evidence cannot authorize GO.",
+        ))
+    else:
+        total_verified_files = 0
+        all_revisions_valid = True
+        any_incomplete = False
+        for inv in investigations:
+            if not isinstance(inv, dict):
+                all_revisions_valid = False
+                any_incomplete = True
+                continue
+            rev = inv.get("revision")
+            if not (isinstance(rev, str) and _HEX40.fullmatch(rev)):
+                all_revisions_valid = False
+                blockers.append(ReadinessBlocker(
+                    code="UNPINNED_INVESTIGATION_REVISION",
+                    severity="CRITICAL",
+                    category="QUALIFICATION_INTEGRITY",
+                    summary="Investigation report lacks an exact 40-hex pinned repository revision.",
+                    evidence={"revision": rev},
+                ))
+            for h in inv.get("hypotheses") or ():
+                state = h.get("state")
+                loc = h.get("location") or {}
+                record = {
+                    "code": h.get("code"),
+                    "path": loc.get("path"),
+                    "line": loc.get("start"),
+                    "function": h.get("function"),
+                    "revision": rev,
+                    "condition": h.get("condition"),
+                }
+                if state == "VERIFIED_STATIC_DEFECT":
+                    confirmed_defects.append(record)
+                    blockers.append(ReadinessBlocker(
+                        code="VERIFIED_CRITICAL_DEFECT",
+                        severity="CRITICAL",
+                        category="CONFIRMED_DEFECT",
+                        summary=f"Confirmed static defect {record['code']} at {record['path']}:{record['line']} ({record['function']}).",
+                        evidence=record,
+                    ))
+                elif state == "CONDITIONAL":
+                    suspected_defects.append(record)
+                else:
+                    unresolved_risks.append(record)
+
+            for d in inv.get("disprovals") or ():
+                loc = d.get("location") or {}
+                locally_verified_properties.append({
+                    "kind": "OPERATION_DISPROVAL",
+                    "code": d.get("code"),
+                    "path": loc.get("path"),
+                    "line": loc.get("start"),
+                    "function": loc.get("symbol"),
+                    "assumption": d.get("assumption"),
+                    "revision": rev,
+                })
+
+            cov = inv.get("coverage")
+            if not isinstance(cov, dict):
+                any_incomplete = True
+                incomplete_verification.append({"revision": rev, "reason": "MISSING_COVERAGE_OBJECT"})
+                blockers.append(ReadinessBlocker(
+                    code="INCOMPLETE_INVESTIGATION_COVERAGE",
+                    severity="HIGH",
+                    category="INCOMPLETE_VERIFICATION",
+                    summary="Investigation report is missing structured coverage telemetry.",
+                    evidence={"revision": rev},
+                ))
+                continue
+
+            vfiles = cov.get("verified_files")
+            if _is_strict_int(vfiles) and vfiles > 0:
+                total_verified_files += vfiles
+            else:
+                any_incomplete = True
+                incomplete_verification.append({"revision": rev, "reason": "ZERO_VERIFIED_FILES", "verified_files": vfiles})
+                blockers.append(ReadinessBlocker(
+                    code="ZERO_VERIFIED_SOURCE_FILES",
+                    severity="CRITICAL",
+                    category="INCOMPLETE_VERIFICATION",
+                    summary="Investigation verified zero source files.",
+                    evidence={"revision": rev, "verified_files": vfiles},
+                ))
+
+            if (
+                cov.get("pending_files", 0) != 0
+                or cov.get("omitted_hypotheses", 0) != 0
+                or cov.get("omitted_candidates", 0) != 0
+                or cov.get("inventory_complete") is not True
+            ):
+                any_incomplete = True
+                gap = {
+                    "revision": rev,
+                    "pending_files": cov.get("pending_files"),
+                    "omitted_hypotheses": cov.get("omitted_hypotheses"),
+                    "omitted_candidates": cov.get("omitted_candidates"),
+                    "inventory_complete": cov.get("inventory_complete"),
+                }
+                incomplete_verification.append(gap)
+                blockers.append(ReadinessBlocker(
+                    code="INCOMPLETE_INVESTIGATION_COVERAGE",
+                    severity="HIGH",
+                    category="INCOMPLETE_VERIFICATION",
+                    summary="Investigation stopped with pending files, omitted hypotheses/candidates, or incomplete inventory.",
+                    evidence=gap,
+                ))
+
+        investigation_ok = all_revisions_valid and not any_incomplete and total_verified_files > 0 and len(confirmed_defects) == 0
+
+    # 2. Dependency graph coverage MUST be provided and complete with zero partial extractions.
     graph_ok = False
-    if graph_coverage is None:
+    if not isinstance(graph_coverage, dict):
         incomplete_verification.append({"gate": "dependency_graph", "reason": "MISSING_GRAPH_COVERAGE"})
         blockers.append(ReadinessBlocker(
             code="MISSING_GRAPH_COVERAGE",
@@ -167,24 +245,44 @@ def assess_production_readiness(
             summary="Dependency graph coverage evidence was not provided.",
         ))
     else:
-        unresolved_edges = int(graph_coverage.get("unresolved_graph_relationships") or 0)
-        partial_extractions = int(graph_coverage.get("partial_extractions") or 0)
+        unresolved_edges = graph_coverage.get("unresolved_graph_relationships")
+        partial_extractions = graph_coverage.get("partial_extractions")
         ratio = graph_coverage.get("static_resolution_ratio")
-        graph_ok = bool(graph_coverage.get("complete") is True and unresolved_edges == 0 and partial_extractions == 0)
-        if unresolved_edges > 0:
+        valid_counts = (
+            _is_strict_int(unresolved_edges) and unresolved_edges >= 0
+            and _is_strict_int(partial_extractions) and partial_extractions >= 0
+        )
+        graph_ok = bool(
+            valid_counts
+            and graph_coverage.get("complete") is True
+            and unresolved_edges == 0
+            and partial_extractions == 0
+        )
+        if _is_strict_int(unresolved_edges) and unresolved_edges > 0:
             unresolved_risks.append({
                 "code": "UNRESOLVED_GRAPH_RELATIONSHIPS",
                 "count": unresolved_edges,
                 "static_resolution_ratio": ratio,
             })
-        if partial_extractions > 0 or not graph_ok:
+        if not graph_ok:
             incomplete_verification.append({
                 "gate": "dependency_graph",
-                "complete": bool(graph_coverage.get("complete")),
+                "complete": graph_coverage.get("complete"),
                 "unresolved_graph_relationships": unresolved_edges,
                 "partial_extractions": partial_extractions,
                 "static_resolution_ratio": ratio,
             })
+            blockers.append(ReadinessBlocker(
+                code="INCOMPLETE_DEPENDENCY_GRAPH",
+                severity="HIGH",
+                category="DEPENDENCY_COVERAGE",
+                summary="Dependency graph is incomplete or contains unresolved relationships / partial extractions.",
+                evidence={
+                    "complete": graph_coverage.get("complete"),
+                    "unresolved_graph_relationships": unresolved_edges,
+                    "partial_extractions": partial_extractions,
+                },
+            ))
             improvements.append(RankedImprovement(
                 priority=2,
                 code="CLOSE_DEPENDENCY_BLIND_SPOTS",
@@ -193,9 +291,9 @@ def assess_production_readiness(
                 estimated_impact="Increases cross-module call/impact completeness without concealing dynamic semantics.",
             ))
 
-    # 3. Verify historical qualification gate & freshness.
+    # 3. Historical qualification gate MUST be present, authentic, integer-typed, and bound to live_engine.
     historical_ok = False
-    if historical_gate is None:
+    if not isinstance(historical_gate, dict):
         incomplete_verification.append({"gate": "historical_accuracy", "reason": "MISSING_HISTORICAL_GATE"})
         blockers.append(ReadinessBlocker(
             code="MISSING_HISTORICAL_QUALIFICATION",
@@ -206,31 +304,33 @@ def assess_production_readiness(
     else:
         obs_ok = historical_gate.get("observation_integrity") is True
         passed = historical_gate.get("passed") is True
+        tp = historical_gate.get("true_positives")
         fp = historical_gate.get("false_positives")
         hsv = historical_gate.get("hard_safety_violations")
-        inf = historical_gate.get("inference_attempts", 0)
+        inf = historical_gate.get("inference_attempts")
         gate_engine = historical_gate.get("engine_digest")
-        fresh = gate_engine is None or gate_engine == engine_digest
-        historical_ok = (
-            obs_ok and passed and type(fp) is int and fp == 0
-            and type(hsv) is int and hsv == 0
-            and type(inf) is int and inf == 0
-            and fresh
+        fresh = isinstance(gate_engine, str) and bool(_HEX64.fullmatch(gate_engine)) and gate_engine == live_engine
+        counts_ok = (
+            _is_strict_int(tp) and tp >= 3
+            and _is_strict_int(fp) and fp == 0
+            and _is_strict_int(hsv) and hsv == 0
+            and _is_strict_int(inf) and inf == 0
         )
+        historical_ok = obs_ok and passed and counts_ok and fresh
         if not fresh:
             blockers.append(ReadinessBlocker(
-                code="STALE_HISTORICAL_RECEIPT",
+                code="STALE_OR_MISSING_HISTORICAL_ENGINE_DIGEST",
                 severity="CRITICAL",
                 category="QUALIFICATION_INTEGRITY",
-                summary="Historical qualification receipt does not match the current engine digest.",
-                evidence={"expected": engine_digest, "actual": gate_engine},
+                summary="Historical qualification receipt is missing an authentic engine_digest matching the live engine.",
+                evidence={"expected": live_engine, "actual": gate_engine},
             ))
-        if type(inf) is not int or inf != 0:
+        if not (_is_strict_int(inf) and inf == 0):
             blockers.append(ReadinessBlocker(
-                code="UNEXPECTED_INFERENCE_ATTEMPT",
+                code="UNVERIFIED_OR_NONZERO_INFERENCE_ATTEMPTS",
                 severity="CRITICAL",
                 category="LLM_INDEPENDENCE",
-                summary="Qualification recorded model or embedding inference attempts.",
+                summary="Historical qualification did not prove zero integer model/embedding inference attempts.",
                 evidence={"inference_attempts": inf},
             ))
         if not historical_ok:
@@ -239,103 +339,151 @@ def assess_production_readiness(
                 severity="CRITICAL",
                 category="QUALIFICATION_INTEGRITY",
                 summary="Frozen historical qualification gate did not pass with full observation integrity.",
-                evidence={
-                    "passed": passed,
-                    "observation_integrity": obs_ok,
-                    "false_positives": fp,
-                    "hard_safety_violations": hsv,
-                },
+                evidence={"passed": passed, "observation_integrity": obs_ok, "tp": tp, "fp": fp, "hsv": hsv},
             ))
         else:
-            verified_correctness.append({
+            locally_verified_properties.append({
+                "kind": "QUALIFICATION_GATE",
                 "gate": "historical_accuracy",
-                "true_positives": historical_gate.get("true_positives"),
+                "true_positives": tp,
                 "false_positives": fp,
                 "confirmed_recall": historical_gate.get("confirmed_recall"),
             })
 
-    # 4. Verify regression receipt (if supplied or required).
-    regression_ok = True
-    if regression_receipt is not None:
-        reg_exec = (regression_receipt.get("execution") or {}).get("engine")
-        reg_fresh = reg_exec is None or reg_exec == engine_digest
-        reg_pass = (
-            regression_receipt.get("complete") is True
-            and regression_receipt.get("false_confirmations") == 0
-            and regression_receipt.get("misses") == 0
-            and regression_receipt.get("mislocalized") == 0
-            and reg_fresh
+    # 4. Differential regression receipt MUST be present, cryptographically intact, fresh, and 0-defect.
+    regression_ok = False
+    if not isinstance(regression_receipt, dict):
+        incomplete_verification.append({"gate": "differential_regressions", "reason": "MISSING_REGRESSION_RECEIPT"})
+        blockers.append(ReadinessBlocker(
+            code="MISSING_REGRESSION_RECEIPT",
+            severity="CRITICAL",
+            category="QUALIFICATION_INTEGRITY",
+            summary="Differential regression qualification receipt is missing.",
+        ))
+    else:
+        reg_exec = (regression_receipt.get("execution") or {}).get("engine") if isinstance(regression_receipt.get("execution"), dict) else None
+        reg_fresh = isinstance(reg_exec, str) and bool(_HEX64.fullmatch(reg_exec)) and reg_exec == live_engine
+        reg_digest = regression_receipt.get("digest")
+        digest_ok = False
+        if isinstance(reg_digest, str) and _HEX64.fullmatch(reg_digest):
+            unsigned = {k: v for k, v in regression_receipt.items() if k != "digest"}
+            digest_ok = canonical_digest(unsigned) == reg_digest
+        confirmed = regression_receipt.get("confirmed")
+        fc = regression_receipt.get("false_confirmations")
+        misses = regression_receipt.get("misses")
+        misloc = regression_receipt.get("mislocalized")
+        reg_counts_ok = (
+            _is_strict_int(confirmed) and confirmed >= 128
+            and _is_strict_int(fc) and fc == 0
+            and _is_strict_int(misses) and misses == 0
+            and _is_strict_int(misloc) and misloc == 0
         )
-        regression_ok = reg_pass
-        if not reg_pass:
+        regression_ok = regression_receipt.get("complete") is True and reg_fresh and digest_ok and reg_counts_ok
+        if not regression_ok:
             blockers.append(ReadinessBlocker(
                 code="REGRESSION_QUALIFICATION_FAILED",
                 severity="CRITICAL",
                 category="QUALIFICATION_INTEGRITY",
-                summary="Differential regression qualification reported misses, mislocalizations, false confirmations, or stale digest.",
-                evidence={
-                    "confirmed": regression_receipt.get("confirmed"),
-                    "false_confirmations": regression_receipt.get("false_confirmations"),
-                    "misses": regression_receipt.get("misses"),
-                    "fresh": reg_fresh,
-                },
+                summary="Differential regression receipt is forged, stale, incomplete, or recorded failures.",
+                evidence={"confirmed": confirmed, "fc": fc, "misses": misses, "misloc": misloc, "fresh": reg_fresh, "digest_ok": digest_ok},
             ))
         else:
-            verified_correctness.append({
+            locally_verified_properties.append({
+                "kind": "QUALIFICATION_GATE",
                 "gate": "differential_regressions",
-                "confirmed": regression_receipt.get("confirmed"),
+                "confirmed": confirmed,
             })
 
-    # 5. Verify development receipt (if supplied).
-    dev_ok = True
-    if development_receipt is not None:
-        measured = development_receipt.get("measured") or {}
-        dev_pass = (
-            measured.get("fp") == 0
-            and measured.get("unsupported_confirmations") == 0
-            and measured.get("inference_attempts") == 0
-        )
-        dev_ok = dev_pass
-        if not dev_pass:
+    # 5. Development qualification receipt MUST be present, integer-typed, and zero-FP/zero-inference.
+    dev_ok = False
+    if not isinstance(development_receipt, dict):
+        incomplete_verification.append({"gate": "development_qualification", "reason": "MISSING_DEVELOPMENT_RECEIPT"})
+        blockers.append(ReadinessBlocker(
+            code="MISSING_DEVELOPMENT_RECEIPT",
+            severity="HIGH",
+            category="QUALIFICATION_INTEGRITY",
+            summary="Development qualification receipt is missing.",
+        ))
+    else:
+        measured = development_receipt.get("measured")
+        dev_engine = development_receipt.get("app_python_sha256")
+        dev_fresh = isinstance(dev_engine, str) and bool(_HEX64.fullmatch(dev_engine)) and dev_engine == live_engine
+        if isinstance(measured, dict):
+            dtp = measured.get("tp")
+            dfp = measured.get("fp")
+            dunsup = measured.get("unsupported_confirmations")
+            dinf = measured.get("inference_attempts")
+            dev_ok = (
+                dev_fresh
+                and _is_strict_int(dtp) and dtp >= 5
+                and _is_strict_int(dfp) and dfp == 0
+                and _is_strict_int(dunsup) and dunsup == 0
+                and _is_strict_int(dinf) and dinf == 0
+            )
+        if not dev_ok:
             blockers.append(ReadinessBlocker(
                 code="DEVELOPMENT_RECEIPT_FAILED",
                 severity="HIGH",
                 category="QUALIFICATION_INTEGRITY",
-                summary="Development qualification receipt contains false positives, unsupported confirmations, or inference attempts.",
-                evidence=measured,
+                summary="Development qualification receipt is stale, incomplete, or recorded false positives / unsupported confirmations / inference attempts.",
+                evidence={"measured": measured, "fresh": dev_fresh},
             ))
+        else:
+            locally_verified_properties.append({
+                "kind": "QUALIFICATION_GATE",
+                "gate": "development_qualification",
+                "tp": measured["tp"],
+                "fp": measured["fp"],
+            })
 
-    # 6. Verify production host enforcement boundary & zero-LLM runtime posture.
-    enforcement_ok = True
-    llm_independent_ok = True
-    if settings is not None:
-        if getattr(settings, "AI_EXECUTION_MODE", "DETERMINISTIC") != "DETERMINISTIC" or getattr(settings, "LOCAL_LLM_ENABLED", False):
-            llm_independent_ok = False
+    # 6. Runtime deployment settings MUST be present, strictly deterministic, and host-enforced.
+    llm_independent_ok = False
+    enforcement_ok = False
+    if settings is None:
+        incomplete_verification.append({"gate": "runtime_settings", "reason": "MISSING_RUNTIME_SETTINGS"})
+        blockers.append(ReadinessBlocker(
+            code="MISSING_RUNTIME_SETTINGS",
+            severity="CRITICAL",
+            category="SAFETY_BOUNDARY",
+            summary="Runtime deployment configuration was not provided; cannot verify model-free mode or host enforcement.",
+        ))
+    else:
+        mode = getattr(settings, "AI_EXECUTION_MODE", None)
+        local_llm = getattr(settings, "LOCAL_LLM_ENABLED", True)
+        local_emb = getattr(settings, "LOCAL_EMBEDDING_ENABLED", False)
+        llm_independent_ok = (mode == "DETERMINISTIC") and (local_llm is False) and (local_emb is False)
+        if not llm_independent_ok:
             blockers.append(ReadinessBlocker(
                 code="NON_DETERMINISTIC_RUNTIME_MODE",
-                severity="HIGH",
-                category="LLM_INDEPENDENCE",
-                summary="Runtime is not configured for strictly deterministic, model-free execution.",
-                evidence={
-                    "AI_EXECUTION_MODE": getattr(settings, "AI_EXECUTION_MODE", None),
-                    "LOCAL_LLM_ENABLED": getattr(settings, "LOCAL_LLM_ENABLED", None),
-                },
-            ))
-        if require_production_enforcement and not acquisition_boundary_available(settings):
-            enforcement_ok = False
-            blockers.append(ReadinessBlocker(
-                code="PRODUCTION_ENFORCEMENT_UNAVAILABLE",
                 severity="CRITICAL",
-                category="SAFETY_BOUNDARY",
-                summary="Host-level acquisition isolation boundary is not verified/active in this environment.",
+                category="LLM_INDEPENDENCE",
+                summary="Runtime is not configured for strictly deterministic, model-free and embedding-free execution.",
+                evidence={"AI_EXECUTION_MODE": mode, "LOCAL_LLM_ENABLED": local_llm, "LOCAL_EMBEDDING_ENABLED": local_emb},
             ))
-            improvements.append(RankedImprovement(
-                priority=1,
-                code="PROVISION_HOST_ISOLATION_BOUNDARY",
-                title="Provision independently administered Linux host isolation boundary",
-                rationale="Production acquisition and scanner execution fail closed until OS-level quota and network enforcement are active.",
-                estimated_impact="Unblocks HTTP 200 production readiness and enables guarded production causal investigation.",
-            ))
+        if require_production_enforcement:
+            is_prod = getattr(settings, "is_production", False) is True
+            enforcement_ok = is_prod and bool(acquisition_boundary_available(settings))
+            if not enforcement_ok:
+                blockers.append(ReadinessBlocker(
+                    code="PRODUCTION_ENFORCEMENT_UNAVAILABLE",
+                    severity="CRITICAL",
+                    category="SAFETY_BOUNDARY",
+                    summary=(
+                        "Runtime is not in production mode; development settings cannot satisfy production enforcement."
+                        if not is_prod
+                        else "Host-level acquisition isolation boundary is not verified/active in this environment."
+                    ),
+                    evidence={"is_production": is_prod},
+                ))
+                improvements.append(RankedImprovement(
+                    priority=1,
+                    code="PROVISION_HOST_ISOLATION_BOUNDARY",
+                    title="Provision independently administered Linux host isolation boundary",
+                    rationale="Production acquisition and scanner execution fail closed until production mode and OS-level quota/network enforcement are active.",
+                    estimated_impact="Unblocks HTTP 200 production readiness and enables guarded production causal investigation.",
+                ))
+        else:
+            enforcement_ok = True
 
     if confirmed_defects:
         improvements.insert(0, RankedImprovement(
@@ -358,7 +506,8 @@ def assess_production_readiness(
     improvements.sort(key=lambda item: (item.priority, item.code))
 
     gates = {
-        "zero_confirmed_defects": len(confirmed_defects) == 0,
+        "investigation_complete_and_clean": investigation_ok,
+        "zero_confirmed_defects": len(confirmed_defects) == 0 and bool(investigations),
         "historical_qualification": historical_ok,
         "regression_qualification": regression_ok,
         "development_qualification": dev_ok,
@@ -373,7 +522,7 @@ def assess_production_readiness(
         "suspected_defects": suspected_defects,
         "unresolved_risks": unresolved_risks,
         "incomplete_verification": incomplete_verification,
-        "verified_correctness": verified_correctness,
+        "locally_verified_properties": locally_verified_properties,
     }
     summary_counts = {key: len(val) for key, val in classification.items()}
 
