@@ -390,6 +390,120 @@ def _parse_js_ts_import_details(node: Node, source_bytes: bytes) -> Dict[str, An
     return details
 
 
+_BUILTIN_COLLECTION_TYPE_MAP = {
+    "list": "list", "List": "list", "Sequence": "list", "MutableSequence": "list",
+    "dict": "dict", "Dict": "dict", "Mapping": "dict", "MutableMapping": "dict",
+    "set": "set", "Set": "set", "MutableSet": "set", "frozenset": "frozenset", "FrozenSet": "frozenset",
+    "tuple": "tuple", "Tuple": "tuple",
+    "str": "str", "bytes": "bytes", "bytearray": "bytearray",
+    "int": "int", "float": "float", "bool": "bool",
+    "deque": "deque", "defaultdict": "dict", "Counter": "dict", "OrderedDict": "dict",
+}
+_STD_CONSTRUCTORS = frozenset({
+    "list", "dict", "set", "tuple", "str", "bytes", "bytearray", "int", "float",
+    "frozenset", "deque", "defaultdict", "Counter", "OrderedDict", "Path", "BytesIO", "StringIO",
+})
+
+
+def _normalize_python_type_name(raw_type: str) -> Optional[str]:
+    text = (raw_type or "").strip().strip("'\"")
+    if not text or text in {"Any", "object", "None"}:
+        return None
+    if "|" in text:
+        parts = [p.strip() for p in text.split("|") if p.strip() not in {"None", ""}]
+        if len(parts) == 1:
+            text = parts[0]
+        else:
+            return None
+    if text.startswith("Optional[") and text.endswith("]"):
+        text = text[9:-1].strip()
+    base = text.split("[", 1)[0].strip()
+    if "." in base:
+        leaf = base.rsplit(".", 1)[-1]
+        if leaf in _BUILTIN_COLLECTION_TYPE_MAP:
+            return _BUILTIN_COLLECTION_TYPE_MAP[leaf]
+        if all(part.isidentifier() for part in base.split(".")):
+            return base
+        return None
+    if base in _BUILTIN_COLLECTION_TYPE_MAP:
+        return _BUILTIN_COLLECTION_TYPE_MAP[base]
+    if base.isidentifier() and base[0].isupper():
+        return base
+    return None
+
+
+def _infer_python_expr_type(val_node: Optional[Node], source_bytes: bytes) -> Optional[str]:
+    if val_node is None:
+        return None
+    ntype = val_node.type
+    if ntype in ("list", "list_comprehension"):
+        return "list"
+    if ntype in ("dictionary", "dictionary_comprehension"):
+        return "dict"
+    if ntype in ("set", "set_comprehension"):
+        return "set"
+    if ntype in ("string", "concatenated_string"):
+        raw = _node_text(val_node, source_bytes).lstrip()
+        return "bytes" if raw.startswith(("b'", 'b"', "B'", 'B"', "rb", "br", "RB", "BR")) else "str"
+    if ntype == "tuple":
+        return "tuple"
+    if ntype == "integer":
+        return "int"
+    if ntype == "float":
+        return "float"
+    if ntype == "call":
+        fn_node = val_node.child_by_field_name("function")
+        if fn_node is None:
+            return None
+        fn_text = _node_text(fn_node, source_bytes).strip()
+        if fn_text in _STD_CONSTRUCTORS:
+            return _BUILTIN_COLLECTION_TYPE_MAP.get(fn_text, fn_text)
+        leaf = fn_text.rsplit(".", 1)[-1]
+        if leaf in _STD_CONSTRUCTORS:
+            return _BUILTIN_COLLECTION_TYPE_MAP.get(leaf, leaf)
+        if leaf.isidentifier() and leaf[0].isupper() and all(p.isidentifier() for p in fn_text.split(".")):
+            return fn_text
+    return None
+
+
+def _extract_param_types(params_node: Optional[Node], source_bytes: bytes) -> Dict[str, str]:
+    inferred: Dict[str, str] = {}
+    if params_node is None:
+        return inferred
+    for child in params_node.children:
+        if child.type in ("typed_parameter", "typed_default_parameter"):
+            type_node = child.child_by_field_name("type")
+            name_node = child.child_by_field_name("name")
+            if name_node is None:
+                name_node = next((c for c in child.children if c.type == "identifier"), None)
+            if name_node is not None and type_node is not None:
+                norm = _normalize_python_type_name(_node_text(type_node, source_bytes))
+                if norm:
+                    inferred[_node_text(name_node, source_bytes)] = norm
+    return inferred
+
+
+def _record_python_assignment_types(
+    node: Node, source_bytes: bytes, type_env: Dict[str, str], self_env: Optional[Dict[str, str]]
+) -> None:
+    left_node = node.child_by_field_name("left")
+    if left_node is None:
+        return
+    type_node = node.child_by_field_name("type")
+    val_node = node.child_by_field_name("right") or node.child_by_field_name("value")
+    inferred = (
+        _normalize_python_type_name(_node_text(type_node, source_bytes))
+        if type_node is not None else None
+    ) or _infer_python_expr_type(val_node, source_bytes)
+    if not inferred:
+        return
+    lhs = _node_text(left_node, source_bytes).strip()
+    if lhs.isidentifier():
+        type_env[lhs] = inferred
+    elif self_env is not None and lhs.startswith("self.") and lhs[5:].isidentifier():
+        self_env[lhs[5:]] = inferred
+
+
 def _extract_python_symbols_and_calls(
     root_node: Node,
     source_bytes: bytes,
@@ -459,7 +573,14 @@ def _extract_python_symbols_and_calls(
         if has_web_import:
             break
 
-    def visit(node: Node, caller_ctx: Optional[Dict[str, Any]] = None):
+    def visit(
+        node: Node,
+        caller_ctx: Optional[Dict[str, Any]] = None,
+        type_env: Optional[Dict[str, str]] = None,
+        self_env: Optional[Dict[str, str]] = None,
+    ):
+        if type_env is None:
+            type_env = {}
         # 1. Decorated definitions (FastAPI / Flask routes)
         if node.type == "decorated_definition":
             decorators = []
@@ -553,8 +674,9 @@ def _extract_python_symbols_and_calls(
                 )
 
                 new_ctx = {"name": func_name, "kind": "FUNCTION", "start_line": start_l}
+                fn_env = {**type_env, **_extract_param_types(params_node, source_bytes)}
                 for child in func_def_node.children:
-                    visit(child, new_ctx)
+                    visit(child, new_ctx, fn_env, self_env)
                 return
 
         # 2. Function definition
@@ -592,8 +714,9 @@ def _extract_python_symbols_and_calls(
                 symbols[-1].details["unique_module_coroutine_binding"] = True
 
             new_ctx = {"name": name, "kind": kind.value, "start_line": start_l}
+            fn_env = {**type_env, **_extract_param_types(params_node, source_bytes)}
             for child in node.children:
-                visit(child, new_ctx)
+                visit(child, new_ctx, fn_env, self_env)
             return
 
         # 3. Class definition
@@ -645,9 +768,27 @@ def _extract_python_symbols_and_calls(
                 )
             )
 
+            class_self_env: Dict[str, str] = {}
+            for f_name, f_type in fields.items():
+                norm_t = _normalize_python_type_name(f_type)
+                if norm_t:
+                    class_self_env[f_name] = norm_t
+            if body_node:
+                for child in body_node.children:
+                    if child.type == "function_definition":
+                        m_name = child.child_by_field_name("name")
+                        if m_name and _node_text(m_name, source_bytes) == "__init__":
+                            init_env = {**type_env, **_extract_param_types(child.child_by_field_name("parameters"), source_bytes)}
+                            init_body = child.child_by_field_name("body")
+                            if init_body:
+                                for stmt in init_body.children:
+                                    if stmt.type == "expression_statement":
+                                        for sub in stmt.children:
+                                            if sub.type in ("assignment", "annotated_assignment"):
+                                                _record_python_assignment_types(sub, source_bytes, init_env, class_self_env)
             new_ctx = {"name": name, "kind": "CLASS", "start_line": start_l}
             for child in node.children:
-                visit(child, new_ctx)
+                visit(child, new_ctx, dict(type_env), class_self_env)
             return
 
         # 4. Imports
@@ -669,6 +810,10 @@ def _extract_python_symbols_and_calls(
                     details=import_details,
                 )
             )
+
+        # 4b. Track sound local / self type bindings from annotations and literals
+        elif node.type in ("assignment", "annotated_assignment"):
+            _record_python_assignment_types(node, source_bytes, type_env, self_env)
 
         # 5. Call expressions
         elif node.type == "call":
@@ -697,6 +842,12 @@ def _extract_python_symbols_and_calls(
                     attr_node = fn_node.child_by_field_name("attribute")
                     obj_text = _node_text(obj_node, source_bytes)
                     attr_text = _node_text(attr_node, source_bytes)
+                    rec_type = _infer_python_expr_type(obj_node, source_bytes)
+                    if rec_type is None and obj_text:
+                        if obj_text in type_env:
+                            rec_type = type_env[obj_text]
+                        elif self_env is not None and obj_text.startswith("self.") and obj_text[5:] in self_env:
+                            rec_type = self_env[obj_text[5:]]
                     calls.append(
                         ParsedCall(
                             callee=f"{obj_text}.{attr_text}" if obj_text and attr_text else attr_text,
@@ -707,11 +858,12 @@ def _extract_python_symbols_and_calls(
                             caller_name=caller_ctx["name"] if caller_ctx else None,
                             caller_kind=caller_ctx["kind"] if caller_ctx else None,
                             caller_start_line=caller_ctx["start_line"] if caller_ctx else None,
+                            receiver_type=rec_type,
                         )
                     )
 
         for child in node.children:
-            visit(child, caller_ctx)
+            visit(child, caller_ctx, type_env, self_env)
 
     visit(root_node)
     return symbols, calls

@@ -229,8 +229,8 @@ class ScanIntelligenceRuntime:
                 prefer_complete_graph
                 and stats.get("inventory_complete") is True
                 and stats.get("manifest_truncated") is False
+                and stats.get("partial_files", 0) == 0
                 and stats.get("indexed_files") == len(manifest.files)
-                and len(manifest.files) <= 512
             )
             # A fully materialized bounded manifest can prove repository-wide
             # endpoint presence/absence and resolve imported request schemas.

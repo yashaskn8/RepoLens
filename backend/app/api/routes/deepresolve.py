@@ -13,6 +13,7 @@ from app.core.database import get_db
 from app.schemas.auth import CurrentUser
 from app.services.authorization_service import get_owned_finding_or_404, get_owned_scan_or_404
 from app.services.deepresolve_service import inspect_finding
+from app.services.source_review import causal_investigation_allowed
 
 router = APIRouter(prefix="/deepresolve", tags=["DeepResolve preview"])
 
@@ -22,7 +23,7 @@ def get_investigation(finding_id: UUID, response: Response,
                       current_user: CurrentUser = Depends(get_current_user),
                       db: Session = Depends(get_db)) -> dict:
     settings = get_settings()
-    if not settings.DEEPRESOLVE_PREVIEW_ENABLED or settings.is_production:
+    if not causal_investigation_allowed(settings):
         raise HTTPException(status_code=404, detail="DeepResolve preview is unavailable.")
     response.headers["Cache-Control"] = "private, no-store"
     finding = get_owned_finding_or_404(db, str(finding_id), current_user)

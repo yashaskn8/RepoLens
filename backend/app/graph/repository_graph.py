@@ -260,11 +260,19 @@ class RepositoryGraph:
 
         unresolved_calls = 0
         files_with_unresolved = 0
+        resolved_internal = 0
+        resolved_builtin = 0
+        resolved_external = 0
         for _, data in self._graph.nodes(data=True):
-            unresolved = (data.get("metadata") or {}).get("unresolved_calls") or []
+            meta = data.get("metadata") or {}
+            unresolved = meta.get("unresolved_calls") or []
             if unresolved:
                 files_with_unresolved += 1
                 unresolved_calls += len(unresolved)
+            resolved_internal += int(meta.get("resolved_internal_calls") or 0)
+            resolved_builtin += int(meta.get("resolved_builtin_calls") or 0)
+            resolved_external += int(meta.get("resolved_external_calls") or 0)
+        total_calls = resolved_internal + resolved_builtin + resolved_external + unresolved_calls
         total_files = sum(1 for _, data in self._graph.nodes(data=True) if data.get("kind") == NodeKind.FILE.value)
         graph_status = "COMPLETE" if nodes and unresolved_calls == 0 else ("PARTIAL" if nodes else "UNAVAILABLE")
         coverage = {
@@ -272,8 +280,12 @@ class RepositoryGraph:
             "total_files": total_files,
             "total_nodes": len(nodes),
             "total_edges": len(edges),
+            "resolved_internal_calls": resolved_internal,
+            "resolved_builtin_calls": resolved_builtin,
+            "resolved_external_calls": resolved_external,
             "unresolved_graph_relationships": unresolved_calls,
             "files_with_unresolved_relationships": files_with_unresolved,
+            "static_resolution_ratio": round((total_calls - unresolved_calls) / total_calls, 4) if total_calls else 1.0,
         }
 
         return RepositoryGraphData(

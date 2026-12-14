@@ -289,3 +289,66 @@ def test_js_ts_same_file_and_imported_calls_resolved(multi_module_repo_fixture):
     assert imported.metadata["callee_name"] == "addNumbers"
     assert imported.metadata["imported_from"] == "src/utils/math.ts"
     assert "src/utils/math.ts" in imported.target
+
+
+def test_complete_graph_with_classes_self_reexports_typed_receivers_and_builtins(tmp_path):
+    """Verify sound static resolution produces a complete graph without hiding dynamic calls."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("from .worker import Worker, helper\n", encoding="utf-8")
+    (pkg / "worker.py").write_text(
+        "import math\n"
+        "def helper(x: int) -> float:\n"
+        "    return math.sqrt(float(x))\n"
+        "class Base:\n"
+        "    def step(self, n: int) -> int:\n"
+        "        return n + 1\n"
+        "class Worker(Base):\n"
+        "    def __init__(self) -> None:\n"
+        "        self.items: list[int] = []\n"
+        "    def run(self, n: int) -> int:\n"
+        "        self.items.append(n)\n"
+        "        val = super().step(n)\n"
+        "        return self._finish(val)\n"
+        "    def _finish(self, v: int) -> int:\n"
+        "        return int(helper(v)) + len(self.items)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "main.py").write_text(
+        "import pkg\n"
+        "def entry(n: int) -> int:\n"
+        "    w = pkg.Worker()\n"
+        "    return w.run(n) + int(pkg.helper(n))\n",
+        encoding="utf-8",
+    )
+    manifest = build_manifest(
+        repo_dir=str(tmp_path),
+        repository_url="https://github.com/example/complete-graph.git",
+        commit_hash="a" * 40,
+    )
+    graph = build_repository_graph(manifest)
+    domain = graph.to_domain_data()
+    assert domain.complete is True, domain.coverage
+    assert domain.coverage["unresolved_graph_relationships"] == 0
+    assert domain.coverage["static_resolution_ratio"] == 1.0
+    assert domain.coverage["resolved_internal_calls"] >= 5
+    assert domain.coverage["resolved_builtin_calls"] >= 4
+    assert domain.coverage["resolved_external_calls"] >= 1
+    call_edges = graph.get_edges_by_kind(EdgeKind.CALLS)
+    resolutions = {e.metadata.get("resolution") for e in call_edges}
+    assert {"self_method", "super_method", "imported_member"}.issubset(resolutions)
+
+    # Adding an untyped dynamic receiver call must immediately make the graph incomplete (never concealed).
+    (tmp_path / "dynamic_mod.py").write_text(
+        "def opaque(obj):\n"
+        "    return obj.unknown_method()\n",
+        encoding="utf-8",
+    )
+    manifest2 = build_manifest(
+        repo_dir=str(tmp_path),
+        repository_url="https://github.com/example/complete-graph.git",
+        commit_hash="b" * 40,
+    )
+    domain2 = build_repository_graph(manifest2).to_domain_data()
+    assert domain2.complete is False
+    assert domain2.coverage["unresolved_graph_relationships"] == 1

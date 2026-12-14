@@ -282,10 +282,29 @@ def target_from_question(question: str, previous: dict) -> SourceTarget | None:
         return None
 
 
+def causal_investigation_allowed(settings) -> bool:
+    """Admit deterministic causal investigation only when opt-in and safety boundaries hold.
+
+    Non-production requires DEEPRESOLVE_PREVIEW_ENABLED. Production additionally
+    requires deterministic model-free execution (zero LLM inference) and verified
+    host acquisition isolation enforcement (fails closed when unavailable).
+    """
+    if not getattr(settings, "DEEPRESOLVE_PREVIEW_ENABLED", False):
+        return False
+    if not getattr(settings, "is_production", False):
+        return True
+    if getattr(settings, "AI_EXECUTION_MODE", None) != "DETERMINISTIC":
+        return False
+    if getattr(settings, "LOCAL_LLM_ENABLED", False):
+        return False
+    from app.ingestion.acquisition_boundary import acquisition_boundary_available
+    return bool(acquisition_boundary_available(settings))
+
+
 def submit_source_review(db, chat: RepositoryChatModel, target: SourceTarget, *, prior_job_id: str | None = None):
     settings = get_settings()
-    if settings.is_production or not settings.DEEPRESOLVE_PREVIEW_ENABLED:
-        raise ValueError("Source review requires the opt-in development preview.")
+    if not causal_investigation_allowed(settings):
+        raise ValueError("Source review requires the opt-in development preview or verified production boundary.")
     scope = {"chat": chat.id, "scan": chat.scan_id, "revision": chat.revision, "target": target.model_dump()}
     digest = canonical_request_digest(scope)
     operation_key = digest
@@ -329,7 +348,7 @@ def run_source_review_job(claim):
             raise DomainWorkFailed(FailureCode.SNAPSHOT_POLICY_VIOLATION, "Source review scope is unavailable.", retryable=False)
         scope = source_review_scope(db, work)
         settings = get_settings()
-        if scope is None or settings.is_production or not settings.DEEPRESOLVE_PREVIEW_ENABLED:
+        if scope is None or not causal_investigation_allowed(settings):
             raise DomainWorkFailed(FailureCode.SNAPSHOT_POLICY_VIOLATION, "Source review scope is unavailable.", retryable=False)
         report = review_source(db, scope, SourceTarget.model_validate(work.request_payload["target"]))
         check_stop_requested()

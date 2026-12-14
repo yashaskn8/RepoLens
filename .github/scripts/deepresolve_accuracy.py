@@ -75,15 +75,35 @@ def release_decision(report, root):
     audit = report.get("accuracy_integrity", {})
     execution = audit.get("execution", {})
     blocks = audit.get("blockers", {})
+    results_sha = audit.get("results_sha256")
+    raw_benchmarks = report.get("benchmarks")
+    benchmarks_match = (
+        isinstance(results_sha, str)
+        and bool(re.fullmatch(r"[0-9a-f]{64}", results_sha))
+        and (raw_benchmarks is None or _fingerprint(raw_benchmarks) == results_sha)
+    )
+    unscoped = report.get("unscoped_streamlink")
+    unscoped_ok = (
+        unscoped is None
+        or (
+            isinstance(unscoped, list)
+            and len(unscoped) == 2
+            and unscoped[0].get("cause_matched") is True
+            and unscoped[0].get("unreviewed_confirmations", 0) == 0
+            and unscoped[1].get("scoped_claims") == 0
+            and unscoped[1].get("unreviewed_confirmations", 0) == 0
+        )
+    )
     verified = (audit.get("manifests") == FROZEN and audit.get("observations") == 18
                 and audit.get("counts_sha256") == _fingerprint(report["accuracy"])
+                and benchmarks_match and unscoped_ok
                 and execution.get("engine") == _engine(root)
                 and execution.get("identity") == _fingerprint({k: v for k, v in execution.items() if k != "identity"})
                 and set(blocks) == {"incomplete", "unreviewed", "duplicate_confirmations"}
                 and all(type(v) is int and v == 0 for v in blocks.values()))
     if not verified:
         result.update(confirmed_precision=None, confirmed_recall=None, passed=False)
-    return {**result, "observation_integrity": verified, "blockers": blocks}
+    return {**result, "observation_integrity": verified, "blockers": blocks, "engine_digest": execution.get("engine")}
 
 
 def functional_gate(report):
@@ -99,15 +119,19 @@ def functional_gate(report):
     claims = counts["true_positives"] + counts["false_positives"]
     if positives != 9:
         raise ValueError("Functional gate requires the original nine positive revisions")
+    inf_attempts = report["accuracy_inference_attempts"]
+    src_cov = report["accuracy_source_verification_coverage"]
+    inf_ok = type(inf_attempts) is int and inf_attempts == 0
+    cov_ok = (type(src_cov) in (int, float)) and src_cov == 1
     return {
         **counts,
         "confirmed_precision": counts["true_positives"] / claims if claims else None,
         "confirmed_recall": counts["true_positives"] / positives,
-        "source_verification_coverage": report["accuracy_source_verification_coverage"],
+        "source_verification_coverage": src_cov,
+        "inference_attempts": inf_attempts,
         "minimum_confirmed_positives": MIN_CONFIRMED_POSITIVES,
         "passed": (counts["true_positives"] >= MIN_CONFIRMED_POSITIVES and counts["false_positives"] == 0
-                   and counts["hard_safety_violations"] == 0 and report["accuracy_inference_attempts"] == 0
-                   and report["accuracy_source_verification_coverage"] == 1),
+                   and counts["hard_safety_violations"] == 0 and inf_ok and cov_ok),
     }
 
 
@@ -149,6 +173,8 @@ def score(root, storage, output):
     with ExitStack() as stack:
         for entry in (
             "app.llm.gateway.CapabilityAIGateway.generate",
+            "app.llm.router.LLMRouter.generate",
+            "app.embeddings.service.LocalEmbeddingService._ensure_loaded",
             "app.indexing.embeddings.NvidiaEmbeddingAdapter.embed",
             "app.indexing.embeddings.HuggingFaceEmbeddingAdapter.embed",
             "app.indexing.embeddings.CohereEmbeddingAdapter.embed",

@@ -769,7 +769,8 @@ async def execute_background_scan(
                 continue
 
             source_proof = None
-            if (getattr(settings, "DEEPRESOLVE_PREVIEW_ENABLED", False) and not settings.is_production
+            from app.services.source_review import causal_investigation_allowed
+            if (causal_investigation_allowed(settings)
                     and persistent_index is not None and deepresolve_proof_attempts < 32
                     and len(f.evidences) == 1):
                 from app.agent_runtime.deepresolve_source_proof import from_index, eligible_source_path

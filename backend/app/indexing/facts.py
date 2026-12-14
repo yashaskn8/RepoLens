@@ -190,7 +190,7 @@ def persist_facts(
     import_targets = {}
     import_spans = set()
     imports = [symbol for symbol in file.symbols if symbol.kind == SymbolKind.IMPORT]
-    for symbol in imports[:16]:
+    for symbol in imports:
         if len(chunks) >= MAX_FILE_CHUNKS:
             truncated = True
             break
@@ -209,7 +209,6 @@ def persist_facts(
         chunks.append(CodeChunk(chunk_id=identifier, commit_sha=ZERO_REVISION,
             file_path=file.path, language=file.language, symbol=name, symbol_kind=ChunkSymbolKind.FILE,
             start_line=symbol.start_line, end_line=symbol.end_line, content=snippet, content_hash=content_hash(snippet)))
-    truncated |= len(imports) > 16
     # Precompute method line ranges so CLASS chunks do not double-index lines
     # already indexed by enclosed METHOD chunks.
     method_spans = [
@@ -217,6 +216,7 @@ def persist_facts(
     ]
     evidence_keys = {}
     postings = 0
+    postings_pruned = False
     for chunk in chunks:
         key = _short_digest(chunk.symbol, chunk.symbol_kind.value, chunk.start_line, chunk.end_line)[:16]
         evidence_keys[f"chunk:{chunk.chunk_id}"] = key
@@ -255,12 +255,12 @@ def persist_facts(
                 raw_tokens.items(),
                 key=lambda kv: (0 if kv[0] in sym_tokens else 1, -kv[1], -len(kv[0]), kv[0]),
             )[:MAX_CHUNK_POSTINGS]
-            truncated = True
+            postings_pruned = True
         else:
             ordered_tokens = raw_tokens.items()
         for token, frequency in ordered_tokens:
             if postings >= MAX_FILE_POSTINGS:
-                truncated = True
+                postings_pruned = True
                 break
             add_posting(token=token, chunk_key=key, component=component, frequency=frequency)
             postings += 1
@@ -358,7 +358,8 @@ def persist_facts(
             + [IndexPostingModel(**row) for row in posting_rows]
             + [IndexSignalModel(**row) for row in signal_rows]
         )
-    result = {"status": "PARTIAL" if truncated else "FILE_LOCAL", "postings": postings, "stored_fact_bytes": stored_bytes,
+    result = {"status": "PARTIAL" if truncated else "FILE_LOCAL", "postings": postings,
+            "postings_pruned": postings_pruned, "stored_fact_bytes": stored_bytes,
             "behavior_digest": behavior_digest, "behavior_scope": behavior_authority["bounds"],
             "behavior_sections": behavior_sections,
             "chunks": len(chunks), "signals": counts, "cross_file_resolution": "UNKNOWN"}

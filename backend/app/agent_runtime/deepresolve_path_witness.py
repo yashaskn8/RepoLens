@@ -385,7 +385,6 @@ def find_witness(source, anchor, *, on_engine=None, on_unsupported=None, scoped_
                     return STRING_TRANSFORMS[node.func.attr](receiver), deps
             if isinstance(node, ast.Call):
                 return invoke(node)
-                raise Unsupported()
             if scoped and isinstance(node, ast.FormattedValue):
                 item, deps = value(node.value)
                 if node.format_spec is None and node.conversion in (-1, ord("s")) and type(item) in (int, bool, str, type(None)):

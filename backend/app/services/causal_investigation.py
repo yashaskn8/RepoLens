@@ -20,6 +20,7 @@ from app.agent_runtime.deepresolve_concurrency import (
     find_concurrency_witness,
     valid_concurrency_witness,
 )
+from app.agent_runtime.deepresolve_contracts import attested_contract_analysis
 from app.agent_runtime.deepresolve_function_scope import MAX_MODULE_NODES
 from app.agent_runtime.deepresolve_guard_proof import guard_proofs
 from app.agent_runtime.deepresolve_module_slice import (
@@ -76,6 +77,7 @@ from app.services.source_review import (
     _language,
     _pinned_snapshot,
     _planned_paths,
+    causal_investigation_allowed,
     open_verified_index,
     read_verified_file,
     source_failure_code,
@@ -201,21 +203,26 @@ def _python_symbol(tree, anchor):
     return redact_secrets(owner.name[:128]) if owner else None
 
 
-def _fair_anchors(tree, anchors, limit):
-    """Share scarce attempts across functions without changing per-file limits."""
+def _fair_anchors(tree, anchors, limit, *, priorities=None):
+    """Share scarce attempts across functions, prioritizing higher-risk operations first."""
     if len(anchors) <= limit:
         return anchors
-    owners = iter(node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
-    owner = next(owners, None)
-    counts = {}
-    ranked = []
+    owners = list(node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
+    pri = priorities or {}
+    grouped: dict[int, list[tuple[int, int]]] = {}
     for line in anchors:
-        while owner and line > owner.end_lineno:
-            owner = next(owners, None)
-        key = owner.lineno if owner and owner.lineno < line else 0
-        counts[key] = counts.get(key, 0) + 1
-        ranked.append((counts[key], line))
-    return [line for _, line in sorted(ranked)]
+        key = 0
+        for owner in owners:
+            if owner.lineno < line <= (owner.end_lineno or owner.lineno):
+                key = owner.lineno
+                break
+        grouped.setdefault(key, []).append((pri.get(line, 1), line))
+    ranked = []
+    for key, items in grouped.items():
+        items.sort()
+        for slot, (priority, line) in enumerate(items, start=1):
+            ranked.append((slot, priority, line))
+    return [line for _, _, line in sorted(ranked)]
 
 
 def _python_lock_schedule(source, text, tree, nodes, report):
@@ -241,14 +248,16 @@ def _python_lock_schedule(source, text, tree, nodes, report):
             break
 
 
-def _python_resource_protocol(source, text, tree, nodes, report):
+def _python_resource_protocol(source, text, tree, nodes, report, *, excluded=()):
     operations = {"read", "getvalue", "acquire", "release", "execute", "commit", "rollback", "flush", "write"}
     anchors = sorted({node.lineno for node in nodes if isinstance(node, ast.Call)
-                      and isinstance(node.func, ast.Attribute) and node.func.attr in operations})
+                      and isinstance(node.func, ast.Attribute) and node.func.attr in operations
+                      and node.lineno not in excluded})
     # Closing a buffered resource can write to its backing stream. Keep a
     # separate bounded allowance so regular resource operations cannot hide it.
     close_anchors = sorted({node.lineno for node in nodes if isinstance(node, ast.Call)
-                            and isinstance(node.func, ast.Attribute) and node.func.attr == "close"} - set(anchors))
+                            and isinstance(node.func, ast.Attribute) and node.func.attr == "close"
+                            and node.lineno not in excluded} - set(anchors))
     if len(anchors) > 4 or len(close_anchors) > 2:
         report.limitations.append("PYTHON_RESOURCE_ANCHOR_LIMIT")
         anchors = _fair_anchors(tree, anchors, 4)
@@ -410,7 +419,7 @@ def _python(source: SourceReference, raw: bytes, report: CausalInvestigation) ->
         _record_candidate(report, source.path, line, "PYTHON_RECEIVER_REPLAY", "VERIFIED", "RANGE_CONTRACT_VIOLATION")
         report.engines.append(EngineResult(engine="PYTHON_RECEIVER_REPLAY", path=source.path,
                                           anchor=line, status="EXECUTED", observations=1))
-    replayed_calls, proven_numeric = set(), set()
+    replayed_calls, proven_numeric, contract_lines, proven_outputs = set(), set(), set(), set()
     for proof in replay_violations(raw, source, report.revision, tree) if source in report.evidence else ():
         contract = proof["contract"]
         line = proof["line"]
@@ -438,9 +447,51 @@ def _python(source: SourceReference, raw: bytes, report: CausalInvestigation) ->
                                   "ANCHOR_REACHED", "WITNESS_GENERATED", "WITNESS_REPLAYED", "EVIDENCE_ADMITTED"))
         report.engines.append(EngineResult(engine=engine, path=source.path,
                                           anchor=line, status="EXECUTED", observations=1))
+    if source in report.evidence:
+        contract_proofs, contract_disprovals = attested_contract_analysis(raw, source, report.revision)
+        for cproof in contract_proofs:
+            if (cproof.code, cproof.line) in proven_numeric:
+                continue
+            proven_numeric.add((cproof.code, cproof.line))
+            replayed_calls.add(cproof.line)
+            contract_lines.add(cproof.line)
+            if cproof.code == "OUTPUT_CONTRACT_VIOLATION":
+                proven_outputs.add(cproof.line)
+            symbol = redact_secrets(cproof.function[:128])
+            report.hypotheses.append(Hypothesis(
+                code=cproof.code, state="VERIFIED_STATIC_DEFECT", function=symbol,
+                location=source.model_copy(update={"start": cproof.line, "end": cproof.line, "symbol": symbol}),
+                condition=cproof.condition, witness={"certificate": cproof.certificate},
+                dependency_lines=list(cproof.dependency_lines),
+            ))
+            _record_candidate(report, source.path, cproof.line, cproof.code, "VERIFIED", "ATTESTED_CONTRACT_PROOF",
+                              stages=("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "PATH_EXPLORED",
+                                      "ANCHOR_REACHED", "WITNESS_GENERATED", "WITNESS_REPLAYED", "EVIDENCE_ADMITTED"))
+            report.engines.append(EngineResult(engine="PYTHON_CONTRACT_PROOF", path=source.path,
+                                              anchor=cproof.line, status="EXECUTED", observations=1))
+        for cdisp in contract_disprovals:
+            proven_numeric.add((cdisp.code, cdisp.line))
+            replayed_calls.add(cdisp.line)
+            contract_lines.add(cdisp.line)
+            contract_lines.update(cdisp.support_lines)
+            if cdisp.code == "OUTPUT_CONTRACT_VIOLATION":
+                proven_outputs.add(cdisp.line)
+            symbol = redact_secrets(cdisp.function[:128])
+            report.disprovals.append(OperationDisproval(
+                code=cdisp.code, column=cdisp.column, assumption=cdisp.assumption,
+                location=source.model_copy(update={"start": cdisp.line, "end": cdisp.line, "symbol": symbol}),
+                dependencies=[source.model_copy(update={"start": ln, "end": ln})
+                              for ln in cdisp.support_lines if 1 <= ln <= source.end],
+            ))
+            _record_candidate(report, source.path, cdisp.line, cdisp.code, "DISPROVED", "ATTESTED_CONTRACT_DISPROVAL",
+                              stages=("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "EVIDENCE_ADMITTED"))
+            report.engines.append(EngineResult(engine="PYTHON_CONTRACT_PROOF", path=source.path,
+                                              anchor=cdisp.line, status="EXECUTED", observations=1))
     example_inputs = documented_inputs(tree) if source in report.evidence else ()
     for observation in islice(output_observations(tree), MAX_OBSERVATIONS):
         check_stop_requested()
+        if observation.line in proven_outputs:
+            continue
         symbol = redact_secrets(observation.function)
         witness = observation.witness.copy()
         contract = witness.get("contract")
@@ -479,7 +530,7 @@ def _python(source: SourceReference, raw: bytes, report: CausalInvestigation) ->
     if "threading" in imports:
         _python_lock_schedule(source, text, tree, nodes, report)
     if PROTOCOL_MODULES.intersection(imports):
-        _python_resource_protocol(source, text, tree, nodes, report)
+        _python_resource_protocol(source, text, tree, nodes, report, excluded=contract_lines)
     for anchor, reason, witness in clock_history_candidates(tree):
         check_stop_requested()
         if anchor in replayed_calls:
@@ -509,20 +560,27 @@ def _python(source: SourceReference, raw: bytes, report: CausalInvestigation) ->
         annotation = getattr(node, "annotation", None) or getattr(node, "returns", None)
         if annotation is not None:
             annotations.update(ast.walk(annotation))
-    anchors = sorted({
-        node.lineno for node in nodes if node not in annotations and (
-            isinstance(node, ast.Subscript)
-            or isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod))
-            or isinstance(node, ast.Assert) and any(is_string_transform(child) for child in ast.walk(node.test))
-        ) and node.lineno not in replayed_calls
-    })
+    anchor_priorities: dict[int, int] = {}
+    for node in nodes:
+        if node in annotations:
+            continue
+        lineno = getattr(node, "lineno", None)
+        if lineno is None or lineno in replayed_calls or lineno in contract_lines:
+            continue
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+            anchor_priorities[lineno] = min(anchor_priorities.get(lineno, 2), 0)
+        elif isinstance(node, ast.Assert) and any(is_string_transform(child) for child in ast.walk(node.test)):
+            anchor_priorities[lineno] = min(anchor_priorities.get(lineno, 2), 0)
+        elif isinstance(node, ast.Subscript):
+            anchor_priorities[lineno] = min(anchor_priorities.get(lineno, 2), 1)
+    anchors = sorted(anchor_priorities)
     if not anchors:
         if not replayed_calls:
             report.engines.append(EngineResult(engine="PYTHON_PATH_INTERPRETER", path=source.path, status="NOT_APPLICABLE"))
         return
     if len(anchors) > 4:
         report.limitations.append("PYTHON_ANCHOR_LIMIT")
-        anchors = _fair_anchors(tree, anchors, 4)
+        anchors = _fair_anchors(tree, anchors, 4, priorities=anchor_priorities)
         report.coverage.skipped_path_anchors += len(anchors) - 4
     for anchor in anchors[:4]:
         check_stop_requested()
@@ -687,6 +745,28 @@ def _eligible_entries(index, db, scan, target, report):
         for path in islice(candidates, 4):
             selected.add(path)
             yield path, available[path]
+        # Risk-prioritized scheduling: surface files carrying persisted strong/medium
+        # defect or security signals before alphabetical sampling (zero extra disk I/O).
+        try:
+            from sqlalchemy import select
+            from app.models.intelligence import IndexSignalModel
+            signal_rows = db.execute(
+                select(IndexSignalModel.path, IndexSignalModel.priority)
+                .where(
+                    IndexSignalModel.tenant_id == scan.owner_user_id,
+                    IndexSignalModel.repository_id == index.repository_id,
+                )
+                .order_by(IndexSignalModel.priority.desc(), IndexSignalModel.path.asc())
+                .limit(64)
+            ).all()
+            for sig_path, _ in signal_rows:
+                if sig_path in available and sig_path not in selected:
+                    selected.add(sig_path)
+                    yield sig_path, available[sig_path]
+                    if len(selected) >= 24:
+                        break
+        except Exception:
+            pass
     # Sample across each sorted inventory when the whole set cannot fit.
     # Keep the existing runtime interleave and exhaust every queue if time permits.
     if report.coverage.eligible_files > MAX_FILES:
@@ -1011,8 +1091,8 @@ def investigate(db, scan, investigation_id: str, target: SourceTarget | None = N
 def submit_investigation(db, chat, turn_id: str, target: SourceTarget | None = None, *,
                          retry_of: str | None = None, continue_from: str | None = None, batch=None):
     settings = get_settings()
-    if settings.is_production or not settings.DEEPRESOLVE_PREVIEW_ENABLED:
-        raise ValueError("Causal investigation requires the opt-in development preview.")
+    if not causal_investigation_allowed(settings):
+        raise ValueError("Causal investigation requires the opt-in development preview or verified production boundary.")
     scope = {"chat": chat.id, "scan": chat.scan_id, "revision": chat.revision, "turn": turn_id,
              "objective": "APPLICATION_CORRECTNESS", "target": target.model_dump() if target else None}
     if retry_of:
@@ -1129,7 +1209,7 @@ def run_investigation_job(claim):
         work = db.get(WorkItemModel, claim.work_item_id)
         scan = source_review_scope(db, work) if work is not None and work.tenant_id == claim.tenant_id else None
         settings = get_settings()
-        if scan is None or settings.is_production or not settings.DEEPRESOLVE_PREVIEW_ENABLED:
+        if scan is None or not causal_investigation_allowed(settings):
             raise DomainWorkFailed(FailureCode.SNAPSHOT_POLICY_VIOLATION, "Investigation scope is unavailable.", retryable=False)
         request_target = work.request_payload.get("target")
         target = SourceTarget.model_validate(request_target) if request_target else None

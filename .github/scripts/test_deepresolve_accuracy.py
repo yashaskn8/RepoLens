@@ -41,3 +41,11 @@ class FunctionalGateTests(unittest.TestCase):
         self.assertFalse(result["passed"])
         self.assertIsNone(result["confirmed_precision"])
         self.assertIsNone(result["confirmed_recall"])
+
+    def test_boolean_spoofing_cannot_bypass_inference_or_coverage_gates(self):
+        spoofed = self.report(true_positives=3)
+        spoofed["accuracy_inference_attempts"] = False
+        self.assertFalse(functional_gate(spoofed)["passed"])
+        spoofed2 = self.report(true_positives=3)
+        spoofed2["accuracy_source_verification_coverage"] = True
+        self.assertFalse(functional_gate(spoofed2)["passed"])

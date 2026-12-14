@@ -46,6 +46,7 @@ class ParsedCall(BaseModel):
     caller_name: Optional[str] = Field(default=None, description="Enclosing function or method name")
     caller_kind: Optional[str] = Field(default=None, description="Enclosing symbol kind (FUNCTION, METHOD, CLASS)")
     caller_start_line: Optional[int] = Field(default=None, description="Enclosing function or method start line")
+    receiver_type: Optional[str] = Field(default=None, description="Statically proven receiver type when bound by annotation or literal/constructor assignment")
 
 
 class FileEntry(BaseModel):

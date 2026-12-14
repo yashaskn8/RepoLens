@@ -179,8 +179,9 @@ def finding_answer(db, scan, user, context):
         return answer("UNKNOWN", "No saved verified fix", "The selected revision has no matching candidate that passed patch verification.",
                       citations=[*citations, reference(href="/remediation?findingId=" + finding.id, label="Remediation workspace")])
 
+    from app.services.source_review import causal_investigation_allowed
     config = get_settings()
-    if not config.DEEPRESOLVE_PREVIEW_ENABLED or config.is_production:
+    if not causal_investigation_allowed(config):
         return answer("RECORDED", "Saved finding record", finding.description[:1400],
                       citations=[reference(href="/scans/" + scan.id, label="Open saved finding and scan")],
                       details=["DeepResolve proof replay is unavailable in this environment. The cause remains unknown in this answer."])

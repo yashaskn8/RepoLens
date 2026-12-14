@@ -250,8 +250,9 @@ def ask(chat_id: UUID, body: ChatTurn, response: Response,
     target = target_from_question(question, previous)
     context = route_question(question, previous)
     wake_worker = False
+    from app.services.source_review import causal_investigation_allowed
     settings = get_settings()
-    investigation_enabled = settings.DEEPRESOLVE_PREVIEW_ENABLED and not settings.is_production
+    investigation_enabled = causal_investigation_allowed(settings)
     if target:
         job = _source_review_job(db, chat, target, prior_job_id=prior_review_job)
         context = {"intent": "source", "anchor": target.symbol or target.path, "finding_id": ""}
