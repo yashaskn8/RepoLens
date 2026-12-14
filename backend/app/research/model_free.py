@@ -3,6 +3,26 @@ from app.planning.model_free import supports_model_free_plan
 from app.research.schemas import ResearchEvidence, ResearchResult, SourceTier
 
 _REFERENCES = {
+    "PYTHON_DUPLICATE_BINDING": (
+        ("https://docs.python.org/3.12/library/ast.html#ast.parse",
+         "Python compilation and abstract syntax trees",
+         "A parsed syntax tree can still be rejected when compiled. Verify the compiler diagnostic on the source."),
+    ),
+    "ASYNC_DELAY_DISCARDED": (
+        ("https://docs.python.org/3.12/library/asyncio-task.html#sleeping",
+         "Python asyncio sleep",
+         "Awaiting asyncio.sleep suspends the current task. Calling it alone does not run the coroutine."),
+    ),
+    "COROUTINE_PROTOCOL_RETURN": (
+        ("https://docs.python.org/3.12/reference/datamodel.html#special-method-names",
+         "Python data model and special methods",
+         "Python specifies return requirements for special methods independently of their implementation."),
+    ),
+    "ASYNC_ITERATOR_FACTORY": (
+        ("https://docs.python.org/3.12/reference/datamodel.html#asynchronous-iterators",
+         "Python asynchronous iterator protocol",
+         "Since Python 3.7, __aiter__ must return an asynchronous iterator directly."),
+    ),
     "ASYNC_BLOCKING_CALL": (
         ("https://docs.python.org/3.12/library/time.html#time.sleep", "Python 3.12 time documentation", "time.sleep blocks its calling thread."),
         ("https://docs.python.org/3.12/library/asyncio-task.html#asyncio.sleep", "Python 3.12 asyncio task documentation", "Awaiting asyncio.sleep suspends the task and permits other tasks to run."),
@@ -34,7 +54,11 @@ def documented_reference(finding, manifest=None):
         ):
             raise ValueError("Research target is absent from the authorized manifest.")
     refs = [ResearchEvidence(source_url=url, source_title=title,
-        supported_claim=claim, retrieved_date="2026-12-04", source_tier=SourceTier.OFFICIAL_DOCS)
+        supported_claim=claim,
+        retrieved_date="2026-12-12" if finding.detector_id in {
+            "ASYNC_ITERATOR_FACTORY", "COROUTINE_PROTOCOL_RETURN", "ASYNC_DELAY_DISCARDED",
+            "PYTHON_DUPLICATE_BINDING"} else "2026-12-04",
+        source_tier=SourceTier.OFFICIAL_DOCS)
         for url, title, claim in _REFERENCES[finding.detector_id]]
     return ResearchResult(
         finding_id=finding.id, target_framework="Python",

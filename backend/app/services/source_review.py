@@ -5,31 +5,48 @@ from __future__ import annotations
 import hashlib
 import re
 import time
+from contextlib import contextmanager
 from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, PendingRollbackError
 
-from app.agent_runtime.deepresolve_source_index import BoundedRead, retrieve_source_locations
+from app.agent_runtime.deepresolve_source_index import (
+    BoundedRead,
+    retrieve_source_locations,
+    source_index_db_failure,
+)
 from app.core.config import get_settings
-from app.execution.application import WorkSubmissionService, canonical_request_digest, deterministic_resource_id
+from app.execution.application import (
+    WorkSubmissionService,
+    canonical_request_digest,
+    deterministic_resource_id,
+)
 from app.execution.context import assert_current_claim, new_execution_session
 from app.execution.cooperative import check_stop_requested
-from app.execution.types import DomainOutcome, EnqueueResult, ExecutionState, FailureCode, RequestBudget, ResourceProfile, TERMINAL_STATES, WorkKind
+from app.execution.types import (
+    TERMINAL_STATES,
+    DomainOutcome,
+    EnqueueResult,
+    ExecutionState,
+    FailureCode,
+    RequestBudget,
+    ResourceProfile,
+    WorkKind,
+)
 from app.indexing.persistent import IndexLimits, PersistentIndex, identity
 from app.ingestion.attestation import match_attested_bytes
 from app.ingestion.classification import FileClass, classify_file
 from app.ingestion.git_inventory import GitInventory, InventoryBound
 from app.ingestion.parser import parse_file, parse_syntax_tree
 from app.ingestion.snapshot import SnapshotError, get_snapshot_service
-from app.models.intelligence import IndexPinModel, IndexSnapshotModel
 from app.models.execution import WorkItemModel
+from app.models.intelligence import IndexPinModel, IndexSnapshotModel
 from app.models.repository_chat import RepositoryChatModel
 from app.models.scan import ScanModel
 from app.security.redaction import redact_secrets
-
 
 MAX_FILES = 4
 MAX_FILE_BYTES = 64 * 1024
@@ -102,49 +119,110 @@ def _planned_paths(db, scan, target: SourceTarget, limitations: list[str]) -> li
         revision=scan.commit_hash, scan_id=scan.id, anchor_texts=(target.symbol,))
     if candidates["source_index_status"] == "UNAVAILABLE":
         limitations.extend(reason for reason in candidates["source_index_limitations"]
-                           if reason.startswith("SOURCE_INDEX_"))
+                           if reason.startswith("SOURCE_INDEX_") or reason in {"SOURCE_DATABASE_CONTENTION", "SOURCE_INVALID_TRANSACTION"})
     return list(dict.fromkeys(row["file_path"] for row in candidates["source_candidates"]
                               if row["channel"] == "SOURCE_EXACT_SYMBOL"))[:MAX_FILES]
 
 
-def _read_reference(index: PersistentIndex, root: str, path: str, symbol: str | None, operations: list[str]) -> list[SourceReference]:
+class SourceReadError(ValueError):
+    """A fixed, public diagnostic for a failed source-authority check."""
+
+
+def source_failure_code(exc: Exception) -> str:
+    if isinstance(exc, SourceReadError):
+        return str(exc)
+    if isinstance(exc, (DBAPIError, PendingRollbackError)):
+        return source_index_db_failure(exc)
+    if isinstance(exc, SnapshotError):
+        return "SOURCE_GIT_ACQUISITION_FAILED"
+    if isinstance(exc, InventoryBound):
+        if str(exc) == "SOURCE_INDEX_BUDGET":
+            return "SOURCE_INDEX_QUERY_TIMEOUT"
+        return "SOURCE_GIT_INVENTORY_UNAVAILABLE"
+    if str(exc) == "SOURCE_INDEX_BUDGET":
+        return "SOURCE_INDEX_QUERY_TIMEOUT"
+    return "SOURCE_AUTHORITY_UNAVAILABLE"
+
+
+@contextmanager
+def open_verified_index(db, scan, snapshot: str):
+    """Open the exact acquired commit under the already-authorized sealed pin."""
+    with get_snapshot_service().snapshot_context(scan.id, db=db) as workspace:
+        check_stop_requested()
+        index = PersistentIndex(db, tenant_id=scan.owner_user_id, repository_url=scan.repository_url,
+                                repo_dir=workspace, commit_sha=scan.commit_hash,
+                                limits=IndexLimits(max_file_bytes=get_settings().MAX_FILE_SIZE_BYTES))
+        try:
+            row = db.get(IndexSnapshotModel, snapshot)
+            if row is None or row.policy_digest != index.producer:
+                raise SourceReadError("SOURCE_INDEX_PRODUCER_MISMATCH")
+            index.open_snapshot(snapshot)
+            try:
+                commit = index.inventory.read_object(scan.commit_hash, kind="commit", max_bytes=262_144)
+                commit_oid = hashlib.sha1(f"commit {len(commit)}\0".encode("ascii") + commit).hexdigest()
+                header = commit.split(b"\n", 1)[0]
+                if commit_oid != scan.commit_hash or not header.startswith(b"tree "):
+                    raise SourceReadError("SOURCE_GIT_OBJECT_INTEGRITY")
+                root = index.inventory.validate_oid(header[5:].decode("ascii"))
+            except (InventoryBound, UnicodeError) as exc:
+                raise SourceReadError("SOURCE_GIT_OBJECT_INTEGRITY") from exc
+            yield index, root
+        finally:
+            index.close()
+
+
+def read_verified_file(index: PersistentIndex, root: str, path: str, *,
+                       max_bytes: int = MAX_FILE_BYTES) -> tuple[SourceReference, bytes]:
     language = _language(path)
     if language is None or len(path.split("/")) > 16:
-        return []
+        raise SourceReadError("SOURCE_UNSUPPORTED_PATH")
     entry = index.file_entry(path)
-    if entry is None or entry.path != path or not 0 < entry.size_bytes <= MAX_FILE_BYTES:
-        return []
-    tree_entry = index.inventory.path_entry(root, path)
-    if (tree_entry is None or tree_entry.mode != entry.mode or tree_entry.object_id != entry.object_id
-            or tree_entry.kind != "blob" or tree_entry.mode not in {"100644", "100755"}):
-        return []
+    if entry is None or entry.path != path:
+        raise SourceReadError("SOURCE_PATH_NOT_IN_SNAPSHOT")
+    if not 0 < entry.size_bytes <= max_bytes:
+        raise SourceReadError("SOURCE_SIZE_LIMIT")
     projection = index.file_projection(path)
     if (projection is None or projection.payload.get("source_sha256") != projection.content_hash
             or projection.payload.get("file", {}).get("path") != path):
-        return []
-    if "VERIFY_GIT_SOURCE" not in operations:
-        operations.append("VERIFY_GIT_SOURCE")
-    raw = index.inventory.read_object(entry.object_id, kind="blob", max_bytes=MAX_FILE_BYTES)
-    oid = hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw).hexdigest()
-    if oid != entry.object_id or match_attested_bytes(raw, expected_size=entry.size_bytes,
-                                                       expected_sha256=projection.content_hash) != raw:
-        return []
+        raise SourceReadError("SOURCE_PROJECTION_UNAVAILABLE")
+    try:
+        tree_entry = index.inventory.path_entry(root, path)
+        if (tree_entry is None or tree_entry.mode != entry.mode or tree_entry.object_id != entry.object_id
+                or tree_entry.kind != "blob" or tree_entry.mode not in {"100644", "100755"}):
+            raise SourceReadError("SOURCE_GIT_OBJECT_INTEGRITY")
+        if entry.size_bytes > MAX_FILE_BYTES:
+            raw = index.inventory.read_attested_blob(entry.object_id, size=entry.size_bytes,
+                                                      sha256=projection.content_hash)
+        else:
+            raw = index.inventory.read_object(entry.object_id, kind="blob", max_bytes=MAX_FILE_BYTES)
+            oid = hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw).hexdigest()
+            if oid != entry.object_id or match_attested_bytes(raw, expected_size=entry.size_bytes,
+                                                              expected_sha256=projection.content_hash) != raw:
+                raise SourceReadError("SOURCE_GIT_OBJECT_INTEGRITY")
+    except InventoryBound as exc:
+        raise SourceReadError("SOURCE_GIT_OBJECT_INTEGRITY") from exc
     classification = classify_file(path, language=language, sample=raw[:2048], mode=tree_entry.mode)
     if classification.classification not in {FileClass.SOURCE, FileClass.TEST} or entry.classification != classification.classification.value:
-        return []
+        raise SourceReadError("SOURCE_CLASSIFICATION_MISMATCH")
     lines = raw.count(b"\n") + int(not raw.endswith(b"\n"))
-    fields = dict(path=redact_secrets(path), language=language, blob=oid,
-                  sha256=projection.content_hash, projection=projection.id)
+    return SourceReference(path=redact_secrets(path), language=language, blob=entry.object_id,
+                           sha256=projection.content_hash, projection=projection.id, start=1, end=lines), raw
+
+
+def _read_reference(index: PersistentIndex, root: str, path: str, symbol: str | None, operations: list[str]) -> list[SourceReference]:
+    reference, raw = read_verified_file(index, root, path)
+    if "VERIFY_GIT_SOURCE" not in operations:
+        operations.append("VERIFY_GIT_SOURCE")
     if symbol is None:
-        return [SourceReference(**fields, start=1, end=lines)]
+        return [reference]
     if "PARSE_STATIC_DECLARATIONS" not in operations:
         operations.append("PARSE_STATIC_DECLARATIONS")
-    syntax = parse_syntax_tree(language, raw)
+    syntax = parse_syntax_tree(reference.language, raw)
     if syntax is None or syntax.has_error:
-        return []
-    symbols = parse_file(path, language, raw)
-    return [SourceReference(**fields, start=item.start_line, end=item.end_line, symbol=symbol)
-            for item in symbols if item.name == symbol and 1 <= item.start_line <= item.end_line <= lines][:8]
+        raise SourceReadError("SOURCE_PARSER_FAILED")
+    symbols = parse_file(path, reference.language, raw)
+    return [reference.model_copy(update={"start": item.start_line, "end": item.end_line, "symbol": symbol})
+            for item in symbols if item.name == symbol and 1 <= item.start_line <= item.end_line <= reference.end][:8]
 
 
 def review_source(db, scan, target: SourceTarget) -> SourceReview:
@@ -161,32 +239,19 @@ def review_source(db, scan, target: SourceTarget) -> SourceReview:
             return result
         result.operations.append("PLAN_EXACT_SOURCE")
         check_stop_requested()
-        settings = get_settings()
         deadline = time.monotonic() + 90
-        with get_snapshot_service().snapshot_context(scan.id, db=db) as workspace:
-            check_stop_requested()
+        with open_verified_index(db, scan, result.snapshot) as (index, root):
             result.operations.append("ACQUIRE_EXACT_REVISION")
-            index = PersistentIndex(db, tenant_id=scan.owner_user_id, repository_url=scan.repository_url,
-                repo_dir=workspace, commit_sha=scan.commit_hash,
-                limits=IndexLimits(max_file_bytes=settings.MAX_FILE_SIZE_BYTES))
-            try:
-                index.open_snapshot(result.snapshot)
-                commit = index.inventory.read_object(scan.commit_hash, kind="commit", max_bytes=262_144)
-                if hashlib.sha1(f"commit {len(commit)}\0".encode("ascii") + commit).hexdigest() != scan.commit_hash:
-                    raise InventoryBound("commit_identity_mismatch")
-                header = commit.split(b"\n", 1)[0]
-                if not header.startswith(b"tree "):
-                    raise InventoryBound("commit_tree_unavailable")
-                root = index.inventory.validate_oid(header[5:].decode("ascii"))
-                for path in paths:
-                    check_stop_requested()
-                    if time.monotonic() >= deadline:
-                        result.limitations.append("SOURCE_REVIEW_DEADLINE")
-                        break
-                    result.files_examined += 1
+            for path in paths:
+                check_stop_requested()
+                if time.monotonic() >= deadline:
+                    result.limitations.append("SOURCE_REVIEW_DEADLINE")
+                    break
+                result.files_examined += 1
+                try:
                     result.evidence.extend(_read_reference(index, root, path, target.symbol, result.operations))
-            finally:
-                index.close()
+                except SourceReadError as exc:
+                    result.limitations.append(source_failure_code(exc))
         if _pinned_snapshot(db, scan) != result.snapshot:
             result.evidence.clear()
             result.limitations.append("SCAN_PIN_CHANGED")
@@ -194,9 +259,9 @@ def review_source(db, scan, target: SourceTarget) -> SourceReview:
             result.status = "VERIFIED_SOURCE"
         else:
             result.limitations.append("SOURCE_MATCH_NOT_ESTABLISHED")
-    except (DBAPIError, InventoryBound, SnapshotError, OSError, ValueError, KeyError, TypeError):
+    except (DBAPIError, PendingRollbackError, InventoryBound, SnapshotError, OSError, ValueError, KeyError, TypeError) as exc:
         result.evidence.clear()
-        result.limitations.append("SOURCE_AUTHORITY_UNAVAILABLE")
+        result.limitations.append(source_failure_code(exc))
     return result
 
 

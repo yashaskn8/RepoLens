@@ -5,7 +5,9 @@ import difflib
 import hashlib
 import re
 
-from app.analysis.python_correctness import python_correctness_findings
+from app.analysis.python_correctness import (
+    BINDING_RULE, EXACT_REWRITES, exact_rewrite, python_correctness_findings, unshadowed_asyncio,
+)
 from app.ingestion.parser import python_scope_bindings
 from app.patching.schemas import PatchProposal
 from app.patching.validator import validate_patch_proposal
@@ -15,7 +17,14 @@ from app.patching.route_repair import supports_route_plan, build_route_patch
 
 
 def supports_model_free_patch(finding):
-    return supports_model_free_plan(finding) and (supports_route_plan(finding) or finding.detector_id in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL", "MUTABLE_DEFAULT_MUTATION", "BROAD_EXCEPTION_SWALLOW"})
+    if finding.detector_id in EXACT_REWRITES:
+        digest = (finding.scanner_observation or {}).get("rewrite_source_sha256", "")
+        return (supports_model_free_plan(finding) and len(finding.evidences) == 1
+                and bool(re.fullmatch("[a-f0-9]{64}", digest)))
+    return supports_model_free_plan(finding) and (supports_route_plan(finding) or finding.detector_id in {
+        "ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL", "MUTABLE_DEFAULT_MUTATION",
+        "BROAD_EXCEPTION_SWALLOW",
+    })
 
 
 REVISION_COMMAND = "preserve-explicit-none"
@@ -73,10 +82,29 @@ def build_model_free_patch(finding, plan, sources, manifest, *, revision_command
         or not source.endswith("\n") or "\r" in source or "\x00" in source):
         unavailable()
     tree = ast.parse(source)
-    matches = [x for x in python_correctness_findings(path, tree)
-               if x.rule_id == finding.detector_id and x.evidence.start_line == line]
-    if len(matches) != 1:
+    occurrences = [x for x in python_correctness_findings(path, tree, stdlib_asyncio=unshadowed_asyncio(manifest))
+                   if x.rule_id == finding.detector_id]
+    if sum(x.evidence.start_line == line for x in occurrences) != 1:
         unavailable()
+    if finding.detector_id in EXACT_REWRITES:
+        # Independently recompute eligibility even with a recorded scope.
+        updated = exact_rewrite(source, finding.detector_id, line)
+        if (len(occurrences) != 1 or updated is None
+                or finding.scanner_observation["rewrite_source_sha256"] != entry.content_sha256):
+            unavailable()
+        lines = source.splitlines(keepends=True)
+        changed = updated.splitlines(keepends=True)
+        if finding.detector_id == BINDING_RULE:
+            return _finish(finding, plan, manifest, path, line, lines, changed,
+                "Remove the second of two identical adjacent literal keywords.",
+                "The module can compile. Confirm the intended call in a trusted test environment.")
+        if finding.detector_id == "ASYNC_DELAY_DISCARDED":
+            return _finish(finding, plan, manifest, path, line, lines, changed,
+                "Await the existing asyncio delay, keeping its argument and surrounding control flow.",
+                "The task can now suspend and receive cancellation here. Review ordering and cleanup.")
+        return _finish(finding, plan, manifest, path, line, lines, changed,
+            "Return the same iterator immediately. The existing asynchronous __anext__ remains unchanged.",
+            "Python 3.7+ can obtain the iterator directly. Review explicit callers and test iteration and exhaustion.")
     if finding.detector_id == "BROAD_EXCEPTION_SWALLOW":
         # Explicitly propose propagation, not a claim that callers tolerate it.
         # Only a single pass in an independently detected broad handler.
@@ -212,7 +240,8 @@ def _finish(finding, plan, manifest, path, line, lines, changed, explanation, be
     def detected(source_lines):
         return Counter(
             (item.rule_id, item.evidence.start_line, item.evidence.end_line)
-            for item in python_correctness_findings(path, ast.parse("".join(source_lines)))
+            for item in python_correctness_findings(path, ast.parse("".join(source_lines)),
+                                                    stdlib_asyncio=unshadowed_asyncio(manifest))
         )
 
     before = detected(lines)

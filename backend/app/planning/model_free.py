@@ -6,6 +6,26 @@ from app.schemas.finding import Finding
 from app.patching.route_repair import supports_route_plan, route_match
 
 _RULES = {
+    "PYTHON_DUPLICATE_BINDING": (
+        "The source repeats a binding in one Python call or parameter list.",
+        "Keep one copy only if the values are identical literals. Review conflicting values and parameter intent.",
+        "Recompile the module and verify the affected call or signature with trusted tests.",
+    ),
+    "ASYNC_DELAY_DISCARDED": (
+        "A standalone asyncio delay produces a coroutine without scheduling it.",
+        "Await the existing delay in the calling coroutine if the intended behavior is to suspend.",
+        "Validate the delay, cancellation, ordering and cleanup behavior in trusted asynchronous tests.",
+    ),
+    "COROUTINE_PROTOCOL_RETURN": (
+        "A synchronous Python protocol receives a coroutine before the method body executes.",
+        "Review how to satisfy the return contract and explicitly sequence asynchronous work.",
+        "Verify protocol invocation and return type, including initialization and failure paths.",
+    ),
+    "ASYNC_ITERATOR_FACTORY": (
+        "An asynchronous iterator factory creates a coroutine instead of returning an async iterator directly.",
+        "Return the iterator immediately if __anext__ already supplies the asynchronous operation.",
+        "Check async iteration, exhaustion, explicit calls and compatibility with supported Python versions.",
+    ),
     "ASYNC_BLOCKING_CALL": (
         "A source-issued detector identifies a synchronous delay in an asynchronous function.",
         "Review the delay and replace it with an awaited asynchronous equivalent where behavior permits.",

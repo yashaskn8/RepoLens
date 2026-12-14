@@ -289,3 +289,51 @@ def test_chainbrain_truncated_manifest_uses_only_attested_complete_inventory(tmp
     monkeypatch.setattr("app.indexing.evidence_authority.resolve_indexed_evidence_file",
                         lambda *args, **kwargs: None)
     assert analyze_supply_chain_repository(str(tmp_path), manifest, persistent_index=index).status == ToolStatus.INVALID_OUTPUT
+
+
+def test_chainbrain_attests_scanner_only_lockfiles_from_sealed_git(tmp_path):
+    import subprocess
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.indexing.persistent import PersistentIndex
+    from app.ingestion.schemas import AnalysisScope, RepositoryManifest
+    from app.models.base import Base
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    package_lock = tmp_path / "package-lock.json"
+    package_lock.write_bytes(b'{"lockfileVersion":3,"packages":{"":{}}}\n')
+    (tmp_path / "requirements.lock").write_bytes(b"demo==1.0\n")
+    git("init", "-q")
+    git("add", "--", "package-lock.json", "requirements.lock")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "Lockfiles")
+    commit = git("rev-parse", "HEAD")
+    url = "https://github.com/example/metadata-fixture"
+    engine = create_engine(f"sqlite:///{(tmp_path / 'chainbrain.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        index = PersistentIndex(db, tenant_id="chainbrain-test", repository_url=url,
+                                repo_dir=str(tmp_path), commit_sha=commit)
+        index.build_manifest()
+        assert index.file_projection("package-lock.json") is None
+        assert index.file_projection("requirements.lock") is None
+        manifest = RepositoryManifest(repository_url=url, commit_hash=commit,
+                                      analysis_scope=AnalysisScope(truncated=True, reason="bounded_active_manifest"))
+        result = analyze_supply_chain_repository(str(tmp_path), manifest, persistent_index=index)
+        assert result.status.value == "COMPLETED", result.error_message
+        assert not result.findings
+        (tmp_path / "requirements.lock").write_text("demo==2.0\n", encoding="utf-8")
+        assert analyze_supply_chain_repository(str(tmp_path), manifest, persistent_index=index).status.value == "INVALID_OUTPUT"
+    engine.dispose()
+
+
+def test_chainbrain_parses_bounded_pip_hash_continuations(tmp_path):
+    source = "demo==1.0 \\\n    --hash=sha256:" + "a" * 64 + " \\\n    --hash=sha256:" + "b" * 64 + "\n"
+    valid = _scan(tmp_path, {"requirements.lock": source})
+    assert valid.status.value == "COMPLETED"
+    assert not valid.findings
+    invalid = _scan(tmp_path, {"requirements.lock": source.replace("b" * 64, "short")})
+    assert invalid.status.value == "INVALID_OUTPUT"
+    unterminated = _scan(tmp_path, {"requirements.lock": "demo==1.0 \\"})
+    assert unterminated.status.value == "INVALID_OUTPUT"

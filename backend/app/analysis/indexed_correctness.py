@@ -6,11 +6,14 @@ from pathlib import Path
 import time
 
 from app.analysis.core import (
+    _CROSS_FILE_LRU_CAPACITY,
+    _load_attested_python_ast,
     _authorization_header_findings,
     _hardcoded_credential_findings,
     _python_taint_flow_findings,
 )
-from app.analysis.python_correctness import python_correctness_findings
+from app.analysis.python_correctness import asyncio_import_available, python_correctness_findings, source_tree
+from app.analysis.python_coroutine_flow import cross_file_coroutine_findings
 from app.schemas.static_finding import StaticFinding
 from app.indexing.persistent import PersistentIndex
 from app.ingestion.attestation import match_attested_bytes
@@ -38,7 +41,7 @@ def analyze_omitted_python(
     findings: list[StaticFinding] = []
     effective_file_limit = min(max_files, work_unit_limit) if work_unit_limit is not None else max_files
     coverage = {
-        "examined": 0, "analyzed": 0, "source_bytes": 0,
+        "examined": 0, "analyzed": 0, "source_bytes": 0, "dependency_loads": 0,
         "unavailable": 0, "stop_reason": None, "complete": False,
         "partial": False, "deterministic_boundary": True,
         "resume_after_path": resume_after_path, "resume_cursor": resume_after_path,
@@ -65,7 +68,14 @@ def analyze_omitted_python(
         # Collect eligible omitted entries in strict canonical path order so deterministic
         # work budgets and resume cursors never depend on tree-walk interleaving.
         candidates = []
+        paths = set()
+        modules = {}
+        callers = []
+        seeds = {}
         for entry in index.iter_files():
+            paths.add(entry.path)
+            if entry.path.endswith(".py") and entry.projection_id:
+                modules[entry.path] = entry
             if entry.path in admitted or not entry.projection_id:
                 continue
             is_py = entry.path.endswith(".py")
@@ -75,6 +85,8 @@ def analyze_omitted_python(
                 continue
             candidates.append((entry.path, entry, is_py, is_cfg))
         candidates.sort(key=lambda item: item[0])
+        complete_inventory = index.stats.get("inventory_complete") is True
+        stdlib_asyncio = complete_inventory and asyncio_import_available(paths)
 
         for entry_path, entry, is_py, is_cfg in candidates:
             if resume_after_path is not None and entry_path <= resume_after_path:
@@ -122,8 +134,12 @@ def analyze_omitted_python(
                             raise ValueError("workspace source differs from indexed bytes")
                 text = raw.decode("utf-8")
                 if is_py:
-                    tree = ast.parse(text)
-                    findings.extend(python_correctness_findings(entry_path, tree))
+                    tree = source_tree(text)
+                    findings.extend(python_correctness_findings(entry_path, tree, stdlib_asyncio=stdlib_asyncio))
+                    if complete_inventory and any(isinstance(n, (ast.ImportFrom, ast.Import)) for n in tree.body):
+                        callers.append(entry_path)
+                        if len(seeds) < _CROSS_FILE_LRU_CAPACITY:
+                            seeds[entry_path] = tree
                     findings.extend(_authorization_header_findings(entry_path, text, tree, gateway_auth_visible=False))
                     findings.extend(_python_taint_flow_findings(entry_path, tree))
                 if is_cfg:
@@ -138,7 +154,37 @@ def analyze_omitted_python(
                 and not coverage["unavailable"]
             )
             coverage["partial"] = not coverage["complete"]
+
+        def load_module(path):
+            target = modules.get(path)
+            if target is None:
+                return None
+            if time.monotonic() >= deadline:
+                coverage.update(complete=False, partial=True, stop_reason="time_limit", deterministic_boundary=False)
+                return None
+            if (coverage["source_bytes"] + target.size_bytes > max_bytes
+                    or coverage["examined"] + coverage["dependency_loads"] >= effective_file_limit):
+                coverage.update(complete=False, partial=True,
+                                stop_reason=coverage["stop_reason"] or "dependency_limit")
+                return None
+            coverage["source_bytes"] += target.size_bytes
+            coverage["dependency_loads"] += 1
+            raw = index.inventory.read_object(target.object_id, kind="blob", max_bytes=index.limits.max_file_bytes)
+            tree = _load_attested_python_ast(root, path, expected_size=target.size_bytes,
+                expected_sha256=None, raw_override=raw) if len(raw) == target.size_bytes else None
+            if tree is None:
+                coverage["unavailable"] += 1
+                coverage.update(complete=False, partial=True)
+            return tree
+
+        if callers:
+            findings.extend(cross_file_coroutine_findings(
+                seeds, paths, module_loader=load_module, caller_paths=callers,
+                max_loaded_modules=_CROSS_FILE_LRU_CAPACITY,
+                include_documented_calls=True,
+            ))
     except (OSError, RuntimeError, ValueError, KeyError):
+        coverage["complete"] = False
         coverage["stop_reason"] = "index_unavailable"
         coverage["partial"] = True
         coverage["deterministic_boundary"] = False

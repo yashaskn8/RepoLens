@@ -6,7 +6,9 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 from uuid import UUID
 
-from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR, PYTHON_CORRECTNESS_SOURCE
+from app.analysis.python_correctness import (
+    CERTIFICATE_RULES, CROSS_FILE_COROUTINE_DETECTOR, IMPORT_RULES, PYTHON_CORRECTNESS_SOURCE,
+)
 from app.graph.schemas import ContractMatchStatus, RouteContractMatch
 from app.schemas.enums import FindingStatus, Severity
 from app.schemas.evidence import Evidence
@@ -28,12 +30,18 @@ def scanner_candidates(
             if (finding.source_tool == PYTHON_CORRECTNESS_SOURCE) != python_correctness:
                 continue
             evidences = [finding.evidence.model_copy(deep=True)]
-            if python_correctness and finding.detector_id == CROSS_FILE_COROUTINE_DETECTOR:
+            if python_correctness and (finding.detector_id == CROSS_FILE_COROUTINE_DETECTOR
+                    or finding.detector_id in IMPORT_RULES and "supporting_evidence" in finding.raw_details):
                 anchors = finding.raw_details.get("supporting_evidence")
                 if not isinstance(anchors, list) or not 2 <= len(anchors) <= 6:
                     continue
                 evidences.extend(Evidence.model_validate(anchor) for anchor in anchors)
             observation = None
+            if python_correctness and finding.detector_id in CERTIFICATE_RULES:
+                digest = finding.raw_details.get("certificate_sha256")
+                if not isinstance(digest, str) or len(digest) != 64:
+                    continue
+                observation = {"certificate_sha256": digest}
             if finding.tool in {"trivy", "osv-scanner"} and finding.category in {"vulnerability", "dependency"}:
                 observation = {key: str(finding.raw_details.get(key) or "")[:256]
                                for key in ("pkg_name", "installed", "ecosystem")}

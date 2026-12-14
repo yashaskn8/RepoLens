@@ -15,8 +15,11 @@ class OSVScannerAdapter(BaseScannerAdapter):
     Exit code semantics:
       0 — no vulnerabilities found
       1 — vulnerabilities found
-      ≥2 — fatal error (e.g. invalid args, network failure, internal crash)
+      128 — no packages found. This cannot establish coverage or non-applicability.
+      Other nonzero codes — incomplete or failed evaluation.
     """
+
+    _missing_inventory_code = 128
 
     @property
     def tool_name(self) -> str:

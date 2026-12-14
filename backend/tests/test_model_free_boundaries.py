@@ -12,6 +12,43 @@ from app.indexing.schemas import EmbeddingRequest
 from app.llm.admission import AdmissionDecision, admission_for_state, build_admission_plan
 
 
+@pytest.mark.asyncio
+async def test_deterministic_retrieval_never_prepares_dense_channels(monkeypatch):
+    from app.context.runtime import ScanIntelligenceRuntime
+    from app.graph.repository_graph import RepositoryGraph
+    from app.indexing.schemas import ChunkSymbolKind, CodeChunk, INDEX_VERSION, content_hash
+    from app.retrieval.schemas import RetrievalQuery
+    from app.retrieval.service import RetrievalService
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "AI_EXECUTION_MODE", "DETERMINISTIC")
+    monkeypatch.setattr(settings, "LOCAL_EMBEDDING_ENABLED", True)
+    monkeypatch.setattr(settings, "COHERE_API_KEY", "fixture-only")
+    prepare = AsyncMock()
+    service = RetrievalService(chunks=[], prepare_dense=prepare)
+    await service._search_dense("counts", 3)
+    prepare.assert_not_awaited()
+    assert service.embedding_provider is service.reranker is None
+
+    store = Mock(persistent_index=None)
+    store.manifest.commit_sha = "a" * 40
+    source = "def counts(): return 42"
+    chunk = CodeChunk(chunk_id="counts", commit_sha=store.manifest.commit_sha, file_path="counts.py",
+                      language="python", symbol="counts", symbol_kind=ChunkSymbolKind.FUNCTION,
+                      start_line=1, end_line=1, content=source, content_hash=content_hash(source),
+                      index_version=INDEX_VERSION)
+    monkeypatch.setattr("app.context.runtime.build_repository_graph", lambda *_: RepositoryGraph())
+    monkeypatch.setattr("app.context.runtime.chunk_manifest", lambda *_: [chunk])
+    provider = Mock(default_model="fixture", embed=AsyncMock())
+    reranker = Mock(rerank=AsyncMock())
+    runtime = await ScanIntelligenceRuntime.build(store, embedding_provider=provider, reranker=reranker)
+    results = await runtime.retrieval_service.retrieve(RetrievalQuery(query="counts", use_reranker=True))
+    assert results[0].chunk.chunk_id == "counts"
+    assert runtime.embedding_provider is runtime.retrieval_service.reranker is None
+    provider.embed.assert_not_awaited()
+    reranker.rerank.assert_not_awaited()
+
+
 @pytest.mark.parametrize("adapter", [NvidiaEmbeddingAdapter, HuggingFaceEmbeddingAdapter, CohereEmbeddingAdapter])
 @pytest.mark.asyncio
 async def test_direct_remote_embedding_boundary(monkeypatch, adapter):

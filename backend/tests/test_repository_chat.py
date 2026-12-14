@@ -62,7 +62,10 @@ def test_routes_explicit_subjects_and_followups():
     assert route_question("Tell me a joke.", {})["intent"] == "unknown"
 
 
-def test_critical_review_uses_scan_coverage_instead_of_repository_name_retrieval(client, db_session):
+def test_critical_review_uses_scan_coverage_instead_of_repository_name_retrieval(client, db_session, monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "DEEPRESOLVE_PREVIEW_ENABLED", False)
     scan_id = saved_scan(client, db_session, model_metadata={
         "index_coverage": {"indexed_files": 12, "discovered_files": 18},
         "analysis_scope": {"files_processed": 9, "truncated": True},

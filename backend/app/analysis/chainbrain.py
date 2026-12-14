@@ -125,6 +125,8 @@ def _safe_read(root: str, rel_path: str, expected_sha: str | None) -> str:
         | getattr(os, "O_NONBLOCK", 0)
     )
     try:
+        if filename.is_symlink() or not filename.resolve(strict=True).is_relative_to(Path(root)):
+            raise ChainBrainInputError("Unsafe metadata file")
         fd = os.open(filename, flags)
         try:
             info = os.fstat(fd)
@@ -355,18 +357,40 @@ def _locks(read: Any, files: dict[str, Any], collector: _Collector) -> None:
                               depth=scope, line_hint=f'"{locator}"')
 
 
+def _requirement_rows(source: str):
+    lines = source.splitlines()
+    if len(lines) > 5_000:
+        raise ChainBrainInputError("Python requirements file exceeds rule budget")
+    continued = []
+    for row in lines:
+        check_stop_requested()
+        stripped = row.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.endswith("\\"):
+            continued.append(stripped[:-1])
+            continue
+        if continued:
+            continued.append(stripped)
+            stripped = " ".join(continued).strip()
+            continued.clear()
+        fields = re.split(r"\s+--hash(?:=|\s+)", stripped)
+        if any(not re.fullmatch(r"sha256:[0-9a-fA-F]{64}|sha384:[0-9a-fA-F]{96}|sha512:[0-9a-fA-F]{128}", field.strip())
+               for field in fields[1:]):
+            raise ChainBrainInputError("Invalid Python requirement hash option")
+        yield fields[0]
+    if continued:
+        raise ChainBrainInputError("Unterminated Python requirement continuation")
+
+
 def _python(read: Any, files: dict[str, Any], collector: _Collector) -> None:
     for path in sorted(files):
         check_stop_requested()
-        if not (PurePosixPath(path).name.startswith("requirements") and path.endswith(".txt")):
+        filename = PurePosixPath(path).name
+        if filename != "requirements.lock" and not (filename.startswith("requirements") and filename.endswith(".txt")):
             continue
         source = read(path)
-        if len(source.splitlines()) > 5_000:
-            raise ChainBrainInputError("Python requirements file exceeds rule budget")
-        for row in source.splitlines():
-            stripped = row.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
+        for stripped in _requirement_rows(source):
             if stripped.startswith(("--extra-index-url", "--index-url", "--find-links", "-e ", "-r ", "--requirement")):
                 collector.add("CB-PY-002", path, "python-index", source, ecosystem="pypi", depth="root",
                               line_hint=stripped[:min(12, len(stripped))])
@@ -431,7 +455,7 @@ def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest,
             filename = PurePosixPath(path).name
             return (
                 filename in {"package.json", "package-lock.json",
-                             "npm-shrinkwrap.json", "pyproject.toml"}
+                             "npm-shrinkwrap.json", "pyproject.toml", "requirements.lock"}
                 or (filename.startswith("requirements") and filename.endswith(".txt"))
             )
 
@@ -446,7 +470,9 @@ def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest,
             # index is complete. Establish this independently before using it.
             if persistent_index is None or manifest.analysis_scope.reason != "bounded_active_manifest":
                 raise ChainBrainInputError("Repository manifest is incomplete")
-            from app.indexing.evidence_authority import resolve_indexed_evidence_file
+            from app.indexing.evidence_authority import (
+                CHAINBRAIN_SCANNER_ONLY_LOCKFILES, resolve_indexed_evidence_file, resolve_indexed_metadata_file,
+            )
 
             index = persistent_index
             snapshot = index.snapshot()
@@ -476,10 +502,15 @@ def analyze_supply_chain_repository(repo_dir: str, manifest: RepositoryManifest,
             def attest(path: str):
                 if time.monotonic() >= deadline:
                     raise ChainBrainInputError("Metadata attestation budget exceeded")
-                resolved = resolve_indexed_evidence_file(
-                    index, manifest, path, repo_dir=root, commit_sha=index.commit_sha,
-                    tenant_id=index.tenant_id,
-                )
+                if PurePosixPath(path).name in CHAINBRAIN_SCANNER_ONLY_LOCKFILES:
+                    resolved = resolve_indexed_metadata_file(
+                        index, manifest, path, repo_dir=root, commit_sha=index.commit_sha,
+                        tenant_id=index.tenant_id, max_bytes=MAX_METADATA_BYTES,
+                    )
+                else:
+                    resolved = resolve_indexed_evidence_file(
+                        index, manifest, path, repo_dir=root, commit_sha=index.commit_sha, tenant_id=index.tenant_id,
+                    )
                 if resolved is None or not resolved.content_sha256:
                     raise ChainBrainInputError("Dependency metadata or referenced source is unavailable")
                 return resolved

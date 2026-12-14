@@ -1,24 +1,43 @@
 """Authenticated conversations over saved repository snapshots."""
 
 import re
+from typing import Annotated
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy.orm import Session
-from typing import Annotated
 
 from app.api.dependencies import get_current_user, verify_csrf
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.execution.application import NewWorkPaused, WorkPolicyViolation
 from app.execution.dispatcher import DurableWorkDispatcher
+from app.execution.types import TERMINAL_STATES, WorkKind
+from app.models.execution import WorkItemModel
 from app.models.repository_chat import RepositoryChatModel, now
 from app.models.scan import ScanModel
 from app.schemas.auth import CurrentUser
 from app.security.redaction import redact_secrets
 from app.services.authorization_service import get_owned_scan_or_404
-from app.services.repository_chat import compose_answer, route_question
-from app.services.source_review import SourceTarget, submit_source_review, target_from_question
+from app.services.causal_investigation import (
+    MAX_BATCHES,
+    combined_investigation,
+    investigation_result,
+    retry_investigation,
+    submit_investigation,
+)
+from app.services.repository_chat import (
+    answer,
+    compose_answer,
+    investigation_answer,
+    route_question,
+)
+from app.services.source_review import (
+    SourceTarget,
+    submit_source_review,
+    target_from_question,
+)
 
 router = APIRouter(prefix="/repository-chat", tags=["Repository Chat"], dependencies=[Depends(verify_csrf)])
 MAX_CHATS = 80
@@ -60,9 +79,71 @@ def _summary(chat):
     return {name: getattr(chat, name) for name in ("id", "scan_id", "revision", "title", "updated_at", "version")}
 
 
-def _detail(chat):
-    return {**_summary(chat), "turns": [{key: turn[key] for key in ("id", "question", "answer")}
-                                       for turn in chat.turns]}
+def _owned_investigation(db, chat, job_id):
+    job = db.get(WorkItemModel, job_id)
+    payload = job.request_payload if job is not None else None
+    if (job is not None and job.tenant_id == chat.owner_user_id and job.work_kind == WorkKind.CAUSAL_INVESTIGATION.value
+            and isinstance(payload, dict) and payload.get("chat") == chat.id and payload.get("scan") == chat.scan_id
+            and payload.get("revision") == chat.revision):
+        return job
+    return None
+
+
+def _batch_chain(db, chat, scan, job, report):
+    reports = [report]
+    if job.request_payload.get("batch") == 0:
+        while len(reports) < MAX_BATCHES and (next_id := job.outcome_detail.get("next_job_id")):
+            child = _owned_investigation(db, chat, next_id)
+            if (not child or child.request_payload.get("continue_from") != job.id
+                    or child.request_payload.get("turn") != job.request_payload.get("turn")
+                    or child.request_payload.get("batch") != len(reports)):
+                break
+            if child.state not in TERMINAL_STATES:
+                return child, reports
+            current = investigation_result(db, child, scan)
+            if (not current or current.snapshot != report.snapshot
+                    or current.coverage.plan_digest != report.coverage.plan_digest
+                    or current.coverage.previously_dispatched != report.coverage.eligible_files - reports[-1].coverage.pending_files):
+                break
+            reports.append(current)
+            job = child
+    return job, reports
+
+
+def _investigation_answer(db, chat, scan, context):
+    job_id = context["investigation_job_id"]
+    job = _owned_investigation(db, chat, job_id) if scan is not None else None
+    report = None
+    if job is not None:
+        report = investigation_result(db, job, scan)
+        if report is None and job.state not in TERMINAL_STATES:
+            return {**answer("UNKNOWN", "Causal investigation in progress",
+                             "Checking the pinned repository source for supported failure conditions."),
+                    "investigation_job_id": job_id}
+    if report is None:
+        return answer("UNKNOWN", "Investigation evidence unavailable",
+                      "No authoritative investigation result is available for this repository snapshot.")
+    tip, reports = _batch_chain(db, chat, scan, job, report)
+    if tip.state not in TERMINAL_STATES:
+        return {**answer("UNKNOWN", "Causal investigation in progress",
+                         f"{reports[-1].coverage.pending_files} files remain in the pinned inventory."),
+                "investigation_job_id": tip.id}
+    if len(reports) > 1:
+        report = combined_investigation(reports)
+    return investigation_answer(report, context["review_focus"])
+
+
+def _detail(db, chat):
+    turns = []
+    scan = None
+    for turn in chat.turns:
+        result = turn["answer"]
+        if turn["context"].get("investigation_job_id"):
+            if scan is None:
+                scan = db.get(ScanModel, chat.scan_id)
+            result = _investigation_answer(db, chat, scan, turn["context"])
+        turns.append({"id": turn["id"], "question": turn["question"], "answer": result})
+    return {**_summary(chat), "turns": turns}
 
 
 def _private(response):
@@ -111,13 +192,13 @@ def create_chat(body: NewChat, response: Response, user: CurrentUser = Depends(g
     db.add(chat)
     db.commit()
     _private(response)
-    return _detail(chat)
+    return _detail(db, chat)
 
 
 @router.get("/conversations/{chat_id}")
 def get_chat(chat_id: UUID, response: Response, user: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     _private(response)
-    return _detail(_get(db, user, chat_id))
+    return _detail(db, _get(db, user, chat_id))
 
 
 @router.patch("/conversations/{chat_id}")
@@ -147,7 +228,7 @@ def ask(chat_id: UUID, body: ChatTurn, response: Response,
     _private(response)
     request_id = str(body.request_id)
     if any(turn["id"] == request_id for turn in chat.turns):
-        return _detail(chat)
+        return _detail(db, chat)
     if chat.version != body.version:
         raise HTTPException(409, "Conversation changed. Reopen it and try again.")
     existing = chat.turns
@@ -168,12 +249,51 @@ def ask(chat_id: UUID, body: ChatTurn, response: Response,
     previous = existing[-1]["context"] if existing else {}
     target = target_from_question(question, previous)
     context = route_question(question, previous)
+    wake_worker = False
+    settings = get_settings()
+    investigation_enabled = settings.DEEPRESOLVE_PREVIEW_ENABLED and not settings.is_production
     if target:
         job = _source_review_job(db, chat, target, prior_job_id=prior_review_job)
         context = {"intent": "source", "anchor": target.symbol or target.path, "finding_id": ""}
         result = {"status": "UNKNOWN", "title": "Source verification",
                   "markdown": "Source check requested for the exact saved revision.",
                   "citations": [], "details": [], "source_review_job_id": job.job_id}
+        wake_worker = True
+    elif context["intent"] == "critical_review" and context.get("investigation_job_id"):
+        if investigation_enabled and context["review_focus"] == "continue":
+            prior = _owned_investigation(db, chat, context["investigation_job_id"])
+            report = investigation_result(db, prior, scan) if prior else None
+            if report:
+                prior, reports = _batch_chain(db, chat, scan, prior, report)
+                report = reports[-1] if prior.state == "SUCCEEDED" else None
+            if report and report.coverage.scope == "repository" and report.coverage.pending_files:
+                try:
+                    job = submit_investigation(db, chat, request_id, continue_from=prior.id)
+                except (NewWorkPaused, WorkPolicyViolation, ValueError) as exc:
+                    raise HTTPException(409, str(exc)) from exc
+                context["investigation_job_id"] = job.work_item_id
+                wake_worker = True
+        if investigation_enabled and context["review_focus"] == "verification":
+            prior = _owned_investigation(db, chat, context["investigation_job_id"])
+            try:
+                retry = retry_investigation(db, chat, scan, prior)
+            except (NewWorkPaused, WorkPolicyViolation, ValueError) as exc:
+                raise HTTPException(409, str(exc)) from exc
+            if retry is not None:
+                context["investigation_job_id"] = retry.work_item_id
+                wake_worker = True
+        result = _investigation_answer(db, chat, scan, context)
+    elif context["intent"] == "critical_review" and investigation_enabled:
+        anchor = context["anchor"]
+        try:
+            scope = (SourceTarget(path=anchor) if "." in anchor else SourceTarget(symbol=anchor)) if anchor else None
+            entire = re.search(r"\b(?:whole|entire|full|complete) (?:repository|repo|codebase)\b", question, re.I)
+            job = submit_investigation(db, chat, request_id, scope, batch=0 if entire and not scope else None)
+        except (NewWorkPaused, WorkPolicyViolation, ValueError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        context["investigation_job_id"] = job.work_item_id
+        result = _investigation_answer(db, chat, scan, context)
+        wake_worker = True
     else:
         result = compose_answer(db, scan, user.id, context)
     values = {"turns": [*existing, {"id": request_id, "question": question, "answer": result, "context": context}],
@@ -185,6 +305,6 @@ def ask(chat_id: UUID, body: ChatTurn, response: Response,
         db.rollback()
         raise HTTPException(409, "Conversation changed. Reopen it and try again.")
     db.commit()
-    if target:
+    if wake_worker:
         DurableWorkDispatcher.nudge()
-    return _detail(_get(db, user, chat_id))
+    return _detail(db, _get(db, user, chat_id))

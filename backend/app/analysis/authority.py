@@ -119,6 +119,12 @@ def runtime_authorities(
         root / "analysis" / "python_correctness.py",
         root / "analysis" / "indexed_correctness.py",
         root / "analysis" / "python_coroutine_flow.py",
+        # Source-bound range findings also depend on the numeric replay.
+        root / "agent_runtime" / "deepresolve_output.py",
+        root / "agent_runtime" / "deepresolve_frames.py",
+        root / "agent_runtime" / "deepresolve_numeric_witness.py",
+        root / "agent_runtime" / "deepresolve_function_scope.py",
+        root / "agent_runtime" / "deepresolve_path_witness.py",
         root / "analysis" / "chainbrain.py",
         root / "analysis" / "workflow_security.py",
         root / "analysis" / "base.py",

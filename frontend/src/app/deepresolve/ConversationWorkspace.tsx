@@ -1,6 +1,6 @@
 'use client';
 
-import { Fragment, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { ArrowUp, GitBranch, Layers, Moon, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Search, Square, Sun, Trash2 } from 'lucide-react';
 import { AppShell } from '@/components/layout/AppShell';
@@ -18,7 +18,10 @@ import styles from './chat.module.css';
 type Snapshot = Scan & { commit_hash: string };
 const branchName = (scan: Scan) => scan.resolved_branch_or_ref || scan.branch || scan.requested_branch || 'Unspecified ref';
 const shortRepo = (url: string) => url.replace(/^https:\/\/(?:www\.)?github\.com\//i, '').replace(/\.git$/, '');
-const suggestions = ['Explain the repository architecture', 'What changed in this commit?', 'Summarize ChainBrain signals'];
+const suggestions = [
+  ...(deepResolvePreviewEnabled ? ['Investigate possible critical errors'] : []),
+  'Explain the repository architecture', 'What changed in this commit?', 'Summarize ChainBrain signals',
+];
 
 function ChatSession() {
   const [history, setHistory] = useState<ChatSummary[]>([]);
@@ -107,6 +110,11 @@ function ChatSession() {
   }, [active]);
 
   const current = chat?.id === active ? chat : null;
+  const refreshInvestigation = useCallback(async (signal: AbortSignal) => {
+    const updated = await fetchConversation(active, signal);
+    if (signal.aborted || updated.id !== active) return;
+    setChat(previous => previous?.id === updated.id && previous.version <= updated.version ? updated : previous);
+  }, [active]);
   const snapshot = snapshots.find(scan => scan.id === (current?.scan_id || selected));
   const repository = snapshot?.repository_url || '';
   const branch = snapshot ? branchName(snapshot) : '';
@@ -281,7 +289,8 @@ function ChatSession() {
           </div>}
           {current?.turns.map((turn, index) => <Fragment key={turn.id}>
             <div className={styles.userMessage}><p>{turn.question}</p></div>
-            <ChatMessage result={turn.answer} revision={current.revision} regenerate={index === current.turns.length - 1 && !busy ? () => void submit(turn.question, turn.id) : undefined} />
+            <ChatMessage result={turn.answer} revision={current.revision} onInvestigationSettled={refreshInvestigation}
+              regenerate={index === current.turns.length - 1 && !busy ? () => void submit(turn.question, turn.id) : undefined} />
           </Fragment>)}
           {pending && <>
             {!pending.replacing && <div className={styles.userMessage}><p>{pending.text}</p></div>}
@@ -294,7 +303,7 @@ function ChatSession() {
         {problem && <div role="alert" className={styles.problem}>{problem}{!ready && <button type="button" onClick={() => { setProblem(''); setRetryLoad(value => value + 1); }}>Retry</button>}</div>}
         <div className={styles.composer}>
           <textarea ref={composer} value={draft} maxLength={2000} rows={2} onChange={event => setDraft(event.target.value)}
-            aria-label="Message DeepResolve" placeholder="Ask about a file, symbol, or finding…"
+            aria-label="Message DeepResolve" placeholder="Ask about this repository…"
             onKeyDown={event => {
               if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
               event.preventDefault();

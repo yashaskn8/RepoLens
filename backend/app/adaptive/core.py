@@ -362,6 +362,27 @@ class RuleSet:
                         for clause in self.clauses))
 
 
+@dataclass(frozen=True)
+class ReturnRelation:
+    """Closed, advisory-only relation on already extracted primitive values."""
+    vocabulary: str
+    grammar: str = "incompatible-return/1"
+
+    def __post_init__(self):
+        if self.vocabulary != HARDENED_FLOW_VOCABULARY or self.grammar != "incompatible-return/1":
+            raise ValueError("unsupported relation")
+
+    @property
+    def identity(self):
+        return digest(asdict(self))
+
+    def matches(self, fact):
+        pair = fact.annotation, fact.returned
+        return (fact.vocabulary == self.vocabulary and "unknown" not in pair
+                and fact.annotation != fact.returned
+                and pair not in {("int", "bool"), ("float", "int"), ("float", "bool")})
+
+
 def _supported(positive_facts):
     return len(positive_facts) >= 2 and len({f.repository for f in positive_facts}) >= 2
 
@@ -403,6 +424,15 @@ def assess(rule, examples):
     }
     if isinstance(rule, (RuleUnion, RuleSet)):
         metrics["unsupported_clauses"] = _unsupported_clauses(rule, examples)
+    if isinstance(rule, ReturnRelation):
+        hits = [e.fact for e in examples if e.label == "positive" and rule.matches(e.fact)]
+        controls = {(e.fact.annotation, e.fact.returned) for e in examples if e.label == "negative"}
+        metrics["unsupported_clauses"] = int(
+            not _supported(hits) or len({f.annotation for f in hits}) < 2
+            or len({f.returned for f in hits}) < 2
+            or not any(a == b != "unknown" for a, b in controls)
+            or not controls.intersection({("int", "bool"), ("float", "int"), ("float", "bool")})
+        )
     return metrics
 
 
@@ -428,7 +458,13 @@ def synthesize(development):
             rule = Rule(predicates, vocabulary)
             if passes(assess(rule, development)):
                 return rule
-    return _synthesize_union(development, positives)
+    cover = _synthesize_union(development, positives)
+    if cover is None and vocabulary == HARDENED_FLOW_VOCABULARY:
+        # Try a cross-field relation only when no existing literal cover works.
+        relation = ReturnRelation(vocabulary)
+        if passes(assess(relation, development)):
+            return relation
+    return cover
 
 
 def _synthesize_union(development, positives):
@@ -546,6 +582,10 @@ def qualify(rule, development, validation):
         raise ValueError("review evidence overlaps development")
     if not passes(assess(rule, development)):
         raise ValueError("development no longer supports rule")
+    if isinstance(rule, ReturnRelation):
+        pairs = [(e.fact.annotation, e.fact.returned) for e in development + validation]
+        if len(pairs) != len(set(pairs)):
+            raise ValueError("reused semantic family in relation evaluation")
     return assess(rule, validation)
 
 
@@ -556,6 +596,8 @@ def _example(payload):
 
 def _rule(payload):
     data = json.loads(payload)
+    if data.get("grammar") == "incompatible-return/1":
+        return ReturnRelation(**data)
     if "clauses" in data:
         cls = RuleSet if data.get("grammar") == "rule-set/1" else RuleUnion
         return cls(tuple(tuple(tuple(p) for p in clause)
@@ -803,6 +845,10 @@ class LocalKnowledge:
                        target_version, evidence, signature, epoch=None):
         """Apply a signed compare-and-swap transition under one write transaction."""
         from app.adaptive.experience import approval_statement, verify_statement
+        from app.evaluation.execution import current_execution
+
+        if action != "disable":
+            current_execution()
         if self.experiment is None:
             raise ValueError("managed experiment required")
         statement = approval_statement(owner=self.owner, scope=self.scope, action=action,
@@ -1277,6 +1323,9 @@ class LocalKnowledge:
         return rule, row[1]
 
     def validate(self, identity):
+        from app.evaluation.execution import current_execution
+
+        execution = current_execution()
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self._namespace_check()
@@ -1291,7 +1340,7 @@ class LocalKnowledge:
             validation_digest = self.corpus_digest(validation)
             if seal[1] != validation_digest:
                 raise ValueError("validation corpus does not match seal")
-            report = {"proposal": identity, "development": development_digest,
+            report = {"proposal": identity, "development": development_digest, "execution": execution,
                       "validation": validation_digest,
                       "metrics": qualify(rule, development, validation),
                       "disabled_metrics": {
@@ -1311,6 +1360,8 @@ class LocalKnowledge:
             return {**report, "qualification_digest": qid}
 
     def _qualified_rule(self, identity, qualification_digest, scope):
+        from app.evaluation.execution import running_identity
+
         _check_hex(qualification_digest)
         rule, development_digest = self._proposal(identity, scope)
         row = self.db.execute(
@@ -1323,6 +1374,8 @@ class LocalKnowledge:
                 or report["proposal"] != identity or report["development"] != development_digest
                 or not passes(report["metrics"])):
             raise ValueError("qualification not passed")
+        if report.get("execution", {}).get("identity") != running_identity():
+            raise ValueError("qualification engine changed")
         seal = self.db.execute(
             "SELECT proposal,validation_digest FROM validation_seals WHERE scope=?",
             (scope,)).fetchone()
@@ -1346,7 +1399,10 @@ class LocalKnowledge:
             (self.owner, scope, identity, qualification_digest, approval_digest)).lastrowid
 
     def activate(self, identity, qualification_digest, approval_digest):
+        from app.evaluation.execution import current_execution
+
         _check_hex(approval_digest)
+        current_execution()
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self._require_legacy_approval()
@@ -1503,6 +1559,9 @@ class LocalKnowledge:
                                for f in facts if rule.matches(f)]}
 
     def rollback(self, version, approval_digest):
+        from app.evaluation.execution import current_execution
+
+        current_execution()
         if self.experiment is not None:
             _check_hex(approval_digest)
             if type(version) is not int or version < 1:

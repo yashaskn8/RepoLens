@@ -18,16 +18,18 @@ def bounded(row):
     return row if max(map(abs, row)) <= MAX_COEFFICIENT else None
 
 
-def affine(node, env):
+def affine(node, env, resolve=None):
+    if resolve and isinstance(node, ast.Call):
+        return resolve(node, env)
     if isinstance(node, ast.Constant) and type(node.value) is int:
         return bounded((0, 0, node.value))
     if isinstance(node, ast.Name):
         return env.get(node.id)
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        a = affine(node.operand, env)
+        a = affine(node.operand, env, resolve)
         return bounded(tuple(-v for v in a)) if a is not None and isinstance(node.op, ast.USub) else a
     if isinstance(node, ast.BinOp):
-        a, b = affine(node.left, env), affine(node.right, env)
+        a, b = affine(node.left, env, resolve), affine(node.right, env, resolve)
         if a is None or b is None:
             return None
         if isinstance(node.op, ast.Add):
@@ -50,12 +52,12 @@ def strict(row):
     return (row[0], row[1], row[2]+1)
 
 
-def branches(node, env, truth):
+def branches(node, env, truth, resolve=None):
     """Conjunction alternatives expressed as integer affine <= 0 rows."""
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-        return branches(node.operand, env, not truth)
+        return branches(node.operand, env, not truth, resolve)
     if isinstance(node, ast.Compare) and len(node.ops) == 1:
-        a, b = affine(node.left, env), affine(node.comparators[0], env)
+        a, b = affine(node.left, env, resolve), affine(node.comparators[0], env, resolve)
         if a is None or b is None:
             return ((),)
         row = tuple(x-y for x, y in zip(a, b))
@@ -81,7 +83,7 @@ def branches(node, env, truth):
         if (isinstance(node.op, ast.And) and truth) or (isinstance(node.op, ast.Or) and not truth):
             rows = []
             for child in node.values:
-                options = branches(child, env, truth)
+                options = branches(child, env, truth, resolve)
                 if len(options) != 1:
                     return ((),)
                 rows.extend(options[0])
@@ -89,10 +91,80 @@ def branches(node, env, truth):
                     return ((),)
             return (tuple(rows),)
         return ((),)
-    row = affine(node, env)
+    row = affine(node, env, resolve)
     if row is not None:
         return ((strict(row),), (strict(neg(row)),)) if truth else ((row, neg(row)),)
     return ((),)
+
+
+def recurrent_path(fn, call, frame, actual):
+    """Prove closure of the first recursive edge for every integer iteration t >= 0.
+
+    The concrete entry and successor propose a direction. Substituting entry + t*delta
+    into the source must reproduce entry + (t+1)*delta and preserve every guard.
+    """
+    params = [a.arg for a in fn.args.args]
+    if (call.keywords or len(actual) != len(params) or not isinstance(call.func, ast.Name)
+            or call.func.id != fn.name or fn.args.defaults):
+        return None
+    entry, delta = {}, {}
+    for name, expr, value in zip(params, call.args, actual, strict=True):
+        first = frame[name]
+        if type(first) is type(value) is int:
+            entry[name], delta[name] = first, value-first
+        elif not (type(first) is list and first is value and isinstance(expr, ast.Name) and expr.id == name):
+            return None
+    if not entry:
+        return None
+    env = {name: (delta[name], 0, value) for name, value in entry.items()}
+    body = fn.body[1:] if ast.get_docstring(fn) is not None else fn.body
+    guards = []
+    while body and isinstance(body[0], ast.If):
+        test = body[0].test
+        if (body[0].orelse or not isinstance(test, ast.Compare) or len(test.ops) != 1
+                or not isinstance(test.ops[0], (ast.Eq, ast.NotEq, ast.Lt, ast.Gt, ast.LtE, ast.GtE))
+                or affine(test.left, env) is None or affine(test.comparators[0], env) is None):
+            return None
+        # Empty constraint rows in the search solver denote overapproximation.
+        # They cannot discharge this universal proof.
+        if not any(rows and all(slope <= 0 and other == 0 and intercept <= 0
+                                for slope, other, intercept in rows)
+                   for rows in branches(test, env, False)):
+            return None
+        guards.append(test.lineno)
+        body = body[1:]
+    width = None
+    if body and isinstance(body[0], ast.For):
+        loop = body[0]
+        iterator = loop.iter
+        if (not isinstance(loop.target, ast.Name) or loop.target.id in params
+                or not isinstance(iterator, ast.Call) or not isinstance(iterator.func, ast.Name)
+                or iterator.func.id != "range" or len(iterator.args) != 2 or iterator.keywords):
+            return None
+        start, end = (affine(expr, env) for expr in iterator.args)
+        if not start or not end or start[2] >= end[2] or start[0] > end[0]:
+            return None
+        width = [end[2]-start[2], end[0]-start[0]]
+        env[loop.target.id] = start
+        guards.append(loop.lineno)
+        body = loop.body
+    for statement in body:
+        if not isinstance(statement, (ast.Expr, ast.Return)):
+            return None
+        expr = statement.value
+        if expr is call:
+            break
+        if (not isinstance(statement, ast.Expr) or not isinstance(expr, ast.Call)
+                or not isinstance(expr.func, ast.Attribute) or expr.func.attr != "append"
+                or not isinstance(expr.func.value, ast.Name) or type(frame.get(expr.func.value.id)) is not list
+                or len(expr.args) != 1 or expr.keywords or affine(expr.args[0], env) is None):
+            return None
+    else:
+        return None
+    for name, expr in zip(params, call.args, strict=True):
+        if name in entry and affine(expr, env) != (delta[name], 0, entry[name]+delta[name]):
+            return None
+    return dict(entry=entry, delta=delta, guards=guards, range_width=width)
 
 
 def interval(rows, bound):
@@ -165,12 +237,60 @@ def points(limits):
     return tuple(dict.fromkeys((max(lo,min(hi,0)),lo,hi)))
 
 
-def candidates(fn, names, anchor, bound):
+def candidates(fn, names, anchor, bound, functions=None):
     """Collect affine constraints for paths toward the anchor and zero divisors."""
     env = {name: (int(i==0), int(i==1), 0) for i,name in enumerate(names)}
     pending = [(tuple(fn.body), env, ())]
     result = {}
     visited = solves = 0
+    summaries = {}
+    pending_calls = set()
+    fuel = MAX_PATHS
+
+    def resolve(call, caller):
+        """Compose straight-line summaries in the caller's symbolic coordinates.
+
+        This only proposes inputs. The unmodified source is replayed separately,
+        including argument evaluation, effects and guard outcomes.
+        """
+        nonlocal fuel
+        if (fuel <= 0 or not functions or not isinstance(call.func, ast.Name)
+                or call.func.id in caller or call.keywords):
+            return None
+        helper = functions.get(call.func.id)
+        if not helper or helper in pending_calls or len(pending_calls) >= 8:
+            return None
+        args = helper.args
+        params = [p.arg for p in (*args.posonlyargs, *args.args)]
+        if args.kwonlyargs or args.vararg or args.kwarg or len(params) != len(call.args):
+            return None
+        fuel -= 1
+        actual = tuple(affine(arg, caller, resolve) for arg in call.args)
+        if None in actual:
+            return None
+        key = helper, actual
+        if key in summaries:
+            return summaries[key]
+        local = dict(zip(params, actual, strict=True))
+        pending_calls.add(helper)
+        try:
+            for stmt in helper.body:
+                if fuel <= 0:
+                    return None
+                fuel -= 1
+                if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+                    continue
+                if isinstance(stmt, ast.Return):
+                    summaries[key] = affine(stmt.value, local, resolve)
+                    return summaries[key]
+                if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                        and isinstance(stmt.targets[0], ast.Name)):
+                    return None
+                local[stmt.targets[0].id] = affine(stmt.value, local, resolve)
+            return None
+        finally:
+            pending_calls.remove(helper)
+
     def collect(rows):
         nonlocal solves
         if solves >= MAX_SOLVES or len(result) >= MAX_CANDIDATES:
@@ -190,17 +310,17 @@ def candidates(fn, names, anchor, bound):
         if stmt.lineno == anchor:
             for node in ast.walk(stmt):
                 if isinstance(node, ast.BinOp) and node.lineno == anchor and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
-                    row = affine(node.right, env)
+                    row = affine(node.right, env, resolve)
                     if row is not None:
                         collect((*rows, row, neg(row)))
             if isinstance(stmt, ast.Assert):
-                for extra in branches(stmt.test, env, False):
+                for extra in branches(stmt.test, env, False, resolve):
                     collect(rows+extra)
             else:
                 collect(rows)
             continue
         if isinstance(stmt, ast.Assert):
-            for extra in branches(stmt.test, env, True):
+            for extra in branches(stmt.test, env, True, resolve):
                 if len(pending) < MAX_PATHS:
                     pending.append((tail, env.copy(), rows+extra))
         elif isinstance(stmt, ast.If):
@@ -209,13 +329,13 @@ def candidates(fn, names, anchor, bound):
                 # Do not explore branches whose first statement is beyond the anchor.
                 if chosen and chosen[0].lineno > anchor:
                     continue
-                for extra in branches(stmt.test,env,truth):
+                for extra in branches(stmt.test,env,truth,resolve):
                     if len(pending) < MAX_PATHS:
                         pending.append((tuple(chosen)+tail,env.copy(),rows+extra))
         elif isinstance(stmt, ast.Assign):
             if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
                 updated = env.copy()
-                updated[stmt.targets[0].id] = affine(stmt.value,env)
+                updated[stmt.targets[0].id] = affine(stmt.value,env,resolve)
                 pending.append((tail,updated,rows))
         elif not isinstance(stmt, ast.Return):
             continue

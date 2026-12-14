@@ -4,10 +4,14 @@ import ast
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from functools import cached_property
+from inspect import CO_COROUTINE
+from types import CodeType
 
 from app.analysis.python_correctness import (
-    CROSS_FILE_COROUTINE_DETECTOR, _FUNCTIONS, _body_nodes, _call_binds, _finding, _function_scope, _signature,
+    CROSS_FILE_COROUTINE_DETECTOR, _FUNCTIONS, _call_binds, _contains_own_yield, _finding,
+    _function_scope, _signature, compiled_discard_sites, discard_site, discarded_calls,
 )
+from app.execution.cooperative import check_stop_requested
 from app.graph.imports import resolve_exact_python_module
 from app.ingestion.parser import python_scope_bindings
 from app.schemas.static_finding import StaticFinding
@@ -126,7 +130,7 @@ class _CoroutineFlow:
             name = callee.id
         else:
             return None
-        if local[name]:
+        if local[name] or name.startswith("__") or member and member.startswith("__"):
             return None
         return self._follow(path, name, member, call, function.lineno, visited)
 
@@ -163,7 +167,7 @@ class _CoroutineFlow:
         if not _call_binds(call, signature):
             return None
         if isinstance(node, ast.AsyncFunctionDef):
-            return [anchor] if not any(isinstance(child, ast.Yield) for child in ast.walk(node)) else None
+            return None if _contains_own_yield(node) else [anchor]
 
         body = node.body[1:] if ast.get_docstring(node, clean=False) is not None else node.body
         if len(body) != 1 or not isinstance(body[0], ast.Return) or not isinstance(body[0].value, ast.Call):
@@ -177,6 +181,30 @@ class _CoroutineFlow:
         return [anchor, *tail] if tail else None
 
 
+def verify_coroutine_chain(sources, paths, primary, support) -> bool:
+    """Re-resolve the call against attested modules and check the compiler's return kind."""
+    try:
+        trees = {path: ast.parse(source) for path, source in sources.items()}
+        compiled = {path: compile(source, "<verified-source>", "exec", dont_inherit=True, optimize=0)
+                    for path, source in sources.items()}
+        flow = _CoroutineFlow(trees, paths)
+        calls = [(fn, local, stmt) for fn, local, stmt in discarded_calls(trees[primary.file_path])
+                 if stmt.lineno == primary.start_line == primary.end_line]
+        if len(calls) != 1:
+            return False
+        fn, local, stmt = calls[0]
+        if discard_site(stmt.value) not in compiled_discard_sites(compiled[primary.file_path]):
+            return False
+        proof = flow.resolve(primary.file_path, stmt.value, fn, local)
+        if proof != [dict(file_path=e.file_path, start_line=e.start_line, end_line=e.end_line) for e in support]:
+            return False
+        target = support[-1]
+        return any(isinstance(code, CodeType) and code.co_firstlineno == target.start_line
+                   and code.co_flags & CO_COROUTINE for code in compiled[target.file_path].co_consts)
+    except (SyntaxError, TypeError, ValueError, KeyError, RecursionError, OverflowError):
+        return False
+
+
 def cross_file_coroutine_findings(
     trees: dict[str, ast.Module],
     manifest_paths: set[str],
@@ -184,8 +212,11 @@ def cross_file_coroutine_findings(
     module_loader: Callable[[str], ast.Module | None] | None = None,
     caller_paths: Iterable[str] | None = None,
     max_loaded_modules: int = _DEFAULT_MAX_LOADED_MODULES,
+    include_documented_calls: bool = False,
 ) -> Iterator[StaticFinding]:
-    """Prove cross-file discarded coroutines using a bounded LRU AST cache."""
+    """Share the bounded, source-attested AST cache between cross-file analyses."""
+    from app.analysis.python_correctness import imported_call_findings
+
     flow = _CoroutineFlow(
         trees,
         manifest_paths,
@@ -193,29 +224,53 @@ def cross_file_coroutine_findings(
         max_loaded_modules=max_loaded_modules,
     )
     ordered_callers = sorted(caller_paths) if caller_paths is not None else sorted(trees)
-    count = 0
+
+    def load(target):
+        item = flow.get_module(target)
+        return item.tree if item else None
+
+    # Prefer diverse terminal definitions, then distinct callers, then repeats.
+    # Traversal never stops simply because a result list filled.
+    first = {}
+    callers = {}
+    repeats = []
     for path in ordered_callers:
+        check_stop_requested()
         mod = flow.get_module(path)
         if mod is None:
             continue
         tree = mod.tree
-        for function in tree.body:
-            if not isinstance(function, _FUNCTIONS):
+        if include_documented_calls:
+            yield from imported_call_findings(path, tree, manifest_paths, load)
+        for function, local, node in discarded_calls(tree):
+            proof = flow.resolve(path, node.value, function, local)
+            if not proof or not any(anchor["file_path"] != path for anchor in proof):
                 continue
-            local = _function_scope(function)
-            for node in _body_nodes(function.body):
-                if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
-                    continue
-                proof = flow.resolve(path, node.value, function, local)
-                if proof and any(anchor["file_path"] != path for anchor in proof):
-                    finding = _finding(
-                        path, node, "UNAWAITED_ASYNC_CALL", "Coroutine result is discarded",
-                        "The resolved call chain returns a coroutine that this standalone call discards.",
-                        "Await the result in async code or assign it to an explicit task owner.",
-                    )
-                    finding.detector_id = CROSS_FILE_COROUTINE_DETECTOR
-                    finding.raw_details["supporting_evidence"] = proof
-                    yield finding
-                    count += 1
-                    if count == _MAX_CROSS_FILE_FINDINGS:
-                        return
+            key = (proof[-1]["file_path"], proof[-1]["start_line"])
+            caller = (path, key)
+            full = len(first) + len(callers) + len(repeats) >= _MAX_CROSS_FILE_FINDINGS
+            if full and key in first and (not repeats or first[key].evidence.file_path == path or caller in callers):
+                continue
+            if len(first) >= _MAX_CROSS_FILE_FINDINGS:
+                continue
+            finding = _finding(
+                path, node, "UNAWAITED_ASYNC_CALL", "Coroutine result is discarded",
+                "The resolved call chain returns a coroutine that this standalone call discards.",
+                "Await the result in async code or assign it to an explicit task owner.",
+            )
+            finding.detector_id = CROSS_FILE_COROUTINE_DETECTOR
+            finding.raw_details["supporting_evidence"] = proof
+            if full:
+                if repeats:
+                    repeats.pop()
+                else:
+                    callers.popitem()
+            if key not in first:
+                first[key] = finding
+            elif first[key].evidence.file_path != path and caller not in callers:
+                callers[caller] = finding
+            else:
+                repeats.append(finding)
+    yield from first.values()
+    yield from callers.values()
+    yield from repeats

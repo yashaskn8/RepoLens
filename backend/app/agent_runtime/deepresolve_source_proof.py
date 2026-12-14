@@ -21,9 +21,19 @@ from app.agent_runtime.deepresolve_workflow_fact import (WORKFLOW_SOURCE, WORKFL
 MAX_REPLAY_AST = 16_000
 SOURCE = "repolens-python-correctness"
 EXPLANATIONS = {
+    "PYTHON_DUPLICATE_BINDING": "Python compilation rejects the repeated binding at this location before module execution.",
     "ROUNDING_UNIT_BOUNDARY": "The source-only numeric witness reproduced a rounded value reaching its unit boundary while retaining the previous unit.",
     "ASYNC_BLOCKING_CALL": "The source-only detector reproduced a synchronous sleep inside an async function.",
     "UNAWAITED_ASYNC_CALL": "The source-only detector reproduced a discarded coroutine call.",
+    "ASYNC_ITERATOR_FACTORY": "The iterator factory produces a coroutine where Python 3.7+ requires an async iterator.",
+    "COROUTINE_PROTOCOL_RETURN": "A method compiled as a coroutine violates an immediate Python protocol return requirement.",
+    "DOCUMENTED_RANGE_REDUCTION": "Bounded replay of a fresh instance disagreed with its documented range reduction.",
+    "LITERAL_DOCUMENTED_EXAMPLE": "Two source replays agree on the uncaught arithmetic fault for a documented call.",
+    "SINGLE_SAMPLE_INTERVAL": "The same clock reading reaches both operands of the first elapsed interval.",
+    "DOCUMENTED_POLYNOMIAL_INTERPOLATION": "A horizontal translation preserves the documented fit but reaches division by zero.",
+    "UNBOUNDED_RECURSIVE_PATH": "The reachable recursive edge preserves its guards at every depth.",
+    "ITERATOR_OVERWRITES_UPDATE": "The next iteration overwrote the new index before any read.",
+    "INTEGER_REDUCTION_BOUNDARY": "Both primitive replay paths reached the same zero divisor at an integer boundary.",
     "MUTABLE_DEFAULT_MUTATION": "The source-only detector reproduced mutation of a mutable default argument.",
     "BROAD_EXCEPTION_SWALLOW": "The source-only detector reproduced a broad exception handler that discards errors.",
 }
@@ -67,8 +77,13 @@ def build_proof(source, evidence, *, revision, detector_kind, source_tool, detec
             return None
         replay_rule = None
         if eligible_replay:
-            from app.analysis.python_correctness import python_correctness_findings
-            matches = [item for item in python_correctness_findings(evidence.file_path, tree)
+            if detector_id == "PYTHON_DUPLICATE_BINDING":
+                from app.analysis.python_correctness import binding_findings
+                facts = binding_findings(evidence.file_path, tree, verified_text=text)
+            else:
+                from app.analysis.python_correctness import python_correctness_findings
+                facts = python_correctness_findings(evidence.file_path, tree)
+            matches = [item for item in facts
                        if item.detector_id == detector_id and item.source_tool == SOURCE
                        and item.evidence.file_path == evidence.file_path
                        and item.evidence.start_line == item.evidence.end_line == line]

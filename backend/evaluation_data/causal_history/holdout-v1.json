@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "repository": "https://github.com/pallets/click.git",
+  "scope": "Previously unseen application defects. Ground truth covers the linked change ranges only.",
+  "cases": [
+    {
+      "id": "click-stream-finalization",
+      "upstream": "https://github.com/pallets/click/pull/2991",
+      "before": "7b72bfb8cd3a0cec38197f6786ed583b5b3737e7",
+      "fixed": "737bfbd3122d96d41924323a3f45a8021c30d4c8",
+      "path": "src/click/testing.py",
+      "function": "__init__",
+      "before_lines": [96, 101],
+      "fixed_lines": [103, 113],
+      "cause_code": "DEPENDENT_STREAM_FINALIZATION_ORDER",
+      "condition": "Dependent buffers can flush after their shared output has already closed."
+    },
+    {
+      "id": "click-empty-deprecation-help",
+      "upstream": "https://github.com/pallets/click/pull/3509",
+      "before": "648d7c403829013ade629d63ddbfe808f6b2b770",
+      "fixed": "29bacc773e817b2e49a75b6258399dc3e129b031",
+      "path": "src/click/core.py",
+      "function": "format_help_text",
+      "before_lines": [1192, 1192],
+      "fixed_lines": [1192, 1193],
+      "cause_code": "EMPTY_PREFIX_SEPARATOR",
+      "condition": "The formatting expression inserts a leading separator when help text is empty."
+    }
+  ]
+}

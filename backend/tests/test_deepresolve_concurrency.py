@@ -42,6 +42,26 @@ def test_consistent_order_and_argument_rebinding_exclude_cycle():
     assert find_concurrency_witness(swapped, 4) is None
 
 
+@pytest.mark.parametrize("reorder", [False, True])
+def test_causal_engine_records_bounded_scheduler_outcome(reorder):
+    from app.services.causal_investigation import CausalInvestigation, _python
+    from app.services.source_review import SourceReference
+
+    source = SOURCE.replace("target=right, args=(a, b)", "target=right, args=(b, a)") if reorder else SOURCE
+    location = SourceReference(path="workers.py", language="python", start=1, end=len(source.splitlines()),
+                               blob="a" * 40, sha256="b" * 64, projection="c" * 64)
+    report = CausalInvestigation(investigation_id="fixture", revision="d" * 40)
+    _python(location, source.encode(), report)
+    assert any(engine.engine == "PYTHON_LOCK_SCHEDULE" and engine.status == "EXECUTED" for engine in report.engines)
+    if reorder:
+        assert not report.hypotheses
+    else:
+        hypothesis, = report.hypotheses
+        assert hypothesis.state == "CONDITIONAL"
+        assert hypothesis.dependency_lines == [4, 9]
+        assert valid_concurrency_witness(hypothesis.witness, hypothesis.location.start, location.end)
+
+
 @pytest.mark.parametrize('source', [
     SOURCE.replace('    b = th.Lock()', '    b = a'),
     SOURCE.replace('    u.start()\n    t.join()', '    t.join()\n    u.start()'),

@@ -19,7 +19,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.agents.checkpointer import get_analysis_checkpointer
 from app.agents.graph import run_analysis_workflow
 from app.analysis.service import get_intelligence_service
-from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR
+from app.analysis.python_correctness import EXACT_REWRITES, CROSS_FILE_COROUTINE_DETECTOR
 from app.analysis.chainbrain_explanations import explain_with_ai
 from app.analysis.authority import compatibility_digest, runtime_authorities
 from app.analysis.reuse import exact_reuse_key
@@ -805,6 +805,8 @@ async def execute_background_scan(
                 finding_metadata["extra_metadata"] = extra_metadata
             else:
                 finding_metadata["provenance"] = provenance
+                if f.detector_id in EXACT_REWRITES and f.scanner_observation:
+                    finding_metadata["rewrite_source_sha256"] = f.scanner_observation.get("rewrite_source_sha256")
 
             finding_model = FindingModel(
                 id=str(f.id),

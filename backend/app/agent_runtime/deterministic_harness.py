@@ -185,7 +185,8 @@ def build_agent_report(state, scanners, metadata, *, graph=None, scan_id=None, c
             detector = finding.detector_id or finding.rule_id
             if detector == "ASYNC_BLOCKING_CALL":
                 performance += 1
-            if detector in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL", CROSS_FILE_COROUTINE_DETECTOR}:
+            if detector in {"ASYNC_BLOCKING_CALL", "UNAWAITED_ASYNC_CALL", "ASYNC_DELAY_DISCARDED",
+                            "ASYNC_ITERATOR_FACTORY", "COROUTINE_PROTOCOL_RETURN", CROSS_FILE_COROUTINE_DETECTOR}:
                 concurrency += 1
     receipt("performance", "Existing asynchronous correctness detectors", "LIMITED",
             blocking_delay_observations=performance, runtime_profile_executed=False)
@@ -297,7 +298,7 @@ def candidate_role(finding):
         detector = finding.detector_id
         if detector == "ASYNC_BLOCKING_CALL":
             return "performance"
-        if detector in {"UNAWAITED_ASYNC_CALL", CROSS_FILE_COROUTINE_DETECTOR}:
+        if detector in {"UNAWAITED_ASYNC_CALL", "ASYNC_DELAY_DISCARDED", CROSS_FILE_COROUTINE_DETECTOR}:
             return "concurrency"
         return "correctness"
     if getattr(finding, "detector_kind", None) == "contract_matcher" or finding.category == "integration":

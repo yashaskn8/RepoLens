@@ -87,6 +87,9 @@ class RetrievalService:
         prepare_dense: Callable[[], Awaitable[tuple[VectorIndex, EmbeddingProvider | None]]] | None = None,
     ):
         settings = get_settings()
+        deterministic = settings.AI_EXECUTION_MODE == "DETERMINISTIC"
+        if deterministic:
+            prepare_dense = None
         self.persistent_index = persistent_index
         self.last_query_coverage: Dict[str, Any] = {}
         self.chunks_by_id: Dict[str, CodeChunk] = {c.chunk_id: c for c in chunks}
@@ -112,7 +115,9 @@ class RetrievalService:
         self._dense_setup_lock = asyncio.Lock() if prepare_dense else None
         self._token_postings = {token: tuple(sorted(ids)) for token, ids in self._token_postings.items()}
 
-        if embedding_provider is None:
+        if deterministic:
+            self.embedding_provider = None
+        elif embedding_provider is None:
             if getattr(settings, "LOCAL_EMBEDDING_ENABLED", False):
                 from app.embeddings.adapter import LocalEmbeddingAdapter
                 self.embedding_provider = LocalEmbeddingAdapter()
@@ -136,7 +141,9 @@ class RetrievalService:
                     (node.file_path, node.label), []
                 ).append(node.id)
 
-        if reranker is None:
+        if deterministic:
+            self.reranker = None
+        elif reranker is None:
             if settings.COHERE_API_KEY:
                 self.reranker = CohereReranker()
             else:

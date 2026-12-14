@@ -72,6 +72,17 @@ def db_session():
 
 
 @pytest.fixture
+def isolated_finding_lineage(db_session, monkeypatch):
+    """Route legacy mocked-agent tests to the catalog owned by their test."""
+    connection = db_session.connection()
+
+    def new_lineage_session():
+        return TestingSessionLocal(bind=connection, join_transaction_mode="create_savepoint")
+
+    monkeypatch.setattr("app.llm.workflow_contracts.SessionLocal", new_lineage_session)
+
+
+@pytest.fixture
 def client(db_session):
     """FastAPI TestClient with overridden database dependency and default operator session."""
     def override_get_db():

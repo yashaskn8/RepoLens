@@ -1,13 +1,14 @@
 """Bounded passive Git object reads. No worktree programs or filters execute."""
 
-from collections import OrderedDict
-from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+import hashlib
 import os
 import re
 import subprocess
 import threading
 import time
+from collections import OrderedDict
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 
 
 class InventoryBound(RuntimeError):
@@ -110,7 +111,7 @@ class GitInventory:
             raise InventoryBound("invalid immutable Git object identity")
         return value
 
-    def _read_object_raw(self, oid: str, *, kind: str, max_bytes: int) -> bytes:
+    def _read_object_raw(self, oid: str, *, kind: str, max_bytes: int, content_digest: str | None = None) -> bytes:
         self.validate_oid(oid)
         if kind not in {"blob", "tree", "commit"}:
             raise InventoryBound("unsupported Git object kind")
@@ -141,7 +142,25 @@ class GitInventory:
                     raise InventoryBound("object_identity_mismatch")
                 if object_size > max_bytes:
                     raise InventoryBound("object_byte_limit")
-                payload = process.stdout.read(object_size)
+                if content_digest is None:
+                    payload = process.stdout.read(object_size)
+                else:
+                    if kind != "blob" or object_size != max_bytes:
+                        raise InventoryBound("object_identity_mismatch")
+                    git_digest = hashlib.new("sha1" if len(oid) == 40 else "sha256")
+                    git_digest.update(f"blob {object_size}\0".encode("ascii"))
+                    source_digest = hashlib.sha256()
+                    chunks = bytearray()
+                    while len(chunks) < object_size:
+                        chunk = process.stdout.read(min(16_384, object_size - len(chunks)))
+                        if not chunk:
+                            raise InventoryBound("object_unavailable_or_timeout")
+                        git_digest.update(chunk)
+                        source_digest.update(chunk)
+                        chunks.extend(chunk)
+                    if git_digest.hexdigest() != oid or source_digest.hexdigest() != content_digest:
+                        raise InventoryBound("object_digest_mismatch")
+                    payload = bytes(chunks)
                 delimiter = process.stdout.read(1)
                 if len(payload) != object_size or delimiter != b"\n":
                     raise InventoryBound("object_unavailable_or_timeout")
@@ -155,13 +174,31 @@ class GitInventory:
     def read_object(self, oid: str, *, kind: str, max_bytes: int) -> bytes:
         return self._read_object_raw(oid, kind=kind, max_bytes=max_bytes)
 
+    def read_attested_blob(self, oid: str, *, size: int, sha256: str) -> bytes:
+        return self._read_object_raw(oid, kind="blob", max_bytes=size, content_digest=sha256)
+
+    def read_verified_object(self, oid: str, *, kind: str, max_bytes: int) -> bytes:
+        return self._verify_identity(self.read_object(oid, kind=kind, max_bytes=max_bytes), oid, kind)
+
+    @staticmethod
+    def _verify_identity(raw: bytes, oid: str, kind: str) -> bytes:
+        digest = hashlib.new("sha1" if len(oid) == 40 else "sha256")
+        digest.update(f"{kind} {len(raw)}\0".encode("ascii"))
+        digest.update(raw)
+        if digest.hexdigest() != oid:
+            raise InventoryBound("object_digest_mismatch")
+        return raw
+
     def _load_tree(self, tree_oid: str) -> tuple[tuple[TreeEntry, ...], dict[str, TreeEntry]]:
         self.validate_oid(tree_oid)
         cached = self._tree_cache.get(tree_oid)
         if cached is not None:
             self._tree_cache.move_to_end(tree_oid)
             return cached
+        # Metadata traversal stays separate from source-payload reads even
+        # when both are authenticated by their Git object ID.
         raw = self._read_object_raw(tree_oid, kind="tree", max_bytes=self._MAX_TREE_OBJECT_BYTES)
+        self._verify_identity(raw, tree_oid, "tree")
         oid_bytes = len(tree_oid) // 2
         entries_list: list[TreeEntry] = []
         entry_map: dict[str, TreeEntry] = {}

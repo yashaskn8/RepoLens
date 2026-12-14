@@ -31,7 +31,9 @@ def finding_model_to_schema(fm: FindingModel) -> Finding:
         except Exception:
             pass
 
+    rewrite = (fm.model_metadata or {}).get("rewrite_source_sha256") if isinstance(fm.model_metadata, dict) else None
     return Finding(
+        scanner_observation={"rewrite_source_sha256": rewrite} if isinstance(rewrite, str) and len(rewrite) == 64 else None,
         id=UUID(fm.id),
         scan_id=UUID(fm.scan_id),
         title=redact_secrets(fm.title),

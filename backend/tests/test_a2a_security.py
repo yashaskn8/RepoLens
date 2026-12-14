@@ -209,6 +209,7 @@ def test_outbound_ssrf_and_peer_response_redaction() -> None:
     prod_settings = Settings(
         _env_file=None,
         ENVIRONMENT="production",
+        AI_EXECUTION_MODE="DETERMINISTIC", LOCAL_LLM_ENABLED=False, LOCAL_EMBEDDING_ENABLED=False,
         DATABASE_URL="postgresql+psycopg://repolens:secret@db.example/repolens",
         CHECKPOINT_BACKEND="POSTGRES",
         CHECKPOINT_DATABASE_URL="postgresql+psycopg://repolens:secret@db.example/repolens",

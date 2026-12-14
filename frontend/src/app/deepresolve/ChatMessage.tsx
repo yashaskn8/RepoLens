@@ -8,6 +8,7 @@ import styles from './chat.module.css';
 import { SourceReviewProgress } from './SourceReviewProgress';
 
 const verdict = {
+  VERIFIED_STATIC_DEFECT: 'Verified static defect',
   RECORDED: 'Recorded evidence', CONDITIONAL: 'Conditional witness', HYPOTHESIS: 'Hypothesis',
   NAVIGATION: 'Source navigation', UNKNOWN: 'Unknown',
 } as const;
@@ -59,7 +60,10 @@ function Cite({ citation, index, id }: { citation: Citation; index: number; id: 
   </div>;
 }
 
-export function ChatMessage({ result, revision, regenerate }: { result: ChatAnswer; revision: string; regenerate?: () => void }) {
+export function ChatMessage({ result, revision, regenerate, onInvestigationSettled }: {
+  result: ChatAnswer; revision: string; regenerate?: () => void;
+  onInvestigationSettled: (signal: AbortSignal) => Promise<void>;
+}) {
   const [copy, setCopy] = useState('');
   const evidenceId = useId();
   const evidence = useRef<HTMLDetailsElement>(null);
@@ -74,11 +78,12 @@ export function ChatMessage({ result, revision, regenerate }: { result: ChatAnsw
   }
   return <article className={styles.assistant}>
     <div className={styles.answerMeta}><span>DeepResolve</span>
-      {!result.source_review_job_id && <span data-verdict={result.status}>{verdict[result.status] ?? 'Unknown'}</span>}
+      {!result.source_review_job_id && !result.investigation_job_id && <span data-verdict={result.status}>{verdict[result.status] ?? 'Unknown'}</span>}
     </div>
     <h2>{result.title}</h2>
     <Markdown text={result.markdown} />
     {result.source_review_job_id && <SourceReviewProgress jobId={result.source_review_job_id} revision={revision} />}
+    {result.investigation_job_id && <SourceReviewProgress jobId={result.investigation_job_id} revision={revision} onInvestigationSettled={onInvestigationSettled} />}
     {result.citations.length > 0 && <div className={styles.inlineCitations} aria-label="Source citations">
       {result.citations.slice(0, 5).map((cite, index) => cite.path &&
         <button key={index} type="button" aria-controls={evidenceId} onClick={() => {
@@ -90,7 +95,7 @@ export function ChatMessage({ result, revision, regenerate }: { result: ChatAnsw
       <summary>Evidence and reasoning{result.citations.length > 0 ? ` · ${result.citations.length}` : ''}</summary>
       {result.citations.map((citation, index) => <Cite key={index} citation={citation} index={index} id={`${evidenceId}-${index}`} />)}
       {result.details.length > 0 && <ul className={styles.reasoning}>{result.details.map((detail, index) =>
-        <li key={index}>{detail.replaceAll('_', ' ')}</li>)}</ul>}
+        <li key={index}>{/^[A-Z][A-Z0-9_]+$/.test(detail) ? detail.toLowerCase().replaceAll('_', ' ') : detail}</li>)}</ul>}
     </details>}
     <div className={styles.messageActions}>
       <button type="button" onClick={() => void copyAnswer()} aria-label="Copy answer" title="Copy answer">{copy === 'Copied' ? <Check size={16} /> : <Copy size={16} />}</button>

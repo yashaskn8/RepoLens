@@ -157,6 +157,8 @@ class BaseScannerAdapter(ABC):
         """Check if scanner is enabled in settings."""
         pass
 
+    _missing_inventory_code: int | None = None
+
     @property
     def _accepted_exit_codes(self) -> FrozenSet[int]:
         """Exit codes that indicate the scanner process completed normally.
@@ -411,13 +413,15 @@ class BaseScannerAdapter(ABC):
 
             # --- Exit code validation ---
             if returncode not in self._accepted_exit_codes:
+                missing_inventory = self._missing_inventory_code is not None and returncode == self._missing_inventory_code
                 return ScannerResult(
                     tool=self.tool_name,
                     status=ToolStatus.FAILED,
+                    coverage_reason="NO_PACKAGES_FOUND" if missing_inventory else None,
                     error_message=(
                         f"{self.tool_name} exited with unexpected code {returncode}. "
                         f"Accepted codes: {sorted(self._accepted_exit_codes)}."
-                    ),
+                    ) + (" No packages found. Dependency coverage is unverified." if missing_inventory else ""),
                     execution_time_ms=execution_time_ms,
                     diagnostic_stderr=bounded_stderr,
                 )

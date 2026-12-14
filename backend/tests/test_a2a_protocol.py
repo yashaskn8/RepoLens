@@ -10,13 +10,19 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 import pytest
+from sqlalchemy import URL, create_engine, text
+from sqlalchemy.orm import sessionmaker
 
 from a2a import types as a2a_types
 from a2a.server.context import ServerCallContext
 
 from app.a2a.auth import RepoLensA2AUser
 from app.a2a.client import RepoLensA2AClient
+from app.a2a.db import open_a2a_db_session
 from app.a2a.task_store import RepoLensA2ATaskStore
+from app.cli.create_operator import create_or_elevate_operator
+from app.core.config import get_settings
+from app.core.database import Base, get_db
 from app.execution.types import DomainOutcome, ExecutionState
 from app.main import app
 from app.models.a2a import A2ATaskModel
@@ -378,12 +384,41 @@ def test_async_repository_scan_submit_cancel_and_restart_reconciliation(client: 
     assert work_item2.state == ExecutionState.CANCELLED.value
 
 
-def test_remediation_skill_pauses_at_human_approval_boundary(db_session, monkeypatch, request) -> None:
-    from app.core.config import get_settings
-    # This test manually drives terminal state. Do not race those synthetic
-    # transitions with an embedded worker on the shared SQLite SAVEPOINT.
-    monkeypatch.setattr(get_settings(), "EXECUTION_ROLE", "api")
-    client = request.getfixturevalue("client")
+@pytest.fixture
+def a2a_catalog(tmp_path, monkeypatch):
+    engine = create_engine(URL.create('sqlite', database=str(tmp_path / 'a2a.sqlite3')))
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+
+    def request_db():
+        with sessions() as db:
+            yield db
+
+    # This approval test drives its own work-item completion. The A2A SDK's
+    # task consumer still runs and gets its own real transaction.
+    monkeypatch.setattr(get_settings(), 'EXECUTION_ROLE', 'api')
+    monkeypatch.setitem(app.dependency_overrides, get_db, request_db)
+    try:
+        with sessions() as setup_db:
+            create_or_elevate_operator(setup_db, email='default_test_user@example.com', password='DefaultTestPass12345!')
+            with TestClient(app) as client:
+                yield client, setup_db
+    finally:
+        engine.dispose()
+
+
+def test_a2a_task_store_and_setup_own_independent_connections(a2a_catalog):
+    _, db_session = a2a_catalog
+    setup_connection = db_session.connection().connection.dbapi_connection
+    with open_a2a_db_session(db_override=app.dependency_overrides[get_db]) as task_store_db:
+        assert task_store_db.connection().connection.dbapi_connection is not setup_connection
+        assert task_store_db.execute(text('SELECT 1')).scalar_one() == 1
+        task_store_db.rollback()
+        assert db_session.execute(text('SELECT 1')).scalar_one() == 1
+
+
+def test_remediation_skill_pauses_at_human_approval_boundary(a2a_catalog) -> None:
+    client, db_session = a2a_catalog
     bearer, user = _mint_bearer_for_default_user(client, db_session)
     scan, finding = _create_completed_scan_with_finding(db_session, owner_user_id=user.id, confirmed=True)
     headers = {"Authorization": f"Bearer {bearer}", "A2A-Version": "1.0"}
@@ -430,6 +465,7 @@ def test_remediation_skill_pauses_at_human_approval_boundary(db_session, monkeyp
     assert get_resp.status_code == 200
     reconciled = get_resp.json()
     assert reconciled["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    db_session.refresh(patch_row)
     assert patch_row.status == PatchStatus.VERIFIED.value
 
 

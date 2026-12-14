@@ -161,6 +161,7 @@ if gate:
             and summary["public_corpus"]["symbol_cases"] == 8 and summary["public_corpus"]["symbol_hits"] >= 7)
 accuracy = data("accuracy.json")
 if accuracy:
+    summary["accuracy_integrity"] = accuracy["integrity"]
     summary["accuracy"] = {name: {metric: int(accuracy["benchmarks"][name]["metrics"][metric])
                                   for metric in ("true_positives", "false_positives", "false_negatives", "abstentions",
                                                  "matching_conditional_revisions", "hard_safety_violations")}

@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "scope": "preserved historical development result from isolated single-file ordinary scans",
+  "repository": "https://github.com/TheAlgorithms/Python.git",
+  "base": "40c544b46084821fa61d470fd8d784d7bad56e04",
+  "candidate": "d02de30ff3bc1cd3b70ceb442fec48758e1c232d7af1993333b566eeb3f50024",
+  "receipt_sha256": "b61c34ca18263bc9fde469b22977936c2a4fa00c127434f911db88ba26470428",
+  "measured": {
+    "confirmed": 4,
+    "pairs": 5,
+    "corrected_confirmations": 0,
+    "inference_attempts": 0
+  },
+  "cases": [
+    {
+      "path": "data_structures/binary_tree/maximum_fenwick_tree.py",
+      "revisions": [
+        "0465a5f6e47a1b6e743e4ef61283bb2159d5c892",
+        "875082adbcc8a197fe98e948df57194ee8a78e6d"
+      ],
+      "verified": [
+        108
+      ],
+      "control_confirmations": 0
+    },
+    {
+      "path": "backtracking/all_combinations.py",
+      "revisions": [
+        "4151a13b57fbd881d3fce3bb61101fe58ad541ae",
+        "050b2a6e2cf0e474b75cf48abe4aa134b97643e4"
+      ],
+      "verified": [
+        58
+      ],
+      "control_confirmations": 0
+    },
+    {
+      "path": "strings/boyer_moore_search.py",
+      "revisions": [
+        "351805cd69a90486bf935e95cb675814609029b6",
+        "681929de5d22f8160dc83e580119c40aaaa120fb"
+      ],
+      "verified": [],
+      "control_confirmations": 0
+    },
+    {
+      "path": "maths/least_common_multiple.py",
+      "revisions": [
+        "d9027b034699aa60f3e89e1344211b686274af27",
+        "4aca14b650a238e4906c3d753b075cc324774e67"
+      ],
+      "verified": [
+        20
+      ],
+      "control_confirmations": 0
+    },
+    {
+      "path": "linear_algebra/src/polynom_for_points.py",
+      "revisions": [
+        "7a924bb5fc2d80b673962712876117af2cff04cb",
+        "4419a027efe8fe5d193d9322631228a101362e63"
+      ],
+      "verified": [
+        68
+      ],
+      "control_confirmations": 0
+    }
+  ]
+}

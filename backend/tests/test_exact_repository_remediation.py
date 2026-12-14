@@ -9,16 +9,36 @@ import os
 import shutil
 import subprocess
 import tempfile
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 from uuid import uuid4
+
 import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
 
-
+from app.core.database import Base
 from app.models.finding import EvidenceModel, FindingModel
 from app.models.scan import ScanModel
-from app.patching.schemas import PatchProposal, PatchWorkflowResult, VerificationStatus
-from app.planning.schemas import FixPlan, OrderedChangeStep
-from app.schemas.enums import FindingStatus, PatchStatus, ScanStatus, Severity, VerificationVerdict
+from app.schemas.enums import (
+    FindingStatus,
+    ScanStatus,
+    Severity,
+    VerificationVerdict,
+)
+from tests.conftest import TestingSessionLocal
+
+
+@pytest.fixture
+def db_session(tmp_path):
+    # A heartbeat and a worker can commit in either order. Give them independent
+    # connections to the same disposable database instead of nested savepoints.
+    engine = create_engine(f"sqlite:///{(tmp_path / 'remediation.db').as_posix()}")
+    try:
+        Base.metadata.create_all(engine)
+        with TestingSessionLocal(bind=engine) as session:
+            yield session
+    finally:
+        engine.dispose()
 
 
 @pytest.fixture
@@ -44,6 +64,11 @@ def fixture_git_repo():
                 '[project]\nname = "fixture-auth-service"\nversion = "0.1.0"\n'
                 'dependencies = ["fastapi>=0.115.0"]\n'
             )
+        # Record the resolved direct dependency used by this fixture. A
+        # version range alone cannot establish offline package coverage.
+        from importlib.metadata import version
+        with open(os.path.join(tmp_dir, "requirements.txt"), "w", encoding="utf-8") as lock:
+            lock.write(f"fastapi=={version('fastapi')}\n")
 
         # Initialize real git repository
         subprocess.run(["git", "init"], cwd=tmp_dir, check=True, capture_output=True)
@@ -63,6 +88,17 @@ def fixture_git_repo():
 # =========================================================================
 # 1. Real Fixture Remediation Integration Tests
 # =========================================================================
+
+
+def test_inline_completion_can_commit_before_an_overlapping_heartbeat(db_session):
+    """Interleave the inline sessions deterministically, without a real-time delay."""
+    sessions = sessionmaker(bind=db_session.get_bind(), join_transaction_mode="create_savepoint")
+    with sessions() as completion, sessions() as heartbeat:
+        assert completion.scalar(select(1)) == 1
+        assert heartbeat.scalar(select(1)) == 1
+        completion.commit()
+        heartbeat.commit()
+    assert db_session.scalar(select(1)) == 1
 
 
 def test_remediation_against_exact_fixture_files_not_repolens_source(client, db_session, fixture_git_repo):
@@ -112,14 +148,6 @@ def test_remediation_against_exact_fixture_files_not_repolens_source(client, db_
             capture_output=True,
         )
         return dest
-
-    diff = (
-        "--- a/src/auth.py\n"
-        "+++ b/src/auth.py\n"
-        "@@ -3,2 +3,2 @@\n"
-        "-    response.set_cookie(key='session', value=session_token)\n"
-        "+    response.set_cookie(key='session', value=session_token, httponly=True, secure=True, samesite='lax')\n"
-    )
 
     async def mock_llm_generate(req):
         from app.llm.types import LLMProvider, LLMResponse, ModelExecutionMetadata
@@ -217,7 +245,10 @@ def test_remediation_against_exact_fixture_files_not_repolens_source(client, db_
         assert patch_data["verification_result"]["syntax_valid"] is True
         assert patch_data["verification_result"]["security_clean"] is True
         assert patch_data["verification_result"]["contract_aligned"] is True
-        assert patch_data["verification_result"]["status"] in ("PASSED", "NEEDS_REVIEW")
+        assert patch_data["verification_result"]["status"] in ("PASSED", "NEEDS_REVIEW"), [
+            (check["check_name"], check["status"]) for check in patch_data["verification_result"]["checks"]
+            if not check["passed"]
+        ]
         assert patch_data["final_verdict"] in ("PASSED", "NEEDS_REVIEW")
 
 

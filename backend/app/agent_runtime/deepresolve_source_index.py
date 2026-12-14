@@ -3,20 +3,25 @@
 The existing index is a source-derived, potentially truncated catalog. Results
 are location candidates, not a source-byte attestation or causal proof.
 """
-from collections import defaultdict
 import hashlib
 import json
 import re
 import time
+from collections import defaultdict
 
 from sqlalchemy import select, text, tuple_
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, PendingRollbackError
 
 from app.agent_runtime.deepresolve_hybrid import terms
 from app.agent_runtime.deepresolve_projection import valid_location
 from app.models.intelligence import (
-    IndexEntryModel, IndexFactModel, IndexPinModel, IndexPostingModel,
-    IndexProjectionModel, IndexSnapshotModel, IndexTreeModel,
+    IndexEntryModel,
+    IndexFactModel,
+    IndexPinModel,
+    IndexPostingModel,
+    IndexProjectionModel,
+    IndexSnapshotModel,
+    IndexTreeModel,
 )
 
 MAX_TERMS = 8
@@ -30,6 +35,20 @@ MAX_VM_STEPS = 200_000
 
 class Unavailable(ValueError):
     pass
+
+
+def source_index_db_failure(exc: DBAPIError | PendingRollbackError) -> str:
+    if isinstance(exc, PendingRollbackError):
+        return "SOURCE_INVALID_TRANSACTION"
+    sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+    sqlite_code = (getattr(exc.orig, "sqlite_errorcode", 0) or 0) & 0xff
+    if sqlstate == "57014" or sqlite_code == 9:
+        return "SOURCE_INDEX_QUERY_TIMEOUT"
+    if sqlstate in {"40001", "40P01", "55P03"} or sqlite_code in {5, 6}:
+        return "SOURCE_DATABASE_CONTENTION"
+    if sqlstate == "25P02":
+        return "SOURCE_INVALID_TRANSACTION"
+    return "SOURCE_INDEX_READ_FAILED"
 
 
 class BoundedRead:
@@ -88,7 +107,7 @@ def retrieve_source_locations(db, *, tenant, repository_url, revision, scan_id, 
     query = tuple(dict.fromkeys(word for value in anchor_texts[:8] for word in terms(value)))[:MAX_TERMS]
     exact = tuple(dict.fromkeys(value.lower() for value in anchor_texts[:8]
                                 if isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{1,127}", value)))
-    if not query and not exact:
+    if not query and not exact and not dependency_paths:
         return _result("UNAVAILABLE", limitation="SOURCE_INDEX_NO_TERMS")
     repository = hashlib.sha256(json.dumps((repository_url,), ensure_ascii=False,
                                             separators=(",", ":")).encode()).hexdigest()
@@ -98,7 +117,9 @@ def retrieve_source_locations(db, *, tenant, repository_url, revision, scan_id, 
             return _search(reader, tenant, repository, revision, str(scan_id), query, exact, dependency_paths)
     except Unavailable as exc:
         return _result("UNAVAILABLE", limitation=str(exc))
-    except (DBAPIError, TypeError, ValueError, RecursionError):
+    except (DBAPIError, PendingRollbackError) as exc:
+        return _result("UNAVAILABLE", limitation=source_index_db_failure(exc))
+    except (TypeError, ValueError, RecursionError):
         return _result("UNAVAILABLE", limitation="SOURCE_INDEX_READ_FAILED")
 
 

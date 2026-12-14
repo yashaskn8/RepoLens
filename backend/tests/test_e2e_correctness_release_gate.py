@@ -122,6 +122,11 @@ def e2e_fixture_git_repo():
                 'version = "1.0.0"\n'
                 'dependencies = ["fastapi>=0.115.0"]\n'
             )
+        # Record the resolved direct dependency used by this fixture. A
+        # version range alone cannot establish offline package coverage.
+        from importlib.metadata import version
+        with open(os.path.join(tmp_dir, "requirements.txt"), "w", encoding="utf-8") as lock:
+            lock.write(f"fastapi=={version('fastapi')}\n")
 
         # 4. Initialize real local Git repository
         subprocess.run(["git", "init", "--initial-branch=main"], cwd=tmp_dir, check=True, capture_output=True)
@@ -430,7 +435,9 @@ async def test_repolens_end_to_end_correctness_acceptance_gate(e2e_client, e2e_f
         # Verify Deterministic Verification Result (All 12 checks evaluated, not placeholders)
         verification = workflow_data["verification_result"]
         assert verification is not None
-        assert verification["status"] in (VerificationStatus.PASSED.value, VerificationStatus.NEEDS_REVIEW.value)
+        assert verification["status"] in (VerificationStatus.PASSED.value, VerificationStatus.NEEDS_REVIEW.value), [
+            (check["check_name"], check["status"]) for check in verification["checks"] if not check["passed"]
+        ]
         assert verification["syntax_valid"] is True
         assert verification["contract_aligned"] is True
         assert verification["security_clean"] is True

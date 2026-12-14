@@ -61,7 +61,7 @@ def _owned_job(db: Session, job_id: str, user: CurrentUser) -> WorkItemModel:
     ).first()
     if model is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
-    if model.work_kind == "SOURCE_REVIEW":
+    if model.work_kind in {"SOURCE_REVIEW", "CAUSAL_INVESTIGATION"}:
         from app.services.source_review import source_review_scope
 
         if source_review_scope(db, model) is None:
@@ -164,7 +164,8 @@ def list_jobs(
     has_more = len(rows) > limit
     page = rows[:limit]
     return JobCollection(
-        items=[_resource(db, row, include_failures=False, include_outcome=row.work_kind != "SOURCE_REVIEW") for row in page],
+        items=[_resource(db, row, include_failures=False,
+                         include_outcome=row.work_kind not in {"SOURCE_REVIEW", "CAUSAL_INVESTIGATION"}) for row in page],
         next_cursor=_encode_cursor(page[-1]) if has_more and page else None,
     )
 
@@ -175,7 +176,8 @@ def get_job(
     current_user: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> JobResource:
-    return _resource(db, _owned_job(db, job_id, current_user))
+    job = _owned_job(db, job_id, current_user)
+    return _resource(db, job, include_outcome=job.work_kind != "CAUSAL_INVESTIGATION")
 
 
 @router.get("/{job_id}/result")
@@ -194,6 +196,15 @@ def get_job_result(
         from app.services.source_review import SourceReview
 
         return SourceReview.model_validate(model.outcome_detail).model_dump(mode="json")
+    if model.work_kind == "CAUSAL_INVESTIGATION":
+        from app.services.causal_investigation import investigation_result
+        from app.services.source_review import source_review_scope
+
+        scan = source_review_scope(db, model)
+        report = investigation_result(db, model, scan) if scan is not None else None
+        if report is None:
+            raise HTTPException(status_code=404, detail="Investigation evidence is no longer available for this snapshot.")
+        return report.model_dump(mode="json")
     if model.work_kind not in {"RESEARCH", "FIX_PLAN", "PATCH_GENERATION"} or not model.output_artifact_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -248,7 +259,7 @@ def cancel_job(
     db.commit()
     db.refresh(model)
     DurableWorkDispatcher.nudge()
-    return _resource(db, model)
+    return _resource(db, model, include_outcome=model.work_kind != "CAUSAL_INVESTIGATION")
 
 
 __all__ = ["router"]

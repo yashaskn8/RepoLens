@@ -591,6 +591,8 @@ class Settings(BaseSettings):
                 raise ValueError("GITHUB_APP_CALLBACK_URL contains an invalid port.") from exc
 
         if self.is_production:
+            if self.AI_EXECUTION_MODE != "DETERMINISTIC" or self.LOCAL_LLM_ENABLED or self.LOCAL_EMBEDDING_ENABLED:
+                raise ValueError("Production requires deterministic execution with local inference disabled.")
             # Provider adapters send credentials in request headers. Production
             # endpoints are pinned to the canonical provider hosts so a typo or
             # accidental private/custom URL cannot redirect those credentials.

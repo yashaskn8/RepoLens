@@ -38,6 +38,7 @@ from app.models import Base
 def _production_settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "ENVIRONMENT": "production",
+        "AI_EXECUTION_MODE": "DETERMINISTIC", "LOCAL_LLM_ENABLED": False, "LOCAL_EMBEDDING_ENABLED": False,
         "DATABASE_URL": "postgresql+psycopg://repolens:secret@db.example/repolens",
         "CHECKPOINT_BACKEND": "POSTGRES",
         "CHECKPOINT_DATABASE_URL": "postgresql+psycopg://repolens:secret@db.example/repolens",
@@ -97,6 +98,17 @@ def test_production_preflight_fails_closed_for_missing_mandatory_import_without_
 def test_production_provider_credentials_are_pinned_to_canonical_https_hosts(setting_name, endpoint):
     with pytest.raises(ValueError, match="canonical HTTPS provider endpoint"):
         _production_settings(**{setting_name: endpoint})
+
+
+@pytest.mark.parametrize("override", [
+    {"AI_EXECUTION_MODE": "HYBRID"},
+    {"AI_EXECUTION_MODE": "LOCAL_ONLY"},
+    {"LOCAL_LLM_ENABLED": True},
+    {"LOCAL_EMBEDDING_ENABLED": True},
+])
+def test_production_requires_model_free_execution(override):
+    with pytest.raises(ValidationError, match="Production requires deterministic execution"):
+        _production_settings(**override)
 
 
 def test_production_provider_defaults_and_loopback_ollama_remain_valid():

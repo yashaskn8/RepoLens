@@ -1,6 +1,8 @@
 import unittest
 
-from deepresolve_accuracy import CORPORA, functional_gate
+from pathlib import Path
+
+from deepresolve_accuracy import CORPORA, functional_gate, release_decision
 
 
 class FunctionalGateTests(unittest.TestCase):
@@ -31,3 +33,11 @@ class FunctionalGateTests(unittest.TestCase):
         report = self.report(true_positives=3)
         report["accuracy_source_verification_coverage"] = 0.9
         self.assertFalse(functional_gate(report)["passed"])
+
+    def test_an_aggregate_only_is_not_release_authority(self):
+        summary = self.report(true_positives=3)
+        self.assertTrue(functional_gate(summary)["passed"])
+        result = release_decision(summary, Path.cwd())
+        self.assertFalse(result["passed"])
+        self.assertIsNone(result["confirmed_precision"])
+        self.assertIsNone(result["confirmed_recall"])

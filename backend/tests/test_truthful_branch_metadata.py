@@ -7,32 +7,33 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.database import Base, engine, get_db
-from app.ingestion.clone import get_git_resolved_branch_or_ref
+from app.ingestion.clone import get_git_resolved_branch_or_ref, safe_git_environment
 from app.ingestion.manifest import build_manifest
 from app.main import app
 from app.models.scan import ScanModel
 from app.schemas.scan import ScanCreate
 
 
+def _fixture_git(repo_dir, *args):
+    return subprocess.run(
+        ["git", *args], cwd=repo_dir, env=safe_git_environment(),
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+
 def _init_git_repo(repo_dir: str, branch_name: str = "main") -> str:
     """Initialize a git repository with an initial commit on a specified branch name."""
-    subprocess.run(["git", "init", f"--initial-branch={branch_name}"], cwd=repo_dir, capture_output=True, check=False)
-    # Configure local git user if not present in environment
-    subprocess.run(["git", "config", "user.name", "Test Runner"], cwd=repo_dir, capture_output=True, check=False)
-    subprocess.run(["git", "config", "user.email", "test@repolens.ai"], cwd=repo_dir, capture_output=True, check=False)
-
-    # Ensure branch name is active
-    subprocess.run(["git", "checkout", "-B", branch_name], cwd=repo_dir, capture_output=True, check=False)
+    _fixture_git(repo_dir, "init", f"--initial-branch={branch_name}")
+    _fixture_git(repo_dir, "config", "user.name", "Test Runner")
+    _fixture_git(repo_dir, "config", "user.email", "test@repolens.ai")
 
     sample_file = os.path.join(repo_dir, "app.py")
     with open(sample_file, "w", encoding="utf-8") as f:
         f.write("def run():\n    return 42\n")
 
-    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, capture_output=True, check=False)
-    subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=repo_dir, capture_output=True, check=False)
-
-    rev_res = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True, check=False)
-    return rev_res.stdout.strip()
+    _fixture_git(repo_dir, "add", "app.py")
+    _fixture_git(repo_dir, "commit", "-m", "Initial commit")
+    return _fixture_git(repo_dir, "rev-parse", "HEAD")
 
 
 # =============================================================================
@@ -135,7 +136,7 @@ def test_truthful_branch_resolution_detached_exact_sha():
         commit_sha = _init_git_repo(tmp_dir, branch_name="main")
 
         # Detach HEAD to exact commit SHA
-        subprocess.run(["git", "checkout", "--detach", commit_sha], cwd=tmp_dir, capture_output=True, check=False)
+        _fixture_git(tmp_dir, "checkout", "--detach", commit_sha)
 
         resolved_ref = get_git_resolved_branch_or_ref(tmp_dir)
         assert resolved_ref is not None

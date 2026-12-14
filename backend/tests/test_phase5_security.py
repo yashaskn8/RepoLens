@@ -1,4 +1,6 @@
 import hashlib
+from importlib.metadata import version
+from pathlib import Path
 import os
 import shutil
 import tempfile
@@ -122,6 +124,14 @@ class MockDeliveryProvider(RepositoryDeliveryProvider):
         return pr
 
 
+def _storage_snapshot(root):
+    # Include the resolved validator dependency used by the repaired service.
+    base = Path(root)
+    (base / "app").mkdir(exist_ok=True)
+    (base / "requirements.txt").write_text(f"pydantic=={version('pydantic')}\n", encoding="utf-8")
+    (base / "app/storage.py").write_text("def read_file(p):\n    return open(p)\n", encoding="utf-8")
+
+
 @pytest.fixture
 def base_entities(db_session: Session):
     """Fixture providing consistent baseline entities with a local temp repo snapshot."""
@@ -153,9 +163,9 @@ def base_entities(db_session: Session):
         id=str(uuid4()),
         finding_id=finding.id,
         file_path="app/storage.py",
-        start_line=10,
-        end_line=12,
-        code_snippet="open(user_path)",
+        start_line=2,
+        end_line=2,
+        code_snippet="return open(p)",
     )
     db_session.add(evidence)
 
@@ -180,7 +190,17 @@ def base_entities(db_session: Session):
         estimated_scope=FixScope.FILE,
     )
 
-    valid_diff = "--- a/app/storage.py\n+++ b/app/storage.py\n@@ -1,2 +1,3 @@\n def read_file(p):\n+    validate(p)\n     return open(p)\n"
+    valid_diff = (
+        "--- a/app/storage.py\n+++ b/app/storage.py\n@@ -1,2 +1,7 @@\n"
+        " def read_file(p):\n"
+        "-    return open(p)\n"
+        "+    from pathlib import Path\n"
+        "+    from pydantic import FilePath, TypeAdapter\n"
+        "+    root = Path(__file__).resolve().parent / 'data'\n"
+        "+    path = TypeAdapter(FilePath).validate_python(root / p).resolve()\n"
+        "+    path.relative_to(root)\n"
+        "+    return path.open()\n"
+    )
     patch = PatchModel(
         id=str(uuid4()),
         finding_id=finding.id,
@@ -586,9 +606,7 @@ async def test_existing_pr_reconciliation_prevents_duplicate_creation(db_session
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.service.get_snapshot_service") as mock_snap, \
@@ -618,9 +636,7 @@ async def test_concurrent_delivery_race_condition_handled(db_session: Session, b
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.service.get_snapshot_service") as mock_snap, \
@@ -662,9 +678,7 @@ async def test_create_branch_github_api_error_caught_without_name_error(db_sessi
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.service.get_snapshot_service") as mock_snap, \
@@ -718,9 +732,7 @@ async def test_reconciliation_existing_branch_different_sha_fails_closed(db_sess
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.service.get_snapshot_service") as mock_snap, \
@@ -748,7 +760,14 @@ async def test_reconciliation_missing_local_head_sha_verified_commit_adopted(db_
     branch_name = sanitize_branch_name(finding.id, patch.id)
     remote_sha = "4444444444444444444444444444444444444444"
     mock_provider.branches[branch_name] = remote_sha
-    expected_content = "def read_file(p):\n    validate(p)\n    return open(p)\n"
+    expected_content = '''def read_file(p):
+    from pathlib import Path
+    from pydantic import FilePath, TypeAdapter
+    root = Path(__file__).resolve().parent / 'data'
+    path = TypeAdapter(FilePath).validate_python(root / p).resolve()
+    path.relative_to(root)
+    return path.open()
+'''
     blob_sha = f"blob_{hashlib.sha256(expected_content.encode('utf-8')).hexdigest()[:12]}"
     expected_tree_sha = f"tree_{hashlib.sha256(f'app/storage.py:100644:{blob_sha}'.encode('utf-8')).hexdigest()[:12]}"
     mock_provider.commits[remote_sha] = GitCommitInfo(
@@ -762,9 +781,7 @@ async def test_reconciliation_missing_local_head_sha_verified_commit_adopted(db_
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.service.get_snapshot_service") as mock_snap, \
@@ -801,9 +818,7 @@ async def test_reconciliation_missing_local_head_sha_mismatched_tree_fails_close
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.service.get_snapshot_service") as mock_snap, \
@@ -850,9 +865,7 @@ async def test_find_existing_pr_401_fails_delivery_without_calling_create_pr(db_
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.service.get_snapshot_service") as mock_snap, \
@@ -906,9 +919,7 @@ async def test_pr_create_timeout_with_successful_reconciliation(db_session: Sess
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.service.get_snapshot_service") as mock_snap, \
@@ -942,9 +953,7 @@ async def test_delivery_validator_blocks_on_syntax_error_via_canonical_verifier(
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.validator.get_snapshot_service") as mock_val_snap:
@@ -972,9 +981,7 @@ async def test_github_delivery_disabled_by_feature_flag(db_session: Session, bas
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.validator.get_snapshot_service") as mock_val_snap:
@@ -1092,9 +1099,7 @@ async def test_workflow_events_record_typed_delivery_id(db_session: Session, bas
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.service.get_snapshot_service") as mock_snap, \
@@ -1168,9 +1173,7 @@ async def test_phase5_partial_failure_network_drop_and_recovery(db_session: Sess
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.service.get_snapshot_service") as mock_snap, \
@@ -1285,9 +1288,7 @@ async def test_initial_patch_generation_persists_exact_fix_plan_snapshot(db_sess
     @asynccontextmanager
     async def _fake_open_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.remediation.service.get_snapshot_service") as mock_snap, \
@@ -1395,9 +1396,7 @@ async def test_revision_child_persists_exact_revised_fix_plan_snapshot(db_sessio
     @asynccontextmanager
     async def _fake_open_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.remediation.service.get_snapshot_service") as mock_snap, \
@@ -1498,9 +1497,7 @@ async def test_initial_patch_generation_proposal_plan_id_mismatch_blocks_persist
     @asynccontextmanager
     async def _fake_open_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.remediation.service.get_snapshot_service") as mock_snap, \
@@ -1594,9 +1591,7 @@ async def test_initial_patch_generation_proposal_finding_id_mismatch_blocks_pers
     @asynccontextmanager
     async def _fake_open_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.remediation.service.get_snapshot_service") as mock_snap, \
@@ -1691,9 +1686,7 @@ async def test_revision_patch_proposal_plan_id_mismatch_blocks_persistence(db_se
     @asynccontextmanager
     async def _fake_open_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.remediation.service.get_snapshot_service") as mock_snap, \
@@ -1949,9 +1942,7 @@ async def test_existing_branch_matching_head_sha_wrong_tree_blocked(db_session: 
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.service.get_snapshot_service") as mock_snap, \
@@ -2008,9 +1999,7 @@ async def test_existing_branch_matching_head_sha_two_parents_merge_commit_blocke
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.service.get_snapshot_service") as mock_snap, \
@@ -2048,9 +2037,7 @@ async def test_existing_branch_missing_head_sha_merge_commit_blocked(db_session:
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     with mock_patch("app.delivery.service.get_snapshot_service") as mock_snap, \
@@ -2082,9 +2069,7 @@ async def test_phase5_remote_pr_created_local_db_failure_recovery(db_session: Se
     @contextmanager
     def _fake_snapshot(scan_id, db=None):
         with tempfile.TemporaryDirectory() as fresh_ws:
-            os.makedirs(os.path.join(fresh_ws, "app"), exist_ok=True)
-            with open(os.path.join(fresh_ws, "app", "storage.py"), "w", encoding="utf-8") as f:
-                f.write("def read_file(p):\n    return open(p)\n")
+            _storage_snapshot(fresh_ws)
             yield fresh_ws
 
     # Wrap mock_provider.create_pull_request to record PR in prs dict so reconciliation finds it

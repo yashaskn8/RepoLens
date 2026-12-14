@@ -252,6 +252,7 @@ def test_production_csrf_requires_origin_or_referer_even_with_valid_session_and_
     settings = Settings(
         _env_file=None,
         ENVIRONMENT="production",
+        AI_EXECUTION_MODE="DETERMINISTIC", LOCAL_LLM_ENABLED=False, LOCAL_EMBEDDING_ENABLED=False,
         DATABASE_URL="postgresql+psycopg://test:test@db.example/repolens",
         CHECKPOINT_BACKEND="POSTGRES",
         AUTH_COOKIE_SECURE=True,
@@ -269,6 +270,7 @@ def test_production_csrf_accepts_exact_origin_and_rejects_hostile_or_ambiguous_o
     settings = Settings(
         _env_file=None,
         ENVIRONMENT="production",
+        AI_EXECUTION_MODE="DETERMINISTIC", LOCAL_LLM_ENABLED=False, LOCAL_EMBEDDING_ENABLED=False,
         DATABASE_URL="postgresql+psycopg://test:test@db.example/repolens",
         CHECKPOINT_BACKEND="POSTGRES",
         AUTH_COOKIE_SECURE=True,

@@ -145,8 +145,22 @@ def local_git_repo(tmp_path):
     app_dir = repo_dir / "app"
     app_dir.mkdir()
 
+    from importlib.metadata import version
+    (repo_dir / "requirements.txt").write_text(f"argon2-cffi=={version('argon2-cffi')}\n", encoding="utf-8")
     auth_file = app_dir / "auth.py"
     auth_file.write_text("def authenticate(user, pwd):\n    # Vulnerable plain text check\n    return user == pwd\n", encoding="utf-8")
+
+    # The stored user record supplies the trusted encoded password hash.
+    with auth_file.open("a", encoding="utf-8") as auth:
+        auth.write("""
+def verify_hash(user, pwd):
+    from argon2 import PasswordHasher
+    from argon2.exceptions import InvalidHashError, VerificationError
+    try:
+        return PasswordHasher().verify(user.password_hash, pwd)
+    except (InvalidHashError, VerificationError):
+        return False
+""")
 
     utils_file = app_dir / "utils.py"
     utils_file.write_text("def helper():\n    return True\n", encoding="utf-8")

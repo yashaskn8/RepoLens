@@ -45,6 +45,19 @@ async def test_trivy_empty_stdout_returns_invalid_output():
 
 
 @pytest.mark.asyncio
+async def test_osv_missing_inventory_is_distinct_and_still_blocks_verification():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        adapter = OSVScannerAdapter()
+        with patch.object(adapter, "is_available", return_value=True), \
+             patch.object(adapter, "_execute_command", new_callable=AsyncMock) as execute:
+            for code in (128, 2):
+                execute.return_value = (code, "", "no packages found")
+                result = await adapter.scan(tmpdir)
+                assert result.status == ToolStatus.FAILED
+                assert (result.coverage_reason == "NO_PACKAGES_FOUND") == (code == 128)
+
+
+@pytest.mark.asyncio
 async def test_osv_empty_stdout_returns_invalid_output():
     """Verify that OSV-Scanner returning exit code 0 + empty stdout returns ToolStatus.INVALID_OUTPUT."""
     with tempfile.TemporaryDirectory() as tmpdir:

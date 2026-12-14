@@ -18,7 +18,10 @@ def library():
 
 
 def solve(goals, dimensions, bound):
-    z = library()
+    try:
+        z = library()
+    except OSError:
+        return {'outcomes': ['SOLVER_UNAVAILABLE'], 'models': []}
     pointer, string = c.c_void_p, c.c_char_p
 
     def bind(name, args, result):
@@ -38,17 +41,18 @@ def solve(goals, dimensions, bound):
     variables = [f'v{i}' for i in range(dimensions)]
     declarations = ''.join(f'(declare-const {v} Int)(assert (<= (- {bound}) {v} {bound}))' for v in variables)
     answers = []
+    outcomes = []
     for goal in goals:
         cfg = mk()
         if not cfg:
-            return []
+            raise RuntimeError('Cannot initialize Z3 configuration')
         try:
             set_param(cfg, b'timeout', b'75')
             ctx = context(cfg)
         finally:
             del_config(cfg)
         if not ctx:
-            return []
+            raise RuntimeError('Cannot initialize Z3 context')
         errors = []
         callback = callback_type(lambda _, code: errors.append(code))
         try:
@@ -56,10 +60,23 @@ def solve(goals, dimensions, bound):
             script = '(set-option :timeout 75)(set-option :rlimit 40000)' + declarations
             script += ''.join(f'(assert {expr})' for expr in goal) + '(check-sat)'
             status = evaluate(ctx, script.encode('ascii'))
-            if errors or status != b'sat\n':
+            if errors:
+                outcomes.append('INVALID_CONSTRAINT')
+                continue
+            if status == b'unsat\n':
+                outcomes.append('UNSAT')
+                continue
+            if status == b'unknown\n':
+                reason = evaluate(ctx, b'(get-info :reason-unknown)') or b''
+                outcomes.append('SOLVER_TIMEOUT' if b'"timeout"' in reason else
+                                'RESOURCE_LIMIT' if b'resource limit' in reason else 'UNKNOWN')
+                continue
+            if status != b'sat\n':
+                outcomes.append('UNKNOWN')
                 continue
             model = evaluate(ctx, ('(get-value (' + ' '.join(variables) + '))').encode('ascii'))
             if errors or not model or len(model) > 512:
+                outcomes.append('INVALID_MODEL')
                 continue
             # Require a complete, ordered model; no evaluation of solver text.
             pattern = r'\(\s*' + r'\s*'.join(r'\(' + v + r'\s+([0-9]+|\(-\s+[0-9]+\))\)' for v in variables) + r'\s*\)'
@@ -68,9 +85,12 @@ def solve(goals, dimensions, bound):
                 values = tuple(-int(x[2:-1]) if x.startswith('(-') else int(x) for x in match.groups())
                 if all(abs(x) <= bound for x in values):
                     answers.append(values)
+                    outcomes.append('SAT')
+                    continue
+            outcomes.append('INVALID_MODEL')
         finally:
             del_context(ctx)
-    return answers
+    return {'outcomes': outcomes, 'models': answers}
 
 
 def main():
@@ -114,5 +134,5 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RuntimeError):
         sys.exit(1)

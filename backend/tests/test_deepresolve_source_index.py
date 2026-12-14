@@ -1,16 +1,26 @@
 import hashlib
 import json
+import sqlite3
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError, PendingRollbackError
 from sqlalchemy.orm import Session
 
-from app.agent_runtime.deepresolve_source_index import retrieve_source_locations
-from app.models.intelligence import (
-    IndexEntryModel, IndexFactModel, IndexPinModel, IndexPostingModel,
-    IndexProjectionModel, IndexSnapshotModel, IndexTreeModel,
+from app.agent_runtime.deepresolve_source_index import (
+    BoundedRead,
+    retrieve_source_locations,
 )
 from app.models.base import Base
+from app.models.intelligence import (
+    IndexEntryModel,
+    IndexFactModel,
+    IndexPinModel,
+    IndexPostingModel,
+    IndexProjectionModel,
+    IndexSnapshotModel,
+    IndexTreeModel,
+)
 
 URL = "https://github.com/example/source-index"
 REPOSITORY = hashlib.sha256(json.dumps((URL,), separators=(",", ":")).encode()).hexdigest()
@@ -52,6 +62,27 @@ def catalog():
 def retrieve(db, **overrides):
     args = dict(tenant="t", repository_url=URL, revision=REV, scan_id="scan", anchor_texts=("invoice.ts",))
     return retrieve_source_locations(db, **{**args, **overrides})
+
+
+@pytest.mark.parametrize(("code", "expected"), [
+    (sqlite3.SQLITE_INTERRUPT, "SOURCE_INDEX_QUERY_TIMEOUT"),
+    (sqlite3.SQLITE_BUSY, "SOURCE_DATABASE_CONTENTION"),
+    (None, "SOURCE_INVALID_TRANSACTION"),
+])
+def test_index_read_failure_reports_safe_diagnostic(catalog, monkeypatch, code, expected):
+    def fail(*_args):
+        if code is None:
+            raise PendingRollbackError("fixture private detail")
+        original = sqlite3.OperationalError("fixture private detail")
+        original.sqlite_errorcode = code
+        raise OperationalError("fixture statement", (), original)
+
+    monkeypatch.setattr(BoundedRead, "rows", fail)
+    result = retrieve(catalog)
+    assert result["source_index_status"] == "UNAVAILABLE"
+    assert result["source_candidates"] == []
+    assert expected in result["source_index_limitations"]
+    assert "fixture private detail" not in json.dumps(result)
 
 
 def test_exact_scan_pinned_source_posting(catalog):

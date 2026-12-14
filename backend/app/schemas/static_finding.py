@@ -1,7 +1,7 @@
 """Schemas for deterministic static analysis tools, results, and evidence normalization."""
 
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID, uuid4
 from pydantic import BaseModel, Field
 
@@ -52,6 +52,7 @@ class ScannerResult(BaseModel):
 
     tool: str = Field(..., description="Name of the scanner tool")
     status: ToolStatus = Field(..., description="Tool execution status")
+    coverage_reason: Literal["NO_PACKAGES_FOUND"] | None = None
     findings: List[StaticFinding] = Field(default_factory=list, description="Extracted and normalized static findings")
     error_message: Optional[str] = Field(default=None, description="Error explanation if execution failed")
     execution_time_ms: float = Field(default=0.0, ge=0.0, description="Scanner execution time in milliseconds")

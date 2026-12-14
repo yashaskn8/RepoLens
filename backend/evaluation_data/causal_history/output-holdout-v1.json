@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "repository": "https://github.com/Textualize/rich.git",
+  "scope": "Published output-correctness fixes selected after candidate semantics were implemented. The evaluator alone consumes expected behavior and scored ranges.",
+  "cases": [
+    {
+      "id": "rich-empty-print-terminator",
+      "upstream": "https://github.com/Textualize/rich/pull/4075",
+      "before": "1fc7cb210ae52eb099df39818ddb9569e5b14c7b",
+      "fixed": "9cb198944f8184df92217efc8b20d3fffa4b4fa0",
+      "path": "rich/console.py",
+      "function": "print",
+      "before_lines": [1689, 1690],
+      "fixed_lines": [1689, 1693],
+      "cause_code": "OUTPUT_CONTRACT_VIOLATION",
+      "condition": "Printing no objects with a custom end value must emit that value."
+    },
+    {
+      "id": "rich-ansi-newline-preservation",
+      "upstream": "https://github.com/Textualize/rich/pull/4076",
+      "before": "9cb198944f8184df92217efc8b20d3fffa4b4fa0",
+      "fixed": "58ac15120fe254886c10d6253667733c83604cb4",
+      "path": "rich/ansi.py",
+      "function": "decode",
+      "before_lines": [135, 136],
+      "fixed_lines": [135, 136],
+      "cause_code": "OUTPUT_CONTRACT_VIOLATION",
+      "condition": "ANSI decoding must preserve trailing newlines in the rendered plain text."
+    }
+  ]
+}

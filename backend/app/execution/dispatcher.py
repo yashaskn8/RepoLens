@@ -365,7 +365,8 @@ class DurableWorkDispatcher:
                 WorkItemModel.state.in_((ExecutionState.LEASED.value, ExecutionState.RUNNING.value)),
                 WorkItemModel.side_effect_class == SideEffectClass.SAFE_RECOMPUTATION.value,
                 WorkItemModel.resource_type.in_(
-                    ("SCAN", "FINDING", "CHANGE_ANALYSIS", "REPORT", "PATCH", "PATCH_REVISION", "SOURCE_REVIEW")
+                    ("SCAN", "FINDING", "CHANGE_ANALYSIS", "REPORT", "PATCH", "PATCH_REVISION",
+                     WorkKind.SOURCE_REVIEW.value, WorkKind.CAUSAL_INVESTIGATION.value)
                 ),
             )
             .order_by(WorkItemModel.updated_at.asc())
@@ -431,7 +432,7 @@ class DurableWorkDispatcher:
                 ReportModel.id == work.resource_id,
                 ReportModel.owner_user_id == work.tenant_id,
             ).first() is not None
-        if work.resource_type == "SOURCE_REVIEW":
+        if work.resource_type in {WorkKind.SOURCE_REVIEW.value, WorkKind.CAUSAL_INVESTIGATION.value}:
             from app.services.source_review import source_review_scope
 
             return source_review_scope(db, work) is not None
@@ -951,6 +952,9 @@ class DurableWorkDispatcher:
                 outcome_detail=result.outcome_detail,
             )
             work = db.query(WorkItemModel).filter(WorkItemModel.id == claim.work_item_id).one()
+            if claim.work_kind == WorkKind.CAUSAL_INVESTIGATION:
+                from app.services.causal_investigation import schedule_next_batch
+                schedule_next_batch(db, work)
             DomainOutbox.append(
                 db,
                 tenant_id=claim.tenant_id,
@@ -1258,11 +1262,14 @@ class DurableWorkDispatcher:
             await execute_background_change_analysis(analysis_id=claim.resource_id)
             return await asyncio.to_thread(cls._change_result, claim.resource_id)
 
-        if claim.work_kind == WorkKind.SOURCE_REVIEW:
+        if claim.work_kind in {WorkKind.SOURCE_REVIEW, WorkKind.CAUSAL_INVESTIGATION}:
+            from app.services.causal_investigation import run_investigation_job
             from app.services.source_review import run_source_review_job
 
+            handler = run_investigation_job if claim.work_kind == WorkKind.CAUSAL_INVESTIGATION else run_source_review_job
+
             async def owned_review():
-                return run_source_review_job(claim)
+                return handler(claim)
 
             return await run_owned_scan_thread(owned_review)
 

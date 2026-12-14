@@ -1,0 +1,72 @@
+[
+  {
+    "repository": "airballking/macdetect",
+    "path": "pymacdetect/scripts/setup.py",
+    "parent": {
+      "revision": "e74d3dec1828011ea87eb775e2bee8528e34ae62",
+      "blob": "893d7e02429aaeff3817da25cc4a1f096d1090e9",
+      "sha256": "f841c3c340447d636f0b84e0eea2cd10067eec303523b292b9a407bbabe4c3c4"
+    },
+    "subsequent": {
+      "revision": "1c03e1e5f5be1e0d37314828db7b79e9a7fa8da2",
+      "blob": "84301e636e7eeeeec3f42e657c40fdbf71cc8382",
+      "sha256": "e7d04157eb98966b9a4e1ab6384a15069b29316b49b88eeb58657e44b2b9ae83"
+    }
+  },
+  {
+    "repository": "timmyraynor/ansible-ambari-config-module",
+    "path": "ambari_cluster_config.py",
+    "parent": {
+      "revision": "f274a20e7eb6e27fe50b0e99a5e836d7d43721e6",
+      "blob": "ea6fd5825a80856545c38d70a69c60417b63066e",
+      "sha256": "f1b6c7a9fafc4b038bdb0e8fb128ac838200c4891d4ba12c73a63d786af8251c"
+    },
+    "subsequent": {
+      "revision": "5be55be6529ce900a3d9887117f400e0466466cd",
+      "blob": "0ca012128f0006c068e1eb545a972761b463382f",
+      "sha256": "65063308adffbdb8a19270500ab95b021e813b40c8ae40d0ae1f87d82a382e83"
+    }
+  },
+  {
+    "repository": "unifyai/ivy",
+    "path": "ivy_tests/test_ivy/test_functional/test_experimental/test_core/test_creation.py",
+    "parent": {
+      "revision": "7cb2d6de3dd15d1d7e335e46282f9830e9168e33",
+      "blob": "c555fea6f175271b28abc525ae225edc052d4136",
+      "sha256": "60b5446a618a55a3afd588d47636231501d31e905b644fd56592361bbc36ca0a"
+    },
+    "subsequent": {
+      "revision": "bd4a4ce3b9ec51e533ddbf023d51f29b6f26200a",
+      "blob": "e452a37dcf7371cd3ec92b5da4b81f2b22bb5c75",
+      "sha256": "416715006e168549d43b199faaf9ef6e1c9dc56a2786f21f8f24b41e25b16723"
+    }
+  },
+  {
+    "repository": "engnadeau/pybotics",
+    "path": "clean_readme.py",
+    "parent": {
+      "revision": "9a9d68c60e03cbd2626f797872100667feedc4e6",
+      "blob": "758a189a5aa2ed620bb28264911992f1f0e049cc",
+      "sha256": "094969c3a2cfbbd539dcca962897289b20e0af04ba4aea160c33bb3dbd1a6fc0"
+    },
+    "subsequent": {
+      "revision": "7a61c9beef3c8a72060a0a4d2bdc54eda3d32ba7",
+      "blob": "1555844586f54a960a436be0725fb685a9a66e91",
+      "sha256": "0ed1f9821ce83f0bbb167b87eb5d47c027564fb023a82262421db15d9d75e929"
+    }
+  },
+  {
+    "repository": "nrsyed/half-car",
+    "path": "halfcar/car.py",
+    "parent": {
+      "revision": "438bd160c8d937c13769e296e14a6c3146d3389a",
+      "blob": "7c19032bfea9856bad1513e531d89d00e29aa2ea",
+      "sha256": "0de1ec7431ff93b073d8eedd513855712e3cc814c5934d7c4d02fffc8605c50e"
+    },
+    "subsequent": {
+      "revision": "9fdf629af45bac28e4522344210150630df735e3",
+      "blob": "7d2df3d1fda8dbcf47f511d4060774e5ac9c21c8",
+      "sha256": "98a8ec24fe419b7f0a38c07b24d7ac4b904b3cb3b6025b0cb654353416609fd6"
+    }
+  }
+]

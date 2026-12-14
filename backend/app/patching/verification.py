@@ -15,7 +15,10 @@ from uuid import UUID
 
 from app.analysis.adapters import OSVScannerAdapter, SemgrepAdapter, TrivyAdapter
 from app.analysis.base import BaseScannerAdapter
-from app.analysis.python_correctness import python_correctness_findings
+from app.analysis.python_correctness import (
+    BINDING_RULE, binding_repair_holds, delay_repair_holds, iterator_repair_holds,
+    python_correctness_findings, unshadowed_asyncio,
+)
 from app.core.path_confinement import resolve_safe_path
 from app.analysis.store import EvidenceStore
 from app.graph.builder import build_repository_graph
@@ -72,8 +75,19 @@ def replay_python_target(finding, manifest, original_repo_dir, patched_contents)
                 data = stream.read(entry.size_bytes + 1)
             if len(data) != entry.size_bytes or hashlib.sha256(data).hexdigest() != entry.content_sha256:
                 return False
-            before = list(python_correctness_findings(path, ast.parse(data.decode("utf-8"))))
-            after = list(python_correctness_findings(path, ast.parse(patched_contents[path])))
+            stdlib_asyncio = unshadowed_asyncio(manifest)
+            source = data.decode("utf-8")
+            before = list(python_correctness_findings(path, ast.parse(source), stdlib_asyncio=stdlib_asyncio))
+            after = list(python_correctness_findings(path, ast.parse(patched_contents[path]), stdlib_asyncio=stdlib_asyncio))
+            if finding.detector_id == BINDING_RULE and not binding_repair_holds(
+                    source, patched_contents[path], ev.start_line):
+                return False
+            if finding.detector_id == "ASYNC_DELAY_DISCARDED" and not delay_repair_holds(
+                    source, patched_contents[path], ev.start_line):
+                return False
+            if finding.detector_id == "ASYNC_ITERATOR_FACTORY" and not iterator_repair_holds(
+                    source, patched_contents[path], ev.start_line):
+                return False
             if sum(item.rule_id == finding.detector_id and item.evidence.start_line == ev.start_line
                    for item in before) != 1:
                 return False
@@ -490,7 +504,7 @@ class PatchVerificationService:
 
             if failed_tools:
                 c10_status = CheckStatus.FAILED
-                failed_statuses = [f"{result.tool} ({result.status.value})"
+                failed_statuses = [f"{result.tool} ({result.coverage_reason or result.status.value})"
                                    for result in post_scanner_results
                                    if result.status in (ToolStatus.FAILED, ToolStatus.TIMEOUT)]
                 c10_details = f"Scanner failure or timeout: {', '.join(failed_statuses)}"

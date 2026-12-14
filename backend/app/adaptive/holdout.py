@@ -6,8 +6,10 @@ No learning, finding publication, rule activation or target code execution occur
 """
 import json
 
-from app.adaptive.core import (_check_hex, _checked, assess, canonical, digest,
-                               REVISION, FLOW_VOCABULARIES)
+from app.adaptive.core import (_check_hex, _checked, _example, canonical, digest,
+                               REVISION, FLOW_VOCABULARIES, MAX_RULES, MAX_EXAMPLES)
+from app.adaptive.snapshot_holdout import _score
+from app.evaluation.execution import measure_engine
 from app.adaptive.experience import public_key, verify_statement
 from app.adaptive.keyring import load_history
 
@@ -55,12 +57,16 @@ def holdout_statement(*, owner, version, proposal, corpus, engine_revision, cust
         raise ValueError("invalid holdout version")
     if not isinstance(engine_revision, str) or not REVISION.fullmatch(engine_revision):
         raise ValueError("pinned engine revision required")
-    statement = {"type": "repolens-adaptive-final-holdout/1", "owner": owner,
+    engine = measure_engine()
+    if len(engine_revision) == 64 and engine_revision != engine["identity"]:
+        raise ValueError("Measured engine revision mismatch")
+    statement = {"type": "repolens-adaptive-final-holdout/2", "owner": owner,
+            "execution": engine,
             "version": version, "proposal": proposal, "corpus": corpus,
             "engine_revision": engine_revision, "custody_evidence": custody_evidence}
     if snapshot_digest is not None:
         _check_hex(snapshot_digest)
-        statement["type"] = "repolens-adaptive-snapshot-holdout/1"
+        statement["type"] = "repolens-adaptive-snapshot-holdout/2"
         statement["snapshot_digest"] = snapshot_digest
     return statement
 
@@ -111,19 +117,15 @@ def commit_holdout(knowledge, *, version, proposal, corpus, engine_revision,
         return identity
 
 
-def _metrics(rule, examples):
-    if rule is None:
-        metrics = {"tp": 0, "fp": 0,
-                   "tn": sum(e.label == "negative" for e in examples),
-                   "fn": sum(e.label == "positive" for e in examples),
-                   "ambiguous_matches": 0}
-    else:
-        metrics = assess(rule, examples)
-    tp, fp, fn = (metrics[k] for k in ("tp", "fp", "fn"))
-    def ratio(numerator, denominator):
-        return numerator / denominator if denominator else None
-    return {**metrics, "precision": ratio(tp, tp+fp), "recall": ratio(tp, tp+fn),
-            "f1": ratio(2*tp, 2*tp+fp+fn)}
+def _prior_reviews(knowledge):
+    # Include earlier experiments for this owner, not just the active proposal.
+    limit = 2 * MAX_EXAMPLES * MAX_RULES
+    rows = knowledge.db.execute(
+        "SELECT o.payload FROM observations o JOIN registry_experiments e ON e.scope=o.scope "
+        "WHERE e.owner=? LIMIT ?", (knowledge.owner, limit + 1)).fetchall()
+    if len(rows) > limit:
+        raise ValueError("Review history exceeds evaluation budget")
+    return [_example(row[0]) for row in rows]
 
 
 def evaluate_holdout(knowledge, identity, examples, *, engine_revision, snapshots=None):
@@ -174,19 +176,28 @@ def evaluate_holdout(knowledge, identity, examples, *, engine_revision, snapshot
         for kind, value in sorted(keys):
             knowledge.db.execute("INSERT INTO registry_evidence VALUES (?,?,?,?,?)",
                 (knowledge.owner, kind, value, "validation", identity))
-        snapshot_result = score_snapshots(knowledge, statement, examples, snapshots) if snapshot_mode else None
+        prior = _prior_reviews(knowledge)
+        if snapshot_mode:
+            scores = score_snapshots(knowledge, statement, examples, snapshots, prior=prior)
+        else:
+            ids = {e.fact.identity for e in examples}
+            hits = {e.fact.identity for e in examples if rule.matches(e.fact)}
+            scores = {"evaluation_mode": "reviewed_facts_only",
+                      "enabled": _score(examples, hits, observed=ids, complete=True, prior=prior),
+                      "disabled": _score(examples, set(), observed=ids, complete=True, prior=prior)}
+        if measure_engine(refresh=True) != statement["execution"]:
+            raise ValueError("Holdout execution identity changed")
         report = {"classification": "ADVISORY_EVALUATION_ONLY",
             "commitment": identity, "version": statement["version"], "proposal": row[0],
-            "engine_revision": engine_revision, "corpus": row[1], "cases": len(examples),
+            "engine_revision": statement["execution"]["identity"], "execution": statement["execution"],
+            "declared_revision": engine_revision, "corpus": row[1], "cases": len(examples),
             "repositories": len({e.fact.repository for e in examples}),
-            "enabled": _metrics(rule, examples), "disabled": _metrics(None, examples),
             "unknown_facts": sum("unknown" in (e.fact.annotation, e.fact.returned) for e in examples),
             "explicit_unknown_abstentions": sum(rule.vocabulary in FLOW_VOCABULARIES
                 and "unknown" in (e.fact.annotation, e.fact.returned) for e in examples),
             "independence": "external_custody_not_verified",
-            "runtime_revision_attestation": "caller_supplied"}
-        if snapshot_result is not None:
-            report.update(snapshot_result)
+            "runtime_revision_attestation": "local_content_measurement"}
+        report.update(scores)
         report["report_digest"] = digest(report)
         knowledge.db.execute("UPDATE final_holdouts SET result=? WHERE owner=? AND id=?",
                              (canonical(report), knowledge.owner, identity))
@@ -195,11 +206,19 @@ def evaluate_holdout(knowledge, identity, examples, *, engine_revision, snapshot
 
 def read_holdout(knowledge, identity):
     _check_hex(identity)
-    row = knowledge.db.execute("SELECT result FROM final_holdouts WHERE owner=? AND id=?",
+    row = knowledge.db.execute("SELECT result, commitment FROM final_holdouts WHERE owner=? AND id=?",
                                 (knowledge.owner, identity)).fetchone()
     if row is None or row[0] is None:
         raise ValueError("final holdout result unavailable")
     report = json.loads(row[0])
+    signed = json.loads(row[1])
+    statement = signed["statement"]
+    if (verify_statement(_custodian(knowledge), statement, signed["signature"]) != identity
+            or not statement.get("execution") or report.get("execution") != statement["execution"]
+            or report.get("engine_revision") != statement["execution"]["identity"]
+            or report.get("declared_revision") != statement["engine_revision"]
+            or any(report.get(k) != statement[k] for k in ("version", "proposal", "corpus"))):
+        raise ValueError("final holdout execution mismatch")
     if report.get("commitment") != identity or digest({k: v for k, v in report.items() if k != "report_digest"}) != report.get("report_digest"):
         raise ValueError("final holdout report mismatch")
     return report

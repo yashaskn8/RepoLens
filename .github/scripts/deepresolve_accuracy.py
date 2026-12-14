@@ -1,6 +1,7 @@
 """Provision public Git objects, then score frozen data in a network namespace."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,74 @@ CORPORA = {
     "output-holdout-v1.json": "https://github.com/Textualize/rich.git",
 }
 MIN_CONFIRMED_POSITIVES = 3
+FROZEN = {
+    "v1.json": "90cbaeac1961cf7f18931d3ddcbefcfba32f7df2ea78edcf432810a659914a3e",
+    "holdout-v1.json": "59484f33e21ced71ef4e6226fe98aa93fa02f280715185a65f504c6b73c4cdd0",
+    "function-holdout-v1.json": "1a1f907eadfe22bd21117eca5c054abc136cd2e8d22227231cd0b2598e021277",
+    "output-holdout-v1.json": "dac01e38988cb7fa66ca3b2abe8f3e83cd0eeea62732f4249aa330143d40aa5f",
+}
+
+
+def _fingerprint(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _engine(root):
+    backend = root / "backend"
+    return _fingerprint({p.relative_to(backend).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                         for p in (backend / "app").rglob("*.py")})
+
+
+def _integrity(reports, manifests, execution):
+    """Bind paired observations to the frozen corpus before reducing private data."""
+    seen = set()
+    totals = {}
+    blocks = {"incomplete": 0, "unreviewed": 0, "duplicate_confirmations": 0}
+    if set(reports) != set(FROZEN):
+        raise ValueError("Missing historical corpus")
+    for name, report in reports.items():
+        raw = (manifests / name).read_bytes()
+        if (hashlib.sha256(raw).hexdigest() != FROZEN[name] or report["manifest_sha256"] != FROZEN[name]
+                or report["execution"] != execution):
+            raise ValueError("Historical input or runtime mismatch")
+        specs = [(case, side) for case in json.loads(raw)["cases"] for side in ("before", "fixed")]
+        rows = report["revisions"]
+        for (case, side), row in zip(specs, rows, strict=True):
+            key = (name, case["id"], side)
+            if (key in seen or row["id"] != case["id"] or row["variant"] != side
+                    or row["revision"] != case[side]):
+                raise ValueError("Missing, duplicate or substituted observation")
+            seen.add(key)
+            blocks["incomplete"] += int(row["observation_complete"] is not True or row["source_verified"] is not True)
+            blocks["unreviewed"] += row["unreviewed_confirmations"]
+            blocks["duplicate_confirmations"] += max(0, row["confirmed_match_count"] - 1)
+        positives = sum(r["variant"] == "before" and r["confirmed_match_count"] > 0 for r in rows)
+        metrics = report["metrics"]
+        if (positives != metrics["true_positives"] or len(specs)//2 - positives != metrics["false_negatives"]
+                or sum(r["static_confirmations"] for r in rows) - sum(
+                    r["confirmed_match_count"] for r in rows if r["variant"] == "before") != metrics["false_positives"]):
+            raise ValueError("Historical counts disagree with observations")
+        totals[name] = {key: metrics[key] for key in ("true_positives", "false_positives", "false_negatives",
+                        "abstentions", "matching_conditional_revisions", "hard_safety_violations")}
+    return {"execution": execution, "manifests": FROZEN, "observations": len(seen), "blockers": blocks,
+            "results_sha256": _fingerprint(reports), "counts_sha256": _fingerprint(totals)}
+
+
+def release_decision(report, root):
+    """Aggregate thresholds alone cannot authorize a release."""
+    result = functional_gate(report)
+    audit = report.get("accuracy_integrity", {})
+    execution = audit.get("execution", {})
+    blocks = audit.get("blockers", {})
+    verified = (audit.get("manifests") == FROZEN and audit.get("observations") == 18
+                and audit.get("counts_sha256") == _fingerprint(report["accuracy"])
+                and execution.get("engine") == _engine(root)
+                and execution.get("identity") == _fingerprint({k: v for k, v in execution.items() if k != "identity"})
+                and set(blocks) == {"incomplete", "unreviewed", "duplicate_confirmations"}
+                and all(type(v) is int and v == 0 for v in blocks.values()))
+    if not verified:
+        result.update(confirmed_precision=None, confirmed_recall=None, passed=False)
+    return {**result, "observation_integrity": verified, "blockers": blocks}
 
 
 def functional_gate(report):
@@ -65,6 +134,11 @@ def score(root, storage, output):
 
     sys.path.insert(0, str(root / "backend"))
     from app.benchmarks.causal_history import evaluate, investigate_revision, score_case
+    from app.evaluation.execution import measure_engine
+
+    execution = measure_engine()
+    if execution["engine"] != _engine(root):
+        raise ValueError("Executing engine differs from qualification root")
 
     attempts = []
 
@@ -88,7 +162,10 @@ def score(root, storage, output):
         for variant in ("before", "fixed"):
             result, duration = investigate_revision(storage / "function-holdout-v1", manifest["repository"], case[variant])
             history.append(score_case(case, variant, result, duration))
-    evidence = {"benchmarks": reports, "unscoped_streamlink": history, "monitored_inference_attempts": len(attempts)}
+    if measure_engine(refresh=True) != execution:
+        raise ValueError("Candidate changed during execution")
+    evidence = {"benchmarks": reports, "unscoped_streamlink": history, "monitored_inference_attempts": len(attempts),
+                "integrity": _integrity(reports, manifests, execution)}
     output.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
     assert not attempts and all(report["metrics"]["hard_safety_violations"] == 0 for report in reports.values())
     assert all(report["metrics"]["source_verification_coverage"] == 1 for report in reports.values())
@@ -105,7 +182,7 @@ if __name__ == "__main__":
     parser.add_argument("--release-report", type=Path)
     args = parser.parse_args()
     if args.release_report:
-        result = functional_gate(json.loads(args.release_report.read_text()))
+        result = release_decision(json.loads(args.release_report.read_text()), (args.root or Path.cwd()).resolve())
         (args.release_report.parent / "functional-gate.json").write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result))
         sys.exit(0 if result["passed"] else 1)

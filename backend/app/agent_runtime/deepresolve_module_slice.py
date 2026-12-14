@@ -21,11 +21,268 @@ def valid_path(path):
         r"(?:[A-Za-z_][A-Za-z0-9_]*/){0,7}[A-Za-z_][A-Za-z0-9_]*\.py", path))
 
 
+def resolve_repository_module(name, caller, present, inert):
+    """Resolve one unambiguous repository-root module or ordinary package."""
+    dots = len(name) - len(name.lstrip('.'))
+    parts = name[dots:].split('.')
+    if not all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', p) for p in parts):
+        raise Unsupported()
+    if dots:
+        package = caller.split('/')[:-1]
+        if dots > len(package):
+            raise Unsupported()
+        parts = package[:len(package) - dots + 1] + parts
+    if not 1 <= len(parts) <= 8:
+        raise Unsupported()
+    base = '/'.join(parts)
+    candidates = [path for path in (base + '.py', base + '/__init__.py') if present(path)]
+    if len(candidates) != 1:
+        raise Unsupported()
+    for i in range(1, len(parts)):
+        parent = '/'.join(parts[:i])
+        init = parent + '/__init__.py'
+        if present(parent + '.py') or not present(init) or not inert(init):
+            raise Unsupported()
+    return candidates[0]
+
+
 @dataclass(frozen=True, order=True)
 class ModuleSite:
     path: str
     line: int
     context: tuple[tuple[str, int, int], ...] = ()
+
+
+def link_imported_calls(entry, tree, paths, load):
+    """Give an attested, passive helper module a separate lexical namespace.
+
+    This is a projection for the two existing replays. No import is executed.
+    Only one flat dependency is admitted. Virtual line numbers are reversible,
+    so traces from different files cannot accidentally alias one another.
+    """
+    import sys
+    from copy import deepcopy
+    from types import CodeType
+
+    from app.agent_runtime.deepresolve_function_scope import (
+        ANNOTATION_NAMES, MAX_MODULE_NODES, ModuleBindings, closed_functions,
+    )
+
+    if not valid_path(entry) or "/" in entry or entry not in paths:
+        return None
+    imports = [s for s in tree.body if isinstance(s, (ast.Import, ast.ImportFrom))
+               and not (isinstance(s, ast.ImportFrom) and not s.level and s.module == "__future__")]
+    if len(imports) != 1 or not closed_functions(tree):
+        return None
+    statement, = imports
+    if len(statement.names) != 1 or getattr(statement, "level", 0):
+        return None
+    alias, = statement.names
+    direct = isinstance(statement, ast.ImportFrom)
+    name = statement.module if direct else alias.name
+    if not name or "." in name or name in sys.stdlib_module_names:
+        return None
+    dep = resolve_repository_module(name, entry, paths.__contains__, lambda _: False)
+    if dep == entry or dep != name + ".py":
+        return None
+    other = load(dep)
+    if other is None or not all(getattr(t, "_source_sha256", None) for t in (tree, other)):
+        return None
+    exports = closed_functions(other)
+    if not exports or direct and alias.name not in exports:
+        return None
+    if any(isinstance(s, ast.Import) or isinstance(s, ast.ImportFrom) and (s.level or s.module != "__future__")
+           for s in other.body):
+        return None
+    # A generated name must not collide with a parameter, binding or lookup.
+    bound = alias.asname or alias.name
+    prefix = "_linked_"
+    budget = MAX_MODULE_NODES
+    for unit in tree, other:
+        symbols = ModuleBindings()
+        symbols.visit(unit)
+        if symbols.names & (ANNOTATION_NAMES | {"len", "range"}):
+            return None  # Projecting functions must not erase a shadowing module binding.
+        for node in ast.walk(unit):
+            budget -= 1
+            if budget < 0 or any(isinstance(value, str) and value.startswith(prefix)
+                                 for _, value in ast.iter_fields(node)):
+                return None
+    offset = max(n.end_lineno for n in tree.body)
+    linked = deepcopy(tree)
+    helpers = deepcopy(other)
+    names = {key: prefix + key for key in exports}
+    entered = False
+    for unit, dependency in ((linked, False), (helpers, True)):
+        # CPython decides local vs global over the entire lexical scope, even
+        # for assignments after a return. Do not resolve a local as an import.
+        code = compile(unit, "<attested-module>", "exec", dont_inherit=True, optimize=0)
+        scopes = {c.co_firstlineno: c for c in code.co_consts if isinstance(c, CodeType)}
+        for fn in closed_functions(unit).values():
+            scope = scopes.get(fn.lineno)
+            if scope is None or scope.co_name != fn.name or scope.co_freevars or scope.co_cellvars:
+                return None
+            local = set(scope.co_varnames)
+            if dependency:
+                # A free name in the helper may never be captured from the caller.
+                if set(scope.co_names) - names.keys() - {"len", "range"}:
+                    return None
+                fn.name = names[fn.name]
+            for node in ast.walk(fn):
+                if not isinstance(node, ast.Call):
+                    continue
+                callee = node.func
+                if isinstance(callee, ast.Name) and callee.id not in local:
+                    if dependency and callee.id in names:
+                        callee.id = names[callee.id]
+                    elif not dependency and direct and callee.id == bound:
+                        callee.id = names[alias.name]
+                        entered = True
+                elif (not dependency and not direct and isinstance(callee, ast.Attribute)
+                      and isinstance(callee.value, ast.Name) and callee.value.id == bound
+                      and bound not in local and callee.attr in names):
+                    node.func = ast.copy_location(ast.Name(id=names[callee.attr], ctx=ast.Load()), callee)
+                    entered = True
+    if not entered:
+        return None
+    ast.increment_lineno(helpers, offset)
+    linked.body.extend(fn for fn in helpers.body if isinstance(fn, ast.FunctionDef))
+    return linked, dep, other, statement.lineno, offset
+
+
+def _identity_provider(tree, exported):
+    """Prove an identity return, or a fresh NullTranslations default.
+
+    Invalidating the lookup, changing the catalog or introducing an arbitrary
+    top-level call invalidates the summary. The wrapper is never executed.
+    """
+    from app.agent_runtime.deepresolve_numeric_witness import _declarations
+    from app.agent_runtime.deepresolve_output import _compiles
+    from app.agent_runtime.deepresolve_function_scope import passive_signature
+
+    if not _compiles(tree):
+        return None
+    declarations = _declarations(tree)
+    if declarations.keys() & {"*", "AttributeError", "KeyError", "__builtins__"}:
+        return None
+    local, catalog, functions = {}, {}, {}
+    seen = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            names = [a.asname or a.name.split(".")[0] for a in stmt.names]
+        elif isinstance(stmt, ast.FunctionDef) and not stmt.decorator_list and passive_signature(stmt):
+            names = [stmt.name]
+            functions[stmt.name] = stmt
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) != 1:
+                return None
+            target = stmt.targets[0] if isinstance(stmt, ast.Assign) else stmt.target
+            if not isinstance(target, ast.Name):
+                return None
+            names = [target.id]
+            expr = stmt.value
+            if isinstance(expr, ast.Dict) and len(expr.keys) == 1 and ast.literal_eval(expr.keys[0]) is None:
+                factory, = expr.values
+                expect, table = "gettext.NullTranslations", catalog
+            elif isinstance(expr, ast.Call):
+                factory, expect, table = expr, "threading.local", local
+            else:
+                ast.literal_eval(expr)
+                factory = None
+            if factory:
+                if not isinstance(factory, ast.Call) or factory.args or factory.keywords:
+                    return None
+                obj = factory.func
+                key = obj.value if isinstance(obj, ast.Attribute) else obj
+                if not isinstance(key, ast.Name) or key.id not in seen:
+                    return None
+                kind, binding = declarations.get(key.id, (None, None))
+                if isinstance(obj, ast.Attribute) and binding:
+                    binding = f"{binding}.{obj.attr}"
+                if kind != "symbol" or binding != expect:
+                    return None
+                table[target.id] = stmt.lineno
+        else:
+            return None
+        if seen.intersection(names) or len(set(names)) != len(names):
+            return None
+        seen.update(names)
+
+    def body(fn, argc):
+        args = fn.args
+        if (len(args.args) != argc or args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg
+                or args.defaults or getattr(fn, "type_params", ())):
+            raise Unsupported()
+        statement, = fn.body[1:] if ast.get_docstring(fn) is not None else fn.body
+        return statement
+
+    fn = functions[exported]
+    target = body(fn, 1)
+    param = fn.args.args[0].arg
+    if not isinstance(target, ast.Return):
+        return None
+    call = target.value
+    if isinstance(call, ast.Name) and call.id == param:
+        return [target.lineno]
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "gettext"
+            and not call.keywords and len(call.args) == 1 and isinstance(call.args[0], ast.Name)
+            and call.args[0].id == param):
+        return None
+    get = call.func.value
+    if (not isinstance(get, ast.Call) or get.args or get.keywords or not isinstance(get.func, ast.Name)
+            or get.func.id == param):
+        return None
+    lookup = body(functions[get.func.id], 0)
+    if not isinstance(lookup, ast.Try) or lookup.finalbody or lookup.orelse:
+        return None
+    handler, = lookup.handlers
+    read, = lookup.body
+    fallback, = handler.body
+    if (not isinstance(handler.type, ast.Tuple) or handler.name
+            or not all(isinstance(e, ast.Name) for e in handler.type.elts)
+            or {e.id for e in handler.type.elts} != {"KeyError", "AttributeError"}
+            or not all(isinstance(s, ast.Return) and isinstance(s.value, ast.Subscript)
+                       and isinstance(s.value.value, ast.Name) for s in (read, fallback))):
+        return None
+    selector = read.value.slice
+    if (not isinstance(selector, ast.Attribute) or selector.attr.startswith("_")
+            or not isinstance(selector.value, ast.Name) or selector.value.id not in local
+            or read.value.value.id != fallback.value.value.id or fallback.value.value.id not in catalog
+            or ast.literal_eval(fallback.value.slice) is not None):
+        return None
+    return [target.lineno, read.lineno, fallback.lineno,
+            local[selector.value.id], catalog[fallback.value.value.id]]
+
+
+def identity_summary(entry, tree, wrapper, present, load):
+    """Resolve an exact imported return-value identity in the same snapshot."""
+    from app.graph.imports import python_module_paths
+    from app.agent_runtime.deepresolve_numeric_witness import _declarations
+
+    try:
+        if not valid_path(entry) or _declarations(tree).get(wrapper, ("",))[0] != "symbol":
+            return None
+        (stmt, alias), = [(s, a) for s in tree.body if isinstance(s, ast.ImportFrom) and s.module
+                          for a in s.names if (a.asname or a.name) == wrapper]
+        if "." in stmt.module or stmt.level > 1:
+            return None
+        module = "." * stmt.level + stmt.module
+        if stmt.level and not present(entry.rsplit("/", 1)[0]+"/__init__.py"):
+            return None
+        path, = (p for p in python_module_paths(module, entry) if valid_path(p) and present(p))
+        if path == entry or path.endswith("/__init__.py"):
+            return None
+        other = load(path)
+        if not getattr(other, "_source_sha256", None):
+            return None
+        sites = _identity_provider(other, alias.name)
+        if sites:
+            return dict(path=path, sha256=other._source_sha256, binding=stmt.lineno, lines=sites)
+    except (Unsupported, SyntaxError, LookupError, TypeError, ValueError, RecursionError, OverflowError):
+        return None
+    return None
 
 
 def cross_module_slice(entry, anchor, *, load, exists):
@@ -107,29 +364,7 @@ def cross_module_slice(entry, anchor, *, load, exists):
 
     def resolve(name, caller):
         tick()
-        dots = len(name) - len(name.lstrip('.'))
-        parts = name[dots:].split('.')
-        if not all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', p) for p in parts):
-            raise Unsupported()
-        if dots:
-            package = caller.split('/')[:-1]
-            if dots > len(package):
-                raise Unsupported()
-            parts = package[:len(package) - dots + 1] + parts
-        if not 1 <= len(parts) <= 8:
-            raise Unsupported()
-        base = '/'.join(parts)
-        candidates = [path for path in (base + '.py', base + '/__init__.py') if present(path)]
-        if len(candidates) != 1:
-            raise Unsupported()
-        # Only ordinary packages with inert initializers; namespace and
-        # shadowed packages are intentionally unsupported.
-        for i in range(1, len(parts)):
-            parent = '/'.join(parts[:i])
-            init = parent + '/__init__.py'
-            if present(parent + '.py') or not present(init) or module(init):
-                raise Unsupported()
-        return candidates[0]
+        return resolve_repository_module(name, caller, present, lambda path: not module(path))
 
     def follow(path, name, member, context, visited=()):
         tick()

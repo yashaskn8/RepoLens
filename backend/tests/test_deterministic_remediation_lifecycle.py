@@ -5,6 +5,7 @@ Only repository acquisition is substituted; actual durable lease, result
 publication, research, planning, patching and verification are exercised.
 """
 import hashlib
+from importlib.metadata import version
 import os
 from pathlib import Path
 import shutil
@@ -55,11 +56,21 @@ async def test_authenticated_deterministic_queued_remediation(tmp_path, monkeypa
     repo.mkdir()
     source = repo / "main.py"
     source.write_bytes(b"import asyncio\nimport time\n\nasync def run():\n    time.sleep(1)\n")
+    # Keep the original undecorated service under test. A separate API
+    # entry point calls it and supplies a real dependency for offline review.
+    api = repo / "api.py"
+    api.write_bytes(
+        b"from fastapi import FastAPI\nfrom main import run\n\napp = FastAPI()\n\n"
+        b"@app.get('/run')\nasync def handle_request():\n    await run()\n    return {'done': True}\n"
+    )
+    inventory = repo / "requirements.txt"
+    inventory.write_text(f"fastapi=={version('fastapi')}\n", encoding="utf-8")
     schema = repo / "openapi.yaml"
     schema.write_bytes(b"openapi: 3.1.0\ncomponents:\n  schemas:\n    Credential:\n      properties:\n        credentialId: { type: [string, 'null'] }\n")
     mutable = repo / "mutable.py"
     mutable.write_bytes(b"def collect(items=[]):\n    items.append(1)\n    return items\n")
-    before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (source, schema, mutable)}
+    tracked = (source, schema, mutable, inventory, api)
+    before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
     env = safe_git_environment()
     def git(*args):
         return subprocess.check_output(["git", "-C", str(repo), *args], env=env, text=True, timeout=30).strip()
@@ -138,7 +149,11 @@ async def test_authenticated_deterministic_queued_remediation(tmp_path, monkeypa
             proposal = results["patch"]["proposal"]
             assert proposal["finding_id"] == finding_id
             assert "+    await asyncio.sleep(1)" in proposal["unified_diff"]
-            assert results["patch"]["machine_verdict"] == "NEEDS_REVIEW"
+            verification = results["patch"]["verification_result"]
+            assert results["patch"]["machine_verdict"] == "NEEDS_REVIEW", [
+                (check["check_name"], check["status"], check["details"])
+                for check in verification["checks"] if not check["passed"]
+            ]
             assert results["patch"]["verification_result"]["status"] in ("PASSED", "NEEDS_REVIEW")
             with TestingSessionLocal() as db:
                 saved = db.get(PatchModel, proposal["id"])
@@ -175,7 +190,7 @@ async def test_authenticated_deterministic_queued_remediation(tmp_path, monkeypa
             assert client.post(f"/api/v1/patches/{child['id']}/revise",
                 json={"user_feedback": "preserve-explicit-none"}).status_code == 400
             assert not attempts
-            assert before == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (source, schema, mutable)}
+            assert before == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
             assert git("rev-parse", "HEAD") == revision
     finally:
         for workspace in workspaces:

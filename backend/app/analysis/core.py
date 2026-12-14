@@ -7,7 +7,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from app.analysis.python_correctness import python_correctness_findings
+from app.analysis.python_correctness import asyncio_import_available, python_correctness_findings, source_tree
 from app.analysis.python_coroutine_flow import cross_file_coroutine_findings
 from app.analysis.schemas import ScannerResult, StaticFinding, ToolStatus
 from app.ingestion.attestation import match_attested_bytes
@@ -680,7 +680,7 @@ def _load_attested_python_ast(
     if text.encode("utf-8") != attested_bytes:
         return None
     try:
-        return ast.parse(text)
+        return source_tree(text)
     except (SyntaxError, ValueError, RecursionError):
         return None
 
@@ -762,32 +762,14 @@ def analyze_core_repository(
         except Exception:
             pass
 
-    findings: list[StaticFinding] = []
-    attested_py_paths: list[str] = []
-    seed_trees: dict[str, ast.Module] = {}
-    for path, text, source_is_attested in contents:
-        check_stop_requested()
-        if Path(path).suffix.lower() == ".py":
-            try:
-                tree = ast.parse(text)
-            except (SyntaxError, ValueError, RecursionError):
-                tree = None
-            if tree is not None:
-                findings.extend(_authorization_header_findings(path, text, tree, gateway_auth_visible=gateway_auth_visible))
-                findings.extend(_python_taint_flow_findings(path, tree))
-                if source_is_attested:
-                    findings.extend(python_correctness_findings(path, tree))
-                    attested_py_paths.append(path)
-                    if len(seed_trees) < _CROSS_FILE_LRU_CAPACITY:
-                        seed_trees[path] = tree
-        findings.extend(_hardcoded_credential_findings(path, text))
-
     # Cross-file resolution: sound whenever full path visibility exists (untruncated manifest
     # OR complete PersistentIndex inventory). Uses bounded LRU AST loading so >128 modules
     # and cross-manifest targets resolve without unbounded memory.
     index_complete = bool(
         persistent_index is not None
         and getattr(persistent_index, "stats", {}).get("inventory_complete") is True
+        and persistent_index.repository_url == manifest.repository_url
+        and persistent_index.commit_sha == (manifest.commit_sha or manifest.commit_hash)
     )
     cross_file_known_paths: set[str] | None = None
     indexed_py_blobs: dict[str, tuple[str, int]] = {}
@@ -809,6 +791,27 @@ def analyze_core_repository(
                     indexed_py_blobs[norm] = (idx_entry.object_id, idx_entry.size_bytes)
         except Exception:
             cross_file_known_paths = None
+
+    findings: list[StaticFinding] = []
+    attested_py_paths: list[str] = []
+    seed_trees: dict[str, ast.Module] = {}
+    stdlib_asyncio = bool(cross_file_known_paths) and asyncio_import_available(cross_file_known_paths)
+    for path, text, source_is_attested in contents:
+        check_stop_requested()
+        if Path(path).suffix.lower() == ".py":
+            try:
+                tree = source_tree(text)
+            except (SyntaxError, ValueError, RecursionError):
+                tree = None
+            if tree is not None:
+                findings.extend(_authorization_header_findings(path, text, tree, gateway_auth_visible=gateway_auth_visible))
+                findings.extend(_python_taint_flow_findings(path, tree))
+                if source_is_attested:
+                    findings.extend(python_correctness_findings(path, tree, stdlib_asyncio=stdlib_asyncio))
+                    attested_py_paths.append(path)
+                    if len(seed_trees) < _CROSS_FILE_LRU_CAPACITY:
+                        seed_trees[path] = tree
+        findings.extend(_hardcoded_credential_findings(path, text))
 
     if cross_file_known_paths is not None and len(cross_file_known_paths) > 1 and attested_py_paths:
         def _demand_load_module(rel_path: str) -> ast.Module | None:
@@ -839,6 +842,7 @@ def analyze_core_repository(
                 module_loader=_demand_load_module,
                 caller_paths=attested_py_paths,
                 max_loaded_modules=_CROSS_FILE_LRU_CAPACITY,
+                include_documented_calls=True,
             )
         )
     deduplicated = {

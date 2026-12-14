@@ -30,6 +30,9 @@ from app.schemas.evidence import Evidence
 from app.schemas.finding import Finding
 
 
+pytestmark = pytest.mark.usefixtures("isolated_finding_lineage")
+
+
 # =========================================================================
 # 1. Conditional Escalation Rules Tests
 # =========================================================================

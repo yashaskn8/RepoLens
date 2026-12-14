@@ -1,0 +1,89 @@
+{
+  "version": 2,
+  "scope": "public development cases only, full Git snapshots, one isolated scan per side",
+  "repository": "https://github.com/TheAlgorithms/Python.git",
+  "supersedes_result_sha256": "559508f70bf5a0b4c4acbbf15b52d2bff0a372137f7730e366bbf744918e7dec",
+  "change": "Only the search pair changes. Its previous parent already contained the corrected loop. Version 1 remains historical evidence.",
+  "cases": [
+    {
+      "path": "data_structures/binary_tree/maximum_fenwick_tree.py",
+      "original": {
+        "commit": "0465a5f6e47a1b6e743e4ef61283bb2159d5c892",
+        "tree": "7ded4efc36f5f54c2130c7995da84d0482e68986",
+        "blob": "84967a70cc73f0b9414924b8adb780d4c2625941"
+      },
+      "corrected": {
+        "commit": "875082adbcc8a197fe98e948df57194ee8a78e6d",
+        "tree": "2d176f64bf86ffaaaaee34f0b80abdec62bb1753",
+        "blob": "fd6351e288dd872e842c08d854d02e5f3d382cff"
+      },
+      "obligation": "DOCUMENTED_RANGE_REDUCTION",
+      "observation_line": 108,
+      "cause_line": 84
+    },
+    {
+      "path": "backtracking/all_combinations.py",
+      "original": {
+        "commit": "4151a13b57fbd881d3fce3bb61101fe58ad541ae",
+        "tree": "f1a5c1d05ca059ad7cb2942969973a9ebd1f238d",
+        "blob": "ecbcc5882ec1a36f7837ae664fb6b20d56bac383"
+      },
+      "corrected": {
+        "commit": "050b2a6e2cf0e474b75cf48abe4aa134b97643e4",
+        "tree": "efa00ef95a3cdaac20b8c3bf17ba0596be6ea006",
+        "blob": "407304948c397a9e77a56b6c56c9cde3e0eb6f36"
+      },
+      "obligation": "UNBOUNDED_RECURSIVE_PATH",
+      "observation_line": 58,
+      "cause_line": 58
+    },
+    {
+      "path": "strings/boyer_moore_search.py",
+      "original": {
+        "commit": "3206395daf62db8e2eb9a223e0e71440c97bdec2",
+        "tree": "e20880f0df3cf8264b18b5d246b6772cdac2e49c",
+        "blob": "ad14a504f792187562d22b03e55d7d5b3576942d"
+      },
+      "corrected": {
+        "commit": "7a924bb5fc2d80b673962712876117af2cff04cb",
+        "tree": "90ea0945516a997ffc0ed766e1923db74aa1e1f1",
+        "blob": "3783c4bfe35cccde949f58e378ba9aefc4a39f9e"
+      },
+      "obligation": "ITERATOR_OVERWRITES_UPDATE",
+      "observation_line": 95,
+      "cause_line": 95
+    },
+    {
+      "path": "maths/least_common_multiple.py",
+      "original": {
+        "commit": "d9027b034699aa60f3e89e1344211b686274af27",
+        "tree": "908fa9972fc66d1305a9084e442a843172d18326",
+        "blob": "9de815ac85bd4ea3d69b59c1709f4dbf0f032c76"
+      },
+      "corrected": {
+        "commit": "4aca14b650a238e4906c3d753b075cc324774e67",
+        "tree": "7cf69b3266f580be004dc38226b89da0ac199134",
+        "blob": "562aa66ecfe75d3dde1b3e46a9d1884e177783b7"
+      },
+      "obligation": "INTEGER_REDUCTION_BOUNDARY",
+      "observation_line": 20,
+      "cause_line": 20
+    },
+    {
+      "path": "linear_algebra/src/polynom_for_points.py",
+      "original": {
+        "commit": "7a924bb5fc2d80b673962712876117af2cff04cb",
+        "tree": "90ea0945516a997ffc0ed766e1923db74aa1e1f1",
+        "blob": "452f3edd4aee609a4bd5e252eb0718de7239e497"
+      },
+      "corrected": {
+        "commit": "4419a027efe8fe5d193d9322631228a101362e63",
+        "tree": "34aed513f50430ca50de8cb1a90a8d8a669a394b",
+        "blob": "cb7535668e893b382cfe2b5ac663a41fa50ea55b"
+      },
+      "obligation": "DOCUMENTED_POLYNOMIAL_INTERPOLATION",
+      "observation_line": 68,
+      "cause_line": 68
+    }
+  ]
+}

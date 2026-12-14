@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "repository": "https://github.com/streamlink/streamlink.git",
+  "scope": "Independent published correctness fixes first evaluated after function-scope implementation. Claims are scored only in each annotated source range.",
+  "cases": [
+    {
+      "id": "streamlink-progress-zero-elapsed",
+      "upstream": "https://github.com/streamlink/streamlink/pull/6498",
+      "before": "90d1095eedf99ee2080c6c52a062936fe0de4c02",
+      "fixed": "d56f3ece1d91b88209f3461ddae017a66c630863",
+      "path": "src/streamlink_cli/utils/progress.py",
+      "function": "update",
+      "before_lines": [288, 288],
+      "fixed_lines": [283, 288],
+      "cause_code": "ZERO_DIVISOR",
+      "condition": "The current timestamp equals the oldest qualifying history timestamp."
+    },
+    {
+      "id": "streamlink-close-before-open",
+      "upstream": "https://github.com/streamlink/streamlink/pull/7146",
+      "before": "1bb677ec80b370f9e5c21e00e0a40f9c1534f361",
+      "fixed": "6a5c4971551d1bddf6fd806c0595408010b5e7e6",
+      "path": "src/streamlink/stream/segmented/segmented.py",
+      "function": "close",
+      "before_lines": [335, 337],
+      "fixed_lines": [341, 346],
+      "cause_code": "RESOURCE_CLOSE_BEFORE_OPEN",
+      "condition": "Closing a reader before open propagates shutdown to workers and a buffer that did not start."
+    }
+  ]
+}

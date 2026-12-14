@@ -25,7 +25,7 @@ from app.artifacts.lifecycle import ArtifactPublicationIntentReconciler
 from app.artifacts.store import LocalArtifactStore
 from app.core import config
 from app.core.database import get_db
-from app.execution import application, context, dispatcher, isolated_scan, worker_admission_socket
+from app.execution import application, context, cooperative, dispatcher, isolated_scan, worker_admission_socket
 from app.execution.snapshot_handoff import identity, publish_snapshot
 from app.execution.worker_admission import WorkerAdmission, receipt_payload
 from app.execution.worker_contracts import WorkerIdentity, WorkerRequest
@@ -129,6 +129,7 @@ def test_postgres_signed_scan_lifecycle(tmp_path, monkeypatch, deterministic_set
 
         # psycopg requires a selector loop on Windows, including the nested scan loop.
         monkeypatch.setattr(dispatcher, "asyncio", DispatcherAsyncio())
+        monkeypatch.setattr(cooperative, "asyncio", DispatcherAsyncio())
 
     controls = {"memory_limit": 1024**3, "host_pid_limit": 256, "cpu_quota": 1000, "cpu_period": 1000,
                 "network_policy_sha256": "a" * 64}

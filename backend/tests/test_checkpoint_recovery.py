@@ -611,6 +611,7 @@ def test_production_checkpoint_operator_entrypoint():
         pytest.skip("TEST_POSTGRES_URL is not configured")
     env = {**os.environ,
            "ENVIRONMENT": "production",
+           "AI_EXECUTION_MODE": "DETERMINISTIC", "LOCAL_LLM_ENABLED": "false", "LOCAL_EMBEDDING_ENABLED": "false",
            "DATABASE_URL": url,
            "CHECKPOINT_DATABASE_URL": url,
            "CHECKPOINT_BACKEND": "POSTGRES",

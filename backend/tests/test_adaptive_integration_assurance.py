@@ -359,6 +359,9 @@ async def test_active_scan_pipeline_advisory_cache_presentation_and_fail_closed(
             assert bad_view["status"] == "unavailable"
             assert bad_view["classification"] == "ADVISORY_ONLY"
     finally:
+        # TestClient shutdown can repopulate Settings before pytest restores
+        # the environment. Restore this test's overrides before clearing it.
+        monkeypatch.undo()
         get_settings.cache_clear()
 
 

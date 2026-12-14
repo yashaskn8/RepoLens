@@ -8,6 +8,7 @@ import ast
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -15,8 +16,15 @@ MAX_STATES = 48
 MAX_GOALS = 8
 MAX_EXPR = 512
 MAX_CONSTRAINTS = 16
-OPS = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.FloorDiv: 'div', ast.Mod: 'mod'}
+OUTCOMES = {'SAT', 'UNSAT', 'UNKNOWN', 'SOLVER_TIMEOUT', 'RESOURCE_LIMIT', 'INVALID_CONSTRAINT', 'INVALID_MODEL'}
+OPS = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*'}
 COMPARE = {ast.Eq: '=', ast.NotEq: '=', ast.Lt: '<', ast.LtE: '<=', ast.Gt: '>', ast.GtE: '>='}
+# Match only the generated division terms with a single input dividend.
+DIVMOD_EQUALITY = re.compile(
+    r'\(= (?P<negated>\(- )?\((?P<operation>div|mod) '
+    r'(?P<dividend>v[01]|\(- v[01]\)) (?P<divisor>[1-9][0-9]*)\)(?(negated)\)) '
+    r'(?P<value>[0-9]+|\(- [0-9]+\))\)'
+)
 
 
 def form(op, *args):
@@ -26,29 +34,131 @@ def form(op, *args):
     return result if len(result) <= MAX_EXPR else None
 
 
-def integer(node, env):
+def literal(node):
+    sign = 1
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        sign = -1 if isinstance(node.op, ast.USub) else 1
+        node = node.operand
     if isinstance(node, ast.Constant) and type(node.value) is int and abs(node.value) <= 1_000_000:
-        return str(node.value) if node.value >= 0 else form('-', str(-node.value))
+        return sign * node.value
+    return None
+
+
+def numeral(value):
+    return str(value) if value >= 0 else form('-', str(-value))
+
+
+def divmod_equality(dividend, divisor, quotient, remainder):
+    if not (0 <= remainder < divisor if divisor > 0 else divisor < remainder <= 0):
+        return '(= 0 1)'
+    return form('=', dividend, form('+', form('*', numeral(divisor), numeral(quotient)), numeral(remainder)))
+
+
+def merge_divmod_equalities(rows):
+    """Join equivalent constant div/mod facts emitted on separate path edges."""
+    pairs = {}
+    for index, row in enumerate(rows):
+        match = DIVMOD_EQUALITY.fullmatch(row)
+        if match is None:
+            continue
+        sign, operation, dividend, divisor, value = match.groups()
+        negative_divisor = dividend.startswith('(- ')
+        if bool(sign) != (negative_divisor and operation == 'mod'):
+            continue
+        if negative_divisor:
+            dividend = dividend[3:-1]
+        divisor = int(divisor) * (-1 if negative_divisor else 1)
+        value = -int(value[3:-1]) if value.startswith('(- ') else int(value)
+        pairs.setdefault((dividend, divisor), {}).setdefault(operation, (index, value))
+
+    replacements = {}
+    for (dividend, divisor), pair in pairs.items():
+        if not {'div', 'mod'} <= pair.keys():
+            continue
+        quotient_index, quotient = pair['div']
+        remainder_index, remainder = pair['mod']
+        replacements[min(quotient_index, remainder_index)] = divmod_equality(dividend, divisor, quotient, remainder)
+        replacements[max(quotient_index, remainder_index)] = None
+    return tuple(term for index, row in enumerate(rows) if (term := replacements.get(index, row)) is not None)
+
+
+def integer(node, env):
+    value = literal(node)
+    if value is not None:
+        return numeral(value)
     if isinstance(node, ast.Name):
         return env.get(node.id)
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
         expr = integer(node.operand, env)
         return form('-', expr) if isinstance(node.op, ast.USub) else expr
-    if isinstance(node, ast.BinOp) and type(node.op) in OPS:
-        # Python integer floor division and modulo match SMT-LIB semantics
-        # for positive divisors. Other divisors/float arithmetic abstain.
-        if isinstance(node.op, (ast.FloorDiv, ast.Mod)) and not (
-                isinstance(node.right, ast.Constant) and type(node.right.value) is int and node.right.value > 0):
-            return None
-        return form(OPS[type(node.op)], integer(node.left, env), integer(node.right, env))
+    if isinstance(node, ast.BinOp):
+        if type(node.op) in OPS:
+            return form(OPS[type(node.op)], integer(node.left, env), integer(node.right, env))
+        if isinstance(node.op, (ast.FloorDiv, ast.Mod)):
+            divisor = literal(node.right)
+            if not divisor:
+                return None
+            # Python floors a negative divisor by negating the dividend. Its remainder has the divisor's sign.
+            left = integer(node.left, env)
+            if divisor < 0:
+                left = form('-', left)
+            if isinstance(node.op, ast.FloorDiv):
+                return form('div', left, str(abs(divisor)))
+            remainder = form('mod', left, str(abs(divisor)))
+            return form('-', remainder) if divisor < 0 else remainder
     return None
+
+
+def conjunction(nodes, env):
+    terms = []
+    pending = list(reversed(nodes))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+            pending.extend(reversed(node.values))
+        else:
+            terms.append(node)
+        if len(terms) + len(pending) > MAX_CONSTRAINTS:
+            return form('and', *(condition(node, env) for node in nodes))
+
+    pairs = {}
+    for index, term in enumerate(terms):
+        if not isinstance(term, ast.Compare) or len(term.ops) != 1 or not isinstance(term.ops[0], ast.Eq):
+            continue
+        for operation, expected in ((term.left, term.comparators[0]), (term.comparators[0], term.left)):
+            if not isinstance(operation, ast.BinOp) or not isinstance(operation.op, (ast.FloorDiv, ast.Mod)):
+                continue
+            divisor, value = literal(operation.right), literal(expected)
+            if not divisor or value is None:
+                continue
+            dividend = integer(operation.left, env)
+            if dividend is not None:
+                pairs.setdefault((dividend, divisor), {}).setdefault(type(operation.op), (index, value))
+
+    replacements = {}
+    for (dividend, divisor), pair in pairs.items():
+        if ast.FloorDiv not in pair or ast.Mod not in pair:
+            continue
+        qi, quotient = pair[ast.FloorDiv]
+        ri, remainder = pair[ast.Mod]
+        # A quotient and sign-correct remainder uniquely determine the dividend.
+        equality = divmod_equality(dividend, divisor, quotient, remainder)
+        if equality is not None:
+            replacements[min(qi, ri)] = equality
+            replacements[max(qi, ri)] = ''
+
+    expressions = [replacements[i] if i in replacements else condition(term, env) for i, term in enumerate(terms)]
+    expressions = [expr for expr in expressions if expr != '']
+    return expressions[0] if len(expressions) == 1 else form('and', *expressions)
 
 
 def condition(node, env):
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
         return form('not', condition(node.operand, env))
     if isinstance(node, ast.BoolOp):
-        return form('and' if isinstance(node.op, ast.And) else 'or', *(condition(child, env) for child in node.values))
+        if isinstance(node.op, ast.And):
+            return conjunction(node.values, env)
+        return form('or', *(condition(child, env) for child in node.values))
     if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in COMPARE:
         expr = form(COMPARE[type(node.ops[0])], integer(node.left, env), integer(node.comparators[0], env))
         return form('not', expr) if isinstance(node.ops[0], ast.NotEq) else expr
@@ -76,9 +186,11 @@ def goals_for(fn, names, anchor):
                     if expr is not None:
                         goals[rows + (expr,)] = None
             if isinstance(stmt, ast.Assert):
-                expr = form('not', condition(stmt.test, env))
-                if expr is not None:
-                    goals[rows + (expr,)] = None
+                predicate = condition(stmt.test, env)
+                if predicate is not None:
+                    inverse = predicate[5:-1] if predicate.startswith('(not ') else form('not', predicate)
+                    if inverse is not None:
+                        goals[merge_divmod_equalities(rows + (inverse,))] = None
             elif rows:
                 goals[rows] = None
             continue
@@ -99,27 +211,65 @@ def goals_for(fn, names, anchor):
     return tuple(goals)[:MAX_GOALS]
 
 
-def candidates(fn, names, anchor, bound):
+def candidates(fn, names, anchor, bound, *, on_engine=None):
     """Opt-in Linux solver. Missing, malformed, timed-out and unknown results abstain."""
-    if os.environ.get('REPOLENS_DEEPRESOLVE_SMT') != '1' or sys.platform != 'linux' or not 1 <= len(names) <= 2:
+    def emit(outcome, count=1):
+        if on_engine is not None:
+            on_engine(f'NATIVE_Z3_{outcome}', count)
+
+    if os.environ.get('REPOLENS_DEEPRESOLVE_SMT') != '1':
+        return ()
+    if sys.platform != 'linux':
+        emit('SOLVER_UNAVAILABLE')
+        return ()
+    if not 1 <= len(names) <= 2:
+        emit('UNSUPPORTED_EXPRESSION')
         return ()
     try:
         goals = goals_for(fn, names, anchor)
         if not goals:
+            emit('UNSUPPORTED_EXPRESSION')
             return ()
         request = json.dumps(dict(goals=goals, dimensions=len(names), bound=bound)).encode('ascii')
         if len(request) > 65_536:
+            emit('INVALID_CONSTRAINT')
             return ()
+        emit('REQUEST')
         worker = Path(__file__).resolve().with_name('deepresolve_smt_worker.py')
         proc = subprocess.run([sys.executable, '-I', '-S', str(worker)], input=request,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=str(worker.parent),
                               env={'PATH': '/usr/bin:/bin', 'LANG': 'C'}, timeout=2, check=False)
-        if proc.returncode or len(proc.stdout) > 2048:
+        if proc.returncode:
+            emit('WORKER_FAILURE')
+            return ()
+        if len(proc.stdout) > 2048:
+            emit('INVALID_RESPONSE')
             return ()
         result = json.loads(proc.stdout)
-        if not isinstance(result, list) or len(result) > MAX_GOALS:
+        if not isinstance(result, dict) or set(result) != {'outcomes', 'models'}:
+            emit('INVALID_RESPONSE')
             return ()
-        return tuple(dict.fromkeys(tuple(row) for row in result if isinstance(row, list) and len(row) == len(names)
-                                   and all(type(v) is int and abs(v) <= bound for v in row)))
-    except (OSError, ValueError, TypeError, RecursionError, subprocess.TimeoutExpired):
-        return ()
+        outcomes, models = result['outcomes'], result['models']
+        if outcomes == ['SOLVER_UNAVAILABLE'] and models == []:
+            emit('SOLVER_UNAVAILABLE')
+            return ()
+        if (not isinstance(outcomes, list) or len(outcomes) != len(goals)
+                or any(not isinstance(item, str) or item not in OUTCOMES for item in outcomes)
+                or not isinstance(models, list) or len(models) != outcomes.count('SAT')):
+            emit('INVALID_RESPONSE')
+            return ()
+        emit('EVALUATED', len(models))
+        for outcome in dict.fromkeys(outcomes):
+            emit(outcome, outcomes.count(outcome))
+        if any(not isinstance(row, list) or len(row) != len(names)
+               or any(type(v) is not int or abs(v) > bound for v in row) for row in models):
+            emit('INVALID_MODEL')
+            return ()
+        return tuple(dict.fromkeys(tuple(row) for row in models))
+    except subprocess.TimeoutExpired:
+        emit('PARENT_TIMEOUT')
+    except OSError:
+        emit('WORKER_FAILURE')
+    except (ValueError, TypeError, RecursionError):
+        emit('INVALID_RESPONSE')
+    return ()

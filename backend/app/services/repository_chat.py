@@ -34,6 +34,7 @@ QUOTED = re.compile(r"`([\w./:-]{1,160})`|\b(?:function|symbol|module|class|depe
 UUID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
 CRITICAL_REVIEW = re.compile(r"\bcritical\s+(?:application\s+|runtime\s+)?(?:errors?|failures?|bugs?|defects?|incidents?)\b", re.I)
 CRITICAL_FOLLOWUPS = (
+    ("continue", r"^\s*(?:continue|resume)(?: (?:the )?(?:investigation|analysis|remaining files))?[.!?]?\s*$"),
     ("cause", r"\b(why|root cause|conditions?)\b"),
     ("subject", r"\b(responsible|which function|which files?)\b"),
     ("impact", r"\b(affected|impact|blast radius|other modules)\b"),
@@ -46,14 +47,17 @@ CRITICAL_FOLLOWUPS = (
 def route_question(question: str, previous: dict) -> dict:
     quoted = QUOTED.search(question)
     explicit_finding = UUID.search(question)
-    match = FILE.search(question) or IDENTIFIER.search(question)
+    path = FILE.search(question)
+    match = path or IDENTIFIER.search(question)
     anchor = quoted.group(1) if quoted and quoted.group(1) else match.group() if match else quoted.group(2) if quoted else ""
     if anchor.lower() in {"is", "was", "it", "this", "that", "them", "those", "the", "responsible", "failed", "failing"}:
         anchor = ""
     if re.search(r"\b(exploit(?:ation|ing| payload)?|bypass authentication|evade detection|weaponiz\w+)\b", question, re.I):
         return {"intent": "unknown", "anchor": "", "finding_id": ""}
-    if CRITICAL_REVIEW.search(question) and not (explicit_finding or quoted or FILE.search(question)):
-        return {"intent": "critical_review", "review_focus": "overview", "anchor": "", "finding_id": ""}
+    if CRITICAL_REVIEW.search(question) and not explicit_finding:
+        # A CamelCase project name is ordinary prose in a repository-wide request.
+        explicit_anchor = path.group() if path else anchor if quoted else ""
+        return {"intent": "critical_review", "review_focus": "overview", "anchor": explicit_anchor, "finding_id": ""}
     if previous.get("intent") == "critical_review" and not (anchor or explicit_finding):
         focus = next((name for name, pattern in CRITICAL_FOLLOWUPS if re.search(pattern, question, re.I)), None)
         if focus:
@@ -312,6 +316,148 @@ def critical_review_answer(db, scan, user, context):
     }
     title, summary = outcomes[focus]
     return answer("UNKNOWN", title, summary, citations=citations, details=details)
+
+
+def investigation_answer(report, focus):
+    """Render persisted results without promoting witnesses into incidents."""
+    supported = [hypothesis for hypothesis in report.hypotheses if hypothesis.state != "UNRESOLVED"]
+    descriptions = [f"`{item.function or item.location.path}` at line {item.location.start}. {item.condition}"
+                    for item in supported[:5]]
+    details = [f"Verified {report.coverage.verified_files} source files at revision {report.revision[:12]}."]
+    coverage = report.coverage
+    if coverage.scope != "unknown":
+        if coverage.previously_dispatched:
+            details.append(f"This answer covers a new batch. Earlier turns dispatched {coverage.previously_dispatched} files.")
+        if coverage.pending_files and coverage.scope == "repository":
+            details.append(f"{coverage.pending_files} files remain in this inventory. Ask “Continue the investigation” for another bounded batch.")
+        details.append(f"Sent {coverage.dispatched_files} of {coverage.eligible_files} eligible files "
+                       f"in the inspected {coverage.scope} scope to bounded analysis. "
+                       f"Unsupported source files: {coverage.unsupported_source_files}. "
+                       f"Skipped Python path anchors: {coverage.skipped_path_anchors}. "
+                       f"Candidate records omitted: {coverage.omitted_candidates}. "
+                       f"Hypotheses omitted from the result list: {coverage.omitted_hypotheses}.")
+    # The response has ten detail slots. Preserve limitations before routine events.
+    if report.limitations:
+        details.append("Analysis limits include " + ", ".join(dict.fromkeys(report.limitations)))
+    details.extend(f"{engine.engine} · {engine.path or 'snapshot'} · {engine.status}"
+                   for engine in report.engines[:12])
+    citations = [reference(item.location.path, item.location.start, item.location.end, ref=item.location.blob,
+                           label=item.state) for item in supported[:5]]
+    for position, item in enumerate(supported[:5]):
+        witness = item.witness or {}
+        contract = witness.get("contract") or (witness.get("certificate") or {}).get("contract")
+        if item.code == "PYTHON_DUPLICATE_BINDING" and contract and contract["start"] != item.location.start:
+            citations.append(reference(item.location.path, contract["start"], contract["start"],
+                                       ref=item.location.blob, label="First binding"))
+        if item.state == "VERIFIED_STATIC_DEFECT" and isinstance(contract, dict) and contract.get("kind") == "LITERAL_DOCUMENTED_EXAMPLE":
+            citations.append(reference(item.location.path, contract["start"], contract["end"],
+                                       ref=item.location.blob, label="Documented output contract"))
+        if (item.state == "VERIFIED_STATIC_DEFECT" and isinstance(contract, dict)
+                and contract.get("kind") in {"UNBOUNDED_RECURSIVE_PATH", "ITERATOR_OVERWRITES_UPDATE",
+                                             "INTEGER_REDUCTION_BOUNDARY"}):
+            certificate = witness["certificate"]
+            sites = {contract["example"]: "Source call" if contract.get("source_call") else "Documented example"}
+            if contract["kind"] == "UNBOUNDED_RECURSIVE_PATH":
+                sites.update((line, "Recursion guard") for line in certificate["guards"])
+                if contract["documented_exception"]:
+                    descriptions[position] += " The stack growth explains the documented exception."
+            elif contract["kind"] == "ITERATOR_OVERWRITES_UPDATE":
+                sites[certificate["loop"]] = "Iteration binding"
+                if certificate["transformed"]:
+                    descriptions[position] += " Replay varied one string from the source example."
+            else:
+                sites[contract["start"]] = "Integer operation"
+                sites[contract["peer"]] = "Companion specification"
+                if contract["corroboration"] != "REPLAYED":
+                    descriptions[position] += (
+                        " The companion formula gives zero for any defined integer quotient."
+                        " Its imported helper was not executed."
+                    )
+            citations.extend(reference(item.location.path, line, ref=item.location.blob, label=label)
+                             for line, label in sites.items())
+        if item.state == "VERIFIED_STATIC_DEFECT" and isinstance(contract, dict) and contract.get("kind") == "DOCUMENTED_POLYNOMIAL_INTERPOLATION":
+            citations.append(reference(item.location.path, contract["start"], contract["end"],
+                                       ref=item.location.blob, label="Point schema and worked polynomial fits"))
+            if focus in {"cause", "verification", "repair"}:
+                control = witness["certificate"]["nonzero_control"]
+                descriptions[position] += (
+                    f" The original input reaches {control[0]} / {control[1]} at the same operation."
+                    f" The product of the translated x differences is {contract['difference_product']},"
+                    " so the points still determine a unique polynomial."
+                )
+        if item.state == "VERIFIED_STATIC_DEFECT" and isinstance(contract, dict) and contract.get("kind") == "DOCUMENTED_RANGE_REDUCTION":
+            certificate = witness["certificate"]
+            reads = certificate.get("reads", [])
+            if focus in {"cause", "subject", "verification", "repair"}:
+                match = certificate.get("influential_read")
+                if match:
+                    descriptions[position] += (
+                        f" At line {match['read']}, the query read {match['value']} from index {match['index']}."
+                        f" The last write to that cell was at line {match['write']}."
+                        " Replacing just that read in a fresh replay restored the expected result."
+                    )
+                if focus == "repair":
+                    descriptions[position] += (
+                        " Check that each update preserves the documented reduction over stored values."
+                        " Compare full and partial subranges with a plain array after each update,"
+                        " including when a value decreases."
+                    )
+                if focus == "verification":
+                    descriptions[position] += (
+                        f" The source replay used {len(certificate['calls'])} public calls and"
+                        f" {certificate['steps']} interpreter steps on a fresh instance."
+                    )
+            sites = {contract["constructor"]: "Constructor", contract["setter"]: "Point update contract",
+                     contract["start"]: "Range contract"}
+            for edge in reads:
+                sites.setdefault(edge["write"], "Last write to a queried cell")
+                sites.setdefault(edge["read"], "Read during the query")
+            citations.extend(reference(item.location.path, line, ref=item.location.blob, label=label)
+                             for line, label in list(sites.items())[:7])
+    if focus == "impact":
+        title = "Recorded dependencies"
+        text = ("These recorded edges identify places to review for impact. Runtime impact remains unverified."
+                if report.dependencies else "The bounded investigation established no incoming dependency evidence.")
+        citations.extend(reference(edge.path, edge.line, label=edge.relationship) for edge in report.dependencies)
+        if report.dependency_slices:
+            text += " The Python dependency slices identify source expressions that contribute to candidate paths."
+            sources = {item.path: item for item in report.evidence}
+            sites = dict.fromkeys((site["file_path"], site["line"])
+                                 for item in report.dependency_slices for site in item.certificate["sites"]
+                                 if site["file_path"] != item.path and site["file_path"] in sources)
+            citations.extend(reference(path, line, ref=sources[path].blob, label="Static value dependency")
+                             for path, line in list(sites)[:8])
+    elif focus == "repair":
+        title = "Correction and validation"
+        text = ("No correction has been independently verified. A regression test should exercise the recorded failing condition and a safe path."
+                if supported else "No correction can be attributed to the current investigation results.")
+    elif focus == "alternatives":
+        title = "Competing explanations"
+        unresolved = [item for item in report.hypotheses if item.state == "UNRESOLVED"]
+        count = max(len(unresolved), report.coverage.unresolved_candidates)
+        text = (f"{count} source candidates remain unresolved. The bounded analysis did not establish a failure for them." if count else
+                "The covered source yielded no unresolved competing hypothesis." if report.evidence else
+                "No authoritative source was available to evaluate competing explanations.")
+        details.extend(f"{item.location.path}:{item.location.start} · {item.condition}" for item in unresolved[:5])
+    else:
+        title = {"cause": "Failure conditions", "subject": "Responsible source locations",
+                 "verification": "Source and reasoning verification"}.get(focus, "Causal investigation")
+        text = ("The investigation examined verified source and did not establish a supported failure condition in its bounded scope."
+                if report.evidence else "The investigation could not obtain authoritative source for this snapshot.")
+    if descriptions:
+        text = (text + "\n\n" if focus in {"repair", "alternatives", "impact"} else "") + "\n\n".join(descriptions)
+        text += "\n\nApplication reachability, incident occurrence, and critical severity remain unverified."
+    if report.disprovals:
+        checks = {"ZERO_DIVISOR": "A zero divisor", "MISSING_MAPPING_KEY": "A missing dictionary key",
+                  "INDEX_OUT_OF_RANGE": "An out-of-range index"}
+        for proof in report.disprovals[:5]:
+            location = proof.location
+            failure = checks.get(proof.code, "The checked failure")
+            text += f"\n\n{failure} is ruled out at `{location.path}:{location.start}`. {proof.assumption}"
+            citations.append(reference(location.path, location.start, ref=location.blob, label="Guard proof"))
+            citations.extend(reference(site.path, site.start, ref=site.blob, label="Guard or value definition")
+                             for site in proof.dependencies if (site.path, site.start) != (location.path, location.start))
+    return answer(report.status, title, text, citations=citations, details=details)
 
 
 def compose_answer(db, scan, user, context):

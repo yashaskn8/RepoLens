@@ -11,12 +11,13 @@ export type Citation = {
 };
 
 export type ChatAnswer = {
-  status: 'RECORDED' | 'CONDITIONAL' | 'HYPOTHESIS' | 'NAVIGATION' | 'UNKNOWN';
+  status: 'RECORDED' | 'VERIFIED_STATIC_DEFECT' | 'CONDITIONAL' | 'HYPOTHESIS' | 'NAVIGATION' | 'UNKNOWN';
   title: string;
   markdown: string;
   citations: Citation[];
   details: string[];
   source_review_job_id?: string;
+  investigation_job_id?: string;
 };
 
 export type ChatTurn = { id: string; question: string; answer: ChatAnswer };

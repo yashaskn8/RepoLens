@@ -260,8 +260,9 @@ class ScanIntelligenceRuntime:
 
         # 4. Resolve EmbeddingProvider
         settings = get_settings()
-        provider = embedding_provider
-        if provider is None and not disable_external_embeddings:
+        deterministic = settings.AI_EXECUTION_MODE == "DETERMINISTIC"
+        provider = None if deterministic else embedding_provider
+        if not deterministic and provider is None and not disable_external_embeddings:
             if getattr(settings, "LOCAL_EMBEDDING_ENABLED", False):
                 provider = LocalEmbeddingAdapter()
             elif getattr(settings, "NVIDIA_API_KEY", None):
@@ -373,7 +374,9 @@ class ScanIntelligenceRuntime:
             return v_index, active_provider
 
         defer_local = isinstance(provider, LocalEmbeddingAdapter) and bool(chunks)
-        if defer_local:
+        if deterministic:
+            v_index = InMemoryVectorIndex(namespace=namespace)
+        elif defer_local:
             v_index = vector_index or InMemoryVectorIndex(namespace=namespace, model_name=provider.default_model)
         else:
             v_index, provider = await prepare_vectors()
@@ -384,7 +387,7 @@ class ScanIntelligenceRuntime:
             vector_index=v_index,
             embedding_provider=provider,
             repository_graph=repository_graph,
-            reranker=reranker or QwenReranker(),
+            reranker=None if deterministic else reranker or QwenReranker(),
             prepare_dense=prepare_vectors if defer_local else None,
         )
 

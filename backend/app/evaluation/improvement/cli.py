@@ -65,8 +65,12 @@ def _write_json(payload: dict, path: Path | None) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Offline, prompt-only RepoLens Improvement Lab.")
+    parser = argparse.ArgumentParser(description="RepoLens Improvement Lab.")
     commands = parser.add_subparsers(dest="command", required=True)
+    regress = commands.add_parser("regress", help="Run offline public arithmetic regressions, prioritizing prior misses.")
+    regress.add_argument("--previous", type=Path)
+    regress.add_argument("--pairs", type=int, default=128)
+    regress.add_argument("--output", type=Path)
     analyze = commands.add_parser("analyze", help="Build a sanitized corpus and deterministic target summary; no model calls.")
     analyze.add_argument("baseline", type=Path)
     analyze.add_argument("--output", type=Path)
@@ -86,6 +90,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("live optimization requires --output so its complete audit bundle is persisted")
         if args.output is not None:
             _validate_artifact_path(args.output)
+        if args.command == "regress":
+            from app.evaluation.improvement.regression import run_regressions
+
+            if args.previous and any(_has_private_holdout_path_component(p)
+                                     for p in (args.previous, args.previous.resolve())):
+                raise ValueError("Private and holdout receipts cannot guide development")
+            report = run_regressions(args.previous, args.pairs)
+            print(_write_json(report, args.output), end="")
+            return 0 if report["confirmed"] == args.pairs else 1
         baseline = _load_report(args.baseline)
         if args.command == "analyze":
             corpus = build_improvement_corpus(baseline)

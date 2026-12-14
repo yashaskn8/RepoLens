@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "repository": "https://github.com/python-humanize/humanize.git",
+  "scope": "One file per revision. Ground truth covers only the defect addressed by the linked change.",
+  "cases": [
+    {
+      "id": "humanize-metric-precision",
+      "upstream": "https://github.com/python-humanize/humanize/pull/159",
+      "before": "5cb0323fa93ea9b70da385f521da8df70861963a",
+      "fixed": "43d6dc611e5fa1176da04c2553ffbeea4d560ad0",
+      "path": "src/humanize/number.py",
+      "function": "metric",
+      "before_lines": [565, 565],
+      "fixed_lines": [565, 565],
+      "cause_code": "NEGATIVE_FORMAT_PRECISION",
+      "condition": "A low requested precision can compute a negative fractional digit count for the format specifier."
+    },
+    {
+      "id": "humanize-negative-timedelta",
+      "upstream": "https://github.com/python-humanize/humanize/pull/173",
+      "before": "1399e049734bd7c779b38fa64dd02742b6aadb06",
+      "fixed": "218a86ecf1e87802ec6ce31299c5933f0870c7d6",
+      "path": "src/humanize/time.py",
+      "function": "naturaldelta",
+      "before_lines": [144, 145],
+      "fixed_lines": [144, 146],
+      "cause_code": "NEGATIVE_TIMEDELTA_NORMALIZATION",
+      "condition": "Taking absolute values of separately normalized days and seconds misrepresents the magnitude of negative durations."
+    },
+    {
+      "id": "humanize-filesize-rollover",
+      "upstream": "https://github.com/python-humanize/humanize/pull/206",
+      "before": "922c5479ac42850e699b47e9e7de5f44a2a6e3bb",
+      "fixed": "56b4fa812b0961cddc528764b5e2508cfe68e6f1",
+      "path": "src/humanize/filesize.py",
+      "function": "naturalsize",
+      "before_lines": [86, 86],
+      "fixed_lines": [86, 89],
+      "cause_code": "LARGE_INTEGER_ROUNDING",
+      "condition": "Converting an exact large byte count to float can round it below a unit boundary before the suffix is chosen."
+    }
+  ]
+}

@@ -1,15 +1,20 @@
 """Evidence-grounded Verifier Agent validating candidate findings across all verification dimensions."""
 
+import ast
 import json
 import hashlib
-import hmac
 import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from app.agents.helpers import extract_json_block
-from app.analysis.python_correctness import CROSS_FILE_COROUTINE_DETECTOR, PYTHON_CORRECTNESS_SOURCE
+from app.analysis.python_correctness import (
+    CERTIFICATE_RULES, CROSS_FILE_COROUTINE_DETECTOR, RANGE_RULE, PROTOCOL_RULES, PYTHON_CORRECTNESS_SOURCE,
+    BINDING_RULE, IMPORT_RULES, EXACT_REWRITES, exact_rewrite, asyncio_import_available, binding_findings,
+    imported_call_findings, source_tree,
+    discarded_delay_findings, replay_findings, protocol_findings, python_correctness_findings, range_findings,
+)
 from app.agent_runtime.prompt_overlay import resolve_agent_prompt, resolve_agent_prompt_version
 from app.evaluation.context_tool.overlay import evidence_ids_from_payload, record_model_presentation
 from app.ingestion.attestation import match_attested_bytes
@@ -491,28 +496,104 @@ def _rejection_record(
     }
 
 
-def _attest_coroutine_proof(candidate, attest) -> str:
-    """Recheck every binding in a source-issued interprocedural proof."""
-    if (candidate.source_tool != PYTHON_CORRECTNESS_SOURCE or candidate.model_metadata is not None
-        or not 3 <= len(candidate.evidences) <= 7):
-        return "Missing trusted cross-file coroutine proof."
+def _attest_support(candidate, attest, primary_source):
+    """Reacquire every source before replaying a cross-module proof."""
     primary, *support = candidate.evidences
+    sources = {primary.file_path: primary_source}
     attested = []
     for evidence in support:
         if evidence.start_line is None or evidence.end_line is None:
-            return "Cross-file coroutine proof has an unlocalized binding."
+            return {}, [], "Cross-file proof has an unlocalized binding."
         locator, error = attest(evidence.file_path, evidence.start_line, evidence.end_line)
         if locator is None:
-            return error
+            return {}, [], error or "Binding source unavailable."
+        if sources.setdefault(locator.file_path, locator.source_text) != locator.source_text:
+            return {}, [], "The binding changed during source attestation."
         attested.append(evidence.model_copy(update={
             "file_path": locator.file_path, "start_line": locator.start_line,
             "end_line": locator.end_line, "code_snippet": redact_secrets(locator.code_snippet),
             "context_notes": locator.context_notes,
         }))
     if all(evidence.file_path == primary.file_path for evidence in attested):
-        return "Cross-file coroutine proof does not cite another file."
+        return {}, [], "Cross-file proof does not cite another file."
+    return sources, attested, ""
+
+
+def _attest_coroutine_proof(candidate, attest, primary_source, paths) -> str:
+    """Recheck every binding in a source-issued interprocedural proof."""
+    if (candidate.source_tool != PYTHON_CORRECTNESS_SOURCE or candidate.model_metadata is not None
+        or candidate.detector_kind != "static_scanner" or candidate.rule_id != "UNAWAITED_ASYNC_CALL"
+        or not 3 <= len(candidate.evidences) <= 7):
+        return "Missing trusted cross-file coroutine proof."
+    primary = candidate.evidences[0]
+    sources, attested, error = _attest_support(candidate, attest, primary_source)
+    if error:
+        return error
+    from app.analysis.python_coroutine_flow import verify_coroutine_chain
+    if not paths or not verify_coroutine_chain(sources, paths, primary, attested):
+        return "Current source and compiler metadata do not establish the discarded coroutine chain."
     candidate.evidences = [primary, *attested]
     return ""
+
+
+def _attest_python_contract(candidate: Finding, attestation, paths, *, complete_manifest: bool, attest=None) -> bool:
+    linked = candidate.detector_id in IMPORT_RULES and len(candidate.evidences) == 4
+    if (candidate.source_tool != PYTHON_CORRECTNESS_SOURCE or candidate.detector_kind != "static_scanner"
+            or candidate.detector_id != candidate.rule_id or candidate.model_metadata is not None
+            or not linked and len(candidate.evidences) != 1 or not attestation.file_path.endswith(".py")):
+        return False
+    text = attestation.source_text
+    observed = candidate.scanner_observation
+    try:
+        if linked:
+            if not paths or attest is None or not isinstance(observed, dict) or set(observed) != {"certificate_sha256"}:
+                return False
+            sources, support, error = _attest_support(candidate, attest, text)
+            if error or len(sources) != 2 or any(len(raw.encode()) > 65536 for raw in sources.values()):
+                return False
+            candidate.evidences = [candidate.evidences[0], *support]
+            entry = support[0].file_path
+            modules = {name: source_tree(raw) for name, raw in sources.items()}
+            observed = {**observed, "supporting_evidence": [
+                dict(file_path=e.file_path, start_line=e.start_line, end_line=e.end_line) for e in support
+            ]}
+            facts = imported_call_findings(entry, modules[entry], paths, modules.get)
+        elif candidate.detector_id in CERTIFICATE_RULES:
+            if len(text.encode()) > 65536 or "coding" in "\n".join(text.split("\n", 2)[:2]):
+                return False
+            discover = range_findings if candidate.detector_id == RANGE_RULE else replay_findings
+            facts = discover(attestation.file_path, ast.parse(text))
+        elif candidate.detector_id == BINDING_RULE:
+            facts = binding_findings(attestation.file_path, ast.parse(text), verified_text=text)
+        elif candidate.detector_id == "ASYNC_DELAY_DISCARDED":
+            if not paths or not asyncio_import_available(paths):
+                return False
+            facts = discarded_delay_findings(attestation.file_path, ast.parse(text), verified_text=text)
+        elif candidate.detector_id in PROTOCOL_RULES:
+            facts = protocol_findings(attestation.file_path, ast.parse(text), verified_text=text)
+        else:
+            facts = python_correctness_findings(attestation.file_path, ast.parse(text))
+        if candidate.detector_id in EXACT_REWRITES:
+            candidate.scanner_observation = None  # Never trust a prior rewrite attestation.
+            observed = None
+        same_rule = [fact for fact in facts if fact.rule_id == candidate.detector_id]
+        matched = any(
+            (fact.raw_details or None) == observed and fact.evidence.file_path == attestation.file_path
+            and fact.evidence.start_line == attestation.start_line == attestation.end_line
+            and (fact.title, fact.description, fact.category, fact.severity, fact.mitigation)
+            == (candidate.title, candidate.description, candidate.category, candidate.severity,
+                candidate.mitigation_guidance)
+            for fact in same_rule
+        )
+        # The patch verifier requires every occurrence to be resolved. Keep
+        # individual diagnoses without offering edits outside the finding.
+        if (matched and candidate.detector_id in EXACT_REWRITES and len(same_rule) == 1
+                and complete_manifest and re.fullmatch(r"[A-Za-z0-9_./-]+[.]py", attestation.file_path)
+                and exact_rewrite(text, candidate.detector_id, attestation.start_line) is not None):
+            candidate.scanner_observation = {"rewrite_source_sha256": hashlib.sha256(text.encode()).hexdigest()}
+        return matched
+    except (SyntaxError, ValueError, RecursionError, OverflowError):
+        return False
 
 
 def _confirm_deterministic_detection(finding: Finding) -> bool:
@@ -684,6 +765,7 @@ async def run_verifier_agent(
     persistent_index = _active_attestation_index(state, evidence_store, repo_dir, commit_hash)
     indexed_files: dict[str, tuple[FileEntry, bytes] | None] = {}
     manifest_lookup = {}
+    coroutine_paths = None
     for entry in getattr(active_manifest, "files", []):
         # Retain the first matching entry, just as the previous linear lookup.
         manifest_lookup.setdefault(str(entry.path).replace("\\", "/"), entry)
@@ -805,8 +887,34 @@ async def run_verifier_agent(
         evidence.code_snippet = redact_secrets(attestation.code_snippet)
         evidence.context_notes = attestation.context_notes
 
+        if coroutine_paths is None and (candidate.detector_id in (CROSS_FILE_COROUTINE_DETECTOR, "ASYNC_DELAY_DISCARDED")
+                                        or candidate.detector_id in IMPORT_RULES and len(candidate.evidences) > 1):
+            coroutine_paths = set(manifest_lookup)
+            if getattr(getattr(active_manifest, "analysis_scope", None), "truncated", False):
+                coroutine_paths.clear()
+                if persistent_index is not None and persistent_index.stats.get("inventory_complete") is True:
+                    try:
+                        coroutine_paths = {entry.path.replace("\\", "/") for entry in persistent_index.iter_files()}
+                    except (OSError, RuntimeError, ValueError, KeyError):
+                        coroutine_paths.clear()
+
+        if (candidate.detector_id in PROTOCOL_RULES or candidate.rule_id in PROTOCOL_RULES
+                or candidate.detector_id in CERTIFICATE_RULES or candidate.rule_id in CERTIFICATE_RULES
+                or candidate.detector_id in EXACT_REWRITES or candidate.rule_id in EXACT_REWRITES
+                or (candidate.source_tool == PYTHON_CORRECTNESS_SOURCE
+                    and candidate.detector_id != CROSS_FILE_COROUTINE_DETECTOR)):
+            if not _attest_python_contract(
+                candidate, attestation, coroutine_paths, attest=attest,
+                complete_manifest=not getattr(getattr(active_manifest, "analysis_scope", None), "truncated", False),
+            ):
+                rejected_findings.append(_rejection_record(
+                    candidate, verdict=VerificationVerdict.REJECTED,
+                    reason="The attested Python source does not reproduce this exact contract and evidence.",
+                ))
+                continue
+
         if candidate.detector_id == CROSS_FILE_COROUTINE_DETECTOR:
-            proof_error = _attest_coroutine_proof(candidate, attest)
+            proof_error = _attest_coroutine_proof(candidate, attest, attestation.source_text, coroutine_paths)
             if proof_error:
                 rejected_findings.append(_rejection_record(
                     candidate, verdict=VerificationVerdict.REJECTED, reason=proof_error,

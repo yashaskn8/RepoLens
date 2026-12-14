@@ -1,0 +1,218 @@
+{
+  "version": 2,
+  "scope": "Development evidence only. This does not score the frozen release gate.",
+  "base": "40c544b46084821fa61d470fd8d784d7bad56e04",
+  "candidate": "45fe2b04848e2008bbfbedb076784adaa3204dc520454aa118e20ceca07121f0",
+  "app_python_sha256": "eb9bd6db318db7022932c7111553d95f3b4ef9f3890b519b287b3e4a94a4f12c",
+  "manifest_sha256": "f5282d9758f6a8cd47677db4f6cfe5c51a34cea6891d1f2b84c3ae41d3e37a04",
+  "raw_qualification_sha256": "e5d0c2f9bcd99b844e77e70eea0ebbf550e69dc1f7b120fca1d4670a0ef3ab42",
+  "executed_harness_sha256": "ba608c4a66c80cd218f605763ae8753918f1d09f0407c73eaa8e03150eba432e",
+  "previous_result_sha256": "559508f70bf5a0b4c4acbbf15b52d2bff0a372137f7730e366bbf744918e7dec",
+  "lineage": {
+    "old_parent_and_child_module_ast": "0b1b922f496e96927fd45b9a8ca88fcdb884fb3df3ff21ee1b6e6fae359de6f9",
+    "old_parent_and_child_method_ast": "12ce16a67936c53b0a6bf210270c41934744410af24cfc60633ee8a99c273981",
+    "original_method_ast": "03ccd2ba478da7f53631dc2115ff93505b4ce4179c8689e56e39bc0afbe5619b",
+    "corrected_method_ast": "12ce16a67936c53b0a6bf210270c41934744410af24cfc60633ee8a99c273981",
+    "bytecode_checked_with": "CPython 3.14.10 disassembly, excluding docstrings and locations",
+    "upstream": {
+      "sha": "7a924bb5fc2d80b673962712876117af2cff04cb",
+      "tree": "90ea0945516a997ffc0ed766e1923db74aa1e1f1",
+      "parents": [
+        "3206395daf62db8e2eb9a223e0e71440c97bdec2"
+      ],
+      "changes": [
+        {
+          "path": "strings/boyer_moore_search.py",
+          "blob": "3783c4bfe35cccde949f58e378ba9aefc4a39f9e",
+          "state": "modified"
+        }
+      ]
+    }
+  },
+  "measured": {
+    "scans": 10,
+    "unique_revisions": 9,
+    "tp": 5,
+    "fp": 0,
+    "fn": 0,
+    "tn": 5,
+    "inference_attempts": 0,
+    "files_verified": 15932,
+    "python_confirmations_reviewed": 23,
+    "workflow_observations_reviewed": 220,
+    "unsupported_confirmations": 0,
+    "seconds": 534.075,
+    "peak_rss_bytes": 563544064
+  },
+  "coverage": {
+    "python": 14674,
+    "omitted_python_analyzed": 9830,
+    "indexed": 15022,
+    "partial_extractions": 360,
+    "graph_complete": 0
+  },
+  "scans": [
+    {
+      "revision": "0465a5f6e47a1b6e743e4ef61283bb2159d5c892",
+      "side": "original",
+      "target": "data_structures/binary_tree/maximum_fenwick_tree.py",
+      "scan_id": "17ee6b65-56fd-446a-80e9-65fcb7687c43",
+      "files_verified": 1733,
+      "target_matches": 1,
+      "receipt_sha256": "639b3d0937cf6a2b7ecdd0b904955368d4b33be5b589a0e643f45abe05bdf21a",
+      "evidence": {
+        "rule": "DOCUMENTED_RANGE_REDUCTION",
+        "line": 108,
+        "cause": 84,
+        "proof": "6487ba285748e43764df862da46a9017b724c6b6caea278c5d5b606b63742434",
+        "independent_check": {
+          "read": 103,
+          "actual": 5,
+          "expected": 1
+        }
+      }
+    },
+    {
+      "revision": "875082adbcc8a197fe98e948df57194ee8a78e6d",
+      "side": "corrected",
+      "target": "data_structures/binary_tree/maximum_fenwick_tree.py",
+      "scan_id": "7af2520b-1685-4e31-ace1-2df74a3535b2",
+      "files_verified": 1733,
+      "target_matches": 0,
+      "receipt_sha256": "a5f8ab9647d7e3440c97cd99b7b19a37767dfa04a98b68131672ce8611e78682",
+      "evidence": null
+    },
+    {
+      "revision": "4151a13b57fbd881d3fce3bb61101fe58ad541ae",
+      "side": "original",
+      "target": "backtracking/all_combinations.py",
+      "scan_id": "909be71c-f705-4261-848e-c2444c8ea598",
+      "files_verified": 1404,
+      "target_matches": 1,
+      "receipt_sha256": "be9564f5eba427626dd534ef23408164830c0e9750f5570ac8bca9db27c893cd",
+      "evidence": {
+        "rule": "UNBOUNDED_RECURSIVE_PATH",
+        "line": 58,
+        "cause": 58,
+        "proof": "16406d23ceafba2c6a11ef6f779fb033d1e9868fd26de24137910ffad2744c50",
+        "independent_check": {
+          "base_distances": [
+            -1,
+            -2
+          ],
+          "widths": [
+            12,
+            12
+          ],
+          "documented_stack_exhaustion": true
+        }
+      }
+    },
+    {
+      "revision": "050b2a6e2cf0e474b75cf48abe4aa134b97643e4",
+      "side": "corrected",
+      "target": "backtracking/all_combinations.py",
+      "scan_id": "c150d2cc-2164-4535-baac-6ad1dbb665fa",
+      "files_verified": 1404,
+      "target_matches": 0,
+      "receipt_sha256": "7e31ddc189212c3ca68c0a0c8c164a0f21efdb6be63ec63ed7d116b673c386cc",
+      "evidence": null
+    },
+    {
+      "revision": "3206395daf62db8e2eb9a223e0e71440c97bdec2",
+      "side": "original",
+      "target": "strings/boyer_moore_search.py",
+      "scan_id": "657151ff-9205-4115-8b8e-1036cc5e43c8",
+      "files_verified": 1561,
+      "target_matches": 1,
+      "receipt_sha256": "2653bbed44f7802c63c6c04037f524562ba18ef6747dffd4ca0cc14dc1e27959",
+      "evidence": {
+        "rule": "ITERATOR_OVERWRITES_UPDATE",
+        "line": 95,
+        "cause": 95,
+        "proof": "39e6a8c47089f9539a374bc772b263ed2b231d6db1ffe90f610dd19e26202ebb",
+        "independent_check": {
+          "assigned": 2,
+          "next_iteration": 1,
+          "effect": "lost skip"
+        }
+      }
+    },
+    {
+      "revision": "7a924bb5fc2d80b673962712876117af2cff04cb",
+      "side": "corrected",
+      "target": "strings/boyer_moore_search.py",
+      "scan_id": "185104cf-a23c-42a4-976d-34f9b626cbdc",
+      "files_verified": 1561,
+      "target_matches": 0,
+      "receipt_sha256": "6897a7dfcd92b16324caa0548dc3592ffd6429a0fb7339cd2d21aeebf6112241",
+      "evidence": null
+    },
+    {
+      "revision": "d9027b034699aa60f3e89e1344211b686274af27",
+      "side": "original",
+      "target": "maths/least_common_multiple.py",
+      "scan_id": "4d99b460-a369-4286-a404-b6cae9a1479d",
+      "files_verified": 1707,
+      "target_matches": 1,
+      "receipt_sha256": "f2a295f97903579e402300112596d90fc12d77eff2d754a9d722458a9dd60258",
+      "evidence": {
+        "rule": "INTEGER_REDUCTION_BOUNDARY",
+        "line": 20,
+        "cause": 20,
+        "proof": "d0363f76804ca19a380a8f46e2ba3022e77098a7a36ccd4db5bafe34ec8549d5",
+        "independent_check": {
+          "operands": [
+            2,
+            0
+          ],
+          "peer": 0,
+          "dependency": "maths/greatest_common_divisor.py",
+          "base_case": 36
+        }
+      }
+    },
+    {
+      "revision": "4aca14b650a238e4906c3d753b075cc324774e67",
+      "side": "corrected",
+      "target": "maths/least_common_multiple.py",
+      "scan_id": "2a7da2a3-c09c-4c51-ac3b-24c595e34749",
+      "files_verified": 1707,
+      "target_matches": 0,
+      "receipt_sha256": "c10a6e7ab8e9ca9193e0aea4d5577011029984c88e4515bb9061daa067b2f881",
+      "evidence": null
+    },
+    {
+      "revision": "7a924bb5fc2d80b673962712876117af2cff04cb",
+      "side": "original",
+      "target": "linear_algebra/src/polynom_for_points.py",
+      "scan_id": "32e576b2-3cf9-4159-81cf-797223190301",
+      "files_verified": 1561,
+      "target_matches": 1,
+      "receipt_sha256": "01fea74c16144d85afceb01ca0ffa4a625b005238a03ee035896ec5b5539eceb",
+      "evidence": {
+        "rule": "DOCUMENTED_POLYNOMIAL_INTERPOLATION",
+        "line": 68,
+        "cause": 68,
+        "proof": "7f0d5537b77284d620a607f9605110e15639b2ff87b084e8a294de0d6ac273f0",
+        "independent_check": {
+          "determinant": -2,
+          "ratio": [
+            1,
+            0
+          ]
+        }
+      }
+    },
+    {
+      "revision": "4419a027efe8fe5d193d9322631228a101362e63",
+      "side": "corrected",
+      "target": "linear_algebra/src/polynom_for_points.py",
+      "scan_id": "4decebaa-bd8b-4f80-b7d8-bd19241def30",
+      "files_verified": 1561,
+      "target_matches": 0,
+      "receipt_sha256": "0f7ea74b8948f7886dfaecd32b98852af95649bdeb37e398096cd0b69f9e69c6",
+      "evidence": null
+    }
+  ]
+}

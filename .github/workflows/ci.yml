@@ -172,6 +172,17 @@ jobs:
             tests/test_redis_service.py \
             -m integration -q -ra --junitxml=ci-integration.xml
 
+      - name: Run causal investigation on PostgreSQL
+        env:
+          REPOLENS_POSTGRES_TEST_URL: postgresql://repolens:repolens@localhost:5432/repolens_ci
+          AI_EXECUTION_MODE: DETERMINISTIC
+          LOCAL_LLM_ENABLED: "false"
+          LOCAL_EMBEDDING_ENABLED: "false"
+        run: |
+          cd backend
+          uv run --locked --extra dev --extra observability --extra production python -m pytest \
+            tests/test_causal_investigation.py -q -ra --junitxml=ci-causal-postgres.xml
+
       - name: Upload backend test and platform evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -180,6 +191,7 @@ jobs:
           path: |
             backend/ci-pytest.xml
             backend/ci-integration.xml
+            backend/ci-causal-postgres.xml
 
       - name: Run zero-key scripted Evidence Investigator regression gate
         # Historical scripted-model gate intentionally tests the hybrid graph.

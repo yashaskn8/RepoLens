@@ -119,6 +119,7 @@ def test_production_requires_secure_cookie():
     with pytest.raises(ValueError, match="AUTH_COOKIE_SECURE must be True"):
         Settings(
             ENVIRONMENT="production",
+            AI_EXECUTION_MODE="DETERMINISTIC", LOCAL_LLM_ENABLED=False, LOCAL_EMBEDDING_ENABLED=False,
             AUTH_COOKIE_SECURE=False,
             CORS_ORIGINS=["https://app.example.com"],
             TRUSTED_HOSTS=["app.example.com"],
@@ -130,6 +131,7 @@ def test_production_rejects_wildcard_cors():
     with pytest.raises(ValueError, match="Wildcard CORS origin"):
         Settings(
             ENVIRONMENT="production",
+            AI_EXECUTION_MODE="DETERMINISTIC", LOCAL_LLM_ENABLED=False, LOCAL_EMBEDDING_ENABLED=False,
             AUTH_COOKIE_SECURE=True,
             CORS_ORIGINS=["*"],
             TRUSTED_HOSTS=["app.example.com"],
@@ -141,6 +143,7 @@ def test_production_rejects_empty_cors():
     with pytest.raises(ValueError, match="CORS_ORIGINS must not be empty"):
         Settings(
             ENVIRONMENT="production",
+            AI_EXECUTION_MODE="DETERMINISTIC", LOCAL_LLM_ENABLED=False, LOCAL_EMBEDDING_ENABLED=False,
             AUTH_COOKIE_SECURE=True,
             CORS_ORIGINS=[],
             TRUSTED_HOSTS=["app.example.com"],
@@ -152,6 +155,7 @@ def test_production_rejects_wildcard_trusted_hosts():
     with pytest.raises(ValueError, match="Wildcard Trusted Hosts"):
         Settings(
             ENVIRONMENT="production",
+            AI_EXECUTION_MODE="DETERMINISTIC", LOCAL_LLM_ENABLED=False, LOCAL_EMBEDDING_ENABLED=False,
             AUTH_COOKIE_SECURE=True,
             CORS_ORIGINS=["https://app.example.com"],
             TRUSTED_HOSTS=["*"],
@@ -177,10 +181,13 @@ def test_docs_disabled_in_production(monkeypatch):
     assert client.get("/redoc").status_code == 404
 
 
-def test_production_and_dev_enable_api_docs_defaults():
+def test_production_and_dev_enable_api_docs_defaults(monkeypatch):
     """Verify ENABLE_API_DOCS defaults to False in production and True in dev."""
+    monkeypatch.delenv("ENABLE_API_DOCS", raising=False)
     prod_s = Settings(
+        _env_file=None,
         ENVIRONMENT="production",
+        AI_EXECUTION_MODE="DETERMINISTIC", LOCAL_LLM_ENABLED=False, LOCAL_EMBEDDING_ENABLED=False,
         DATABASE_URL="postgresql+psycopg://test:test@db.example/repolens",
         CHECKPOINT_BACKEND="POSTGRES",
         AUTH_COOKIE_SECURE=True,
@@ -191,13 +198,16 @@ def test_production_and_dev_enable_api_docs_defaults():
     assert prod_s.ENABLE_API_DOCS is False
 
     dev_s = Settings(
+        _env_file=None,
         ENVIRONMENT="development",
     )
     assert dev_s.ENABLE_API_DOCS is True
 
     # Explicit override in production is preserved if configured
     prod_custom = Settings(
+        _env_file=None,
         ENVIRONMENT="production",
+        AI_EXECUTION_MODE="DETERMINISTIC", LOCAL_LLM_ENABLED=False, LOCAL_EMBEDDING_ENABLED=False,
         DATABASE_URL="postgresql+psycopg://test:test@db.example/repolens",
         CHECKPOINT_BACKEND="POSTGRES",
         AUTH_COOKIE_SECURE=True,
@@ -543,6 +553,7 @@ def test_production_csrf_rejects_localhost_and_arbitrary_origins():
     """In production, CSRF validation must reject localhost, testserver, and subdomain evil origins."""
     prod_settings = Settings(
         ENVIRONMENT="production",
+        AI_EXECUTION_MODE="DETERMINISTIC", LOCAL_LLM_ENABLED=False, LOCAL_EMBEDDING_ENABLED=False,
         DATABASE_URL="postgresql+psycopg://test:test@db.example/repolens",
         CHECKPOINT_BACKEND="POSTGRES",
         AUTH_COOKIE_SECURE=True,
