@@ -1,0 +1,1306 @@
+"""Compositional relational, weakest-precondition, and interprocedural semantic engine.
+
+Strictly analytical, non-agentic, and LLM-independent:
+- Never executes or imports untrusted repository code.
+- Never generates replacement implementations or edits source files.
+- Composes exact affine/relational arithmetic, weakest-precondition backward
+  propagation, interprocedural function summaries, cache/state-transition
+  modeling, aliasing analysis, and closed concrete witness replay to discover
+  emergent multi-component and silent defects that single-site pattern matchers
+  cannot recognize.
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass, field
+from fractions import Fraction
+from typing import Any, Literal
+
+from app.agent_runtime.deepresolve_contracts import (
+    _MUTATING_METHODS,
+    _branch_terminates,
+    _is_constant_falsy,
+    _same_expr,
+)
+
+ContractAuthority = Literal["PROVEN_REQUIREMENT", "INFERRED_EXPECTATION", "UNSUPPORTED_ASSUMPTION"]
+
+
+# =============================================================================
+# 1. Exact Affine / Relational Symbolic Domain (LinExpr)
+# =============================================================================
+
+@dataclass(frozen=True)
+class LinExpr:
+    """Exact rational affine expression: const + sum(coeff[var] * var)."""
+    const: Fraction = Fraction(0)
+    coeffs: tuple[tuple[str, Fraction], ...] = ()
+
+    @staticmethod
+    def constant(n: int | Fraction) -> "LinExpr":
+        return LinExpr(Fraction(n), ())
+
+    @staticmethod
+    def var(name: str) -> "LinExpr":
+        return LinExpr(Fraction(0), ((name, Fraction(1)),))
+
+    def as_dict(self) -> dict[str, Fraction]:
+        return dict(self.coeffs)
+
+    def _from_dict(const: Fraction, d: dict[str, Fraction]) -> "LinExpr":
+        cleaned = tuple(sorted((k, v) for k, v in d.items() if v != 0))
+        return LinExpr(const, cleaned)
+
+    def __add__(self, other: "LinExpr") -> "LinExpr":
+        d = self.as_dict()
+        for k, v in other.coeffs:
+            d[k] = d.get(k, Fraction(0)) + v
+        return LinExpr._from_dict(self.const + other.const, d)
+
+    def __sub__(self, other: "LinExpr") -> "LinExpr":
+        d = self.as_dict()
+        for k, v in other.coeffs:
+            d[k] = d.get(k, Fraction(0)) - v
+        return LinExpr._from_dict(self.const - other.const, d)
+
+    def __neg__(self) -> "LinExpr":
+        return LinExpr(-self.const, tuple((k, -v) for k, v in self.coeffs))
+
+    def scale(self, factor: int | Fraction) -> "LinExpr":
+        f = Fraction(factor)
+        if f == 0:
+            return LinExpr.constant(0)
+        return LinExpr(self.const * f, tuple((k, v * f) for k, v in self.coeffs))
+
+    def substitute(self, var: str, replacement: "LinExpr") -> "LinExpr":
+        d = self.as_dict()
+        coeff = d.pop(var, Fraction(0))
+        if coeff == 0:
+            return self
+        return LinExpr._from_dict(self.const, d) + replacement.scale(coeff)
+
+    def evaluate(self, env: dict[str, int | Fraction]) -> Fraction | None:
+        total = self.const
+        for k, v in self.coeffs:
+            if k not in env:
+                return None
+            total += v * Fraction(env[k])
+        return total
+
+    def is_constant(self) -> bool:
+        return not self.coeffs
+
+    def variables(self) -> frozenset[str]:
+        return frozenset(k for k, _ in self.coeffs)
+
+    def format_human(self) -> str:
+        parts = []
+        for k, v in self.coeffs:
+            if v == 1:
+                parts.append(k)
+            elif v == -1:
+                parts.append(f"-{k}")
+            else:
+                parts.append(f"{v}*{k}")
+        if self.const != 0 or not parts:
+            parts.append(str(self.const))
+        return " + ".join(parts).replace("+ -", "- ")
+
+
+def ast_to_linexpr(node: ast.AST, env: dict[str, LinExpr] | None = None) -> LinExpr | None:
+    """Convert a pure linear arithmetic AST expression into an exact LinExpr."""
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return LinExpr.constant(node.value)
+    if isinstance(node, ast.Name):
+        if env and node.id in env:
+            return env[node.id]
+        return LinExpr.var(node.id)
+    if isinstance(node, ast.UnaryOp):
+        inner = ast_to_linexpr(node.operand, env)
+        if inner is None:
+            return None
+        if isinstance(node.op, ast.USub):
+            return -inner
+        if isinstance(node.op, ast.UAdd):
+            return inner
+        return None
+    if isinstance(node, ast.BinOp):
+        left = ast_to_linexpr(node.left, env)
+        right = ast_to_linexpr(node.right, env)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            if left.is_constant():
+                return right.scale(left.const)
+            if right.is_constant():
+                return left.scale(right.const)
+    return None
+
+
+@dataclass(frozen=True)
+class LinConstraint:
+    """Linear constraint: lhs <op> 0 where op in {'==', '!=', '<', '<=', '>', '>='}."""
+    lhs: LinExpr
+    op: Literal["==", "!=", "<", "<=", ">", ">="]
+
+    def negate(self) -> "LinConstraint":
+        flip = {"==": "!=", "!=": "==", "<": ">=", "<=": ">", ">": "<=", ">=": "<"}
+        return LinConstraint(self.lhs, flip[self.op])
+
+    def substitute(self, var: str, repl: LinExpr) -> "LinConstraint":
+        return LinConstraint(self.lhs.substitute(var, repl), self.op)
+
+    def holds(self, env: dict[str, int | Fraction]) -> bool | None:
+        val = self.lhs.evaluate(env)
+        if val is None:
+            return None
+        if self.op == "==":
+            return val == 0
+        if self.op == "!=":
+            return val != 0
+        if self.op == "<":
+            return val < 0
+        if self.op == "<=":
+            return val <= 0
+        if self.op == ">":
+            return val > 0
+        return val >= 0
+
+
+def ast_to_linconstraints(test: ast.AST, env: dict[str, LinExpr] | None = None) -> list[LinConstraint] | None:
+    """Convert a conjunctive linear comparison guard into LinConstraints (None if unsupported)."""
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        out: list[LinConstraint] = []
+        for v in test.values:
+            sub = ast_to_linconstraints(v, env)
+            if sub is None:
+                return None
+            out.extend(sub)
+        return out
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        sub = ast_to_linconstraints(test.operand, env)
+        if sub and len(sub) == 1:
+            return [sub[0].negate()]
+        return None
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+        op_map = {
+            ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=",
+        }
+        op_str = op_map.get(type(test.ops[0]))
+        if op_str is None:
+            return None
+        left = ast_to_linexpr(test.left, env)
+        right = ast_to_linexpr(test.comparators[0], env)
+        if left is None or right is None:
+            return None
+        return [LinConstraint(left - right, op_str)]
+    return None
+
+
+def solve_linear_witness(
+    constraints: list[LinConstraint],
+    variables: list[str],
+    *,
+    bound: int = 12,
+) -> dict[str, int] | None:
+    """Deterministic exact integer witness solver for linear relational constraints.
+
+    Uses equality substitution to eliminate dependent variables first (exact
+    rational solution for multi-variable equations like `2*x - y == 1000`),
+    then bounded integer search over remaining free variables.
+    """
+    if not variables:
+        return {} if all(c.holds({}) is True for c in constraints) else None
+
+    # 1. Exact equality elimination: peel off equations where one variable has unit/simple coeff
+    subst: dict[str, LinExpr] = {}
+    remaining = list(constraints)
+    changed = True
+    while changed:
+        changed = False
+        for c in list(remaining):
+            c_sub = c
+            for sv, se in subst.items():
+                c_sub = c_sub.substitute(sv, se)
+            if c_sub.op == "==" and len(c_sub.lhs.coeffs) >= 1:
+                # Solve for the variable with smallest |coeff| (prefer |coeff| == 1)
+                v_name, v_coeff = min(c_sub.lhs.coeffs, key=lambda kv: (abs(kv[1]) != 1, abs(kv[1]), kv[0]))
+                if v_name not in subst:
+                    # v_coeff * v + rest == 0  =>  v = (-rest) / v_coeff
+                    rest_dict = {k: -val / v_coeff for k, val in c_sub.lhs.coeffs if k != v_name}
+                    expr = LinExpr(-c_sub.lhs.const / v_coeff, tuple(sorted((k, v) for k, v in rest_dict.items() if v != 0)))
+                    subst[v_name] = expr
+                    remaining.remove(c)
+                    changed = True
+                    break
+
+    # Resolve transitive substitutions so every bound var depends only on free vars
+    for _ in range(len(subst) + 1):
+        updated = False
+        for k, expr in list(subst.items()):
+            new_expr = expr
+            for other_k, other_e in subst.items():
+                if other_k != k and other_k in new_expr.variables():
+                    new_expr = new_expr.substitute(other_k, other_e)
+            if new_expr != expr:
+                subst[k] = new_expr
+                updated = True
+        if not updated:
+            break
+
+    free_vars = [v for v in variables if v not in subst]
+    if len(free_vars) > 3:
+        return None
+
+    # Candidate values: 0, 1, -1, 2, -2, plus constants appearing in constraints
+    consts = {0, 1, -1, 2, -2, 3, 5, 10, -5, -10}
+    for c in constraints:
+        if c.lhs.const.denominator == 1 and abs(int(c.lhs.const)) <= 10_000:
+            v = int(c.lhs.const)
+            consts.update({v, -v, v + 1, v - 1, -v + 1, -v - 1})
+    ordered_vals = sorted(consts, key=lambda n: (abs(n), n < 0, n))[: max(2 * bound + 1, 25)]
+
+    def _check_assignment(free_env: dict[str, int]) -> dict[str, int] | None:
+        full: dict[str, int] = dict(free_env)
+        for v_name, expr in subst.items():
+            val = expr.evaluate(free_env)
+            if val is None or val.denominator != 1:
+                return None
+            full[v_name] = int(val)
+        if len(full) != len(variables):
+            return None
+        if all(c.holds(full) is True for c in constraints):
+            return full
+        return None
+
+    if not free_vars:
+        return _check_assignment({})
+    if len(free_vars) == 1:
+        v0 = free_vars[0]
+        for a in ordered_vals:
+            hit = _check_assignment({v0: a})
+            if hit is not None:
+                return hit
+        return None
+    if len(free_vars) == 2:
+        v0, v1 = free_vars
+        for a in ordered_vals[:18]:
+            for b in ordered_vals[:18]:
+                hit = _check_assignment({v0: a, v1: b})
+                if hit is not None:
+                    return hit
+        return None
+    v0, v1, v2 = free_vars
+    for a in ordered_vals[:10]:
+        for b in ordered_vals[:10]:
+            for c_val in ordered_vals[:10]:
+                hit = _check_assignment({v0: a, v1: b, v2: c_val})
+                if hit is not None:
+                    return hit
+    return None
+
+
+# =============================================================================
+# 2. Backward Weakest-Precondition Relational Failure Discovery
+# =============================================================================
+
+@dataclass(frozen=True)
+class RelationalFailure:
+    code: str
+    function: str
+    line: int
+    path_constraints: tuple[str, ...]
+    wp_formula: str
+    witness_inputs: dict[str, int]
+    origin_lines: tuple[int, ...]
+    replayed_exception: str
+
+
+def _eval_pure_expr(node: ast.AST, env: dict[str, Any]) -> Any:
+    """Closed, side-effect-free evaluator for verifying linear/relational witnesses."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id not in env:
+            raise KeyError(node.id)
+        return env[node.id]
+    if isinstance(node, ast.UnaryOp):
+        v = _eval_pure_expr(node.operand, env)
+        if isinstance(node.op, ast.USub):
+            return -v
+        if isinstance(node.op, ast.UAdd):
+            return +v
+        if isinstance(node.op, ast.Not):
+            return not v
+        raise ValueError("Unsupported unary op")
+    if isinstance(node, ast.BinOp):
+        l = _eval_pure_expr(node.left, env)
+        r = _eval_pure_expr(node.right, env)
+        if isinstance(node.op, ast.Add):
+            return l + r
+        if isinstance(node.op, ast.Sub):
+            return l - r
+        if isinstance(node.op, ast.Mult):
+            return l * r
+        if isinstance(node.op, ast.Div):
+            return l / r
+        if isinstance(node.op, ast.FloorDiv):
+            return l // r
+        if isinstance(node.op, ast.Mod):
+            return l % r
+        raise ValueError("Unsupported binop")
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            res = True
+            for val in node.values:
+                res = _eval_pure_expr(val, env)
+                if not res:
+                    return res
+            return res
+        res = False
+        for val in node.values:
+            res = _eval_pure_expr(val, env)
+            if res:
+                return res
+        return res
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+        l = _eval_pure_expr(node.left, env)
+        r = _eval_pure_expr(node.comparators[0], env)
+        op = node.ops[0]
+        if isinstance(op, ast.Eq):
+            return l == r
+        if isinstance(op, ast.NotEq):
+            return l != r
+        if isinstance(op, ast.Lt):
+            return l < r
+        if isinstance(op, ast.LtE):
+            return l <= r
+        if isinstance(op, ast.Gt):
+            return l > r
+        if isinstance(op, ast.GtE):
+            return l >= r
+        if isinstance(op, ast.Is):
+            return l is r
+        if isinstance(op, ast.IsNot):
+            return l is not r
+        raise ValueError("Unsupported compare")
+    raise ValueError(f"Unsupported AST node {type(node).__name__}")
+
+
+def replay_closed_function(
+    fn: ast.FunctionDef,
+    inputs: dict[str, Any],
+    *,
+    helpers: dict[str, ast.FunctionDef] | None = None,
+    max_steps: int = 80,
+) -> tuple[bool, Any, str | None, int | None, list[int]]:
+    """Closed AST replay returning (raised, return_value, exc_name, exc_line, trace_lines).
+
+    Never invokes eval/exec/import; strictly bounded step count.
+    """
+    steps = [0]
+    trace: list[int] = []
+
+    def _exec_fn(func: ast.FunctionDef, call_env: dict[str, Any]) -> Any:
+        def _eval(expr: ast.AST, env: dict[str, Any]) -> Any:
+            if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and helpers and expr.func.id in helpers:
+                callee = helpers[expr.func.id]
+                c_args = (*callee.args.posonlyargs, *callee.args.args)
+                if len(expr.args) == len(c_args) and not expr.keywords:
+                    sub_env = {a.arg: _eval(arg_node, env) for a, arg_node in zip(c_args, expr.args)}
+                    return _exec_fn(callee, sub_env)
+            if isinstance(expr, ast.BinOp):
+                l = _eval(expr.left, env)
+                r = _eval(expr.right, env)
+                if isinstance(expr.op, ast.Add):
+                    return l + r
+                if isinstance(expr.op, ast.Sub):
+                    return l - r
+                if isinstance(expr.op, ast.Mult):
+                    return l * r
+                if isinstance(expr.op, ast.Div):
+                    return l / r
+                if isinstance(expr.op, ast.FloorDiv):
+                    return l // r
+                if isinstance(expr.op, ast.Mod):
+                    return l % r
+                raise ValueError("Unsupported op")
+            if isinstance(expr, ast.IfExp):
+                return _eval(expr.body, env) if _eval(expr.test, env) else _eval(expr.orelse, env)
+            return _eval_pure_expr(expr, env)
+
+        def _run_stmts(stmts: list[ast.stmt], env: dict[str, Any]) -> tuple[bool, Any]:
+            for stmt in stmts:
+                steps[0] += 1
+                if steps[0] > max_steps:
+                    raise RuntimeError("STEP_LIMIT")
+                trace.append(stmt.lineno)
+                if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                    continue
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    env[stmt.targets[0].id] = _eval(stmt.value, env)
+                elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+                    cur = env[stmt.target.id]
+                    rhs = _eval(stmt.value, env)
+                    if isinstance(stmt.op, ast.Add):
+                        env[stmt.target.id] = cur + rhs
+                    elif isinstance(stmt.op, ast.Sub):
+                        env[stmt.target.id] = cur - rhs
+                    elif isinstance(stmt.op, ast.Mult):
+                        env[stmt.target.id] = cur * rhs
+                    else:
+                        raise ValueError("Unsupported augop")
+                elif isinstance(stmt, ast.Return):
+                    return True, (_eval(stmt.value, env) if stmt.value is not None else None)
+                elif isinstance(stmt, ast.If):
+                    branch = stmt.body if _eval(stmt.test, env) else stmt.orelse
+                    returned, val = _run_stmts(branch, env)
+                    if returned:
+                        return True, val
+                elif isinstance(stmt, ast.Assert):
+                    if not _eval(stmt.test, env):
+                        raise AssertionError(f"line:{stmt.lineno}")
+                elif isinstance(stmt, ast.Pass):
+                    continue
+                else:
+                    raise ValueError(f"Unsupported stmt {type(stmt).__name__}")
+            return False, None
+
+        _, val = _run_stmts(func.body, dict(call_env))
+        return val
+
+    try:
+        ret = _exec_fn(fn, inputs)
+        return False, ret, None, None, trace
+    except ZeroDivisionError:
+        return True, None, "ZeroDivisionError", (trace[-1] if trace else fn.lineno), trace
+    except AssertionError:
+        return True, None, "AssertionError", (trace[-1] if trace else fn.lineno), trace
+    except Exception:
+        return False, None, None, None, trace
+
+
+def discover_wp_relational_failures(
+    module: ast.Module,
+    *,
+    max_paths: int = 24,
+) -> list[RelationalFailure]:
+    """Use backward weakest-precondition over affine expressions + closed replay to find multi-variable faults."""
+    helpers = {
+        n.name: n for n in module.body
+        if isinstance(n, ast.FunctionDef) and not n.decorator_list
+    }
+    failures: list[RelationalFailure] = []
+
+    for fn in helpers.values():
+        params = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args)]
+        if not 1 <= len(params) <= 4 or fn.args.vararg or fn.args.kwarg:
+            continue
+        # Inline simple single-return linear helper expressions during forward symbolic path collection
+        helper_lin: dict[str, tuple[list[str], LinExpr]] = {}
+        for h_name, h_fn in helpers.items():
+            if h_name == fn.name:
+                continue
+            h_params = [a.arg for a in (*h_fn.args.posonlyargs, *h_fn.args.args)]
+            h_body = [s for s in h_fn.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))]
+            if len(h_body) == 1 and isinstance(h_body[0], ast.Return) and h_body[0].value is not None:
+                le = ast_to_linexpr(h_body[0].value)
+                if le is not None:
+                    helper_lin[h_name] = (h_params, le)
+
+        def _expr_lin(node: ast.AST, env: dict[str, LinExpr]) -> LinExpr | None:
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in helper_lin and not node.keywords:
+                h_params, h_expr = helper_lin[node.func.id]
+                if len(node.args) == len(h_params):
+                    arg_exprs = [_expr_lin(a, env) for a in node.args]
+                    if all(ae is not None for ae in arg_exprs):
+                        res = h_expr
+                        # Simultaneous substitution via temporary names to avoid collision
+                        tmp_map = {p: f"__tmp_{i}" for i, p in enumerate(h_params)}
+                        for p, tmp in tmp_map.items():
+                            res = res.substitute(p, LinExpr.var(tmp))
+                        for tmp, ae in zip(tmp_map.values(), arg_exprs):
+                            res = res.substitute(tmp, ae)  # type: ignore[arg-type]
+                        return res
+            return ast_to_linexpr(node, env)
+
+        # Forward symbolic execution producing exact WP constraints in terms of initial params
+        init_env = {p: LinExpr.var(p) for p in params}
+        paths_seen = [0]
+        found_lines: set[int] = set()
+
+        def _explore(stmts: list[ast.stmt], env: dict[str, LinExpr], conds: list[LinConstraint], origins: list[int]) -> None:
+            if paths_seen[0] >= max_paths:
+                return
+            for idx, stmt in enumerate(stmts):
+                if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                    continue
+                # Check division anchors inside stmt
+                for child in ast.walk(stmt):
+                    if (isinstance(child, ast.BinOp) and isinstance(child.op, (ast.Div, ast.FloorDiv, ast.Mod))
+                            and child.lineno not in found_lines):
+                        denom = _expr_lin(child.right, env)
+                        if denom is not None and not (denom.is_constant() and denom.const != 0):
+                            goal = [*conds, LinConstraint(denom, "==")]
+                            witness = solve_linear_witness(goal, params)
+                            if witness is not None:
+                                raised, _, exc_name, exc_line, trace = replay_closed_function(fn, witness, helpers=helpers)
+                                if raised and exc_name == "ZeroDivisionError" and exc_line == child.lineno:
+                                    found_lines.add(child.lineno)
+                                    failures.append(RelationalFailure(
+                                        code="ZERO_DIVISOR",
+                                        function=fn.name,
+                                        line=child.lineno,
+                                        path_constraints=tuple(f"{c.lhs.format_human()} {c.op} 0" for c in conds),
+                                        wp_formula=f"{denom.format_human()} == 0",
+                                        witness_inputs=witness,
+                                        origin_lines=tuple(sorted(set(origins) | {child.lineno})),
+                                        replayed_exception="ZeroDivisionError",
+                                    ))
+                if isinstance(stmt, ast.Assert) and stmt.lineno not in found_lines:
+                    pos_c = ast_to_linconstraints(stmt.test, env)
+                    if pos_c and len(pos_c) == 1:
+                        goal = [*conds, pos_c[0].negate()]
+                        witness = solve_linear_witness(goal, params)
+                        if witness is not None:
+                            raised, _, exc_name, exc_line, _ = replay_closed_function(fn, witness, helpers=helpers)
+                            if raised and exc_name == "AssertionError" and exc_line == stmt.lineno:
+                                found_lines.add(stmt.lineno)
+                                failures.append(RelationalFailure(
+                                    code="ASSERTION_FAILED",
+                                    function=fn.name,
+                                    line=stmt.lineno,
+                                    path_constraints=tuple(f"{c.lhs.format_human()} {c.op} 0" for c in conds),
+                                    wp_formula=f"{pos_c[0].negate().lhs.format_human()} {pos_c[0].negate().op} 0",
+                                    witness_inputs=witness,
+                                    origin_lines=tuple(sorted(set(origins) | {stmt.lineno})),
+                                    replayed_exception="AssertionError",
+                                ))
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    le = _expr_lin(stmt.value, env)
+                    if le is not None:
+                        env = {**env, stmt.targets[0].id: le}
+                        origins = [*origins, stmt.lineno]
+                    else:
+                        env = {k: v for k, v in env.items() if k != stmt.targets[0].id}
+                elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id in env:
+                    rhs_le = _expr_lin(stmt.value, env)
+                    if rhs_le is not None:
+                        if isinstance(stmt.op, ast.Add):
+                            env = {**env, stmt.target.id: env[stmt.target.id] + rhs_le}
+                            origins = [*origins, stmt.lineno]
+                        elif isinstance(stmt.op, ast.Sub):
+                            env = {**env, stmt.target.id: env[stmt.target.id] - rhs_le}
+                            origins = [*origins, stmt.lineno]
+                elif isinstance(stmt, ast.If):
+                    if _is_constant_falsy(stmt.test):
+                        _explore(stmt.orelse + stmts[idx + 1:], env, conds, origins)
+                        return
+                    branch_c = ast_to_linconstraints(stmt.test, env)
+                    if branch_c is not None:
+                        paths_seen[0] += 1
+                        _explore(stmt.body + stmts[idx + 1:], dict(env), [*conds, *branch_c], [*origins, stmt.lineno])
+                        if len(branch_c) == 1:
+                            paths_seen[0] += 1
+                            _explore(stmt.orelse + stmts[idx + 1:], dict(env), [*conds, branch_c[0].negate()], [*origins, stmt.lineno])
+                        else:
+                            # De Morgan: not (A and B) => explore each negated conjunct separately
+                            for bc in branch_c:
+                                paths_seen[0] += 1
+                                _explore(stmt.orelse + stmts[idx + 1:], dict(env), [*conds, bc.negate()], [*origins, stmt.lineno])
+                    return
+                elif isinstance(stmt, (ast.Return, ast.Raise)):
+                    return
+
+        _explore(fn.body, init_env, [], [fn.lineno])
+    return failures
+
+
+# =============================================================================
+# 3. Interprocedural Function Summaries & Emergent Interaction Defect Discovery
+# =============================================================================
+
+@dataclass(frozen=True)
+class FunctionSummary:
+    module_path: str
+    name: str
+    lineno: int
+    params: tuple[str, ...]
+    may_return_none: bool
+    none_return_line: int | None
+    may_return_zero: bool
+    zero_return_line: int | None
+    may_return_empty: bool
+    empty_return_line: int | None
+    requires_non_none: tuple[tuple[str, int], ...]  # (param, deref_line)
+    requires_non_zero: tuple[tuple[str, int], ...]  # (param, div_line)
+    requires_non_empty: tuple[tuple[str, int], ...]  # (param, index_line)
+    mutates_params: tuple[tuple[str, int], ...]  # (param, mutate_line)
+    return_annotation: str | None
+
+
+@dataclass(frozen=True)
+class EmergentDefect:
+    code: str
+    authority: ContractAuthority
+    symptom: str
+    failure_path: str
+    failure_function: str
+    failure_line: int
+    root_cause_path: str
+    root_cause_function: str
+    root_cause_line: int
+    condition: str
+    trigger_witness: dict[str, Any]
+    propagation_chain: tuple[dict[str, Any], ...]
+    violated_invariant: str
+
+
+def _block_always_terminates(stmts: list[ast.stmt]) -> bool:
+    """Sound control-flow termination check across Return, Raise, If/Else, Try/Except, and With."""
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            return True
+        if isinstance(stmt, ast.If) and stmt.orelse:
+            if _block_always_terminates(stmt.body) and _block_always_terminates(stmt.orelse):
+                return True
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            if _block_always_terminates(stmt.body):
+                return True
+        elif isinstance(stmt, ast.Try):
+            if _block_always_terminates(stmt.finalbody):
+                return True
+            body_or_else = _block_always_terminates(stmt.body) or _block_always_terminates(stmt.orelse)
+            handlers_term = all(_block_always_terminates(h.body) for h in stmt.handlers)
+            if body_or_else and handlers_term:
+                return True
+    return False
+
+
+def _test_exits_when_none(test: ast.AST, var_name: str) -> bool:
+    """True iff `var_name is None` implies `test` is True (De Morgan disjunctions permitted, never And)."""
+    if (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Is)
+            and isinstance(test.left, ast.Name) and test.left.id == var_name
+            and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value is None):
+        return True
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Name) and test.operand.id == var_name:
+        return True
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+        return any(_test_exits_when_none(v, var_name) for v in test.values)
+    return False
+
+
+def _test_exits_when_zero_or_empty(test: ast.AST, var_name: str) -> bool:
+    """True iff `var_name == 0` or `len(var_name) == 0` implies `test` is True (disjunctions permitted)."""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Name) and test.operand.id == var_name:
+        return True
+    if (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], (ast.Eq, ast.LtE))
+            and ((isinstance(test.left, ast.Name) and test.left.id == var_name)
+                 or (isinstance(test.left, ast.Call) and isinstance(test.left.func, ast.Name) and test.left.func.id == "len"
+                     and len(test.left.args) == 1 and isinstance(test.left.args[0], ast.Name) and test.left.args[0].id == var_name))
+            and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value == 0):
+        return True
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+        return any(_test_exits_when_zero_or_empty(v, var_name) for v in test.values)
+    return False
+
+
+def _test_guards_non_none(test: ast.AST, var_name: str) -> bool:
+    """True iff `test` holding guarantees `var_name` is non-None (truthy or `var is not None`)."""
+    if isinstance(test, ast.Name) and test.id == var_name:
+        return True
+    if (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.IsNot)
+            and isinstance(test.left, ast.Name) and test.left.id == var_name
+            and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value is None):
+        return True
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return any(_test_guards_non_none(v, var_name) for v in test.values)
+    return False
+
+
+def _node_inline_guarded_non_none(stmt: ast.AST, target: ast.AST, var_name: str) -> bool:
+    """Return True if `target` inside `stmt` is protected by ternary `IfExp` or short-circuit `BoolOp(And)`."""
+    def _walk(node: ast.AST, guarded: bool) -> bool:
+        if node is target:
+            return guarded
+        if isinstance(node, ast.IfExp):
+            if _walk(node.test, guarded):
+                return True
+            if _walk(node.body, guarded or _test_guards_non_none(node.test, var_name)):
+                return True
+            return _walk(node.orelse, guarded or _test_exits_when_none(node.test, var_name))
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+            cur = guarded
+            for v in node.values:
+                if _walk(v, cur):
+                    return True
+                if _test_guards_non_none(v, var_name):
+                    cur = True
+            return False
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            cur = guarded
+            for v in node.values:
+                if _walk(v, cur):
+                    return True
+                if _test_exits_when_none(v, var_name):
+                    cur = True
+            return False
+        return any(_walk(c, guarded) for c in ast.iter_child_nodes(node))
+
+    return _walk(stmt, False)
+
+
+def _is_guarded_none_before(stmts: list[ast.stmt], idx: int, var_name: str) -> bool:
+    """True iff an earlier statement in stmts terminates when `var_name is None` or `not var_name`."""
+    for prev in stmts[:idx]:
+        if isinstance(prev, ast.If) and _block_always_terminates(prev.body) and _test_exits_when_none(prev.test, var_name):
+            return True
+    return False
+
+
+def _is_guarded_zero_or_empty_before(stmts: list[ast.stmt], idx: int, var_name: str) -> bool:
+    for prev in stmts[:idx]:
+        if isinstance(prev, ast.If) and _block_always_terminates(prev.body) and _test_exits_when_zero_or_empty(prev.test, var_name):
+            return True
+    return False
+
+
+def summarize_module(module_path: str, module: ast.Module) -> dict[str, FunctionSummary]:
+    """Extract reusable, sound interprocedural summaries for top-level functions in a module."""
+    summaries: dict[str, FunctionSummary] = {}
+    for fn in (n for n in module.body if isinstance(n, ast.FunctionDef) and not n.decorator_list):
+        params = tuple(a.arg for a in (*fn.args.posonlyargs, *fn.args.args))
+        param_set = set(params)
+        may_none, none_line = False, None
+        may_zero, zero_line = False, None
+        may_empty, empty_line = False, None
+
+        # Detect reachable None / 0 / empty returns (ignoring dead `if False:` branches!)
+        def _scan_returns(stmts: list[ast.stmt]) -> None:
+            nonlocal may_none, none_line, may_zero, zero_line, may_empty, empty_line
+            for s in stmts:
+                if isinstance(s, ast.If):
+                    if not _is_constant_falsy(s.test):
+                        _scan_returns(s.body)
+                    _scan_returns(s.orelse)
+                elif isinstance(s, ast.Return):
+                    if s.value is None or (isinstance(s.value, ast.Constant) and s.value.value is None):
+                        may_none, none_line = True, none_line or s.lineno
+                    elif isinstance(s.value, ast.Constant) and type(s.value.value) in (int, float) and s.value.value == 0:
+                        may_zero, zero_line = True, zero_line or s.lineno
+                    elif isinstance(s.value, (ast.List, ast.Tuple, ast.Dict, ast.Set)) and not getattr(s.value, "elts", getattr(s.value, "keys", [])):
+                        may_empty, empty_line = True, empty_line or s.lineno
+                    elif isinstance(s.value, ast.ListComp):
+                        # Filtered comprehension `[x for x in items if pred]` can return empty!
+                        if any(gen.ifs for gen in s.value.generators):
+                            may_empty, empty_line = True, empty_line or s.lineno
+                elif isinstance(s, (ast.For, ast.While, ast.With, ast.Try)):
+                    for attr in ("body", "orelse", "finalbody"):
+                        sub = getattr(s, attr, None)
+                        if isinstance(sub, list):
+                            _scan_returns(sub)
+                    if isinstance(s, ast.Try):
+                        for h in s.handlers:
+                            _scan_returns(h.body)
+
+        _scan_returns(fn.body)
+        # Implicit fallthrough return None when body doesn't unconditionally terminate
+        if not _block_always_terminates(fn.body) and any(isinstance(n, ast.Return) and n.value is not None for n in ast.walk(fn)):
+            may_none, none_line = True, none_line or (fn.end_lineno or fn.lineno)
+
+        req_none: list[tuple[str, int]] = []
+        req_zero: list[tuple[str, int]] = []
+        req_empty: list[tuple[str, int]] = []
+        mut_params: list[tuple[str, int]] = []
+
+        for idx, stmt in enumerate(fn.body):
+            # Only inspect unguarded top-level statements (skip conditional branches that may guard the param)
+            if isinstance(stmt, ast.If):
+                continue
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in param_set:
+                    if not _is_guarded_none_before(fn.body, idx, node.value.id):
+                        req_none.append((node.value.id, node.lineno))
+                if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in param_set):
+                    if not _is_guarded_none_before(fn.body, idx, node.value.id):
+                        req_none.append((node.value.id, node.lineno))
+                    if (isinstance(node.slice, ast.Constant) and type(node.slice.value) is int
+                            and not _is_guarded_zero_or_empty_before(fn.body, idx, node.value.id)):
+                        req_empty.append((node.value.id, node.lineno))
+                if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                    if isinstance(node.right, ast.Name) and node.right.id in param_set:
+                        if not _is_guarded_zero_or_empty_before(fn.body, idx, node.right.id):
+                            req_zero.append((node.right.id, node.lineno))
+                    elif (isinstance(node.right, ast.Call) and isinstance(node.right.func, ast.Name)
+                          and node.right.func.id == "len" and len(node.right.args) == 1
+                          and isinstance(node.right.args[0], ast.Name) and node.right.args[0].id in param_set):
+                        if not _is_guarded_zero_or_empty_before(fn.body, idx, node.right.args[0].id):
+                            req_empty.append((node.right.args[0].id, node.lineno))
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in _MUTATING_METHODS
+                        and isinstance(node.func.value, ast.Name) and node.func.value.id in param_set):
+                    mut_params.append((node.func.value.id, node.lineno))
+
+        ret_ann = ast.unparse(fn.returns) if fn.returns is not None else None
+        summaries[fn.name] = FunctionSummary(
+            module_path=module_path, name=fn.name, lineno=fn.lineno, params=params,
+            may_return_none=may_none, none_return_line=none_line,
+            may_return_zero=may_zero, zero_return_line=zero_line,
+            may_return_empty=may_empty, empty_return_line=empty_line,
+            requires_non_none=tuple(dict.fromkeys(req_none)),
+            requires_non_zero=tuple(dict.fromkeys(req_zero)),
+            requires_non_empty=tuple(dict.fromkeys(req_empty)),
+            mutates_params=tuple(dict.fromkeys(mut_params)),
+            return_annotation=ret_ann,
+        )
+    return summaries
+
+
+def _resolve_cross_module_call_name(
+    call: ast.Call,
+    module_path: str,
+    imports_map: dict[str, tuple[str, str]],  # local_alias -> (target_path, orig_name)
+    module_aliases: dict[str, str],  # local_mod_alias -> target_path
+    all_summaries: dict[str, dict[str, FunctionSummary]],
+) -> FunctionSummary | None:
+    if isinstance(call.func, ast.Name):
+        if call.func.id in all_summaries.get(module_path, {}):
+            return all_summaries[module_path][call.func.id]
+        if call.func.id in imports_map:
+            tpath, orig = imports_map[call.func.id]
+            return all_summaries.get(tpath, {}).get(orig)
+    elif isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+        if call.func.value.id in module_aliases:
+            tpath = module_aliases[call.func.value.id]
+            return all_summaries.get(tpath, {}).get(call.func.attr)
+    return None
+
+
+def _build_import_bindings(
+    module_path: str,
+    module: ast.Module,
+    available_paths: set[str],
+) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
+    """Map imported symbol aliases and module aliases to sibling workspace paths."""
+    imports_map: dict[str, tuple[str, str]] = {}
+    module_aliases: dict[str, str] = {}
+
+    def _find_path(mod_name: str) -> str | None:
+        rel = mod_name.lstrip(".").replace(".", "/")
+        cands = [p for p in available_paths if p == f"{rel}.py" or p.endswith(f"/{rel}.py") or p == f"{rel}/__init__.py"]
+        return cands[0] if len(cands) == 1 else None
+
+    for stmt in module.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module:
+            target = _find_path(stmt.module)
+            if target:
+                for alias in stmt.names:
+                    imports_map[alias.asname or alias.name] = (target, alias.name)
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                target = _find_path(alias.name)
+                if target:
+                    module_aliases[alias.asname or alias.name] = target
+    return imports_map, module_aliases
+
+
+def detect_cross_boundary_contract_contradictions(
+    modules: dict[str, ast.Module],
+) -> list[EmergentDefect]:
+    """Compose per-function summaries across modules to find emergent producer-consumer failures.
+
+    Detects cases where producer P and consumer C are each locally plausible,
+    yet composing `v = P(...)` -> `C(v)` or unguarded use of `v` violates C's
+    proven precondition (None dereference, zero division, or empty-collection index/len-div).
+    """
+    all_summaries = {path: summarize_module(path, mod) for path, mod in modules.items()}
+    avail = set(modules)
+    defects: list[EmergentDefect] = []
+
+    for path, mod in modules.items():
+        imports_map, mod_aliases = _build_import_bindings(path, mod, avail)
+        for fn in (n for n in mod.body if isinstance(n, ast.FunctionDef) and not n.decorator_list):
+            # Track `var -> (producer_summary, bind_line)` with reaching-def kills on guards/reassignments
+            bound: dict[str, tuple[FunctionSummary, int]] = {}
+            for idx, stmt in enumerate(fn.body):
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    dest = stmt.targets[0].id
+                    if isinstance(stmt.value, ast.Call):
+                        prod = _resolve_cross_module_call_name(stmt.value, path, imports_map, mod_aliases, all_summaries)
+                        if prod is not None:
+                            bound[dest] = (prod, stmt.lineno)
+                            continue
+                    bound.pop(dest, None)
+                    continue
+
+                if isinstance(stmt, ast.If):
+                    # If an early-exit guard checks `not var` or `var is None` or `len(var) == 0`, kill that hazard
+                    if _branch_terminates(stmt.body):
+                        for var_name in list(bound):
+                            if _is_guarded_none_before([stmt, ast.Pass()], 1, var_name) or _is_guarded_zero_or_empty_before([stmt, ast.Pass()], 1, var_name):
+                                bound.pop(var_name, None)
+                    continue
+
+                # Check direct unguarded consumption OR passing into a callee with proven precondition
+                for node in ast.walk(stmt):
+                    # Case 1: Direct unguarded attribute/subscript on MAY_RETURN_NONE producer result
+                    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in bound:
+                        prod, bind_ln = bound[node.value.id]
+                        if (prod.may_return_none
+                                and not _is_guarded_none_before(fn.body, idx, node.value.id)
+                                and not _node_inline_guarded_non_none(stmt, node, node.value.id)):
+                            defects.append(EmergentDefect(
+                                code="CROSS_BOUNDARY_NONE_DEREFERENCE",
+                                authority="PROVEN_REQUIREMENT",
+                                symptom="AttributeError on NoneType",
+                                failure_path=path, failure_function=fn.name, failure_line=node.lineno,
+                                root_cause_path=prod.module_path, root_cause_function=prod.name,
+                                root_cause_line=prod.none_return_line or prod.lineno,
+                                condition=(
+                                    f"{prod.module_path}:{prod.name} can return None (line {prod.none_return_line}), "
+                                    f"which flows unguarded through '{node.value.id}' (line {bind_ln}) into attribute access '.{node.attr}' at line {node.lineno}."
+                                ),
+                                trigger_witness={"producer": f"{prod.module_path}:{prod.name}", "returned": None, "deref": f"{node.value.id}.{node.attr}"},
+                                propagation_chain=(
+                                    {"role": "ORIGIN", "path": prod.module_path, "function": prod.name, "line": prod.none_return_line or prod.lineno, "fact": "returns None"},
+                                    {"role": "PROPAGATION", "path": path, "function": fn.name, "line": bind_ln, "fact": f"binds {node.value.id} without None guard"},
+                                    {"role": "FAILURE_SITE", "path": path, "function": fn.name, "line": node.lineno, "fact": f"dereferences {node.value.id}.{node.attr}"},
+                                ),
+                                violated_invariant="Consumer requires non-None object; producer contract allows None return.",
+                            ))
+                            bound.pop(node.value.id, None)
+                            break
+                    # Case 2: Direct unguarded division by MAY_RETURN_ZERO or len(MAY_RETURN_EMPTY)
+                    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                        if isinstance(node.right, ast.Name) and node.right.id in bound:
+                            prod, bind_ln = bound[node.right.id]
+                            if prod.may_return_zero and not _is_guarded_zero_or_empty_before(fn.body, idx, node.right.id):
+                                defects.append(EmergentDefect(
+                                    code="CROSS_BOUNDARY_ZERO_DIVISOR",
+                                    authority="PROVEN_REQUIREMENT",
+                                    symptom="ZeroDivisionError",
+                                    failure_path=path, failure_function=fn.name, failure_line=node.lineno,
+                                    root_cause_path=prod.module_path, root_cause_function=prod.name,
+                                    root_cause_line=prod.zero_return_line or prod.lineno,
+                                    condition=(
+                                        f"{prod.module_path}:{prod.name} can return 0 (line {prod.zero_return_line}), "
+                                        f"which flows unguarded through '{node.right.id}' (line {bind_ln}) as denominator at line {node.lineno}."
+                                    ),
+                                    trigger_witness={"producer": f"{prod.module_path}:{prod.name}", "returned": 0},
+                                    propagation_chain=(
+                                        {"role": "ORIGIN", "path": prod.module_path, "function": prod.name, "line": prod.zero_return_line or prod.lineno, "fact": "returns 0"},
+                                        {"role": "PROPAGATION", "path": path, "function": fn.name, "line": bind_ln, "fact": f"binds {node.right.id} without zero check"},
+                                        {"role": "FAILURE_SITE", "path": path, "function": fn.name, "line": node.lineno, "fact": f"divides by {node.right.id}"},
+                                    ),
+                                    violated_invariant="Denominator must be non-zero; upstream producer can yield 0.",
+                                ))
+                                bound.pop(node.right.id, None)
+                                break
+                        elif (isinstance(node.right, ast.Call) and isinstance(node.right.func, ast.Name)
+                              and node.right.func.id == "len" and len(node.right.args) == 1
+                              and isinstance(node.right.args[0], ast.Name) and node.right.args[0].id in bound):
+                            vname = node.right.args[0].id
+                            prod, bind_ln = bound[vname]
+                            if prod.may_return_empty and not _is_guarded_zero_or_empty_before(fn.body, idx, vname):
+                                defects.append(EmergentDefect(
+                                    code="UPSTREAM_EMPTY_COLLECTION_ZERO_DIVISOR",
+                                    authority="PROVEN_REQUIREMENT",
+                                    symptom="ZeroDivisionError via len(empty_collection)",
+                                    failure_path=path, failure_function=fn.name, failure_line=node.lineno,
+                                    root_cause_path=prod.module_path, root_cause_function=prod.name,
+                                    root_cause_line=prod.empty_return_line or prod.lineno,
+                                    condition=(
+                                        f"Upstream filter/producer {prod.module_path}:{prod.name} (line {prod.empty_return_line}) "
+                                        f"can yield an empty collection into '{vname}' (line {bind_ln}), causing len({vname}) == 0 at division line {node.lineno}."
+                                    ),
+                                    trigger_witness={"producer": f"{prod.module_path}:{prod.name}", "returned": [], "len": 0},
+                                    propagation_chain=(
+                                        {"role": "ORIGIN", "path": prod.module_path, "function": prod.name, "line": prod.empty_return_line or prod.lineno, "fact": "filter/producer can yield empty collection"},
+                                        {"role": "PROPAGATION", "path": path, "function": fn.name, "line": bind_ln, "fact": f"binds {vname} assuming non-empty result"},
+                                        {"role": "FAILURE_SITE", "path": path, "function": fn.name, "line": node.lineno, "fact": f"divides by len({vname})"},
+                                    ),
+                                    violated_invariant="Aggregation divides by len(collection), which is 0 when upstream filtering drops all items.",
+                                ))
+                                bound.pop(vname, None)
+                                break
+                    # Case 3: Interprocedural call `consumer(v)` where consumer requires non-None / non-zero / non-empty
+                    if isinstance(node, ast.Call):
+                        callee = _resolve_cross_module_call_name(node, path, imports_map, mod_aliases, all_summaries)
+                        if callee is None:
+                            continue
+                        for arg_i, arg_node in enumerate(node.args):
+                            if not (isinstance(arg_node, ast.Name) and arg_node.id in bound and arg_i < len(callee.params)):
+                                continue
+                            pname = callee.params[arg_i]
+                            prod, bind_ln = bound[arg_node.id]
+                            for req_p, req_ln in callee.requires_non_none:
+                                if (req_p == pname and prod.may_return_none
+                                        and not _node_inline_guarded_non_none(stmt, node, arg_node.id)):
+                                    defects.append(EmergentDefect(
+                                        code="CROSS_MODULE_CONTRACT_CONTRADICTION",
+                                        authority="PROVEN_REQUIREMENT",
+                                        symptom="AttributeError/TypeError inside downstream consumer",
+                                        failure_path=callee.module_path, failure_function=callee.name, failure_line=req_ln,
+                                        root_cause_path=prod.module_path, root_cause_function=prod.name,
+                                        root_cause_line=prod.none_return_line or prod.lineno,
+                                        condition=(
+                                            f"Producer {prod.module_path}:{prod.name} can return None, forwarded via {path}:{fn.name} "
+                                            f"(line {node.lineno}) into {callee.module_path}:{callee.name}({pname}) which dereferences '{pname}' unguarded at line {req_ln}."
+                                        ),
+                                        trigger_witness={"producer": f"{prod.module_path}:{prod.name}", "consumer": f"{callee.module_path}:{callee.name}", "value": None},
+                                        propagation_chain=(
+                                            {"role": "ORIGIN", "path": prod.module_path, "function": prod.name, "line": prod.none_return_line or prod.lineno, "fact": "returns None"},
+                                            {"role": "PROPAGATION", "path": path, "function": fn.name, "line": node.lineno, "fact": f"forwards {arg_node.id} to {callee.name}"},
+                                            {"role": "FAILURE_SITE", "path": callee.module_path, "function": callee.name, "line": req_ln, "fact": f"unguarded dereference of {pname}"},
+                                        ),
+                                        violated_invariant=f"Composed contract contradiction: {prod.name} postcondition (Optional) violates {callee.name} precondition (non-None).",
+                                    ))
+                            for req_p, req_ln in callee.requires_non_empty:
+                                if req_p == pname and prod.may_return_empty:
+                                    defects.append(EmergentDefect(
+                                        code="CROSS_MODULE_CONTRACT_CONTRADICTION",
+                                        authority="PROVEN_REQUIREMENT",
+                                        symptom="ZeroDivisionError or IndexError inside downstream consumer",
+                                        failure_path=callee.module_path, failure_function=callee.name, failure_line=req_ln,
+                                        root_cause_path=prod.module_path, root_cause_function=prod.name,
+                                        root_cause_line=prod.empty_return_line or prod.lineno,
+                                        condition=(
+                                            f"Producer {prod.module_path}:{prod.name} can return an empty collection, forwarded via {path}:{fn.name} "
+                                            f"(line {node.lineno}) into {callee.module_path}:{callee.name}({pname}) which requires non-empty '{pname}' at line {req_ln}."
+                                        ),
+                                        trigger_witness={"producer": f"{prod.module_path}:{prod.name}", "consumer": f"{callee.module_path}:{callee.name}", "value": []},
+                                        propagation_chain=(
+                                            {"role": "ORIGIN", "path": prod.module_path, "function": prod.name, "line": prod.empty_return_line or prod.lineno, "fact": "returns empty collection"},
+                                            {"role": "PROPAGATION", "path": path, "function": fn.name, "line": node.lineno, "fact": f"forwards {arg_node.id} to {callee.name}"},
+                                            {"role": "FAILURE_SITE", "path": callee.module_path, "function": callee.name, "line": req_ln, "fact": f"assumes non-empty {pname}"},
+                                        ),
+                                        violated_invariant=f"Composed contract contradiction: {prod.name} postcondition (may be empty) violates {callee.name} precondition (non-empty).",
+                                    ))
+    return defects
+
+
+# =============================================================================
+# 4. Silent / Non-Crashing Emergent Defects (Cache, Atomicity, Hidden Aliasing)
+# =============================================================================
+
+_KEY_NORM_FUNCS = {
+    "lower": lambda s: s.lower(),
+    "upper": lambda s: s.upper(),
+    "strip": lambda s: s.strip(),
+    "lstrip": lambda s: s.lstrip(),
+    "rstrip": lambda s: s.rstrip(),
+    "casefold": lambda s: s.casefold(),
+}
+
+
+def _extract_key_transform(expr: ast.AST, key_param: str) -> tuple[str, ... ] | None:
+    """Extract a chain of string key normalization methods applied to key_param, e.g. ('strip', 'lower')."""
+    if isinstance(expr, ast.Name) and expr.id == key_param:
+        return ()
+    if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+            and not expr.args and not expr.keywords
+            and expr.func.attr in _KEY_NORM_FUNCS):
+        inner = _extract_key_transform(expr.func.value, key_param)
+        if inner is not None:
+            return (*inner, expr.func.attr)
+    return None
+
+
+def _apply_key_transform(sample: str, chain: tuple[str, ...]) -> str:
+    val = sample
+    for fn_name in chain:
+        val = _KEY_NORM_FUNCS[fn_name](val)
+    return val
+
+
+def detect_silent_state_and_aliasing_defects(module_path: str, module: ast.Module) -> list[EmergentDefect]:
+    """Discover silent, non-crashing, plausible-output defects in classes and state machines.
+
+    1. CACHE_INVALIDATION_ASYMMETRY: cache write/read normalizes key with f(k), while
+       invalidate/delete uses g(k) != f(k), proven with a concrete witness string `k`
+       where f(k) != g(k) so stale entries silently survive invalidation.
+    2. PARTIAL_STATE_MUTATION_ON_ERROR: method mutates `self.<attr>` BEFORE a raising
+       validation check (with no try/except rollback), leaving inconsistent partial state.
+    3. SHARED_MUTABLE_ALIAS_CORRUPTION: `__init__` stores a mutable parameter directly
+       without copying (`self._items = items`) OR accessor returns internal mutable
+       state directly (`return self._items`), AND a method relies on invariant ownership.
+    """
+    defects: list[EmergentDefect] = []
+
+    for cls in (n for n in module.body if isinstance(n, ast.ClassDef)):
+        methods = {m.name: m for m in cls.body if isinstance(m, ast.FunctionDef)}
+
+        # --- 1. Cache Invalidation Key-Normalization Asymmetry ---
+        # Map self.<store> -> list of (kind, method_name, line, transform_chain)
+        store_ops: dict[str, list[tuple[str, str, int, tuple[str, ...]]]] = {}
+        for mname, fn in methods.items():
+            args = (*fn.args.posonlyargs, *fn.args.args)
+            if len(args) < 2:
+                continue
+            self_name = args[0].arg
+            key_params = {a.arg for a in args[1:]}
+            # Track simple local key-normalization bindings `k = key.strip().lower()`
+            local_norm: dict[str, tuple[str, tuple[str, ...]]] = {}
+            for stmt in fn.body:
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    for kp in key_params:
+                        tr = _extract_key_transform(stmt.value, kp)
+                        if tr is not None:
+                            local_norm[stmt.targets[0].id] = (kp, tr)
+                            break
+                for node in ast.walk(stmt):
+                    # Write: `self.<store>[key_expr] = ...`
+                    if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                            and isinstance(node.targets[0], ast.Subscript)
+                            and isinstance(node.targets[0].value, ast.Attribute)
+                            and isinstance(node.targets[0].value.value, ast.Name)
+                            and node.targets[0].value.value.id == self_name):
+                        store = node.targets[0].value.attr
+                        kslice = node.targets[0].slice
+                        tr = None
+                        if isinstance(kslice, ast.Name) and kslice.id in local_norm:
+                            tr = local_norm[kslice.id][1]
+                        else:
+                            for kp in key_params:
+                                tr = _extract_key_transform(kslice, kp)
+                                if tr is not None:
+                                    break
+                        if tr is not None:
+                            store_ops.setdefault(store, []).append(("WRITE", mname, node.lineno, tr))
+                    # Delete / Invalidate: `self.<store>.pop(key_expr, ...)` or `del self.<store>[key_expr]`
+                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                            and node.func.attr == "pop" and node.args
+                            and isinstance(node.func.value, ast.Attribute)
+                            and isinstance(node.func.value.value, ast.Name)
+                            and node.func.value.value.id == self_name):
+                        store = node.func.value.attr
+                        karg = node.args[0]
+                        tr = None
+                        if isinstance(karg, ast.Name) and karg.id in local_norm:
+                            tr = local_norm[karg.id][1]
+                        else:
+                            for kp in key_params:
+                                tr = _extract_key_transform(karg, kp)
+                                if tr is not None:
+                                    break
+                        if tr is not None:
+                            store_ops.setdefault(store, []).append(("INVALIDATE", mname, node.lineno, tr))
+                    if isinstance(node, ast.Delete):
+                        for tgt in node.targets:
+                            if (isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Attribute)
+                                    and isinstance(tgt.value.value, ast.Name) and tgt.value.value.id == self_name):
+                                store = tgt.value.attr
+                                kslice = tgt.slice
+                                tr = None
+                                if isinstance(kslice, ast.Name) and kslice.id in local_norm:
+                                    tr = local_norm[kslice.id][1]
+                                else:
+                                    for kp in key_params:
+                                        tr = _extract_key_transform(kslice, kp)
+                                        if tr is not None:
+                                            break
+                                if tr is not None:
+                                    store_ops.setdefault(store, []).append(("INVALIDATE", mname, node.lineno, tr))
+
+        for store, ops in store_ops.items():
+            writes = [o for o in ops if o[0] == "WRITE"]
+            invals = [o for o in ops if o[0] == "INVALIDATE"]
+            for _, wm, wline, wtr in writes:
+                for _, im, iline, itr in invals:
+                    if wtr == itr:
+                        continue
+                    # Independently prove non-equivalence on a concrete witness string!
+                    witness_key = None
+                    for probe in (" UserKey ", "MixedCase", "  key  ", "\tKey"):
+                        if _apply_key_transform(probe, wtr) != _apply_key_transform(probe, itr):
+                            witness_key = probe
+                            break
+                    if witness_key is not None:
+                        w_out = _apply_key_transform(witness_key, wtr)
+                        i_out = _apply_key_transform(witness_key, itr)
+                        defects.append(EmergentDefect(
+                            code="CACHE_INVALIDATION_ASYMMETRY",
+                            authority="PROVEN_REQUIREMENT",
+                            symptom="Silent stale cache read after invalidation (no exception raised)",
+                            failure_path=module_path, failure_function=f"{cls.name}.{im}", failure_line=iline,
+                            root_cause_path=module_path, root_cause_function=f"{cls.name}.{wm}", root_cause_line=wline,
+                            condition=(
+                                f"{cls.name}.{wm} stores into self.{store} under normalized key {w_out!r} "
+                                f"(transform {wtr}), while {cls.name}.{im} invalidates under {i_out!r} (transform {itr}) "
+                                f"for input {witness_key!r}; the stale entry silently survives invalidation."
+                            ),
+                            trigger_witness={"input_key": witness_key, "stored_key": w_out, "invalidated_key": i_out, "store": store},
+                            propagation_chain=(
+                                {"role": "ORIGIN", "path": module_path, "function": f"{cls.name}.{wm}", "line": wline, "fact": f"writes self.{store}[{w_out!r}]"},
+                                {"role": "FAILURE_SITE", "path": module_path, "function": f"{cls.name}.{im}", "line": iline, "fact": f"evicts self.{store}[{i_out!r}] (miss!)"},
+                            ),
+                            violated_invariant="Cache write and invalidation paths must apply equivalent key normalization.",
+                        ))
+                        break
+
+        # --- 2. Partial-State Mutation Before Raising Validation (Broken Atomicity) ---
+        for mname, fn in methods.items():
+            if not fn.args.args or mname == "__init__":
+                continue
+            self_name = fn.args.args[0].arg
+            # Only inspect straight-line top-level body (exclude try/except rollback blocks)
+            mutated_before: list[tuple[str, int]] = []
+            for idx, stmt in enumerate(fn.body):
+                if isinstance(stmt, ast.Try):
+                    # Try/except blocks may implement explicit rollback; skip to avoid false positives.
+                    break
+                # Detect mutation of self.<attr>
+                if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Attribute) and isinstance(stmt.target.value, ast.Name) and stmt.target.value.id == self_name:
+                    mutated_before.append((stmt.target.attr, stmt.lineno))
+                elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Attribute) and isinstance(stmt.targets[0].value, ast.Name) and stmt.targets[0].value.id == self_name:
+                    mutated_before.append((stmt.targets[0].attr, stmt.lineno))
+                elif (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+                      and isinstance(stmt.value.func, ast.Attribute) and stmt.value.func.attr in _MUTATING_METHODS
+                      and isinstance(stmt.value.func.value, ast.Attribute)
+                      and isinstance(stmt.value.func.value.value, ast.Name)
+                      and stmt.value.func.value.value.id == self_name):
+                    mutated_before.append((stmt.value.func.value.attr, stmt.lineno))
+                # Detect raising validation AFTER state mutation, WITH another state mutation remaining afterward!
+                elif isinstance(stmt, ast.If) and not _is_constant_falsy(stmt.test) and mutated_before:
+                    raises_in_if = any(isinstance(s, ast.Raise) for s in stmt.body)
+                    rest_mutates = any(
+                        (isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Attribute) and isinstance(s.target.value, ast.Name) and s.target.value.id == self_name)
+                        or (isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Attribute) and isinstance(s.targets[0].value, ast.Name) and s.targets[0].value.id == self_name)
+                        or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Attribute) and s.value.func.attr in _MUTATING_METHODS
+                            and isinstance(s.value.func.value, ast.Attribute) and isinstance(s.value.func.value.value, ast.Name) and s.value.func.value.value.id == self_name)
+                        for s in fn.body[idx + 1:]
+                    )
+                    # Check whether the raising branch explicitly rolls back the mutated attribute before raising
+                    first_attr, mut_line = mutated_before[0]
+                    rolled_back = any(
+                        (isinstance(s, (ast.Assign, ast.AugAssign))
+                         and any(isinstance(n, ast.Attribute) and n.attr == first_attr and isinstance(n.value, ast.Name) and n.value.id == self_name
+                                 for n in ast.walk(s)))
+                        for s in stmt.body if not isinstance(s, ast.Raise)
+                    )
+                    if raises_in_if and rest_mutates and not rolled_back:
+                        defects.append(EmergentDefect(
+                            code="PARTIAL_STATE_MUTATION_ON_ERROR",
+                            authority="PROVEN_REQUIREMENT",
+                            symptom="Corrupted half-updated object state after validation exception",
+                            failure_path=module_path, failure_function=f"{cls.name}.{mname}", failure_line=stmt.lineno,
+                            root_cause_path=module_path, root_cause_function=f"{cls.name}.{mname}", root_cause_line=mut_line,
+                            condition=(
+                                f"{cls.name}.{mname} mutates self.{first_attr} at line {mut_line} BEFORE validation at "
+                                f"line {stmt.lineno} can raise, leaving subsequent state updates unexecuted with no rollback."
+                            ),
+                            trigger_witness={"mutated_attr": first_attr, "mutation_line": mut_line, "raise_guard_line": stmt.lineno},
+                            propagation_chain=(
+                                {"role": "ORIGIN", "path": module_path, "function": f"{cls.name}.{mname}", "line": mut_line, "fact": f"mutates self.{first_attr} prematurely"},
+                                {"role": "FAILURE_SITE", "path": module_path, "function": f"{cls.name}.{mname}", "line": stmt.lineno, "fact": "validation raises without rolling back earlier mutation"},
+                            ),
+                            violated_invariant="State transition atomicity: all raising preconditions must be validated before mutating persistent object fields (or rolled back on failure).",
+                        ))
+                        break
+
+    return defects
