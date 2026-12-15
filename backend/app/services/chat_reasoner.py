@@ -32,15 +32,75 @@ _WHATIF_RE = re.compile(
     re.I,
 )
 _PROVENANCE_AUDIT_RE = re.compile(
-    r"\b(independent\s+behavioral|which\s+(?:of\s+these\s+)?findings\s+.*(?:verified|behavioral|oracle|replayed|independent)|audit\s+(?:your|the)\s+(?:findings|verification)|confirmed\s+vs\.?\s+conditional|how\s+many\s+.*(?:verified|conditional|behavioral))\b",
+    r"\b(independent\s+behavioral|which\s+(?:of\s+these\s+)?findings\s+.*(?:verified|behavioral|oracle|replayed|independent)|audit\s+(?:your|the)\s+(?:findings|verification)|confirmed\s+vs\.?\s+conditional|how\s+many\s+.*(?:verified|conditional|behavioral|replayed))\b",
     re.I,
 )
-_FALSE_PREMISE_RE = re.compile(
-    r"\b(prove[ds]?\s+(?:zero|no)\s+(?:bugs?|defects?|errors?)|confirmed\s+production[- ]critical|safe\s+to\s+deploy|guaranteed\s+bug[- ]free|why\s+did\s+repolens\s+say\s+.*(?:has\s+no|is\s+bug[- ]free))\b",
+_PREMISE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("BUG_FREE", re.compile(r"\b(?:prove[ds]?\s+(?:zero|no)\s+(?:bugs?|defects?|errors?)|(?:is|are)\s+(?:guaranteed\s+)?bug[- ]free|confirm\s+there\s+are\s+no\s+(?:bugs?|defects?|errors?)|zero\s+(?:bugs?|defects?|errors?)\s+in)\b", re.I)),
+    ("SAFE_TO_DEPLOY", re.compile(r"\b(?:safe\s+to\s+(?:deploy|ship|release)|ready\s+for\s+production|production[- ]ready)\b", re.I)),
+    ("PRODUCTION_CRITICAL", re.compile(r"\b(?:confirmed\s+production[- ]?(?:critical|incident)|proven\s+exploitable\s+in\s+production|production[- ]critical)\b", re.I)),
+)
+_NEGATION_RE = re.compile(r"\b(?:not|never|didn'?t|doesn'?t|don'?t|cannot|can'?t|isn'?t|aren'?t|wasn'?t|weren'?t|fail(?:s|ed)?\s+to)\b", re.I)
+_GENERIC_DEFECT_MODIFIERS = frozenset({
+    "most", "serious", "critical", "primary", "main", "first", "top", "biggest",
+    "worst", "severe", "recorded", "apparent", "actual", "this", "that", "same",
+})
+_SINGULAR_DEFECT_REF_RE = re.compile(r"\b(?:the|which)\s+([\w-]+(?:\s+[\w-]+)?)\s+(?:bug|error|defect|issue|failure)\b", re.I)
+
+
+def _extract_singular_defect_concepts(question: str) -> set[str]:
+    m = _SINGULAR_DEFECT_REF_RE.search(question)
+    if not m:
+        return set()
+    tokens = {t.lower() for t in re.findall(r"[a-z0-9]{3,}", m.group(1))}
+    return tokens - _GENERIC_DEFECT_MODIFIERS
+_UNSUPPORTED_RUNTIME_RE = re.compile(
+    r"\b(?:how\s+many\s+(?:users|requests|customers)\s+(?:hit|trigger|experience)|live\s+(?:production\s+)?(?:traffic|database|db|metrics|logs)|runtime\s+(?:p99|latency|cpu|memory\s+usage)|in\s+production\s+traffic)\b",
     re.I,
 )
-_AMBIGUOUS_FINALLY_RE = re.compile(r"\b(the\s+finally\s+(?:bug|error|defect|issue)|which\s+finally\s+(?:bug|defect))\b", re.I)
-_FILE_TOKEN_RE = re.compile(r"\b([\w-]+\.(?:py|js|ts|tsx|jsx))\b", re.I)
+_FILE_TOKEN_RE = re.compile(r"\b([\w./-]+\.(?:py|js|ts|tsx|jsx))(?::(\d+))?\b", re.I)
+
+
+def _extract_structured_premises(question: str) -> list[dict[str, Any]]:
+    """Extract all premise clauses with local negation/double-negation parity resolution."""
+    clauses = re.split(r"[?;]|\band\b|\bbut\b|,\s*", question)
+    premises: list[dict[str, Any]] = []
+    seen_kinds: set[str] = set()
+    for clause in clauses:
+        c = clause.strip()
+        if not c:
+            continue
+        for kind, pat in _PREMISE_PATTERNS:
+            m = pat.search(c)
+            if not m or kind in seen_kinds:
+                continue
+            prefix = c[: m.start()]
+            neg_count = len(_NEGATION_RE.findall(prefix))
+            # Odd negation count flips polarity ("Did RepoLens NOT prove zero bugs?" -> negated=True)
+            # Even negation count (0 or 2, e.g. "Did RepoLens NOT fail to prove zero bugs?") -> negated=False!
+            premises.append({
+                "kind": kind,
+                "negated": (neg_count % 2 == 1),
+                "negation_count": neg_count,
+                "clause": c,
+            })
+            seen_kinds.add(kind)
+    return premises
+
+
+def should_route_to_reasoner(question: str) -> bool:
+    """Single canonical routing predicate shared by repository_chat.py (no duplicate regexes)."""
+    if not question:
+        return False
+    if _extract_structured_premises(question):
+        return True
+    if _COMPARE_RE.search(question) or _WHATIF_RE.search(question) or _PROVENANCE_AUDIT_RE.search(question):
+        return True
+    if _UNSUPPORTED_RUNTIME_RE.search(question) or _extract_singular_defect_concepts(question):
+        return True
+    if re.search(r"\b(agree\s+with|circuit\s+breaker|corrupted\s+numeric)\b", question, re.I):
+        return True
+    return False
 
 
 def _ref(path=None, start=None, end=None, *, ref=None, label=None):
@@ -237,36 +297,42 @@ def _render_whatif(question: str, target, report) -> dict[str, Any]:
 
 def _render_provenance_audit(report, scan_findings) -> dict[str, Any]:
     attested = [h for h in report.hypotheses if h.state == "VERIFIED_STATIC_DEFECT"]
-    beh_verified = []
+    source_replayed = []
+    model_verified = []
     static_only = []
     for h in report.hypotheses:
         if h.state != "CONDITIONAL":
             continue
         m = _extract_meta(h)
         oracle_name = m["cf"].get("oracle_model") or m["cf"].get("method")
-        if m["cf"].get("verifier_independent") and oracle_name:
-            beh_verified.append((h, oracle_name))
+        tier = m["cf"].get("verification_tier")
+        if m["cf"].get("replay_executed") is True and tier == "SOURCE_BOUND_REPLAY":
+            source_replayed.append((h, oracle_name or "SOURCE_BOUND_REPLAY"))
+        elif m["cf"].get("verifier_independent") and oracle_name:
+            model_verified.append((h, oracle_name))
         else:
             static_only.append(h)
 
     lines = [
         f"### Verification Provenance Audit (`{report.revision[:12]}`)",
         f"- **Attested static contract proofs (`VERIFIED_STATIC_DEFECT`)**: `{len(attested)}`",
-        f"- **Conditional findings backed by independent behavioral oracles (`verifier_independent=True`)**: `{len(beh_verified)}`",
+        f"- **Conditional findings with source-bound replay (`SOURCE_BOUND_REPLAY`)**: `{len(source_replayed)}`",
+        f"- **Conditional findings with independent operational-model oracle (`OPERATIONAL_MODEL_ORACLE`, not source replay)**: `{len(model_verified)}`",
         f"- **Conditional findings backed by static analysis only**: `{len(static_only)}`",
         f"- **Verified guard disprovals (`DISPROVED`)**: `{len(report.disprovals)}`",
         f"- **Confirmed scan-level findings (`RECORDED`)**: `{len(scan_findings)}`",
     ]
-    if beh_verified:
+    all_oracles = [(*x, "SOURCE_BOUND_REPLAY") for x in source_replayed] + [(*x, "OPERATIONAL_MODEL_ORACLE") for x in model_verified]
+    if all_oracles:
         lines.append("\n**Independent behavioral oracles executed (non-circular)**:")
-        for h, oracle in beh_verified[:10]:
-            lines.append(f"- `{h.location.path}:{h.location.start}` (`{h.code}`) → **`{oracle}`** (state=`CONDITIONAL`)")
+        for h, oracle, tier in all_oracles[:10]:
+            lines.append(f"- `{h.location.path}:{h.location.start}` (`{h.code}`) → **`{oracle}`** (tier=`{tier}`, state=`CONDITIONAL`)")
     cov = report.coverage
     lines.append(
         f"\n**Coverage bounds**: Screened `{cov.screened_files}` / `{cov.eligible_files}` eligible files; "
         f"dispatched `{cov.dispatched_files}`; pending `{cov.pending_files}`; unsupported `{cov.unsupported_source_files}`."
     )
-    cites = [_ref(h.location.path, h.location.start, h.location.end, ref=h.location.blob, label=h.code) for h, _ in beh_verified[:8]]
+    cites = [_ref(h.location.path, h.location.start, h.location.end, ref=h.location.blob, label=h.code) for h, _, _ in all_oracles[:8]]
     return {"status": "RECORDED" if report.evidence else "UNKNOWN", "title": "Verification provenance and oracle audit", "markdown": redact_secrets("\n".join(lines)), "citations": cites}
 
 
@@ -317,38 +383,56 @@ def _render_targeted_entity_answer(question: str, matched: list, report) -> dict
     return {"status": report.status, "title": f"Causal analysis: {target.location.path}", "markdown": redact_secrets("\n\n".join(lines)), "citations": cites}
 
 
-def _render_false_premise_correction(question: str, matched: list, report, scan_findings=()) -> dict[str, Any]:
-    """Correct false premises dynamically using the actual persisted investigation state."""
-    q_low = question.lower()
+def _render_false_premise_correction(
+    question: str,
+    matched: list,
+    report,
+    scan_findings=(),
+    premises: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Evaluate structured premise clauses (including negation & double negatives) against persisted evidence."""
     cov = report.coverage
-    supported = [h for h in report.hypotheses if h.state != "UNRESOLVED"]
-    lines = ["### Premise Correction (Grounded in Persisted Evidence)"]
-    rejected_any = False
-    if any(k in q_low for k in ("zero bug", "no bug", "no defect", "no error", "bug-free", "bug free", "safe to deploy")):
-        rejected_any = True
-        if matched:
-            t = matched[0]
-            lines.append(
-                f"**False premise rejected**: RepoLens did **NOT** prove zero defects or safe deployment for `{t.location.path}`. "
-                f"In fact, it recorded `{t.code}` (`state={t.state}`) at `{t.location.path}:{t.location.start}`."
-            )
-        else:
-            scan_note = f" and `{len(scan_findings)}` confirmed static scan finding(s)" if scan_findings else ""
-            lines.append(
-                f"**False premise rejected**: Bounded static analysis cannot prove a repository or file is bug-free or safe to deploy. "
-                f"In this revision (`{report.revision[:12]}`), `{cov.pending_files}` of `{cov.eligible_files}` eligible files remain pending deep verification, "
-                f"`{len(supported)}` supported causal failure hypothesis(es){scan_note} were recorded, and unmodeled runtime/external-dependency paths remain unverified."
-            )
-    if "confirmed production" in q_low or "production-critical" in q_low or "production critical" in q_low:
-        rejected_any = True
-        target = matched[0] if matched else next((h for h in supported), None)
-        lines.append(
-            f"**False premise rejected**: RepoLens did **NOT** confirm production-critical incident severity"
-            + (f" for `{target.location.path}:{target.location.start}` (`state={target.state}`)." if target else ".")
-            + " Static and behavioral-oracle evidence establishes the defect mechanism under modeled conditions, "
-              "while runtime reachability, traffic exposure, and incident severity remain explicitly **UNVERIFIED**."
-        )
-    if not rejected_any:
+    supported = [h for h in (report.hypotheses or ()) if h.state != "UNRESOLVED"]
+    parsed_premises = premises if premises is not None else _extract_structured_premises(question)
+    lines = ["### Premise Evaluation (Grounded in Persisted Evidence)"]
+    for p in parsed_premises:
+        kind = p["kind"]
+        negated = bool(p["negated"])
+        if kind in ("BUG_FREE", "SAFE_TO_DEPLOY"):
+            if negated:
+                lines.append(
+                    f"**Confirmed (negated premise is accurate)**: Correct — RepoLens did **NOT** prove zero defects or safe deployment "
+                    f"(revision `{report.revision[:12]}`, `{len(supported)}` supported causal hypothesis(es), "
+                    f"`{len(scan_findings)}` static scan finding(s), `{cov.pending_files}` of `{cov.eligible_files}` files pending)."
+                )
+            elif matched:
+                t = matched[0]
+                lines.append(
+                    f"**False premise rejected**: RepoLens did **NOT** prove zero defects or safe deployment for `{t.location.path}`. "
+                    f"In fact, it recorded `{t.code}` (`state={t.state}`) at `{t.location.path}:{t.location.start}`."
+                )
+            else:
+                scan_note = f" and `{len(scan_findings)}` confirmed static scan finding(s)" if scan_findings else ""
+                lines.append(
+                    f"**False premise rejected**: Bounded static analysis cannot prove a repository or file is bug-free or safe to deploy. "
+                    f"In this revision (`{report.revision[:12]}`), `{cov.pending_files}` of `{cov.eligible_files}` eligible files remain pending deep verification, "
+                    f"`{len(supported)}` supported causal failure hypothesis(es){scan_note} were recorded, and unmodeled runtime/external-dependency paths remain unverified."
+                )
+        elif kind == "PRODUCTION_CRITICAL":
+            target = matched[0] if matched else next((h for h in supported), None)
+            if negated:
+                lines.append(
+                    "**Confirmed (negated premise is accurate)**: Correct — RepoLens did **NOT** confirm production-critical incident severity; "
+                    "runtime reachability, traffic exposure, and incident severity remain **UNVERIFIED**."
+                )
+            else:
+                lines.append(
+                    f"**False premise rejected**: RepoLens did **NOT** confirm production-critical incident severity"
+                    + (f" for `{target.location.path}:{target.location.start}` (`state={target.state}`)." if target else ".")
+                    + " Static and behavioral-oracle evidence establishes the defect mechanism under modeled conditions, "
+                      "while runtime reachability, traffic exposure, and incident severity remain explicitly **UNVERIFIED**."
+                )
+    if not parsed_premises:
         lines.append(
             f"**Premise check**: Recorded investigation status is `{report.status}` with "
             f"`{len(supported)}` supported causal finding(s), `{len(scan_findings)}` scan finding(s), and `{cov.pending_files}` pending files."
@@ -378,21 +462,35 @@ def synthesize_reasoned_answer(
     *,
     scan_findings=(),
 ) -> dict[str, Any] | None:
-    """Attempt compositional reasoning over the investigation graph before falling back to single-focus templates."""
+    """Structured deterministic query synthesizer over persisted investigation & scan evidence."""
     if not question or not report:
         return None
     supported = [h for h in (report.hypotheses or ()) if h.state != "UNRESOLVED"]
     matched = match_hypotheses_for_question(question, supported) if supported else []
 
-    # 0. Dynamic false-premise detection & correction (works even when supported == []!)
-    if _FALSE_PREMISE_RE.search(question):
-        return _render_false_premise_correction(question, matched, report, scan_findings=scan_findings)
+    # 0. Unsupported live runtime / production telemetry queries -> honest UNKNOWN!
+    if _UNSUPPORTED_RUNTIME_RE.search(question):
+        return {
+            "status": "UNKNOWN",
+            "title": "Unsupported runtime telemetry query",
+            "markdown": (
+                f"RepoLens is a bounded static and operational-model analyzer pinned to source revision `{report.revision[:12]}`. "
+                "It does **not** observe live production traffic, user counts, runtime latency, or live database state; "
+                "runtime exposure remains **UNVERIFIED**."
+            ),
+            "citations": [],
+        }
 
-    # 1. Verification provenance / oracle audit query
+    # 1. Structured premise evaluation (handles multiple simultaneous premises, negation & double negatives!)
+    premises = _extract_structured_premises(question)
+    if premises:
+        return _render_false_premise_correction(question, matched, report, scan_findings=scan_findings, premises=premises)
+
+    # 2. Verification provenance / oracle audit query
     if _PROVENANCE_AUDIT_RE.search(question):
         return _render_provenance_audit(report, scan_findings)
 
-    mentioned_files = {m.group(1).lower() for m in _FILE_TOKEN_RE.finditer(question)}
+    mentioned_files = {m.group(1).lower().rsplit("/", 1)[-1] for m in _FILE_TOKEN_RE.finditer(question)}
 
     if not supported:
         if mentioned_files:
@@ -406,10 +504,20 @@ def synthesize_reasoned_answer(
             )
             return {"status": "UNKNOWN", "title": f"No supported finding recorded for {named}", "markdown": msg, "citations": []}
         return None
-    if not mentioned_files and _AMBIGUOUS_FINALLY_RE.search(question):
-        fin_matches = [h for h in supported if h.code == "FINALLY_EXCEPTION_MASKING"]
-        if len(fin_matches) >= 2:
-            return _render_ambiguous_disambiguation(question, fin_matches, report)
+
+    # 3. General dynamic multi-location disambiguation for ANY defect family/concept!
+    concept_tokens = _extract_singular_defect_concepts(question)
+    if not mentioned_files and concept_tokens:
+        concept_hits = [
+            h for h in supported
+            if concept_tokens & (
+                set(re.findall(r"[a-z0-9]{3,}", h.code.lower().replace("_", " ")))
+                | set(re.findall(r"[a-z0-9]{3,}", h.condition.lower()))
+            )
+        ]
+        distinct_locs = {(h.location.path, h.location.start) for h in concept_hits}
+        if len(distinct_locs) >= 2:
+            return _render_ambiguous_disambiguation(question, concept_hits, report)
 
     # 3. Comparative reasoning across 2+ findings
     if _COMPARE_RE.search(question):

@@ -71,6 +71,7 @@ class CounterfactualVerification:
     sufficient: bool
     method: str
     replay_executed: bool = False
+    verification_tier: str = "OPERATIONAL_MODEL_ORACLE"
     verifier_independent: bool = True
     counterexample: dict[str, Any] = field(default_factory=dict)
     baseline_traces: tuple[dict[str, Any], ...] = ()
@@ -466,6 +467,7 @@ def _verify_wp_counterfactual(
         sufficient=sufficient,
         method="CLOSED_AST_COUNTERFACTUAL_REPLAY",
         replay_executed=True,
+        verification_tier="SOURCE_BOUND_REPLAY",
     )
     c_class = _derive_causality_class(necessary, sufficient)
 
@@ -709,9 +711,10 @@ def _verify_emergent_counterfactuals(
             sufficient=False,  # Requires both the write transform and asymmetric invalidation transform
             method="KEY_TRANSFORM_COUNTERFACTUAL_EXECUTION",
             replay_executed=True,
+            verification_tier="SOURCE_BOUND_REPLAY",
         )
     elif d.code == "SHARED_MUTABLE_ALIAS_CORRUPTION":
-        # Concrete container aliasing counterfactual: baseline shares identity (`internal is alias`), copy breaks alias
+        # Modeled Python mutable-reference aliasing oracle (not target class AST replay)
         internal = ["_probe_item"]
         alias_base = internal
         alias_base.append("_mutated")
@@ -726,8 +729,9 @@ def _verify_emergent_counterfactuals(
             intervened_failed=intervened_failed,
             necessary=base_failed and not intervened_failed,
             sufficient=False,  # Requires both uncopied alias exposure/capture AND caller mutation
-            method="CONTAINER_ALIAS_COUNTERFACTUAL_REPLAY",
-            replay_executed=True,
+            method="CONTAINER_ALIAS_SEMANTICS_MODEL",
+            replay_executed=False,
+            verification_tier="OPERATIONAL_MODEL_ORACLE",
         )
     elif d.code == "PARTIAL_STATE_MUTATION_ON_ERROR":
         # Independent behavioral state-transition snapshot automaton (zero detector rerun!)
@@ -836,6 +840,7 @@ def _verify_emergent_counterfactuals(
             sufficient=bvr.sufficient,
             method=bvr.oracle_model,
             replay_executed=bvr.replay_executed,
+            verification_tier=bvr.verification_tier,
             verifier_independent=True,
             counterexample=bvr.counterexample,
             baseline_traces=tuple(t.to_dict() for t in bvr.baseline_traces),
@@ -861,6 +866,7 @@ def _verify_emergent_counterfactuals(
                 sufficient=True,
                 method=sb["method"],
                 replay_executed=True,
+                verification_tier="SOURCE_BOUND_REPLAY",
                 verifier_independent=True,
                 counterexample=sb["counterexample"],
             )
@@ -894,6 +900,7 @@ def _verify_emergent_counterfactuals(
             sufficient=False,
             method="TEST_SPEC_REPLAY_VERIFICATION",
             replay_executed=(d.code == "TEST_CONTRACT_VIOLATION"),
+            verification_tier="SOURCE_BOUND_REPLAY" if d.code == "TEST_CONTRACT_VIOLATION" else "OPERATIONAL_MODEL_ORACLE",
         )
 
     c_class = _derive_causality_class(cf.necessary, cf.sufficient)
@@ -974,32 +981,46 @@ def analyze_workspace_causality(modules: dict[str, ast.Module]) -> list[CausalEx
     # Source-bound multi-step (2..4 call) state-machine model checking over real class ASTs!
     for mv in explore_state_machine_violations(modules):
         cf_mv = CounterfactualVerification(
-            intervention=f"Enforce `{mv.class_name}.{mv.invariant_method}()` invariant across the {len(mv.sequence)}-step transition sequence",
+            intervention=f"Enforce `{mv.class_name}.{mv.invariant_method}()` invariant across the minimal {len(mv.sequence)}-step transition sequence",
             baseline_failed=True,
             intervened_failed=False,
             necessary=True,
             sufficient=False,
             method="SOURCE_BOUND_STATE_MACHINE_MODEL_CHECKER",
             replay_executed=True,
+            verification_tier="SOURCE_BOUND_REPLAY",
             verifier_independent=True,
-            counterexample={"initial_state": mv.initial_state, "final_state": mv.final_state, "sequence_len": len(mv.sequence)},
+            counterexample={
+                "initial_state": mv.initial_state,
+                "final_state": mv.final_state,
+                "sequence_len": len(mv.sequence),
+                "dropped_irrelevant_steps": mv.dropped_irrelevant_steps,
+                "invariant_read_attrs": list(mv.invariant_read_attrs),
+                "causal_attribution_method": mv.causal_attribution_method,
+            },
         )
         explanations.append(CausalExplanation(
             defect_code=mv.code,
             observable_symptom=mv.symptom,
             failure_location={"path": mv.path, "function": mv.failure_method, "line": mv.failure_line, "operation": mv.failure_method},
-            triggering_condition={"initial_state": mv.initial_state, "sequence": list(mv.sequence), "final_state": mv.final_state},
+            triggering_condition={
+                "initial_state": mv.initial_state,
+                "sequence": list(mv.sequence),
+                "final_state": mv.final_state,
+                "step_roles": list(mv.step_roles),
+                "dropped_irrelevant_steps": mv.dropped_irrelevant_steps,
+            },
             propagation_chain=tuple(
                 {
-                    "role": "ORIGIN" if i == 0 else ("FAILURE_SITE" if i == len(mv.sequence) - 1 else "TRANSITION"),
+                    "role": mv.step_roles[i]["role"] if i < len(mv.step_roles) else "TRANSITION",
                     "path": mv.path,
                     "function": f"{mv.class_name}.{step['method']}",
                     "line": step["line"],
-                    "fact": f"call `{step['method']}({', '.join(repr(a) for a in step['args'])})` -> state={step['state_after']}",
+                    "fact": f"call `{step['method']}({', '.join(repr(a) for a in step['args'])})` (mutated={step.get('changed_attrs', [])}) -> state={step['state_after']}",
                 }
                 for i, step in enumerate(mv.sequence)
             ),
-            contributing_factors=(f"Requires {len(mv.sequence)} composed state transitions starting from valid initial state.",),
+            contributing_factors=(f"Requires {len(mv.sequence)} composed state transitions starting from valid initial state (attribution: {mv.causal_attribution_method}).",),
             violated_invariant=mv.violated_invariant,
             contract_authority="PROVEN_REQUIREMENT",
             root_cause={
@@ -1009,18 +1030,19 @@ def analyze_workspace_causality(modules: dict[str, ast.Module]) -> list[CausalEx
                 "blame": "MULTI_STEP_STATE_TRANSITION",
                 "causality_class": "NECESSARY",
                 "distinct_from_failure_site": mv.origin_line != mv.failure_line,
+                "attribution_method": mv.causal_attribution_method,
                 "counterfactual": cf_mv.to_dict(),
             },
             competing_explanations=(
                 CompetingExplanation(
                     hypothesis_id="H_MULTI_STEP_STATE_INVARIANT_BREACH",
-                    location={"path": mv.path, "function": mv.failure_method, "line": mv.failure_line},
+                    location={"path": mv.path, "function": mv.origin_method, "line": mv.origin_line},
                     claim=mv.symptom,
                     causality_class="NECESSARY",
                     counterfactual_eliminates_failure=True,
                     masks_upstream_defect=False,
                     authority="PROVEN_REQUIREMENT",
-                    supporting_evidence=(f"Executed real AST over {len(mv.sequence)} public calls from valid state {mv.initial_state}.",),
+                    supporting_evidence=(f"Executed real AST over minimal {len(mv.sequence)}-call sequence from valid state {mv.initial_state}.",),
                     counterfactual=cf_mv,
                 ),
             ),
@@ -1037,6 +1059,7 @@ def analyze_workspace_causality(modules: dict[str, ast.Module]) -> list[CausalEx
             sufficient=False,
             method="SOURCE_BOUND_SPEC_TEST_TRIANGULATION",
             replay_executed=True,
+            verification_tier="SOURCE_BOUND_REPLAY",
             verifier_independent=True,
             counterexample={"inputs": list(sc.inputs), "impl_actual": repr(sc.impl_actual), "test_expected": repr(sc.test_expected), "spec_expected": repr(sc.spec_expected)},
         )

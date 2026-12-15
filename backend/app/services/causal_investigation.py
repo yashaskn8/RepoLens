@@ -1221,11 +1221,15 @@ def _collect_compositional_causality(report, verified, deadline):
                 },
             ))
             cf_meta = exp.root_cause.get("counterfactual") if isinstance(exp.root_cause, dict) else {}
-            replayed = bool(isinstance(cf_meta, dict) and cf_meta.get("replay_executed") is True)
+            replayed = bool(
+                isinstance(cf_meta, dict)
+                and cf_meta.get("replay_executed") is True
+                and cf_meta.get("verification_tier", "SOURCE_BOUND_REPLAY") == "SOURCE_BOUND_REPLAY"
+            )
             stages = (
                 ("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "WITNESS_REPLAYED", "EVIDENCE_ADMITTED")
                 if replayed else
-                ("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "COUNTERFACTUAL_CHECKED", "EVIDENCE_ADMITTED")
+                ("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "OPERATIONAL_MODEL_VERIFIED", "EVIDENCE_ADMITTED")
             )
             _record_candidate(report, fpath, fline, exp.defect_code, "CONDITIONAL", "COMPOSITIONAL_CAUSAL_ANALYSIS",
                               stages=stages)
@@ -1336,11 +1340,15 @@ def _collect_compositional_causality(report, verified, deadline):
                 },
             ))
             cf_meta = exp.root_cause.get("counterfactual") if isinstance(exp.root_cause, dict) else {}
-            replayed = bool(isinstance(cf_meta, dict) and cf_meta.get("replay_executed") is True)
+            replayed = bool(
+                isinstance(cf_meta, dict)
+                and cf_meta.get("replay_executed") is True
+                and cf_meta.get("verification_tier", "SOURCE_BOUND_REPLAY") == "SOURCE_BOUND_REPLAY"
+            )
             stages = (
                 ("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "WITNESS_REPLAYED", "EVIDENCE_ADMITTED")
                 if replayed else
-                ("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "COUNTERFACTUAL_CHECKED", "EVIDENCE_ADMITTED")
+                ("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "OPERATIONAL_MODEL_VERIFIED", "EVIDENCE_ADMITTED")
             )
             _record_candidate(report, fpath, fline, exp.defect_code, "CONDITIONAL", "DOMAIN_CONTRACT_ANALYSIS",
                               stages=stages)

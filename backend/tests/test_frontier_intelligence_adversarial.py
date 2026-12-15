@@ -832,7 +832,8 @@ def test_js_genuine_ast_counterfactual_and_post_finally_cleanup_bypass():
     assert cf["baseline_failed"] is True
     assert cf["intervened_failed"] is False
     assert cf["necessary"] is True
-    assert cf["replay_executed"] is True
+    assert cf["verification_tier"] == "OPERATIONAL_MODEL_ORACLE"
+    assert cf["replay_executed"] is False
     # Secondary flag-sync counterfactual proves syncing `committed = true` clears stale-flag failure
     # while generic finally-throw masking STILL persists!
     assert cf["secondary_flag_sync_clears_stale"] is True

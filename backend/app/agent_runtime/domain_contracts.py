@@ -57,6 +57,11 @@ def _cf_from_behavioral(bvr) -> CounterfactualVerification:
         sufficient=bvr.sufficient,
         method=bvr.oracle_model,
         replay_executed=bvr.replay_executed,
+        verification_tier=bvr.verification_tier,
+        verifier_independent=bvr.verifier_independent,
+        counterexample=bvr.counterexample,
+        baseline_traces=tuple(t.to_dict() for t in bvr.baseline_traces),
+        intervened_traces=tuple(t.to_dict() for t in bvr.intervened_traces),
     )
 
 

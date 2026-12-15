@@ -522,6 +522,93 @@ def _defined_symbols(tree: ast.Module) -> set[str]:
     return names
 
 
+def _body_without_docstring(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.stmt]:
+    body = list(fn.body)
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        return body[1:]
+    return body
+
+
+def _is_trivial_constant_return(stmts: list[ast.stmt]) -> bool:
+    if not stmts:
+        return True
+    if len(stmts) == 1:
+        s = stmts[0]
+        if isinstance(s, ast.Pass):
+            return True
+        if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and s.value.value is Ellipsis:
+            return True
+        if isinstance(s, ast.Return) and (
+            s.value is None
+            or isinstance(s.value, (ast.Constant, ast.List, ast.Dict, ast.Tuple, ast.Set))
+            and (isinstance(s.value, ast.Constant) or not getattr(s.value, "elts", getattr(s.value, "keys", [1])))
+        ):
+            return True
+    return False
+
+
+def _count_broad_swallow_handlers(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    count = 0
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.ExceptHandler):
+            continue
+        is_broad = node.type is None or (
+            isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException")
+        )
+        if not is_broad:
+            continue
+        if _is_trivial_constant_return(node.body):
+            count += 1
+    return count
+
+
+def _detect_destructive_or_evasive_patch(
+    orig_tree: ast.Module,
+    patch_tree: ast.Module,
+    target_functions: set[str],
+) -> str | None:
+    """Reject cheat patches that hide defects by stubbing, constant-returning, or swallowing exceptions."""
+    orig_map = {
+        n.name: n for n in ast.walk(orig_tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    patch_map = {
+        n.name: n for n in ast.walk(patch_tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for fn_name in sorted(target_functions):
+        o_fn = orig_map.get(fn_name)
+        p_fn = patch_map.get(fn_name)
+        if o_fn is None or p_fn is None:
+            continue
+        o_body = _body_without_docstring(o_fn)
+        p_body = _body_without_docstring(p_fn)
+        if _is_trivial_constant_return(p_body) and not _is_trivial_constant_return(o_body):
+            return (
+                f"Patch collapsed `{fn_name}` into a trivial constant return or stubbed out body; "
+                "deleting functionality to silence a detector is not proof of correction."
+            )
+        if _count_broad_swallow_handlers(p_fn) > _count_broad_swallow_handlers(o_fn):
+            return (
+                f"Patch introduced a broad exception-swallowing handler in `{fn_name}`; "
+                "suppressing exceptions does not restore the violated invariant."
+            )
+        # Reject deleting nearly all AST nodes of a substantial function (>75% logic deletion)
+        o_nodes = sum(1 for _ in ast.walk(o_fn))
+        p_nodes = sum(1 for _ in ast.walk(p_fn))
+        if o_nodes >= 25 and p_nodes < max(6, int(o_nodes * 0.25)):
+            return (
+                f"Patch deleted over 75% of `{fn_name}`'s AST ({o_nodes} -> {p_nodes} nodes); "
+                "destructive deletion cannot verify semantic preservation."
+            )
+    return None
+
+
 def verify_minimal_correction(
     original_source: str,
     patched_source: str,
@@ -529,6 +616,7 @@ def verify_minimal_correction(
     path: str,
     expected_code: str,
     revision: str = "a" * 40,
+    safe_inputs: list[tuple[tuple[Any, ...], dict[str, Any]]] | None = None,
 ) -> CorrectionVerification:
     """Deterministically verify that a developer's minimal patch fixes the defect without regressions.
 
@@ -605,6 +693,31 @@ def verify_minimal_correction(
             introduced_regressions=introduced, changed_lines=changed_lines,
             reason=f"Target symbol(s) {missing_targets} disappeared from patched module; deleting or renaming code is not proof of correction.",
         )
+    cheat_reason = _detect_destructive_or_evasive_patch(orig_tree, patch_tree, target_functions)
+    if cheat_reason is not None:
+        return CorrectionVerification(
+            verified=False, defect_eliminated=True, disproval_established=False,
+            introduced_regressions=introduced, changed_lines=changed_lines,
+            reason=cheat_reason,
+        )
+    if safe_inputs and target_functions:
+        from app.agent_runtime.source_bound_semantics import SafeASTExecutor
+        orig_exec = SafeASTExecutor({path: orig_tree})
+        patch_exec = SafeASTExecutor({path: patch_tree})
+        for fn_name in sorted(target_functions):
+            for s_args, s_kwargs in safe_inputs:
+                o_res = orig_exec.call_function(path, fn_name, args=s_args, kwargs=s_kwargs)
+                p_res = patch_exec.call_function(path, fn_name, args=s_args, kwargs=s_kwargs)
+                if o_res.is_semantically_valid and o_res.ok:
+                    if not p_res.is_semantically_valid or not p_res.ok or p_res.return_value != o_res.return_value:
+                        return CorrectionVerification(
+                            verified=False, defect_eliminated=True, disproval_established=False,
+                            introduced_regressions=[f"BEHAVIOR_DRIFT@{fn_name}"], changed_lines=changed_lines,
+                            reason=(
+                                f"Patch altered observable behavior of `{fn_name}` on safe input {s_args!r}: "
+                                f"original={o_res.return_value!r}, patched={p_res.return_value!r} (outcome={p_res.outcome})."
+                            ),
+                        )
     if introduced:
         return CorrectionVerification(
             verified=False, defect_eliminated=True, disproval_established=disproval_established,
