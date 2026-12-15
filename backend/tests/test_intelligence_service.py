@@ -55,7 +55,14 @@ async def test_intelligence_service_orchestration():
             branch="main",
             on_stage=lambda name, elapsed: stages.append((name, elapsed)),
         )
-        expected = ["repository_index", "external_scanners", "core_analysis", "workflow_security", "supply_chain"]
+        expected = [
+            "repository_index",
+            "external_scanners",
+            "core_analysis",
+            "workflow_security",
+            "supply_chain",
+            "causal_intelligence",
+        ]
         assert [name for name, elapsed in stages if elapsed is None] == expected
         assert [name for name, elapsed in stages if elapsed is not None] == expected
         assert all(elapsed >= 0 for _, elapsed in stages if elapsed is not None)
