@@ -1,0 +1,89 @@
+{
+  "split": "dev",
+  "cases": [
+    {
+      "id": "dev_pos_01_contradictory_guard",
+      "has_defect": true,
+      "defect_family": "CONTRADICTORY_BRANCH_GUARD",
+      "expected_root_path": "quota.py",
+      "expected_root_symbol": "check_quota",
+      "files": {
+        "quota.py": "def check_quota(used: int) -> int:\n    if used > 50 and used < 10:\n        return -1\n    return 50 - used\n"
+      }
+    },
+    {
+      "id": "dev_pos_02_mutable_default",
+      "has_defect": true,
+      "defect_family": "MUTABLE_DEFAULT_STATE_LEAK",
+      "expected_root_path": "audit.py",
+      "expected_root_symbol": "append_entry",
+      "files": {
+        "audit.py": "def append_entry(item, log=[]):\n    log.append(item)\n    return log\n"
+      }
+    },
+    {
+      "id": "dev_pos_03_format_precision",
+      "has_defect": true,
+      "defect_family": "NEGATIVE_FORMAT_PRECISION",
+      "expected_root_path": "display.py",
+      "expected_root_symbol": "format_metric",
+      "files": {
+        "display.py": "def format_metric(value: float, precision: int = 1) -> str:\n    \"\"\"Format.\n\n    Args:\n        value: v\n        precision: p\n    Returns:\n        s\n    \"\"\"\n    return format(value, '.%if' % (precision - 3))\n"
+      }
+    },
+    {
+      "id": "dev_pos_04_nonlinear_div",
+      "has_defect": true,
+      "defect_family": "ZERO_DIVISOR",
+      "expected_root_path": "physics.py",
+      "expected_root_symbol": "impulse",
+      "files": {
+        "physics.py": "def impulse(m: int, a: int, f: int) -> float:\n    if m > 1 and a > 1:\n        return 1.0 / (m * a - f)\n    return 0.0\n"
+      }
+    },
+    {
+      "id": "dev_pos_05_shared_cls_state",
+      "has_defect": true,
+      "defect_family": "CROSS_INSTANCE_SHARED_STATE_CORRUPTION",
+      "expected_root_path": "pool.py",
+      "expected_root_symbol": "WorkerPool.register",
+      "files": {
+        "pool.py": "class WorkerPool:\n    members = []\n    def __init__(self):\n        self.name = 'p'\n    def register(self, wid):\n        self.members.append(wid)\n"
+      }
+    },
+    {
+      "id": "dev_pos_06_py_stale_recovery",
+      "has_defect": true,
+      "defect_family": "STALE_RECOVERY_FLAG_IN_FINALLY",
+      "expected_root_path": "tx.py",
+      "expected_root_symbol": "apply_batch",
+      "files": {
+        "tx.py": "def apply_batch(conn, items):\n    committed = False\n    try:\n        conn.write(items)\n        committed = True\n    except RuntimeError:\n        conn.replay(items)\n    finally:\n        if not committed:\n            conn.rollback()\n"
+      }
+    },
+    {
+      "id": "dev_neg_01_clean_guard",
+      "has_defect": false,
+      "defect_family": "CLEAN_CONTROL",
+      "files": {
+        "quota.py": "def check_quota(used: int) -> int:\n    if used > 50 or used < 0:\n        return -1\n    return 50 - used\n"
+      }
+    },
+    {
+      "id": "dev_neg_02_clean_format",
+      "has_defect": false,
+      "defect_family": "CLEAN_CONTROL",
+      "files": {
+        "display.py": "def format_metric(value: float, precision: int = 1) -> str:\n    \"\"\"Format.\n\n    Args:\n        value: v\n        precision: p\n    Returns:\n        s\n    \"\"\"\n    return format(value, '.%if' % max(0, precision - 3))\n"
+      }
+    },
+    {
+      "id": "dev_neg_03_clean_tx",
+      "has_defect": false,
+      "defect_family": "CLEAN_CONTROL",
+      "files": {
+        "tx.py": "def apply_batch(conn, items):\n    committed = False\n    try:\n        conn.write(items)\n        committed = True\n    except RuntimeError:\n        conn.replay(items)\n        committed = True\n    finally:\n        if not committed:\n            conn.rollback()\n"
+      }
+    }
+  ]
+}

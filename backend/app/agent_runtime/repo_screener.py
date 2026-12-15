@@ -16,6 +16,7 @@ Strictly analytical, deterministic, read-only, and LLM-independent:
 
 from __future__ import annotations
 
+import ast
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -118,6 +119,145 @@ class FileScreenSummary:
     api_endpoints_defined: tuple[str, ...]
     api_endpoints_called: tuple[str, ...]
     is_non_prod: bool
+    py_function_summaries: tuple[tuple[str, str], ...] = ()
+    has_stateful_class: bool = False
+    schema_names: tuple[str, ...] = ()
+    has_doctest: bool = False
+    is_test_file: bool = False
+
+
+def _screen_python_ast_signals(text: str) -> tuple[int, list[str], list[tuple[str, str]], bool, list[str], bool]:
+    """Fast O(N) filename-agnostic Python AST semantic screening (bounded by AST node cap)."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return 0, [], [], False, [], False
+
+    score = 0
+    signals: list[str] = []
+    fn_summaries: list[tuple[str, str]] = []
+    has_stateful_class = False
+    schema_names: list[str] = []
+    has_doctest = False
+
+    node_count = 0
+    for _ in ast.walk(tree):
+        node_count += 1
+        if node_count > 6000:
+            break
+    if node_count > 6000:
+        return 0, [], [], False, [], False
+
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            base_names = {
+                (b.id if isinstance(b, ast.Name) else b.attr if isinstance(b, ast.Attribute) else "")
+                for b in node.bases
+            }
+            if "BaseModel" in base_names or "TypedDict" in base_names:
+                schema_names.append(node.name)
+            has_mutable_cls_attr = False
+            has_invariant = False
+            has_alias_getter = False
+            for item in node.body:
+                if isinstance(item, ast.Assign) and isinstance(item.value, (ast.List, ast.Dict, ast.Set)):
+                    has_mutable_cls_attr = True
+                elif isinstance(item, ast.FunctionDef):
+                    if item.name in {"check_invariant", "verify", "audit", "invariant"}:
+                        has_invariant = True
+                    for sub in ast.walk(item):
+                        if isinstance(sub, ast.Assert):
+                            has_invariant = True
+                        elif (
+                            isinstance(sub, ast.Return)
+                            and isinstance(sub.value, ast.Attribute)
+                            and isinstance(sub.value.value, ast.Name)
+                            and sub.value.value.id == "self"
+                        ):
+                            has_alias_getter = True
+            if has_mutable_cls_attr:
+                has_stateful_class = True
+                score += 100
+                signals.append("PYTHON_SHARED_MUTABLE_CLASS_STATE")
+            if has_invariant:
+                has_stateful_class = True
+                score += 95
+                signals.append("PYTHON_STATEFUL_INVARIANT_CLASS")
+            if has_alias_getter and len(node.body) >= 2:
+                has_stateful_class = True
+                score += 75
+                signals.append("PYTHON_MUTABLE_ALIAS_ACCESSOR")
+
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            doc = ast.get_docstring(node) or ""
+            if ">>>" in doc:
+                has_doctest = True
+            # Mutable defaults
+            if any(
+                isinstance(d, (ast.List, ast.Dict, ast.Set))
+                for d in (*node.args.defaults, *(kd for kd in node.args.kw_defaults if kd is not None))
+            ):
+                score += 90
+                signals.append("PYTHON_MUTABLE_DEFAULT")
+
+            # Summarize producer return shapes & consumer risky call-uses
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Return):
+                    if sub.value is None or (isinstance(sub.value, ast.Constant) and sub.value.value is None):
+                        fn_summaries.append((node.name, "RETURNS_NONE"))
+                    elif isinstance(sub.value, (ast.List, ast.Dict, ast.Set, ast.ListComp)) and not getattr(sub.value, "elts", [1]):
+                        fn_summaries.append((node.name, "RETURNS_EMPTY"))
+                    elif isinstance(sub.value, ast.ListComp):
+                        fn_summaries.append((node.name, "RETURNS_EMPTY"))
+                    elif isinstance(sub.value, ast.Constant) and sub.value.value == 0:
+                        fn_summaries.append((node.name, "RETURNS_ZERO"))
+                elif isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                    if isinstance(sub.right, ast.BinOp):
+                        score += 85
+                        signals.append("PYTHON_RELATIONAL_DIVISION")
+                    if isinstance(sub.right, ast.Call) and isinstance(sub.right.func, ast.Name) and sub.right.func.id == "len":
+                        fn_summaries.append((node.name, "DIVIDES_LEN"))
+                elif isinstance(sub, ast.BoolOp) and isinstance(sub.op, ast.And) and len(sub.values) >= 2:
+                    # Quick contradictory range guard check: `x > a and x < b` where a >= b
+                    gt_bounds: dict[str, int] = {}
+                    lt_bounds: dict[str, int] = {}
+                    for v in sub.values:
+                        if (
+                            isinstance(v, ast.Compare)
+                            and len(v.ops) == 1
+                            and isinstance(v.left, ast.Name)
+                            and isinstance(v.comparators[0], ast.Constant)
+                            and type(v.comparators[0].value) is int
+                        ):
+                            nm = v.left.id
+                            val = v.comparators[0].value
+                            if isinstance(v.ops[0], (ast.Gt, ast.GtE)):
+                                gt_bounds[nm] = max(gt_bounds.get(nm, val), val)
+                            elif isinstance(v.ops[0], (ast.Lt, ast.LtE)):
+                                lt_bounds[nm] = min(lt_bounds.get(nm, val), val)
+                    for nm in set(gt_bounds) & set(lt_bounds):
+                        if gt_bounds[nm] >= lt_bounds[nm]:
+                            score += 95
+                            signals.append("PYTHON_CONTRADICTORY_GUARD")
+                            break
+                elif isinstance(sub, ast.Try) and sub.handlers and sub.finalbody:
+                    if any(isinstance(f, ast.If) for f in sub.finalbody):
+                        score += 95
+                        signals.append("PYTHON_TRY_EXCEPT_FINALLY_BRANCH")
+                elif isinstance(sub, ast.Call):
+                    if isinstance(sub.func, ast.Name) and sub.func.id not in {"len", "sum", "range", "print", "int", "str", "float", "list", "dict", "set"}:
+                        fn_summaries.append((node.name, f"CALLS:{sub.func.id}"))
+                    elif isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Name):
+                        fn_summaries.append((node.name, f"CALLS:{sub.func.attr}"))
+
+    return (
+        min(score, 260),
+        list(dict.fromkeys(signals))[:12],
+        list(dict.fromkeys(fn_summaries))[:24],
+        has_stateful_class,
+        list(dict.fromkeys(schema_names))[:12],
+        has_doctest,
+    )
 
 
 def screen_source_bytes(path: str, language: str, blob_id: str, raw: bytes) -> FileScreenSummary:
@@ -135,6 +275,11 @@ def screen_source_bytes(path: str, language: str, blob_id: str, raw: bytes) -> F
     imported: list[str] = []
     defined_eps: list[str] = []
     called_eps: list[str] = []
+    py_fn_summaries: list[tuple[str, str]] = []
+    has_stateful_class = False
+    schema_names: list[str] = []
+    has_doctest = False
+    is_test_file = is_non_prod or path.rsplit("/", 1)[-1].startswith("test_") or path.endswith("_test.py")
 
     if language == "python":
         if _PY_FDOPEN_RE.search(text):
@@ -158,6 +303,10 @@ def screen_source_bytes(path: str, language: str, blob_id: str, raw: bytes) -> F
         if _PY_ASYNC_DEF_RE.search(text):
             score += 8
             signals.append("PYTHON_ASYNC_MODULE")
+        if len(raw) <= 192 * 1024:
+            ast_score, ast_sigs, py_fn_summaries, has_stateful_class, schema_names, has_doctest = _screen_python_ast_signals(text)
+            score += ast_score
+            signals.extend(ast_sigs)
         for m in _PY_IMPORT_RE.finditer(text):
             mod = (m.group(1) or m.group(2) or "").strip(".")
             if mod:
@@ -221,11 +370,16 @@ def screen_source_bytes(path: str, language: str, blob_id: str, raw: bytes) -> F
         language=language,
         blob_id=blob_id,
         risk_score=score,
-        signals=tuple(signals),
+        signals=tuple(dict.fromkeys(signals))[:16],
         imported_stems=tuple(dict.fromkeys(imported))[:16],
         api_endpoints_defined=tuple(dict.fromkeys(defined_eps))[:24],
         api_endpoints_called=tuple(dict.fromkeys(called_eps))[:24],
         is_non_prod=is_non_prod,
+        py_function_summaries=tuple(py_fn_summaries),
+        has_stateful_class=has_stateful_class,
+        schema_names=tuple(schema_names),
+        has_doctest=has_doctest,
+        is_test_file=is_test_file,
     )
     _SCREEN_CACHE[cache_key] = summary
     if len(_SCREEN_CACHE) > _MAX_CACHE_ENTRIES:
@@ -296,6 +450,31 @@ def screen_repository_inventory(
                     partners.setdefault(p, set()).add(c)
                     boosted_paths.add(c)
                     boosted_paths.add(p)
+
+    # Resolve Python cross-module producer/consumer pairs across ALL screened files (filename-agnostic!)
+    py_producers_by_fn: dict[str, list[str]] = {}
+    for s in summaries:
+        if s.language != "python" or s.is_non_prod:
+            continue
+        for fn_name, tag in s.py_function_summaries:
+            if tag in {"RETURNS_NONE", "RETURNS_EMPTY", "RETURNS_ZERO"}:
+                py_producers_by_fn.setdefault(fn_name, []).append(s.path)
+    for s in summaries:
+        if s.language != "python" or s.is_non_prod:
+            continue
+        imported_tail_set = {stem.rsplit("/", 1)[-1] for stem in s.imported_stems}
+        for _, tag in s.py_function_summaries:
+            if tag.startswith("CALLS:"):
+                callee = tag.split(":", 1)[1]
+                for prod_path in py_producers_by_fn.get(callee, ()):
+                    if prod_path == s.path:
+                        continue
+                    prod_stem = prod_path.rsplit("/", 1)[-1].removesuffix(".py")
+                    if prod_stem in imported_tail_set or any(prod_path.endswith(f"{st}.py") for st in s.imported_stems):
+                        partners.setdefault(s.path, set()).add(prod_path)
+                        partners.setdefault(prod_path, set()).add(s.path)
+                        boosted_paths.add(s.path)
+                        boosted_paths.add(prod_path)
 
     # Resolve direct relative sibling imports ONLY to contract/validator/schema partners (never routine middleware)
     summary_by_path = {s.path: s for s in summaries}

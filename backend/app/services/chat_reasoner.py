@@ -40,7 +40,7 @@ _PREMISE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("SAFE_TO_DEPLOY", re.compile(r"\b(?:safe\s+to\s+(?:deploy|ship|release)|ready\s+for\s+production|production[- ]ready)\b", re.I)),
     ("PRODUCTION_CRITICAL", re.compile(r"\b(?:confirmed\s+production[- ]?(?:critical|incident)|proven\s+exploitable\s+in\s+production|production[- ]critical)\b", re.I)),
 )
-_NEGATION_RE = re.compile(r"\b(?:not|never|didn'?t|doesn'?t|don'?t|cannot|can'?t|isn'?t|aren'?t|wasn'?t|weren'?t|fail(?:s|ed)?\s+to)\b", re.I)
+_NEGATION_RE = re.compile(r"\b(?:not|never|neither|nor|no\s+longer|without|didn'?t|doesn'?t|don'?t|cannot|can'?t|isn'?t|aren'?t|wasn'?t|weren'?t|fail(?:s|ed)?\s+to)\b", re.I)
 _GENERIC_DEFECT_MODIFIERS = frozenset({
     "most", "serious", "critical", "primary", "main", "first", "top", "biggest",
     "worst", "severe", "recorded", "apparent", "actual", "this", "that", "same",
@@ -62,29 +62,36 @@ _FILE_TOKEN_RE = re.compile(r"\b([\w./-]+\.(?:py|js|ts|tsx|jsx))(?::(\d+))?\b", 
 
 
 def _extract_structured_premises(question: str) -> list[dict[str, Any]]:
-    """Extract all premise clauses with local negation/double-negation parity resolution."""
+    """Extract all premise clauses with local negation, double-negation, and coordinated `neither...nor` resolution."""
     clauses = re.split(r"[?;]|\band\b|\bbut\b|,\s*", question)
     premises: list[dict[str, Any]] = []
     seen_kinds: set[str] = set()
+    neither_active = bool(re.search(r"\bneither\b", question, re.I))
     for clause in clauses:
         c = clause.strip()
         if not c:
             continue
-        for kind, pat in _PREMISE_PATTERNS:
-            m = pat.search(c)
-            if not m or kind in seen_kinds:
+        # Handle coordinated `neither A nor B` within a clause by splitting on `nor`
+        sub_clauses = re.split(r"\bnor\b", c, flags=re.I) if re.search(r"\bnor\b", c, re.I) else [c]
+        for s_idx, sub in enumerate(sub_clauses):
+            sub_s = sub.strip()
+            if not sub_s:
                 continue
-            prefix = c[: m.start()]
-            neg_count = len(_NEGATION_RE.findall(prefix))
-            # Odd negation count flips polarity ("Did RepoLens NOT prove zero bugs?" -> negated=True)
-            # Even negation count (0 or 2, e.g. "Did RepoLens NOT fail to prove zero bugs?") -> negated=False!
-            premises.append({
-                "kind": kind,
-                "negated": (neg_count % 2 == 1),
-                "negation_count": neg_count,
-                "clause": c,
-            })
-            seen_kinds.add(kind)
+            for kind, pat in _PREMISE_PATTERNS:
+                m = pat.search(sub_s)
+                if not m or kind in seen_kinds:
+                    continue
+                prefix = sub_s[: m.start()]
+                neg_count = len(_NEGATION_RE.findall(prefix))
+                if s_idx > 0 and neither_active:
+                    neg_count += 1
+                premises.append({
+                    "kind": kind,
+                    "negated": (neg_count % 2 == 1),
+                    "negation_count": neg_count,
+                    "clause": sub_s,
+                })
+                seen_kinds.add(kind)
     return premises
 
 
@@ -98,7 +105,7 @@ def should_route_to_reasoner(question: str) -> bool:
         return True
     if _UNSUPPORTED_RUNTIME_RE.search(question) or _extract_singular_defect_concepts(question):
         return True
-    if re.search(r"\b(agree\s+with|circuit\s+breaker|corrupted\s+numeric)\b", question, re.I):
+    if re.search(r"\b(agree\s+with|contradict\w*|multiple\s+causes?|joint\s+cause|corrupted\s+numeric)\b", question, re.I):
         return True
     return False
 
@@ -124,9 +131,26 @@ def _extract_meta(h) -> dict[str, Any]:
     return {"witness": w, "ce": ce, "rc": rc, "cf": cf, "chain": chain}
 
 
+_STOP_CONCEPTS = frozenset({
+    "line", "this", "that", "with", "from", "when", "does", "must", "error", "value",
+    "function", "state", "file", "code", "true", "false", "none", "null", "check",
+    "return", "call", "step", "origin", "site", "path", "have", "into", "over", "only",
+})
+
+
+def _tokenize_concept_text(text: str) -> set[str]:
+    if not text:
+        return set()
+    # Split camelCase and snake_case into normalized lowercase tokens
+    split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    raw_toks = re.findall(r"[a-z0-9]{3,}", split_camel.lower().replace("_", " "))
+    return {t for t in raw_toks if t not in _STOP_CONCEPTS}
+
+
 def match_hypotheses_for_question(question: str, hypotheses: list) -> list:
-    """Bind a question to the exact relevant hypotheses via file, symbol, and semantic concept overlap."""
+    """Bind a question to relevant hypotheses via domain-independent path, symbol, and semantic concept indexing."""
     q_low = question.lower()
+    q_tokens = _tokenize_concept_text(question)
     mentioned_files = {m.group(1).lower() for m in _FILE_TOKEN_RE.finditer(question)}
 
     scored: list[tuple[int, int, Any]] = []
@@ -143,41 +167,59 @@ def match_hypotheses_for_question(question: str, hypotheses: list) -> list:
         meta = _extract_meta(h)
         w = meta["witness"]
         ce = meta["ce"]
-        # Match semantic concepts present in witness/chain/symptom (e.g., heartbeat, clearInterval, NaN, fallback, circuit, fdopen, faiss, revision)
-        concept_tokens = set()
-        for text_blob in (
-            h.code.lower().replace("_", " "),
-            (ce.get("observable_symptom") or "").lower(),
-            (ce.get("violated_invariant") or "").lower(),
-            str(w.get("bypassed_cleanup_call") or "").lower(),
-            str(w.get("stale_recovery_flag") or "").lower(),
-            str(w.get("dropped_field") or "").lower(),
-            str(w.get("mutated_attr") or "").lower(),
-            str(w.get("domain_name") or "").lower(),
-        ):
-            for tok in re.findall(r"[a-z_]{4,}", text_blob):
-                if tok not in {"line", "this", "that", "with", "from", "when", "does", "must", "error", "value", "function", "state"}:
-                    concept_tokens.add(tok)
-        # Domain synonym hints grounded in language constructs
-        if h.code == "FALLBACK_CONTRACT_ENUM_DIVERGENCE" and any(k in q_low for k in ("fallback", "circuit", "schema", "enum", "mlclient", "ml service", "target class")):
+        rc = meta["rc"]
+        chain = meta["chain"]
+
+        # Domain-independent concept extraction over ALL evidence fields (path, symbol, code, symptom, invariant, witness, chain)
+        concept_tokens: set[str] = set()
+        blobs: list[str] = [
+            h.location.path,
+            h.function or "",
+            h.code.replace("_", " "),
+            h.condition or "",
+            str(ce.get("observable_symptom") or ""),
+            str(ce.get("violated_invariant") or ""),
+            str(rc.get("function") or ""),
+            str(rc.get("path") or ""),
+            str(rc.get("blame") or ""),
+        ]
+        for wk, wv in w.items():
+            if wk in {"causal_explanation", "minimal_remediation", "authority_decision"}:
+                continue
+            blobs.append(str(wk))
+            if isinstance(wv, (str, int, float, bool)):
+                blobs.append(str(wv))
+            elif isinstance(wv, (list, tuple)):
+                blobs.extend(str(item) for item in wv[:6] if isinstance(item, (str, int, float)))
+        for step in chain[:8]:
+            if isinstance(step, dict):
+                blobs.append(str(step.get("fact") or ""))
+                blobs.append(str(step.get("function") or ""))
+                blobs.append(str(step.get("path") or ""))
+        for b in blobs:
+            concept_tokens |= _tokenize_concept_text(b)
+
+        # Generic language-construct family signals (strictly domain-independent — zero repo-specific tokens!)
+        if h.code == "FALLBACK_CONTRACT_ENUM_DIVERGENCE" and q_tokens & {"fallback", "schema", "enum", "validator", "contract", "mismatch"}:
+            score += 55
+        if h.code == "SILENT_INVALID_INPUT_DROP" and q_tokens & {"nan", "corrupt", "drop", "finite", "infinity", "silent", "invalid", "numeric"}:
+            score += 55
+        if h.code == "PARTIAL_STATE_MUTATION_ON_ERROR" and q_tokens & {"partial", "atomic", "rollback", "mutation", "inconsistent", "reload"}:
+            score += 55
+        if h.code == "RESOURCE_DOUBLE_CLOSE" and q_tokens & {"fdopen", "descriptor", "double", "close", "ebadf", "resource"}:
+            score += 55
+        if w.get("bypassed_cleanup_call") and q_tokens & {"cleanup", "timer", "interval", "heartbeat", "leak", "bypassed", "finally"}:
             score += 65
-        if h.code == "SILENT_INVALID_INPUT_DROP" and any(k in q_low for k in ("nan", "xirr", "cashflow", "corrupt", "drop", "finite", "infinity", "silent")):
-            score += 65
-        if h.code == "PARTIAL_STATE_MUTATION_ON_ERROR" and any(k in q_low for k in ("mongo", "vector", "faiss", "reload", "partial", "atomic", "revision")):
-            score += 65
-        if h.code == "RESOURCE_DOUBLE_CLOSE" and any(k in q_low for k in ("fdopen", "descriptor", "double close", "os.close", "ebadf")):
-            score += 65
-        if w.get("bypassed_cleanup_call") and any(k in q_low for k in ("heartbeat", "timer", "interval", "clearinterval", "cleanup", "leak")):
-            score += 75
-        if h.code == "FINALLY_EXCEPTION_MASKING" and any(k in q_low for k in ("endsession", "finally", "committedreplay", "transactioncommitted")):
-            score += 40
-        overlap = sum(1 for tok in concept_tokens if tok in q_low)
-        score += min(overlap * 12, 48)
+        if h.code in {"FINALLY_EXCEPTION_MASKING", "STALE_RECOVERY_FLAG_IN_FINALLY"} and q_tokens & {"finally", "recovery", "stale", "flag", "masking", "cleanup", "transaction"}:
+            score += 45
+
+        overlap = len(concept_tokens & q_tokens)
+        score += min(overlap * 14, 70)
         if score > 0:
             scored.append((score, -idx, h))
 
     scored.sort(key=lambda t: (-t[0], -t[1]))
-    # Deduplicate by (path, line) while preserving rank
+    # Deduplicate by (path, line, code) while preserving rank
     out = []
     seen = set()
     for _, _, h in scored:
@@ -253,15 +295,20 @@ def _render_whatif(question: str, target, report) -> dict[str, Any]:
 
     parts = [f"### Conditional Trace Reasoning — `{target.location.path}:{target.location.start}` (`{target.code}`)"]
 
-    # Case 1: Asking what happens to heartbeat / timer / cleanup when recovery succeeds and cleanup throws!
-    if any(k in q_low for k in ("heartbeat", "timer", "interval", "clearinterval", "cleanup")) and any(k in q_low for k in ("throw", "fail", "error")) and w.get("bypassed_cleanup_call"):
+    # Case 1: Asking what happens to post-finally cleanup when recovery succeeds and cleanup throws!
+    if any(k in q_low for k in ("heartbeat", "timer", "interval", "cleanup", "leak", "release", "close")) and any(k in q_low for k in ("throw", "fail", "error")) and w.get("bypassed_cleanup_call"):
+        flag_nm = w.get("stale_recovery_flag") or "recovery_flag"
         parts.append(
-            f"**Direct answer**: When `catch` recovers `committedReplay` (line {w.get('catch_line')}) without setting `{w.get('stale_recovery_flag')} = true` "
-            f"and cleanup inside `finally` throws, line {target.location.start} throws out of `finally` — so **`{w['bypassed_cleanup_call']}` at line {w.get('bypassed_cleanup_line')} is NEVER REACHED**, "
-            "leaking the active timer/resource while turning an already-committed operation into an unhandled error."
+            f"**Direct answer**: When the `catch`/`except` recovery branch (line {w.get('catch_line') or w.get('except_line')}) succeeds without synchronizing `{flag_nm}` "
+            f"and cleanup inside `finally` throws, line {target.location.start} aborts out of `finally` — so **`{w['bypassed_cleanup_call']}` at line {w.get('bypassed_cleanup_line')} is NEVER REACHED**, "
+            "leaking the resource while converting a recovered operation into an unhandled error."
         )
-    # Case 2: Asking whether defect still triggers if cleanup/endSession succeeds without throwing!
-    elif any(k in q_low for k in ("succeed", "does not throw", "doesn't throw", "passes", "no cleanup error", "without throwing")) and not re.search(r"\b(?:endsession|cleanup|finally)\b[^?.]{0,30}(?<!without\s)(?<!not\s)\b(?:throw\w*|fail\w*)", q_low) and cf.get("trace_if_cleanup_succeeds"):
+    # Case 2: Nested conditional / cleanup-succeeds counterfactual
+    elif (
+        any(k in q_low for k in ("succeed", "does not throw", "doesn't throw", "passes", "no cleanup error", "without throwing"))
+        and not re.search(r"\b(?:cleanup|finally|session)\b[^?.]{0,30}(?<!without\s)(?<!not\s)\b(?:throw\w*|fail\w*)", q_low)
+        and cf.get("trace_if_cleanup_succeeds")
+    ):
         t_ok = cf["trace_if_cleanup_succeeds"]
         parts.append(
             f"**Direct answer**: **No — if cleanup succeeds without throwing, the abrupt `finally` throw does not execute** "
@@ -269,6 +316,27 @@ def _render_whatif(question: str, target, report) -> dict[str, Any]:
         )
         parts.append(f"**Why state inconsistency still matters**: {t_ok.get('explanation')}")
     else:
+        nested_conds = re.findall(
+            r"\b(?:if|when|unless|suppose)\s+(.+?)(?=\s+(?:and|or)\s+(?:if|when|unless|suppose)\b|[,?.]|$)",
+            question,
+            re.I,
+        )
+        if len(nested_conds) >= 2:
+            parts.append(
+                "**Nested conditional evaluation**: Evaluated conditions "
+                + "; ".join(f"`{c.strip()}`" for c in nested_conds[:4])
+                + " against recorded behavioral traces (unmodeled runtime branches remain UNVERIFIED)."
+            )
+        rc = m["rc"]
+        if rc.get("attribution_ambiguity") == "JOINT_MULTI_STEP_CAUSE" and rc.get("joint_causal_steps"):
+            steps_txt = ", ".join(
+                str(s.get("method", s)) if isinstance(s, dict) else str(s)
+                for s in rc["joint_causal_steps"]
+            )
+            parts.append(
+                f"**Multiple contributing causes (ambiguity preserved)**: Neither transition alone violates the invariant; "
+                f"`{steps_txt}` jointly produce the failure on the recorded witness."
+            )
         parts.append(f"**Modeled scenario analysis (`{cf.get('oracle_model') or cf.get('method') or 'STATIC'}`)**:")
         if traces:
             for tr in traces[:2]:

@@ -1,0 +1,86 @@
+{
+  "split": "blind_holdout",
+  "frozen": true,
+  "repositories": [
+    {
+      "id": "bh_01_aviation_telemetry",
+      "files": {
+        "sensors.py": "def filter_valid_altitudes(samples):\n    return [s for s in samples if s >= 1000]\n",
+        "flight_deck.py": "from sensors import filter_valid_altitudes\ndef mean_cruise_altitude(samples):\n    valid = filter_valid_altitudes(samples)\n    return sum(valid) / len(valid)\n"
+      }
+    },
+    {
+      "id": "bh_02_warehouse_robotics",
+      "files": {
+        "fleet.py": "class BayController:\n    def __init__(self):\n        self.total_slots = 40\n        self.free_slots = 40\n        self.reserved = 0\n        self.occupied = 0\n        self.last_res = 0\n    def reserve_bay(self, n: int):\n        if 0 < n <= self.free_slots:\n            self.free_slots -= n\n            self.reserved += n\n            self.last_res = n\n    def dock_robot(self):\n        if self.reserved > 0:\n            self.occupied += self.reserved\n            self.reserved = 0\n    def abort_reservation(self):\n        if self.last_res > 0:\n            self.free_slots += self.last_res\n            self.reserved = max(0, self.reserved - self.last_res)\n            self.last_res = 0\n    def check_invariant(self) -> bool:\n        return self.free_slots + self.reserved + self.occupied == self.total_slots\n"
+      }
+    },
+    {
+      "id": "bh_03_hospital_triage",
+      "files": {
+        "triage_queue.py": "class WardRegistry:\n    active_patients = []\n    def __init__(self):\n        self.ward = 'er'\n    def admit(self, pid):\n        self.active_patients.append(pid)\n"
+      }
+    },
+    {
+      "id": "bh_04_telecom_billing",
+      "files": {
+        "tariff.py": "def compute_roaming_total(minutes_list, per_min_rate):\n    billed = 0.0\n    for m in minutes_list:\n        billed += round(m * per_min_rate, 2)\n    return billed\n"
+      }
+    },
+    {
+      "id": "bh_05_solar_microgrid",
+      "files": {
+        "inverter.py": "def load_balance_factor(voltage: int, current: int, baseline_watts: int) -> float:\n    if voltage > 1 and current > 1:\n        return 1000.0 / (voltage * current - baseline_watts)\n    return 0.0\n"
+      }
+    },
+    {
+      "id": "bh_06_cargo_customs",
+      "files": {
+        "manifest_api.py": "from fastapi import FastAPI\nfrom pydantic import BaseModel\napp = FastAPI()\nclass CustomsDecl(BaseModel):\n    vessel_code: str\n    weight_kg: int\n@app.post('/api/customs/declarations')\ndef file_declaration(decl: CustomsDecl):\n    return {'accepted': True}\n",
+        "portal_client.ts": "export async function submitDeclaration() {\n  return fetch('/api/customs/declarations', {\n    method: 'POST',\n    body: JSON.stringify({ vesselCode: 'MV-42', weight_kg: 12000 }),\n  });\n}\n"
+      }
+    },
+    {
+      "id": "bh_07_library_reservations",
+      "files": {
+        "catalog_cache.py": "class BookHoldCache:\n    def __init__(self):\n        self._holds = {}\n    def set_hold(self, isbn: str, patron: str):\n        self._holds[isbn.strip().upper()] = patron\n    def clear_hold(self, isbn: str):\n        self._holds.pop(isbn, None)\n"
+      }
+    },
+    {
+      "id": "bh_08_chemical_batching",
+      "files": {
+        "reactor_tx.py": "def commit_batch(reactor, formula):\n    sealed = False\n    try:\n        reactor.inject(formula)\n        sealed = True\n    except RuntimeError:\n        reactor.stabilize_fallback(formula)\n    finally:\n        if not sealed:\n            reactor.vent_chamber()\n"
+      }
+    },
+    {
+      "id": "bh_09_clean_navigation",
+      "files": {
+        "nav.py": "def bearing_delta(a: int, b: int) -> int:\n    diff = (b - a) % 360\n    return diff - 360 if diff > 180 else diff\n"
+      }
+    },
+    {
+      "id": "bh_10_clean_warehouse",
+      "files": {
+        "fleet.py": "class BayController:\n    def __init__(self):\n        self.total_slots = 40\n        self.free_slots = 40\n        self.reserved = 0\n        self.occupied = 0\n    def reserve_bay(self, n: int):\n        if 0 < n <= self.free_slots:\n            self.free_slots -= n\n            self.reserved += n\n    def dock_robot(self):\n        if self.reserved > 0:\n            self.occupied += self.reserved\n            self.reserved = 0\n    def abort_reservation(self):\n        if self.reserved > 0:\n            self.free_slots += self.reserved\n            self.reserved = 0\n    def check_invariant(self) -> bool:\n        return self.free_slots + self.reserved + self.occupied == self.total_slots\n"
+      }
+    },
+    {
+      "id": "bh_11_clean_microgrid",
+      "files": {
+        "inverter.py": "def safe_impedance(r: int, x: int) -> float:\n    return 100.0 / (r * r + x * x + 1)\n"
+      }
+    },
+    {
+      "id": "bh_12_clean_cache",
+      "files": {
+        "catalog_cache.py": "class BookHoldCache:\n    def __init__(self):\n        self._holds = {}\n    def set_hold(self, isbn: str, patron: str):\n        self._holds[isbn.strip().upper()] = patron\n    def clear_hold(self, isbn: str):\n        self._holds.pop(isbn.strip().upper(), None)\n"
+      }
+    },
+    {
+      "id": "bh_13_clean_reactor",
+      "files": {
+        "reactor_tx.py": "def commit_batch(reactor, formula):\n    sealed = False\n    try:\n        reactor.inject(formula)\n        sealed = True\n    except RuntimeError:\n        reactor.stabilize_fallback(formula)\n        sealed = True\n    finally:\n        if not sealed:\n            reactor.vent_chamber()\n"
+      }
+    }
+  ]
+}

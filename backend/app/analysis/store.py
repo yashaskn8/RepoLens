@@ -20,6 +20,7 @@ class EvidenceStore:
     ):
         self.manifest = manifest
         self.persistent_index = None
+        self.causal_intelligence: Optional[Dict[str, Any]] = None
         self.scanner_results: Dict[str, ScannerResult] = scanner_results or {}
         self._findings: List[StaticFinding] = []
         self._refresh_findings()

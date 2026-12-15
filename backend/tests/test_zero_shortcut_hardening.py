@@ -389,10 +389,18 @@ def test_unified_evidence_authority_separates_model_oracles_from_source_replay()
         assert model_res.verification_tier == "OPERATIONAL_MODEL_ORACLE"
         assert model_res.replay_executed is False
 
-    # Exact rational arithmetic oracle genuinely executes concrete Fraction math -> SOURCE_BOUND_REPLAY
+    # Abstract rational arithmetic oracle computes Fraction math without executing source AST -> OPERATIONAL_MODEL_ORACLE
     rat_res = verify_rational_conservation_behavior(exact_step_rational="1/30", ndigits=2, witness_items=3)
-    assert rat_res.verification_tier == "SOURCE_BOUND_REPLAY"
-    assert rat_res.replay_executed is True
+    assert rat_res.verification_tier == "OPERATIONAL_MODEL_ORACLE"
+    assert rat_res.replay_executed is False
+
+    # Actual AST-executing rounding oracle earns SOURCE_BOUND_REPLAY only when executing real source AST!
+    from app.agent_runtime.source_bound_semantics import verify_rounding_drift_source_bound
+    round_src = "def total(items):\n    s = 0.0\n    for x in items:\n        s += round(x, 2)\n    return s\n"
+    sb_round = verify_rounding_drift_source_bound({"r.py": ast.parse(round_src)}, "r.py", "total", ndigits=2)
+    assert sb_round is not None
+    assert sb_round["verification_tier"] == "SOURCE_BOUND_REPLAY"
+    assert sb_round["replay_executed"] is True
 
 
 # =============================================================================

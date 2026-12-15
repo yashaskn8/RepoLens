@@ -461,6 +461,33 @@ async def execute_background_scan(
             }
         if evidence_store.persistent_index is persistent_index:
             meta["index_coverage"] = dict(persistent_index.stats)
+        if evidence_store.causal_intelligence is not None:
+            meta["causal_intelligence"] = evidence_store.causal_intelligence
+            # Share verified scan-level compositional facts into the revision-bound fact store
+            # so downstream causal investigations and Repository Chat reuse them without blind rediscovery.
+            try:
+                from app.services.causal_investigation import record_revision_facts
+                snap_key = (
+                    str(persistent_index.snapshot().id)
+                    if (evidence_store.persistent_index is persistent_index and persistent_index is not None)
+                    else commit_sha
+                )
+                ci = evidence_store.causal_intelligence
+                record_revision_facts(
+                    snap_key,
+                    commit_sha,
+                    {
+                        "scan_causal_conclusions": list(ci.get("admitted_conclusions") or ()),
+                        "scan_semantic_flows": list(ci.get("semantic_flows") or ()),
+                        "disproved_sites": {
+                            (d["code"], d["path"], int(d["line"]))
+                            for d in (ci.get("disprovals") or ())
+                            if isinstance(d, dict) and d.get("code") and d.get("path") and isinstance(d.get("line"), int)
+                        },
+                    },
+                )
+            except Exception:
+                pass
         if evidence_store.manifest.analysis_scope:
             meta["analysis_scope"] = evidence_store.manifest.analysis_scope.model_dump()
         if evidence_store.manifest.languages:
@@ -772,7 +799,7 @@ async def execute_background_scan(
             from app.services.source_review import causal_investigation_allowed
             if (causal_investigation_allowed(settings)
                     and persistent_index is not None and deepresolve_proof_attempts < 32
-                    and len(f.evidences) == 1):
+                    and len(f.evidences) >= 1):
                 from app.agent_runtime.deepresolve_source_proof import from_index, eligible_source_path
                 if eligible_source_path(f.evidences[0].file_path):
                     deepresolve_proof_attempts += 1

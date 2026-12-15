@@ -6,10 +6,10 @@ import ast
 import logging
 import re
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from itertools import islice
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, ValidationError
@@ -17,6 +17,7 @@ from sqlalchemy.exc import DBAPIError, PendingRollbackError
 
 from app.agent_runtime.causal_root_cause import analyze_workspace_causality
 from app.agent_runtime.cross_language_contracts import analyze_cross_language_contracts
+from app.agent_runtime.evidence_authority import EvidenceClass, admit_causal_conclusion
 from app.agent_runtime.domain_contracts import (
     analyze_fallback_and_enum_contracts,
     detect_silent_invalid_input_drops,
@@ -113,6 +114,65 @@ MAX_SECONDS = 90
 _EVIDENCE_RANK = {"VERIFIED_STATIC_DEFECT": 0, "CONDITIONAL": 1, "UNRESOLVED": 2}
 _DISPOSITION_RANK = {"VERIFIED": 0, "DISPROVED": 0, "CONDITIONAL": 1, "UNRESOLVED": 2}
 AUTHORITY_ERRORS = (DBAPIError, PendingRollbackError, InventoryBound, SnapshotError, OSError, ValueError, KeyError, TypeError)
+
+# Revision-bound cross-batch & cross-engine compositional fact store (keyed strictly by (snapshot, revision))
+_MAX_REVISION_FACT_ENTRIES = 64
+_REVISION_FACT_STORE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+
+
+def record_revision_facts(snapshot: str, revision: str, facts: dict[str, Any]) -> None:
+    """Persist verified compositional/screening facts strictly scoped to `(snapshot, revision)`."""
+    if not snapshot or not revision or not isinstance(facts, dict):
+        return
+    key = (snapshot, revision)
+    existing = _REVISION_FACT_STORE.get(key)
+    if existing is None:
+        merged: dict[str, Any] = {
+            "screen_summaries": {},
+            "cross_partners": {},
+            "py_modules_meta": {},
+            "scan_causal_conclusions": [],
+            "scan_semantic_flows": [],
+            "disproved_sites": set(),
+        }
+    else:
+        _REVISION_FACT_STORE.move_to_end(key)
+        merged = existing
+
+    if isinstance(facts.get("screen_summaries"), dict):
+        merged["screen_summaries"].update(facts["screen_summaries"])
+    if isinstance(facts.get("cross_partners"), dict):
+        for p, pset in facts["cross_partners"].items():
+            merged["cross_partners"].setdefault(p, set()).update(pset)
+    if isinstance(facts.get("py_modules_meta"), dict):
+        merged["py_modules_meta"].update(facts["py_modules_meta"])
+    if isinstance(facts.get("scan_causal_conclusions"), list):
+        seen_c = {(c.get("code"), c.get("path"), c.get("line")) for c in merged["scan_causal_conclusions"] if isinstance(c, dict)}
+        for item in facts["scan_causal_conclusions"]:
+            if isinstance(item, dict):
+                ck = (item.get("code"), item.get("path"), item.get("line"))
+                if ck not in seen_c:
+                    seen_c.add(ck)
+                    merged["scan_causal_conclusions"].append(item)
+    if isinstance(facts.get("scan_semantic_flows"), list):
+        merged["scan_semantic_flows"] = list(facts["scan_semantic_flows"])[:32]
+    if isinstance(facts.get("disproved_sites"), (set, list, tuple)):
+        merged["disproved_sites"].update(facts["disproved_sites"])
+
+    _REVISION_FACT_STORE[key] = merged
+    while len(_REVISION_FACT_STORE) > _MAX_REVISION_FACT_ENTRIES:
+        _REVISION_FACT_STORE.popitem(last=False)
+
+
+def get_revision_facts(snapshot: str, revision: str) -> dict[str, Any]:
+    """Read revision-bound compositional facts; returns empty dict on revision/snapshot mismatch."""
+    if not snapshot or not revision:
+        return {}
+    entry = _REVISION_FACT_STORE.get((snapshot, revision))
+    if entry is None:
+        return {}
+    _REVISION_FACT_STORE.move_to_end((snapshot, revision))
+    return entry
 
 
 class EngineResult(BaseModel):
@@ -808,12 +868,21 @@ def _analyze_file(source, raw, report):
 
 
 def _retain_hypotheses(report):
-    def _rank_key(claim: Hypothesis) -> tuple[int, int, int]:
+    def _rank_key(claim: Hypothesis) -> tuple[int, int, int, int, int]:
         w = claim.witness if isinstance(claim.witness, dict) else {}
         ce = w.get("causal_explanation") if isinstance(w.get("causal_explanation"), dict) else {}
-        stale_boost = 0 if w.get("stale_recovery_flag") or claim.code == "RESOURCE_DOUBLE_CLOSE" else 1
-        auth_boost = 0 if ce.get("contract_authority") == "PROVEN_REQUIREMENT" else 1
-        return (_EVIDENCE_RANK[claim.state], stale_boost, auth_boost)
+        rc = ce.get("root_cause") if isinstance(ce.get("root_cause"), dict) else {}
+        ev_cls = str(w.get("evidence_class") or ce.get("evidence_class") or "")
+        auth_rank = 0 if ce.get("contract_authority") == "PROVEN_REQUIREMENT" else 1
+        tier_rank = (
+            0 if ev_cls in {"SCOPED_MATHEMATICAL_PROOF", "SOURCE_BOUND_CONCRETE_WITNESS"}
+            else 1 if ev_cls == "ABSTRACT_OPERATIONAL_MODEL"
+            else 2
+        )
+        prop_len = len(ce.get("propagation_chain") or ()) if isinstance(ce.get("propagation_chain"), list) else 0
+        consequence_rank = 0 if (prop_len >= 3 or w.get("stale_recovery_flag") or w.get("bypassed_cleanup_line")) else 1
+        distinct_root_rank = 0 if rc.get("distinct_from_failure_site") else 1
+        return (_EVIDENCE_RANK[claim.state], auth_rank, tier_rank, consequence_rank, distinct_root_rank)
 
     report.hypotheses.sort(key=_rank_key)
     if len(report.hypotheses) > MAX_HYPOTHESES:
@@ -857,6 +926,15 @@ def _eligible_entries(index, db, scan, target, report):
     )
     report.coverage.screened_files = len(screen_summaries)
     high_risk_count = sum(1 for s in screen_summaries if s.risk_score > 0)
+    if report.snapshot and report.revision:
+        record_revision_facts(
+            report.snapshot,
+            report.revision,
+            {
+                "screen_summaries": {s.path: {"risk_score": s.risk_score, "signals": list(s.signals), "py_fn": list(s.py_function_summaries)} for s in screen_summaries},
+                "cross_partners": cross_partners,
+            },
+        )
     report.engines.append(EngineResult(
         engine="REPO_WIDE_SEMANTIC_SCREENER", status="EXECUTED", observations=high_risk_count,
     ))
@@ -1127,6 +1205,9 @@ def _collect_compositional_causality(report, verified, deadline):
     assessed_sites = {(a.path, a.line) for a in report.candidate_assessments if a.disposition in {"VERIFIED", "CONDITIONAL", "DISPROVED"}}
     proven_sites = {(h.location.path, h.location.start) for h in report.hypotheses if h.state == "VERIFIED_STATIC_DEFECT"}
     disproved_sites = {(d.code, d.location.path, d.location.start) for d in report.disprovals}
+    prior_facts = get_revision_facts(report.snapshot or "", report.revision)
+    if isinstance(prior_facts.get("disproved_sites"), set):
+        disproved_sites |= prior_facts["disproved_sites"]
     added = 0
 
     for path, (source, raw) in list(verified.items()):
@@ -1155,6 +1236,29 @@ def _collect_compositional_causality(report, verified, deadline):
                 line=inv.line, function=inv.function, condition=inv.condition,
                 dependency_lines=inv.dependency_lines, witness={"certificate": inv.certificate},
             ).to_dict()
+            admission = admit_causal_conclusion(
+                code=inv.code,
+                revision=report.revision,
+                expected_revision=report.revision,
+                path=source.path,
+                start_line=inv.line,
+                end_line=inv.line,
+                symbol=inv.function or source.path,
+                blob=source.blob,
+                sha256=source.sha256,
+                semantic_outcome="RETURNED",
+                behavioral_obligation=inv.condition,
+                triggering_state=inv.certificate,
+                baseline_failed=True,
+                verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+                replay_executed=False,
+                claimed_state="CONDITIONAL",
+                claimed_remediation_status=remediation.get("status"),
+                disproved_sites=disproved_sites,
+                remaining_assumptions=("Bounded static structural invariant analysis over single attested Python module.",),
+            )
+            if not admission.admitted:
+                continue
             report.hypotheses.append(Hypothesis(
                 code=inv.code,
                 location=source.model_copy(update={"start": inv.line, "end": inv.line, "symbol": inv.function}),
@@ -1162,7 +1266,12 @@ def _collect_compositional_causality(report, verified, deadline):
                 function=inv.function,
                 condition=inv.condition,
                 dependency_lines=list(inv.dependency_lines),
-                witness={"certificate": inv.certificate, "minimal_remediation": remediation},
+                witness={
+                    "certificate": inv.certificate,
+                    "minimal_remediation": remediation,
+                    "evidence_class": admission.evidence_class.value,
+                    "authority_decision": admission.to_dict(),
+                },
             ))
             _record_candidate(report, source.path, inv.line, inv.code, "CONDITIONAL", "INVARIANT_VIOLATION",
                               stages=("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "EVIDENCE_ADMITTED"))
@@ -1202,6 +1311,36 @@ def _collect_compositional_causality(report, verified, deadline):
                 dependency_lines=dep_lines,
                 witness=exp.triggering_condition,
             ).to_dict()
+            cf_meta = exp.root_cause.get("counterfactual") if isinstance(exp.root_cause, dict) else {}
+            cf_tier = str(cf_meta.get("verification_tier") or "OPERATIONAL_MODEL_ORACLE") if isinstance(cf_meta, dict) else "STATIC_STRUCTURAL_OBSERVATION"
+            cf_replayed = bool(isinstance(cf_meta, dict) and cf_meta.get("replay_executed") is True)
+            cf_base_failed = cf_meta.get("baseline_failed") if isinstance(cf_meta, dict) and "baseline_failed" in cf_meta else True
+            assumptions = list(exp.uncertainty_resolution_plan or ()) or [
+                "Bounded compositional static/replay scope over verified snapshot files."
+            ]
+            admission = admit_causal_conclusion(
+                code=exp.defect_code,
+                revision=report.revision,
+                expected_revision=report.revision,
+                path=fpath,
+                start_line=fline,
+                end_line=fline,
+                symbol=func or str(exp.root_cause.get("function") or fpath),
+                blob=source.blob,
+                sha256=source.sha256,
+                semantic_outcome="RETURNED",
+                behavioral_obligation=exp.violated_invariant or exp.observable_symptom,
+                triggering_state=exp.triggering_condition or exp.observable_symptom,
+                baseline_failed=bool(cf_base_failed),
+                verification_tier=cf_tier,
+                replay_executed=cf_replayed,
+                claimed_state="CONDITIONAL",
+                claimed_remediation_status=remediation.get("status"),
+                disproved_sites=disproved_sites,
+                remaining_assumptions=assumptions,
+            )
+            if not admission.admitted:
+                continue
             summary_cond = (
                 f"{exp.observable_symptom}: {exp.violated_invariant} "
                 f"Root cause at `{rpath}:{exp.root_cause.get('function')}` line {rline} "
@@ -1218,14 +1357,11 @@ def _collect_compositional_causality(report, verified, deadline):
                     **exp.triggering_condition,
                     "causal_explanation": exp_dict,
                     "minimal_remediation": remediation,
+                    "evidence_class": admission.evidence_class.value,
+                    "authority_decision": admission.to_dict(),
                 },
             ))
-            cf_meta = exp.root_cause.get("counterfactual") if isinstance(exp.root_cause, dict) else {}
-            replayed = bool(
-                isinstance(cf_meta, dict)
-                and cf_meta.get("replay_executed") is True
-                and cf_meta.get("verification_tier", "SOURCE_BOUND_REPLAY") == "SOURCE_BOUND_REPLAY"
-            )
+            replayed = admission.evidence_class == EvidenceClass.SOURCE_BOUND_CONCRETE_WITNESS
             stages = (
                 ("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "WITNESS_REPLAYED", "EVIDENCE_ADMITTED")
                 if replayed else

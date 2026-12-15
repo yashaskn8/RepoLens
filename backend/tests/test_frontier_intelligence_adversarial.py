@@ -868,7 +868,10 @@ def test_accumulation_rounding_drift_and_safe_controls():
     exps = analyze_workspace_causality(ws_buggy)
     hit = next((e for e in exps if e.defect_code == "ACCUMULATION_ROUNDING_DRIFT"), None)
     assert hit is not None
-    assert hit.root_cause["counterfactual"]["method"] == "EXACT_RATIONAL_CONSERVATION_ORACLE"
+    assert hit.root_cause["counterfactual"]["method"] in {
+        "SOURCE_BOUND_AST_ROUNDING_ORACLE",
+        "EXACT_RATIONAL_CONSERVATION_ORACLE",
+    }
     assert hit.root_cause["counterfactual"]["verifier_independent"] is True
     assert hit.root_cause["counterfactual"]["replay_executed"] is True
     assert hit.root_cause["counterfactual"]["necessary"] is True

@@ -16,6 +16,7 @@ explains what must be established rather than inventing a fix.
 from __future__ import annotations
 
 import ast
+import copy
 import difflib
 import hashlib
 from dataclasses import asdict, dataclass, field
@@ -23,6 +24,7 @@ from typing import Any, Literal
 
 from app.agent_runtime.deepresolve_contracts import attested_contract_analysis
 from app.agent_runtime.deepresolve_invariants import discover_invariant_defects
+from app.agent_runtime.evidence_authority import classify_evidence_tier
 from app.agent_runtime.semantic_core import detect_python_resource_and_finally_defects
 from app.graph.schemas import EdgeKind
 from app.services.causal_investigation import SourceReference
@@ -329,6 +331,13 @@ _MINIMAL_OBLIGATIONS: dict[str, dict[str, Any]] = {
             "Confirm callers, specification, and regression tests all agree on the exact witness input.",
         ],
     },
+    "CROSS_INSTANCE_SHARED_STATE_CORRUPTION": {
+        "invariant": "Mutable instance state must be allocated per instance inside `__init__`, never shared across distinct instances via mutable class-level attributes.",
+        "minimal_change": "Initialize the mutable container inside `__init__` (e.g. `self.<attr> = []`) rather than mutating a class-level mutable default.",
+        "verification": [
+            "Instantiate two independent objects, mutate one via the reported method, and assert the second instance's state remains unchanged.",
+        ],
+    },
 }
 
 
@@ -418,6 +427,20 @@ def build_minimal_remediation(
         "fault_line": line,
         "causal_slice_lines": causal_slice,
         "affected_caller_count": len(affected),
+        "evidence_class": classify_evidence_tier(
+            state=state,
+            verification_tier=(
+                ((witness.get("causal_explanation") or {}).get("root_cause") or {}).get("counterfactual", {}).get("verification_tier")
+                if isinstance(witness, dict) and isinstance(witness.get("causal_explanation"), dict)
+                else None
+            ),
+            replay_executed=bool(
+                isinstance(witness, dict)
+                and isinstance(witness.get("causal_explanation"), dict)
+                and (((witness.get("causal_explanation") or {}).get("root_cause") or {}).get("counterfactual") or {}).get("replay_executed") is True
+            ),
+            has_scoped_proof=(state == "VERIFIED_STATIC_DEFECT"),
+        ).value,
     }
     when = _extract_trigger_when(witness)
     obligation = _MINIMAL_OBLIGATIONS.get(code)
@@ -609,6 +632,417 @@ def _detect_destructive_or_evasive_patch(
     return None
 
 
+def _extract_numeric_constants(fn: ast.AST) -> list[int]:
+    vals: set[int] = set()
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Constant) and type(n.value) is int and abs(n.value) <= 10_000:
+            vals.add(n.value)
+        elif (
+            isinstance(n, ast.UnaryOp)
+            and isinstance(n.op, ast.USub)
+            and isinstance(n.operand, ast.Constant)
+            and type(n.operand.value) is int
+            and abs(n.operand.value) <= 10_000
+        ):
+            vals.add(-n.operand.value)
+    return sorted(vals)
+
+
+def _extract_guard_numeric_constants(fn: ast.FunctionDef) -> list[int]:
+    vals: set[int] = set()
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Compare):
+            for sub in ast.walk(n):
+                if isinstance(sub, ast.Constant) and type(sub.value) is int and abs(sub.value) <= 10_000:
+                    vals.add(sub.value)
+                elif (
+                    isinstance(sub, ast.UnaryOp)
+                    and isinstance(sub.op, ast.USub)
+                    and isinstance(sub.operand, ast.Constant)
+                    and type(sub.operand.value) is int
+                    and abs(sub.operand.value) <= 10_000
+                ):
+                    vals.add(-sub.operand.value)
+    return sorted(vals)
+
+
+def _synthesize_probe_inputs(
+    orig_fn: ast.FunctionDef,
+    patch_fn: ast.FunctionDef,
+    *,
+    max_cases: int = 24,
+) -> list[tuple[tuple[Any, ...], dict[str, Any]]]:
+    """Deterministically synthesize boundary & interior probe inputs from AST constants and parameter types."""
+    pos_args = [*patch_fn.args.posonlyargs, *patch_fn.args.args]
+    if patch_fn.args.kwonlyargs:
+        return []
+    req_count = len(pos_args) - len(patch_fn.args.defaults)
+    arity = len(pos_args)
+    if arity == 0:
+        return [((), {})]
+    if arity > 3:
+        return []
+
+    guard_consts = sorted(
+        set(_extract_guard_numeric_constants(orig_fn))
+        | set(_extract_guard_numeric_constants(patch_fn))
+    )
+    all_consts = sorted(
+        set(_extract_numeric_constants(orig_fn))
+        | set(_extract_numeric_constants(patch_fn))
+    )
+    num_pool: list[int] = []
+    # Prioritize guard comparison boundaries (c-1, c, c+1) and midpoints so every branch arm is witnessed!
+    for a, b in zip(guard_consts, guard_consts[1:]):
+        if b - a >= 2:
+            num_pool.append((a + b) // 2)
+    for c in guard_consts:
+        num_pool.extend([c + 1, c - 1, c])
+    for a, b in zip(all_consts, all_consts[1:]):
+        if b - a >= 2:
+            num_pool.append((a + b) // 2)
+    for c in all_consts:
+        num_pool.extend([c - 1, c, c + 1])
+    num_pool.extend([0, 1, 2, -1, 3, 7, 12])
+    num_pool = list(dict.fromkeys(num_pool))
+
+    def _cands_for(arg: ast.arg) -> list[Any]:
+        ann = ast.unparse(arg.annotation).lower() if arg.annotation is not None else ""
+        nm = arg.arg.lower()
+        if "bool" in ann:
+            return [True, False]
+        if "str" in ann or nm in {"s", "text", "name", "key", "prefix", "suffix"}:
+            return ["abc", "", "x"]
+        if "list" in ann or nm in {"items", "buf", "values", "xs"}:
+            return [[1, 2], []]
+        if "dict" in ann or nm in {"data", "mapping", "cfg"}:
+            return [{"k": 1}, {}]
+        if "float" in ann:
+            return [float(x) for x in num_pool[:10]]
+        return num_pool[:12]
+
+    per_param = [_cands_for(a) for a in pos_args]
+    probes: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    seen: set[str] = set()
+
+    def _add(args_t: tuple[Any, ...]) -> None:
+        key = repr(args_t)
+        if key not in seen and len(probes) < max_cases:
+            seen.add(key)
+            probes.append((args_t, {}))
+
+    if arity == 1:
+        for v in per_param[0]:
+            _add((v,))
+    elif arity == 2:
+        # Cover all boundary values for param 0 across representative non-zero param 1 values
+        p1_reps = [v for v in per_param[1] if v != 0][:2] or per_param[1][:2]
+        for v0 in per_param[0][:10]:
+            for v1 in p1_reps:
+                _add((v0, v1))
+        for v1 in per_param[1][:6]:
+            _add((per_param[0][0], v1))
+    else:
+        for v0 in per_param[0][:6]:
+            for v1 in per_param[1][:2]:
+                for v2 in per_param[2][:2]:
+                    _add((v0, v1, v2))
+    # Also include omitted-default call when defaults exist (critical for mutable-default checks!)
+    if req_count < arity:
+        if req_count == 0:
+            _add(())
+        elif req_count == 1:
+            _add((per_param[0][0],))
+        elif req_count == 2:
+            _add((per_param[0][0], per_param[1][0]))
+    return probes
+
+
+def _normalized_stmt_dumps(stmts: list[ast.stmt]) -> list[str]:
+    return [ast.dump(s, include_attributes=False) for s in stmts]
+
+
+def _find_contradictory_if_indices(fn: ast.FunctionDef, orig_inv: list[Any]) -> set[int]:
+    lines = {f.line for f in orig_inv if f.code == "CONTRADICTORY_BRANCH_GUARD" and f.function == fn.name}
+    return {idx for idx, s in enumerate(_body_without_docstring(fn)) if isinstance(s, ast.If) and s.lineno in lines}
+
+
+def _ast_locality_preserved(
+    expected_code: str,
+    orig_fn: ast.FunctionDef,
+    patch_fn: ast.FunctionDef,
+    orig_inv: list[Any],
+) -> tuple[bool, str]:
+    """Verify whether non-defect statements outside the exact defect obligation remain structurally unaltered."""
+    o_body = _body_without_docstring(orig_fn)
+    p_body = _body_without_docstring(patch_fn)
+
+    if expected_code == "CONTRADICTORY_BRANCH_GUARD":
+        bad_idxs = _find_contradictory_if_indices(orig_fn, orig_inv)
+        if len(o_body) != len(p_body):
+            # Allow clean removal of ONLY the dead contradictory `if` statement
+            o_without = [s for i, s in enumerate(o_body) if i not in bad_idxs]
+            if _normalized_stmt_dumps(o_without) == _normalized_stmt_dumps(p_body):
+                return True, "dead contradictory branch cleanly removed with all other statements preserved"
+            return False, "statements outside contradictory branch guard changed"
+        for i, (os_, ps_) in enumerate(zip(o_body, p_body)):
+            if i in bad_idxs and isinstance(os_, ast.If) and isinstance(ps_, ast.If):
+                # Allow changing the contradictory test condition while preserving its body/orelse
+                if (
+                    _normalized_stmt_dumps(os_.body) == _normalized_stmt_dumps(ps_.body)
+                    and _normalized_stmt_dumps(os_.orelse) == _normalized_stmt_dumps(ps_.orelse)
+                ):
+                    continue
+                return False, "statements inside contradictory branch body/orelse changed unexpectedly"
+            if ast.dump(os_, include_attributes=False) != ast.dump(ps_, include_attributes=False):
+                return False, f"statement outside contradictory guard (index {i}) was modified"
+        return True, "all statements outside contradictory guard test preserved"
+
+    if expected_code == "DUPLICATE_BRANCH_CONDITION":
+        dup_lines = {f.line for f in orig_inv if f.code == "DUPLICATE_BRANCH_CONDITION" and f.function == orig_fn.name}
+        # All top-level statements that do not contain a duplicate elif line must remain identical
+        non_dup_o = [s for s in o_body if not any(getattr(n, "lineno", None) in dup_lines for n in ast.walk(s))]
+        non_dup_p = [s for s in p_body if not isinstance(s, ast.If)] if len(p_body) == len(o_body) else []
+        if len(o_body) == len(p_body):
+            for os_, ps_ in zip(o_body, p_body):
+                contains_dup = any(getattr(n, "lineno", None) in dup_lines for n in ast.walk(os_))
+                if not contains_dup and ast.dump(os_, include_attributes=False) != ast.dump(ps_, include_attributes=False):
+                    return False, "statement outside duplicate if/elif chain was modified"
+            return True, "all statements outside duplicate elif chain preserved"
+        if non_dup_o and _normalized_stmt_dumps(non_dup_o) == _normalized_stmt_dumps(non_dup_p):
+            return True, "non-duplicate statements preserved"
+        return False, "statements outside duplicate branch chain were modified"
+
+    if expected_code == "FINALLY_EXCEPTION_MASKING":
+        if len(o_body) != len(p_body):
+            return False, "statements outside try/finally block changed"
+        for os_, ps_ in zip(o_body, p_body):
+            if isinstance(os_, ast.Try) and isinstance(ps_, ast.Try):
+                if _normalized_stmt_dumps(os_.body) != _normalized_stmt_dumps(ps_.body):
+                    return False, "try body outside finally block was modified"
+                continue
+            if ast.dump(os_, include_attributes=False) != ast.dump(ps_, include_attributes=False):
+                return False, "statement outside try/finally was modified"
+        return True, "try body and sibling statements preserved while removing abrupt finally completion"
+
+    if expected_code == "RESOURCE_DOUBLE_CLOSE":
+        # Verify try/with/fdopen structure remains intact (not deleted to silence detector)
+        has_fdopen = any(
+            isinstance(n, ast.Attribute) and n.attr == "fdopen"
+            for n in ast.walk(patch_fn)
+        )
+        if not has_fdopen:
+            return False, "patch removed os.fdopen resource handling instead of fixing double-close ownership"
+        return True, "os.fdopen ownership structure preserved without post-ownership os.close"
+
+    if expected_code == "MUTABLE_DEFAULT_STATE_LEAK":
+        # Ensure original mutable default param(s) no longer carry mutable literal defaults
+        for d in (*patch_fn.args.defaults, *(kd for kd in patch_fn.args.kw_defaults if kd is not None)):
+            if isinstance(d, (ast.List, ast.Dict, ast.Set)):
+                return False, "mutable default literal still present"
+        return True, "mutable default replaced with safe initialization"
+
+    return False, f"no structural locality proof for {expected_code}"
+
+
+def _verify_structural_positive_obligation(
+    expected_code: str,
+    orig_tree: ast.Module,
+    patch_tree: ast.Module,
+    target_functions: set[str],
+    path: str,
+    orig_inv: list[Any],
+    caller_safe_inputs: list[tuple[tuple[Any, ...], dict[str, Any]]] | None,
+) -> tuple[bool, list[str], str]:
+    """Positive target-specific obligation + behavioral preservation verifier for structural invariants.
+
+    Returns `(verified, introduced_regressions, reason)`.
+    NEVER accepts detector silence alone; fails closed with insufficient evidence whenever
+    behavioral preservation cannot be positively established.
+    """
+    from app.agent_runtime.source_bound_semantics import SafeASTExecutor, _Frame
+
+    orig_map = {
+        n.name: n for n in ast.walk(orig_tree)
+        if isinstance(n, ast.FunctionDef)
+    }
+    patch_map = {
+        n.name: n for n in ast.walk(patch_tree)
+        if isinstance(n, ast.FunctionDef)
+    }
+
+    for fn_name in sorted(target_functions):
+        o_fn = orig_map.get(fn_name)
+        p_fn = patch_map.get(fn_name)
+        if o_fn is None or p_fn is None:
+            return False, [], f"Cannot positively verify structural invariant {expected_code}: target `{fn_name}` missing or async-unmodeled."
+        p_body = _body_without_docstring(p_fn)
+        if _is_trivial_constant_return(p_body):
+            return False, [], f"Cannot positively verify structural invariant {expected_code}: `{fn_name}` was stubbed out."
+
+        probes = list(caller_safe_inputs or []) + _synthesize_probe_inputs(o_fn, p_fn)
+        # Deduplicate probes preserving caller-supplied inputs first
+        dedup_probes: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        seen_p: set[str] = set()
+        for a, kw in probes:
+            k = repr((a, sorted(kw.items())))
+            if k not in seen_p:
+                seen_p.add(k)
+                dedup_probes.append((a, kw))
+
+        # 1. Target-specific positive obligation check
+        if expected_code == "CONTRADICTORY_BRANCH_GUARD":
+            bad_idxs = _find_contradictory_if_indices(o_fn, orig_inv)
+            p_ifs = [p_body[i] for i in bad_idxs if i < len(p_body) and isinstance(p_body[i], ast.If)]
+            guard_sat_witness = False
+            safe_domain_checked = 0
+
+            # Evaluate each probe in fresh isolated executors!
+            for s_args, s_kwargs in dedup_probes:
+                o_ex = SafeASTExecutor({path: orig_tree}, max_steps=400)
+                p_ex = SafeASTExecutor({path: patch_tree}, max_steps=400)
+                o_res = o_ex.call_function(path, fn_name, args=s_args, kwargs=s_kwargs)
+                p_res = p_ex.call_function(path, fn_name, args=s_args, kwargs=s_kwargs)
+                if not (o_res.is_semantically_valid and p_res.is_semantically_valid):
+                    continue
+                # Check whether the patched guard is True on this probe
+                guard_is_true = False
+                if p_ifs:
+                    g_ex = SafeASTExecutor({path: patch_tree}, max_steps=200)
+                    g_fn = g_ex._module_globals.get(path, {}).get(fn_name)
+                    if g_fn is not None:
+                        try:
+                            g_frame = _Frame(path, g_ex._module_globals[path], local_names=g_fn.local_names)
+                            g_ex._bind_arguments(g_fn, list(s_args), dict(s_kwargs), g_frame)
+                            guard_is_true = any(
+                                bool(g_ex._truthy(g_ex._eval_expr(path, if_n.test, g_frame)))
+                                for if_n in p_ifs
+                            )
+                        except Exception:
+                            guard_is_true = False
+                if guard_is_true:
+                    guard_sat_witness = True
+                elif o_res.ok:
+                    # Non-defect safe input: patched function MUST match original behavior identically!
+                    safe_domain_checked += 1
+                    if not p_res.ok or p_res.return_value != o_res.return_value:
+                        return (
+                            False,
+                            [f"BEHAVIOR_DRIFT@{fn_name}"],
+                            (
+                                f"Patch altered observable behavior of `{fn_name}` on safe non-defect input {s_args!r}: "
+                                f"original={o_res.return_value!r}, patched={p_res.return_value!r} (outcome={p_res.outcome})."
+                            ),
+                        )
+
+            loc_ok, loc_reason = _ast_locality_preserved(expected_code, o_fn, p_fn, orig_inv)
+            if p_ifs and not guard_sat_witness and safe_domain_checked > 0:
+                return (
+                    False,
+                    [],
+                    f"Insufficient evidence: replacement guard in `{fn_name}` was not witnessed as satisfiable on probed inputs.",
+                )
+            if safe_domain_checked == 0:
+                return (
+                    False,
+                    [],
+                    f"Insufficient evidence: could not execute safe non-defect inputs for `{fn_name}` to verify behavioral preservation ({loc_reason}).",
+                )
+            if not loc_ok and not caller_safe_inputs and safe_domain_checked < 2:
+                return (
+                    False,
+                    [],
+                    f"Insufficient evidence: patch modified statements outside contradictory guard in `{fn_name}` ({loc_reason}).",
+                )
+
+        elif expected_code == "DUPLICATE_BRANCH_CONDITION":
+            loc_ok, loc_reason = _ast_locality_preserved(expected_code, o_fn, p_fn, orig_inv)
+            safe_checked = 0
+            for s_args, s_kwargs in dedup_probes:
+                o_res = SafeASTExecutor({path: orig_tree}, max_steps=400).call_function(path, fn_name, args=s_args, kwargs=s_kwargs)
+                p_res = SafeASTExecutor({path: patch_tree}, max_steps=400).call_function(path, fn_name, args=s_args, kwargs=s_kwargs)
+                if o_res.is_semantically_valid and o_res.ok and p_res.is_semantically_valid:
+                    if not p_res.ok:
+                        return False, [f"BEHAVIOR_DRIFT@{fn_name}"], f"Patch introduced exception {p_res.exception_type} on input {s_args!r}."
+                    safe_checked += 1
+            if not loc_ok:
+                return False, [], f"Insufficient evidence: patch modified statements outside duplicate branch chain in `{fn_name}` ({loc_reason})."
+            if safe_checked == 0:
+                return False, [], f"Insufficient evidence: could not execute safe inputs for `{fn_name}` to verify behavioral preservation."
+
+        elif expected_code == "UNCONDITIONAL_SELF_RECURSION":
+            terminated = False
+            for s_args, s_kwargs in dedup_probes:
+                p_res = SafeASTExecutor({path: patch_tree}, max_steps=400, max_depth=16).call_function(path, fn_name, args=s_args, kwargs=s_kwargs)
+                if p_res.is_semantically_valid and p_res.ok:
+                    terminated = True
+                    break
+            if not terminated:
+                return (
+                    False,
+                    [],
+                    f"Insufficient evidence: could not positively witness bounded termination of `{fn_name}` after patch.",
+                )
+
+        elif expected_code == "MUTABLE_DEFAULT_STATE_LEAK":
+            loc_ok, loc_reason = _ast_locality_preserved(expected_code, o_fn, p_fn, orig_inv)
+            if not loc_ok:
+                return False, [], f"Mutable default invariant not restored in `{fn_name}` ({loc_reason})."
+            # Positive isolation proof: call twice omitting the default in ONE executor -> outputs must not accumulate!
+            pos_args = [*p_fn.args.posonlyargs, *p_fn.args.args]
+            req_n = len(pos_args) - len(p_fn.args.defaults)
+            omit_args = tuple(1 for _ in range(req_n))
+            iso_ex = SafeASTExecutor({path: patch_tree}, max_steps=400)
+            r1 = iso_ex.call_function(path, fn_name, args=omit_args)
+            r2 = iso_ex.call_function(path, fn_name, args=omit_args)
+            if r1.is_semantically_valid and r2.is_semantically_valid and r1.ok and r2.ok:
+                if r1.return_value != r2.return_value:
+                    return (
+                        False,
+                        [f"MUTABLE_DEFAULT_STILL_LEAKS@{fn_name}"],
+                        f"Consecutive calls to `{fn_name}{omit_args!r}` still diverge ({r1.return_value!r} vs {r2.return_value!r}).",
+                    )
+            # Also check explicit-argument behavioral preservation against original
+            for s_args, s_kwargs in dedup_probes:
+                if len(s_args) < len(pos_args):
+                    continue
+                o_res = SafeASTExecutor({path: orig_tree}, max_steps=400).call_function(path, fn_name, args=copy.deepcopy(s_args), kwargs=s_kwargs)
+                p_res = SafeASTExecutor({path: patch_tree}, max_steps=400).call_function(path, fn_name, args=copy.deepcopy(s_args), kwargs=s_kwargs)
+                if o_res.is_semantically_valid and o_res.ok:
+                    if not p_res.is_semantically_valid or not p_res.ok or p_res.return_value != o_res.return_value:
+                        return (
+                            False,
+                            [f"BEHAVIOR_DRIFT@{fn_name}"],
+                            f"Patch altered explicit-argument behavior of `{fn_name}` on {s_args!r}: original={o_res.return_value!r}, patched={p_res.return_value!r}.",
+                        )
+
+        elif expected_code in ("RESOURCE_DOUBLE_CLOSE", "FINALLY_EXCEPTION_MASKING"):
+            loc_ok, loc_reason = _ast_locality_preserved(expected_code, o_fn, p_fn, orig_inv)
+            if not loc_ok:
+                return (
+                    False,
+                    [],
+                    f"Insufficient evidence: patch altered logic outside the `{expected_code}` obligation in `{fn_name}` ({loc_reason}).",
+                )
+            # When pure Python executable, verify safe non-exceptional inputs match original behavior
+            for s_args, s_kwargs in dedup_probes[:6]:
+                o_res = SafeASTExecutor({path: orig_tree}, max_steps=400).call_function(path, fn_name, args=s_args, kwargs=s_kwargs)
+                p_res = SafeASTExecutor({path: patch_tree}, max_steps=400).call_function(path, fn_name, args=s_args, kwargs=s_kwargs)
+                if o_res.is_semantically_valid and o_res.ok:
+                    if not p_res.is_semantically_valid or not p_res.ok or p_res.return_value != o_res.return_value:
+                        return (
+                            False,
+                            [f"BEHAVIOR_DRIFT@{fn_name}"],
+                            f"Patch altered safe behavior of `{fn_name}` on {s_args!r}: original={o_res.return_value!r}, patched={p_res.return_value!r}.",
+                        )
+
+    return (
+        True,
+        [],
+        f"Target structural defect {expected_code} eliminated with positive target-specific obligation & behavioral-preservation verification.",
+    )
+
+
 def verify_minimal_correction(
     original_source: str,
     patched_source: str,
@@ -620,11 +1054,14 @@ def verify_minimal_correction(
 ) -> CorrectionVerification:
     """Deterministically verify that a developer's minimal patch fixes the defect without regressions.
 
-    Strictly fail-closed against detector silence:
+    Strictly fail-closed against detector silence and subtle behavior-changing cheats:
     - Patched source MUST parse cleanly and preserve the original target symbol(s).
-    - Contract-family defects MUST establish a positive attested disproval (`disproval_established=True`);
-      detector silence alone (`defect_eliminated=True, disproval_established=False`) returns `verified=False`.
-    - Structural invariant defects MUST pass positive AST invariant checks on preserved symbols.
+    - Every safe-input check runs in fresh isolated `SafeASTExecutor` instances.
+    - Contract-family defects MUST establish a positive attested disproval (`disproval_established=True`)
+      AND preserve safe-input behavior without drift.
+    - Structural invariant defects MUST pass target-specific positive obligation checks AND positive
+      behavioral preservation (automatic safe-input differential replay or strict AST locality);
+      when preservation cannot be established, fails closed with insufficient evidence.
     """
     def _ref(text: str) -> tuple[SourceReference, bytes]:
         raw = text.encode("utf-8")
@@ -702,12 +1139,10 @@ def verify_minimal_correction(
         )
     if safe_inputs and target_functions:
         from app.agent_runtime.source_bound_semantics import SafeASTExecutor
-        orig_exec = SafeASTExecutor({path: orig_tree})
-        patch_exec = SafeASTExecutor({path: patch_tree})
         for fn_name in sorted(target_functions):
             for s_args, s_kwargs in safe_inputs:
-                o_res = orig_exec.call_function(path, fn_name, args=s_args, kwargs=s_kwargs)
-                p_res = patch_exec.call_function(path, fn_name, args=s_args, kwargs=s_kwargs)
+                o_res = SafeASTExecutor({path: orig_tree}, max_steps=400).call_function(path, fn_name, args=copy.deepcopy(s_args), kwargs=copy.deepcopy(s_kwargs))
+                p_res = SafeASTExecutor({path: patch_tree}, max_steps=400).call_function(path, fn_name, args=copy.deepcopy(s_args), kwargs=copy.deepcopy(s_kwargs))
                 if o_res.is_semantically_valid and o_res.ok:
                     if not p_res.is_semantically_valid or not p_res.ok or p_res.return_value != o_res.return_value:
                         return CorrectionVerification(
@@ -734,6 +1169,31 @@ def verify_minimal_correction(
                     "detector silence is never accepted as proof of correction."
                 ),
             )
+        # Also verify synthesized non-raising safe inputs when pure-Python executable (catches subtle return drift!)
+        preservation_targets = target_functions | {
+            d.function for d in patch_disprovals if d.code == expected_code and d.function
+        }
+        if not safe_inputs and preservation_targets and expected_code in {"ZERO_DIVISOR", "NEGATIVE_FORMAT_PRECISION"}:
+            from app.agent_runtime.source_bound_semantics import SafeASTExecutor
+            orig_map = {n.name: n for n in ast.walk(orig_tree) if isinstance(n, ast.FunctionDef)}
+            patch_map = {n.name: n for n in ast.walk(patch_tree) if isinstance(n, ast.FunctionDef)}
+            for fn_name in sorted(preservation_targets):
+                o_fn, p_fn = orig_map.get(fn_name), patch_map.get(fn_name)
+                if o_fn is None or p_fn is None:
+                    continue
+                for s_args, s_kwargs in _synthesize_probe_inputs(o_fn, p_fn, max_cases=16):
+                    o_res = SafeASTExecutor({path: orig_tree}, max_steps=400).call_function(path, fn_name, args=copy.deepcopy(s_args), kwargs=s_kwargs)
+                    p_res = SafeASTExecutor({path: patch_tree}, max_steps=400).call_function(path, fn_name, args=copy.deepcopy(s_args), kwargs=s_kwargs)
+                    if o_res.is_semantically_valid and o_res.ok:
+                        if not p_res.is_semantically_valid or not p_res.ok or p_res.return_value != o_res.return_value:
+                            return CorrectionVerification(
+                                verified=False, defect_eliminated=True, disproval_established=False,
+                                introduced_regressions=[f"BEHAVIOR_DRIFT@{fn_name}"], changed_lines=changed_lines,
+                                reason=(
+                                    f"Patch altered observable behavior of `{fn_name}` on safe input {s_args!r}: "
+                                    f"original={o_res.return_value!r}, patched={p_res.return_value!r}."
+                                ),
+                            )
         return CorrectionVerification(
             verified=True, defect_eliminated=True, disproval_established=True,
             introduced_regressions=[], changed_lines=changed_lines,
@@ -743,30 +1203,22 @@ def verify_minimal_correction(
             ),
         )
     if expected_code in _STRUCTURAL_INVARIANT_CODES:
-        # Positive structural verification: original target function(s) exist in parsed AST,
-        # carry non-empty body (not replaced by `pass` / `...` stub), and satisfy structural checks.
-        non_stub = all(
-            any(
-                isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == fn
-                and any(not isinstance(s, ast.Pass) and not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and s.value.value is Ellipsis)
-                        for s in n.body)
-                for n in ast.walk(patch_tree)
-            )
-            for fn in target_functions
-        )
-        if not non_stub or not target_functions:
+        if not target_functions:
             return CorrectionVerification(
                 verified=False, defect_eliminated=True, disproval_established=False,
                 introduced_regressions=[], changed_lines=changed_lines,
-                reason=f"Cannot positively verify structural invariant {expected_code}: original target was absent or stubbed out.",
+                reason=f"Cannot positively verify structural invariant {expected_code}: no original target function recorded.",
             )
+        ok_struct, struct_regs, struct_reason = _verify_structural_positive_obligation(
+            expected_code, orig_tree, patch_tree, target_functions, path, orig_inv, safe_inputs,
+        )
         return CorrectionVerification(
-            verified=True, defect_eliminated=True, disproval_established=True,
-            introduced_regressions=[], changed_lines=changed_lines,
-            reason=(
-                f"Target structural defect {expected_code} eliminated with {changed_lines} changed line(s), "
-                "zero regressions, and positive parsed-symbol invariant verification."
-            ),
+            verified=ok_struct,
+            defect_eliminated=True,
+            disproval_established=ok_struct,
+            introduced_regressions=struct_regs,
+            changed_lines=changed_lines,
+            reason=f"{struct_reason} ({changed_lines} changed line(s)).",
         )
     return CorrectionVerification(
         verified=False, defect_eliminated=True, disproval_established=False,

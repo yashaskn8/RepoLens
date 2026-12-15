@@ -1,0 +1,59 @@
+{
+  "split": "blind_holdout",
+  "frozen": true,
+  "ground_truth": {
+    "bh_01_aviation_telemetry": {
+      "has_defect": true,
+      "defect_family": "UPSTREAM_EMPTY_COLLECTION_ZERO_DIVISOR",
+      "expected_root_path": "sensors.py",
+      "expected_root_symbol": "filter_valid_altitudes"
+    },
+    "bh_02_warehouse_robotics": {
+      "has_defect": true,
+      "defect_family": "MULTI_STEP_INVARIANT_VIOLATION",
+      "expected_root_path": "fleet.py",
+      "expected_root_symbol": "BayController.abort_reservation"
+    },
+    "bh_03_hospital_triage": {
+      "has_defect": true,
+      "defect_family": "CROSS_INSTANCE_SHARED_STATE_CORRUPTION",
+      "expected_root_path": "triage_queue.py",
+      "expected_root_symbol": "WardRegistry.admit"
+    },
+    "bh_04_telecom_billing": {
+      "has_defect": true,
+      "defect_family": "ACCUMULATION_ROUNDING_DRIFT",
+      "expected_root_path": "tariff.py",
+      "expected_root_symbol": "compute_roaming_total"
+    },
+    "bh_05_solar_microgrid": {
+      "has_defect": true,
+      "defect_family": "ZERO_DIVISOR",
+      "expected_root_path": "inverter.py",
+      "expected_root_symbol": "load_balance_factor"
+    },
+    "bh_06_cargo_customs": {
+      "has_defect": true,
+      "defect_family": "CROSS_LANGUAGE_CONTRACT_MISMATCH",
+      "expected_root_path": "portal_client.ts",
+      "expected_root_symbol": "submitDeclaration"
+    },
+    "bh_07_library_reservations": {
+      "has_defect": true,
+      "defect_family": "CACHE_INVALIDATION_ASYMMETRY",
+      "expected_root_path": "catalog_cache.py",
+      "expected_root_symbol": "BookHoldCache"
+    },
+    "bh_08_chemical_batching": {
+      "has_defect": true,
+      "defect_family": "STALE_RECOVERY_FLAG_IN_FINALLY",
+      "expected_root_path": "reactor_tx.py",
+      "expected_root_symbol": "commit_batch"
+    },
+    "bh_09_clean_navigation": {"has_defect": false, "defect_family": "CLEAN_CONTROL"},
+    "bh_10_clean_warehouse": {"has_defect": false, "defect_family": "CLEAN_CONTROL"},
+    "bh_11_clean_microgrid": {"has_defect": false, "defect_family": "CLEAN_CONTROL"},
+    "bh_12_clean_cache": {"has_defect": false, "defect_family": "CLEAN_CONTROL"},
+    "bh_13_clean_reactor": {"has_defect": false, "defect_family": "CLEAN_CONTROL"}
+  }
+}

@@ -1,0 +1,168 @@
+{
+  "split": "validation",
+  "cases": [
+    {
+      "id": "val_pos_01_cross_module_empty_div",
+      "has_defect": true,
+      "defect_family": "UPSTREAM_EMPTY_COLLECTION_ZERO_DIVISOR",
+      "expected_root_path": "filters.py",
+      "expected_root_symbol": "select_active",
+      "expected_chain_min_len": 2,
+      "files": {
+        "filters.py": "def select_active(rows):\n    return [r for r in rows if r > 10]\n",
+        "metrics.py": "from filters import select_active\ndef avg_active(rows):\n    chosen = select_active(rows)\n    return sum(chosen) / len(chosen)\n"
+      }
+    },
+    {
+      "id": "val_pos_02_cross_file_fd_double_close",
+      "has_defect": true,
+      "defect_family": "RESOURCE_DOUBLE_CLOSE",
+      "expected_root_path": "io_writer.py",
+      "expected_root_symbol": "write_atomic",
+      "expected_chain_min_len": 2,
+      "files": {
+        "fd_open.py": "import os\ndef acquire_fd(path):\n    return os.open(path, os.O_WRONLY | os.O_CREAT)\n",
+        "io_writer.py": "import os\nfrom fd_open import acquire_fd\ndef write_atomic(path, payload):\n    fd = acquire_fd(path)\n    try:\n        with os.fdopen(fd, 'w') as fh:\n            fh.write(payload)\n    except Exception:\n        os.close(fd)\n        raise\n"
+      }
+    },
+    {
+      "id": "val_pos_03_py_stale_recovery_finally",
+      "has_defect": true,
+      "defect_family": "STALE_RECOVERY_FLAG_IN_FINALLY",
+      "expected_root_path": "ledger_tx.py",
+      "expected_root_symbol": "post_entry",
+      "expected_chain_min_len": 3,
+      "files": {
+        "ledger_tx.py": "def post_entry(tx, entry):\n    committed = False\n    try:\n        tx.write(entry)\n        committed = True\n    except RuntimeError:\n        tx.replay_idempotent(entry)\n    finally:\n        if not committed:\n            tx.abort()\n"
+      }
+    },
+    {
+      "id": "val_pos_04_js_stale_recovery_finally",
+      "has_defect": true,
+      "defect_family": "FINALLY_EXCEPTION_MASKING",
+      "expected_root_path": "checkout.js",
+      "expected_root_symbol": "finalizeCheckout",
+      "expected_chain_min_len": 3,
+      "files": {
+        "checkout.js": "async function finalizeCheckout(session) {\n  let committed = false;\n  try {\n    await session.commit();\n    committed = true;\n  } catch (err) {\n    await session.replay();\n  } finally {\n    if (!committed) {\n      throw new Error('tx_aborted');\n    }\n  }\n}\n"
+      }
+    },
+    {
+      "id": "val_pos_05_multistep_escrow_conservation",
+      "has_defect": true,
+      "defect_family": "MULTI_STEP_INVARIANT_VIOLATION",
+      "expected_root_path": "escrow.py",
+      "expected_root_symbol": "EscrowAccount.cancel_hold",
+      "expected_chain_min_len": 3,
+      "files": {
+        "escrow.py": "class EscrowAccount:\n    def __init__(self):\n        self.deposited = 100\n        self.available = 100\n        self.held = 0\n        self.released = 0\n        self.last_hold = 0\n    def hold(self, amount: int):\n        if amount <= self.available and amount > 0:\n            self.available -= amount\n            self.held += amount\n            self.last_hold = amount\n    def release(self):\n        if self.held > 0:\n            self.released += self.held\n            self.held = 0\n    def cancel_hold(self):\n        if self.last_hold > 0:\n            self.available += self.last_hold\n            self.held = max(0, self.held - self.last_hold)\n            self.last_hold = 0\n    def check_invariant(self) -> bool:\n        return self.available + self.held + self.released == self.deposited\n"
+      }
+    },
+    {
+      "id": "val_pos_06_nonlinear_zero_divisor",
+      "has_defect": true,
+      "defect_family": "ZERO_DIVISOR",
+      "expected_root_path": "rates.py",
+      "expected_root_symbol": "spread_ratio",
+      "expected_chain_min_len": 1,
+      "files": {
+        "rates.py": "def spread_ratio(a: int, b: int, c: int) -> float:\n    if a > 1 and b > 1:\n        return 100.0 / (a * b - c)\n    return 0.0\n"
+      }
+    },
+    {
+      "id": "val_pos_07_rounding_conservation_drift",
+      "has_defect": true,
+      "defect_family": "ACCUMULATION_ROUNDING_DRIFT",
+      "expected_root_path": "payouts.py",
+      "expected_root_symbol": "allocate",
+      "expected_chain_min_len": 1,
+      "files": {
+        "payouts.py": "def allocate(shares, rate):\n    total = 0.0\n    for s in shares:\n        total += round(s * rate, 2)\n    return total\n"
+      }
+    },
+    {
+      "id": "val_pos_08_cache_invalidation_asymmetry",
+      "has_defect": true,
+      "defect_family": "CACHE_INVALIDATION_ASYMMETRY",
+      "expected_root_path": "token_cache.py",
+      "expected_root_symbol": "TokenCache",
+      "expected_chain_min_len": 2,
+      "files": {
+        "token_cache.py": "class TokenCache:\n    def __init__(self):\n        self._store = {}\n    def put(self, key: str, val: str):\n        self._store[key.strip().lower()] = val\n    def invalidate(self, key: str):\n        self._store.pop(key, None)\n"
+      }
+    },
+    {
+      "id": "val_pos_09_cross_language_api_mismatch",
+      "has_defect": true,
+      "defect_family": "CROSS_LANGUAGE_CONTRACT_MISMATCH",
+      "expected_root_path": "client.ts",
+      "expected_root_symbol": "submitInvoice",
+      "expected_chain_min_len": 2,
+      "files": {
+        "api.py": "from fastapi import FastAPI\nfrom pydantic import BaseModel\napp = FastAPI()\nclass InvoicePayload(BaseModel):\n    account_id: str\n    total_cents: int\n@app.post('/api/v1/invoices')\ndef create_invoice(req: InvoicePayload):\n    return {'ok': True}\n",
+        "client.ts": "export async function submitInvoice() {\n  return fetch('/api/v1/invoices', {\n    method: 'POST',\n    body: JSON.stringify({ accountId: 'a1', total_cents: 250 }),\n  });\n}\n"
+      }
+    },
+    {
+      "id": "val_pos_10_spec_vs_test_contradiction",
+      "has_defect": true,
+      "defect_family": "TEST_SPEC_IMPLEMENTATION_CONTRADICTION",
+      "expected_root_path": "pricing.py",
+      "expected_root_symbol": "discount",
+      "expected_chain_min_len": 2,
+      "files": {
+        "pricing.py": "def discount(price: int) -> int:\n    \"\"\"Apply 10% discount.\n    >>> discount(100)\n    90\n    \"\"\"\n    return price - 5\n",
+        "test_pricing.py": "from pricing import discount\ndef test_discount():\n    assert discount(100) == 95\n"
+      }
+    },
+    {
+      "id": "val_neg_01_guarded_empty_div",
+      "has_defect": false,
+      "defect_family": "CLEAN_CONTROL",
+      "files": {
+        "filters.py": "def select_active(rows):\n    return [r for r in rows if r > 10]\n",
+        "metrics.py": "from filters import select_active\ndef avg_active(rows):\n    chosen = select_active(rows)\n    if not chosen:\n        return 0.0\n    return sum(chosen) / len(chosen)\n"
+      }
+    },
+    {
+      "id": "val_neg_02_safe_fd_ownership",
+      "has_defect": false,
+      "defect_family": "CLEAN_CONTROL",
+      "files": {
+        "io_writer.py": "import os\ndef write_atomic(path, payload):\n    fd = os.open(path, os.O_WRONLY | os.O_CREAT)\n    owned = False\n    try:\n        fh = os.fdopen(fd, 'w')\n        owned = True\n        with fh:\n            fh.write(payload)\n    except Exception:\n        if not owned:\n            os.close(fd)\n        raise\n"
+      }
+    },
+    {
+      "id": "val_neg_03_synced_py_recovery",
+      "has_defect": false,
+      "defect_family": "CLEAN_CONTROL",
+      "files": {
+        "ledger_tx.py": "def post_entry(tx, entry):\n    committed = False\n    try:\n        tx.write(entry)\n        committed = True\n    except RuntimeError:\n        tx.replay_idempotent(entry)\n        committed = True\n    finally:\n        if not committed:\n            tx.abort()\n"
+      }
+    },
+    {
+      "id": "val_neg_04_safe_escrow",
+      "has_defect": false,
+      "defect_family": "CLEAN_CONTROL",
+      "files": {
+        "escrow.py": "class EscrowAccount:\n    def __init__(self):\n        self.deposited = 100\n        self.available = 100\n        self.held = 0\n        self.released = 0\n    def hold(self, amount: int):\n        if amount <= self.available and amount > 0:\n            self.available -= amount\n            self.held += amount\n    def release(self):\n        if self.held > 0:\n            self.released += self.held\n            self.held = 0\n    def cancel_hold(self):\n        if self.held > 0:\n            self.available += self.held\n            self.held = 0\n    def check_invariant(self) -> bool:\n        return self.available + self.held + self.released == self.deposited\n"
+      }
+    },
+    {
+      "id": "val_neg_05_safe_nonlinear",
+      "has_defect": false,
+      "defect_family": "CLEAN_CONTROL",
+      "files": {
+        "rates.py": "def spread_ratio(a: int, b: int) -> float:\n    return 100.0 / (a * a + b * b + 1)\n"
+      }
+    },
+    {
+      "id": "val_neg_06_aligned_cache",
+      "has_defect": false,
+      "defect_family": "CLEAN_CONTROL",
+      "files": {
+        "token_cache.py": "class TokenCache:\n    def __init__(self):\n        self._store = {}\n    def put(self, key: str, val: str):\n        self._store[key.strip().lower()] = val\n    def invalidate(self, key: str):\n        self._store.pop(key.strip().lower(), None)\n"
+      }
+    }
+  ]
+}

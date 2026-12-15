@@ -485,6 +485,420 @@ def replay_closed_function(
         return False, None, None, None, trace
 
 
+def _ast_to_z3_expr(node: ast.AST, z3_mod: Any, env: dict[str, Any]) -> Any:
+    """Translate a bounded pure integer/boolean Python AST expression into a Z3 expression."""
+    if isinstance(node, ast.Constant):
+        if type(node.value) is bool:
+            return z3_mod.BoolVal(node.value)
+        if type(node.value) is int and abs(node.value) <= 1_000_000:
+            return z3_mod.IntVal(node.value)
+        return None
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.UnaryOp):
+        op_v = _ast_to_z3_expr(node.operand, z3_mod, env)
+        if op_v is None:
+            return None
+        if isinstance(node.op, ast.USub):
+            return -op_v
+        if isinstance(node.op, ast.UAdd):
+            return op_v
+        if isinstance(node.op, ast.Not):
+            return z3_mod.Not(op_v if z3_mod.is_bool(op_v) else (op_v != 0))
+        return None
+    if isinstance(node, ast.BinOp):
+        lv = _ast_to_z3_expr(node.left, z3_mod, env)
+        rv = _ast_to_z3_expr(node.right, z3_mod, env)
+        if lv is None or rv is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return lv + rv
+        if isinstance(node.op, ast.Sub):
+            return lv - rv
+        if isinstance(node.op, ast.Mult):
+            return lv * rv
+        if isinstance(node.op, ast.Pow):
+            if isinstance(node.right, ast.Constant) and type(node.right.value) is int and 0 <= node.right.value <= 4:
+                res = z3_mod.IntVal(1)
+                for _ in range(node.right.value):
+                    res = res * lv
+                return res
+            return None
+        if isinstance(node.op, ast.Mod):
+            if isinstance(node.right, ast.Constant) and type(node.right.value) is int and node.right.value > 0:
+                return lv % node.right.value
+            return None
+        if isinstance(node.op, ast.FloorDiv):
+            if isinstance(node.right, ast.Constant) and type(node.right.value) is int and node.right.value > 0:
+                return lv / node.right.value
+            return None
+        return None
+    if isinstance(node, ast.Compare) and len(node.ops) >= 1:
+        parts = []
+        cur_left = _ast_to_z3_expr(node.left, z3_mod, env)
+        if cur_left is None:
+            return None
+        for op, comp in zip(node.ops, node.comparators):
+            cur_right = _ast_to_z3_expr(comp, z3_mod, env)
+            if cur_right is None:
+                return None
+            if isinstance(op, ast.Eq):
+                parts.append(cur_left == cur_right)
+            elif isinstance(op, ast.NotEq):
+                parts.append(cur_left != cur_right)
+            elif isinstance(op, ast.Lt):
+                parts.append(cur_left < cur_right)
+            elif isinstance(op, ast.LtE):
+                parts.append(cur_left <= cur_right)
+            elif isinstance(op, ast.Gt):
+                parts.append(cur_left > cur_right)
+            elif isinstance(op, ast.GtE):
+                parts.append(cur_left >= cur_right)
+            else:
+                return None
+            cur_left = cur_right
+        return parts[0] if len(parts) == 1 else z3_mod.And(*parts)
+    if isinstance(node, ast.BoolOp):
+        vals = [_ast_to_z3_expr(v, z3_mod, env) for v in node.values]
+        if any(v is None for v in vals):
+            return None
+        bvals = [v if z3_mod.is_bool(v) else (v != 0) for v in vals]
+        return z3_mod.And(*bvals) if isinstance(node.op, ast.And) else z3_mod.Or(*bvals)
+    return None
+
+
+def _extract_int_constants(node: ast.AST) -> list[int]:
+    vals: set[int] = set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Constant) and type(n.value) is int and abs(n.value) <= 10_000:
+            vals.add(n.value)
+        elif (
+            isinstance(n, ast.UnaryOp)
+            and isinstance(n.op, ast.USub)
+            and isinstance(n.operand, ast.Constant)
+            and type(n.operand.value) is int
+            and abs(n.operand.value) <= 10_000
+        ):
+            vals.add(-n.operand.value)
+    return sorted(vals)
+
+
+def _eval_pure_int_expr(node: ast.AST, env: dict[str, int]) -> int | None:
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.UnaryOp):
+        v = _eval_pure_int_expr(node.operand, env)
+        if v is None:
+            return None
+        if isinstance(node.op, ast.USub):
+            return -v
+        if isinstance(node.op, ast.UAdd):
+            return v
+        return None
+    if isinstance(node, ast.BinOp):
+        lv = _eval_pure_int_expr(node.left, env)
+        rv = _eval_pure_int_expr(node.right, env)
+        if lv is None or rv is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return lv + rv
+        if isinstance(node.op, ast.Sub):
+            return lv - rv
+        if isinstance(node.op, ast.Mult):
+            return lv * rv
+        if isinstance(node.op, ast.Pow) and 0 <= rv <= 4:
+            return int(lv ** rv)
+        if isinstance(node.op, ast.FloorDiv) and rv != 0:
+            return lv // rv
+        if isinstance(node.op, ast.Mod) and rv != 0:
+            return lv % rv
+    return None
+
+
+def _algebraic_nonlinear_candidates(
+    expr: ast.AST,
+    params: list[str],
+    seed_vals: list[int],
+    *,
+    max_candidates: int = 160,
+) -> list[dict[str, int]]:
+    """Zero-dependency pure-Python nonlinear candidate generator (exact isolation, integer roots, guided grid).
+
+    Every candidate is subsequently verified by concrete SafeASTExecutor replay (never trusted directly!).
+    """
+    import itertools
+    import math as _math
+
+    cands: list[dict[str, int]] = []
+    seen: set[tuple[int, ...]] = set()
+
+    def _push(w: dict[str, int]) -> None:
+        key = tuple(w[p] for p in params)
+        if key not in seen and len(cands) < max_candidates:
+            seen.add(key)
+            cands.append(w)
+
+    # 1. Exact linear-in-one-variable isolation for expressions like `E1 - p == 0` or `p - E1 == 0` or `E1 + p == 0`
+    #    and quadratic root isolation for `p * p - C == 0` or `p ** 2 - C == 0`
+    def _try_solve_expr_zero(target: ast.AST) -> None:
+        if isinstance(target, ast.BinOp) and isinstance(target.op, ast.Mult):
+            # Product zero: solve either factor == 0
+            _try_solve_expr_zero(target.left)
+            _try_solve_expr_zero(target.right)
+            return
+        if isinstance(target, ast.BinOp) and isinstance(target.op, (ast.Sub, ast.Add)):
+            sign = 1 if isinstance(target.op, ast.Sub) else -1
+            for lhs, rhs in ((target.left, target.right), (target.right, target.left)):
+                if isinstance(rhs, ast.Name) and rhs.id in params:
+                    other_params = [p for p in params if p != rhs.id]
+                    # Check rhs doesn't appear inside lhs
+                    lhs_names = {n.id for n in ast.walk(lhs) if isinstance(n, ast.Name)}
+                    if rhs.id not in lhs_names:
+                        base_pool = seed_vals[:7]
+                        for combo in itertools.product(base_pool, repeat=len(other_params)):
+                            env = dict(zip(other_params, combo))
+                            v = _eval_pure_int_expr(lhs, env)
+                            if v is not None and abs(v) <= 10_000:
+                                env[rhs.id] = v * sign
+                                _push(env)
+            # Quadratic `p * p == C` or `p ** 2 == C`
+            if isinstance(target.op, ast.Sub):
+                for sq_side, c_side in ((target.left, target.right), (target.right, target.left)):
+                    if isinstance(c_side, ast.Constant) and type(c_side.value) is int and c_side.value >= 0:
+                        r = _math.isqrt(c_side.value)
+                        if r * r == c_side.value:
+                            var_name: str | None = None
+                            if (
+                                isinstance(sq_side, ast.BinOp)
+                                and isinstance(sq_side.op, ast.Mult)
+                                and isinstance(sq_side.left, ast.Name)
+                                and isinstance(sq_side.right, ast.Name)
+                                and sq_side.left.id == sq_side.right.id
+                                and sq_side.left.id in params
+                            ):
+                                var_name = sq_side.left.id
+                            elif (
+                                isinstance(sq_side, ast.BinOp)
+                                and isinstance(sq_side.op, ast.Pow)
+                                and isinstance(sq_side.left, ast.Name)
+                                and isinstance(sq_side.right, ast.Constant)
+                                and sq_side.right.value == 2
+                                and sq_side.left.id in params
+                            ):
+                                var_name = sq_side.left.id
+                            if var_name is not None:
+                                others = [p for p in params if p != var_name]
+                                for root in (r, -r):
+                                    for combo in itertools.product(seed_vals[:4], repeat=len(others)):
+                                        env = dict(zip(others, combo))
+                                        env[var_name] = root
+                                        _push(env)
+
+    # Unwrap Compare (`a * b != c`, `x * x != 9`) to `left - right == 0`
+    if isinstance(expr, ast.Compare) and len(expr.ops) == 1:
+        diff_node = ast.BinOp(left=expr.left, op=ast.Sub(), right=expr.comparators[0])
+        _try_solve_expr_zero(diff_node)
+    else:
+        _try_solve_expr_zero(expr)
+
+    # 2. Guided small integer grid around extracted constants + roots
+    grid_per_dim = 9 if len(params) == 1 else 6 if len(params) == 2 else 4 if len(params) == 3 else 3
+    for combo in itertools.product(seed_vals[:grid_per_dim], repeat=len(params)):
+        if len(cands) >= max_candidates:
+            break
+        _push(dict(zip(params, combo)))
+    return cands
+
+
+def _discover_nonlinear_z3_failures(
+    module: ast.Module,
+    fn: ast.FunctionDef,
+    params: list[str],
+    existing_lines: set[int],
+    *,
+    max_paths: int = 16,
+) -> list[RelationalFailure]:
+    """Bounded cross-platform nonlinear/polynomial solver (optional Z3 + pure-Python algebraic/root solver)
+    with MANDATORY fresh isolated SafeASTExecutor concrete verification (zero unverified findings)."""
+    import math as _math
+    try:
+        import z3  # type: ignore[import-untyped]
+    except Exception:
+        z3 = None
+    from app.agent_runtime.source_bound_semantics import SafeASTExecutor
+
+    found: list[RelationalFailure] = []
+    seen_lines = set(existing_lines)
+
+    # Build prioritized seed pool from function constants, +/-1 boundaries, and integer square roots
+    consts = _extract_int_constants(fn)
+    seed_pool: list[int] = []
+    for c in consts:
+        seed_pool.extend([c + 1, c - 1, c])
+        if 0 <= c <= 10_000:
+            r = _math.isqrt(c)
+            if r * r == c:
+                seed_pool.extend([r, -r])
+    seed_pool.extend([2, 3, 4, 1, 0, -1, -2, -3, 5, 6])
+    seed_vals = list(dict.fromkeys(seed_pool))
+
+    def _verify_and_record(
+        witness: dict[str, int],
+        path_labels: list[str],
+        wp_label: str,
+        target_line: int,
+        code: str,
+        expected_exc: str,
+        origins: list[int],
+    ) -> bool:
+        if target_line in seen_lines:
+            return True
+        ex = SafeASTExecutor({"_z3_wp.py": module}, max_steps=600)
+        arg_tuple = tuple(witness[p] for p in params)
+        res = ex.call_function("_z3_wp.py", fn.name, args=arg_tuple)
+        if res.outcome == "RAISED" and res.exception_type == expected_exc and res.exception_line == target_line:
+            seen_lines.add(target_line)
+            found.append(RelationalFailure(
+                code=code,
+                function=fn.name,
+                line=target_line,
+                path_constraints=tuple(path_labels),
+                wp_formula=wp_label,
+                witness_inputs=witness,
+                origin_lines=tuple(sorted(set(origins) | {target_line})),
+                replayed_exception=expected_exc,
+            ))
+            return True
+        return False
+
+    # Optional Z3 SMT pass when z3-solver is installed
+    z3_vars = {p: z3.Int(p) for p in params} if z3 is not None else {}
+    paths_used = [0]
+
+    def _check_goal_z3(
+        path_constraints_z3: list[Any],
+        path_labels: list[str],
+        goal_z3: Any,
+        wp_label: str,
+        target_line: int,
+        code: str,
+        expected_exc: str,
+        origins: list[int],
+    ) -> bool:
+        if z3 is None or target_line in seen_lines:
+            return False
+        solver = z3.Solver()
+        solver.set("timeout", 250)
+        for zv in z3_vars.values():
+            solver.add(zv >= -500, zv <= 500)
+        for pc in path_constraints_z3:
+            solver.add(pc)
+        solver.add(goal_z3)
+        if solver.check() != z3.sat:
+            return False
+        model = solver.model()
+        witness: dict[str, int] = {}
+        for p in params:
+            val = model.eval(z3_vars[p], model_completion=True)
+            if not z3.is_int_value(val):
+                return False
+            witness[p] = int(val.as_long())
+        return _verify_and_record(witness, path_labels, wp_label, target_line, code, expected_exc, origins)
+
+    def _walk(stmts: list[ast.stmt], env: dict[str, Any], pcs: list[Any], labels: list[str], origins: list[int]) -> None:
+        if paths_used[0] >= max_paths:
+            return
+        for idx, stmt in enumerate(stmts):
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                continue
+            if not isinstance(stmt, (ast.If, ast.For, ast.While, ast.Try, ast.With)):
+                for child in ast.walk(stmt):
+                    if isinstance(child, ast.BinOp) and isinstance(child.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                        if child.lineno in seen_lines:
+                            continue
+                        wp_label = f"{ast.unparse(child.right)} == 0"
+                        solved = False
+                        if z3 is not None:
+                            denom_z = _ast_to_z3_expr(child.right, z3, env)
+                            if denom_z is not None and not z3.is_bool(denom_z):
+                                solved = _check_goal_z3(
+                                    pcs, labels, denom_z == 0, wp_label,
+                                    child.lineno, "ZERO_DIVISOR", "ZeroDivisionError", origins,
+                                )
+                        if not solved and child.lineno not in seen_lines:
+                            for cand in _algebraic_nonlinear_candidates(child.right, params, seed_vals):
+                                if _verify_and_record(cand, labels, wp_label, child.lineno, "ZERO_DIVISOR", "ZeroDivisionError", origins):
+                                    break
+            if isinstance(stmt, ast.Assert) and stmt.lineno not in seen_lines:
+                wp_label = f"not ({ast.unparse(stmt.test)})"
+                solved = False
+                if z3 is not None:
+                    pred_z = _ast_to_z3_expr(stmt.test, z3, env)
+                    if pred_z is not None:
+                        bpred = pred_z if z3.is_bool(pred_z) else (pred_z != 0)
+                        solved = _check_goal_z3(
+                            pcs, labels, z3.Not(bpred), wp_label,
+                            stmt.lineno, "ASSERTION_FAILED", "AssertionError", origins,
+                        )
+                if not solved and stmt.lineno not in seen_lines:
+                    for cand in _algebraic_nonlinear_candidates(stmt.test, params, seed_vals):
+                        if _verify_and_record(cand, labels, wp_label, stmt.lineno, "ASSERTION_FAILED", "AssertionError", origins):
+                            break
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                if z3 is not None:
+                    zv = _ast_to_z3_expr(stmt.value, z3, env)
+                    if zv is not None:
+                        env = {**env, stmt.targets[0].id: zv}
+                    else:
+                        env = {k: v for k, v in env.items() if k != stmt.targets[0].id}
+                origins = [*origins, stmt.lineno]
+            elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+                if z3 is not None and stmt.target.id in env:
+                    rv = _ast_to_z3_expr(stmt.value, z3, env)
+                    if rv is not None:
+                        cur = env[stmt.target.id]
+                        if isinstance(stmt.op, ast.Add):
+                            env = {**env, stmt.target.id: cur + rv}
+                        elif isinstance(stmt.op, ast.Sub):
+                            env = {**env, stmt.target.id: cur - rv}
+                        elif isinstance(stmt.op, ast.Mult):
+                            env = {**env, stmt.target.id: cur * rv}
+                        else:
+                            env = {k: v for k, v in env.items() if k != stmt.target.id}
+                origins = [*origins, stmt.lineno]
+            elif isinstance(stmt, ast.If):
+                txt = ast.unparse(stmt.test)
+                bcond = None
+                if z3 is not None:
+                    cond_z = _ast_to_z3_expr(stmt.test, z3, env)
+                    if cond_z is not None:
+                        bcond = cond_z if z3.is_bool(cond_z) else (cond_z != 0)
+                paths_used[0] += 1
+                _walk(
+                    stmt.body + stmts[idx + 1:],
+                    dict(env),
+                    [*pcs, bcond] if bcond is not None else list(pcs),
+                    [*labels, txt],
+                    [*origins, stmt.lineno],
+                )
+                paths_used[0] += 1
+                _walk(
+                    stmt.orelse + stmts[idx + 1:],
+                    dict(env),
+                    [*pcs, z3.Not(bcond)] if (z3 is not None and bcond is not None) else list(pcs),
+                    [*labels, f"not ({txt})"],
+                    [*origins, stmt.lineno],
+                )
+                return
+            elif isinstance(stmt, (ast.Return, ast.Raise)):
+                return
+
+    _walk(fn.body, dict(z3_vars), [], [], [fn.lineno])
+    return found
+
+
 def discover_wp_relational_failures(
     module: ast.Module,
     *,
@@ -618,6 +1032,14 @@ def discover_wp_relational_failures(
                     return
 
         _explore(fn.body, init_env, [], [fn.lineno])
+        # Nonlinear / polynomial fallback via bounded cross-platform Z3 + mandatory SafeASTExecutor concrete replay
+        has_div_or_assert = any(
+            isinstance(n, ast.Assert)
+            or (isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Div, ast.FloorDiv, ast.Mod)))
+            for n in ast.walk(fn)
+        )
+        if has_div_or_assert:
+            failures.extend(_discover_nonlinear_z3_failures(module, fn, params, found_lines))
     return failures
 
 
@@ -1445,6 +1867,113 @@ def detect_python_resource_and_finally_defects(
                         violated_invariant="Exception-preservation invariant: `finally:` blocks must perform cleanup without executing `return` or `raise` that masks pending exceptions from `try:`.",
                     ))
                     break
+
+                # --- C. STALE_RECOVERY_FLAG_IN_FINALLY (try sets bool flag -> except recovers without updating flag -> finally branches on stale flag) ---
+                if node.handlers:
+                    # Collect boolean flags initialized before `try` (stale value if `try` fails before completion!)
+                    # or assigned at the very start of `try` (only if not already initialized before `try`)
+                    bool_flags: dict[str, tuple[bool, int]] = {}
+                    for s in fn.body:
+                        if s.lineno > node.lineno:
+                            break
+                        if (
+                            isinstance(s, ast.Assign)
+                            and len(s.targets) == 1
+                            and isinstance(s.targets[0], ast.Name)
+                            and isinstance(s.value, ast.Constant)
+                            and type(s.value.value) is bool
+                        ):
+                            bool_flags[s.targets[0].id] = (s.value.value, s.lineno)
+                    for s in node.body:
+                        if (
+                            isinstance(s, ast.Assign)
+                            and len(s.targets) == 1
+                            and isinstance(s.targets[0], ast.Name)
+                            and isinstance(s.value, ast.Constant)
+                            and type(s.value.value) is bool
+                            and s.targets[0].id not in bool_flags
+                        ):
+                            bool_flags[s.targets[0].id] = (s.value.value, s.lineno)
+
+                    # Find recovering `except` handlers (handlers that do NOT unconditionally end with `raise`)
+                    recovering_handlers = [
+                        h for h in node.handlers
+                        if h.body and not isinstance(h.body[-1], ast.Raise)
+                    ]
+                    if bool_flags and recovering_handlers:
+                        for fstmt in node.finalbody:
+                            if not isinstance(fstmt, ast.If):
+                                continue
+                            # Check `if flag:` or `if not flag:`
+                            checked_flag: str | None = None
+                            negated = False
+                            if isinstance(fstmt.test, ast.Name) and fstmt.test.id in bool_flags:
+                                checked_flag = fstmt.test.id
+                            elif (
+                                isinstance(fstmt.test, ast.UnaryOp)
+                                and isinstance(fstmt.test.op, ast.Not)
+                                and isinstance(fstmt.test.operand, ast.Name)
+                                and fstmt.test.operand.id in bool_flags
+                            ):
+                                checked_flag = fstmt.test.operand.id
+                                negated = True
+                            if checked_flag is None:
+                                continue
+                            init_val, flag_ln = bool_flags[checked_flag]
+                            # Does the stale initial/try value make the `finally` guard trigger?
+                            triggers_when_stale = (not init_val) if negated else bool(init_val)
+                            if not triggers_when_stale:
+                                continue
+                            # Does the `finally` body perform a side-effect call or raise?
+                            has_effect = any(
+                                isinstance(n, (ast.Call, ast.Raise))
+                                for n in ast.walk(ast.Module(body=fstmt.body, type_ignores=[]))
+                            )
+                            if not has_effect:
+                                continue
+                            # Check whether any recovering `except` handler omits updating `checked_flag`
+                            for handler in recovering_handlers:
+                                updated_in_except = any(
+                                    isinstance(n, ast.Assign)
+                                    and any(isinstance(t, ast.Name) and t.id == checked_flag for t in n.targets)
+                                    for n in ast.walk(ast.Module(body=handler.body, type_ignores=[]))
+                                )
+                                # Require the handler to perform at least one non-pass recovery action (call, assign, or return)
+                                performs_recovery = any(
+                                    isinstance(n, (ast.Call, ast.Assign, ast.Return))
+                                    for n in ast.walk(ast.Module(body=handler.body, type_ignores=[]))
+                                )
+                                if not updated_in_except and performs_recovery:
+                                    defects.append(EmergentDefect(
+                                        code="STALE_RECOVERY_FLAG_IN_FINALLY",
+                                        authority="PROVEN_REQUIREMENT",
+                                        symptom=f"`finally:` at line {fstmt.lineno} branches on stale flag `{checked_flag}` after `except` recovery at line {handler.lineno}",
+                                        failure_path=module_path,
+                                        failure_function=fn.name,
+                                        failure_line=fstmt.lineno,
+                                        root_cause_path=module_path,
+                                        root_cause_function=fn.name,
+                                        root_cause_line=handler.lineno,
+                                        condition=(
+                                            f"{module_path}:{fn.name} tracks recovery state via `{checked_flag}` (line {flag_ln}), "
+                                            f"recovers in `except` (line {handler.lineno}) without updating `{checked_flag}`, "
+                                            f"causing `finally:` (line {fstmt.lineno}) to execute conflicting cleanup/rollback on stale state."
+                                        ),
+                                        trigger_witness={
+                                            "stale_recovery_flag": checked_flag,
+                                            "flag_line": flag_ln,
+                                            "try_line": node.lineno,
+                                            "except_line": handler.lineno,
+                                            "finally_line": fstmt.lineno,
+                                        },
+                                        propagation_chain=(
+                                            {"role": "ORIGIN", "path": module_path, "function": fn.name, "line": handler.lineno, "fact": f"`except` recovers without updating `{checked_flag}`"},
+                                            {"role": "PROPAGATION", "path": module_path, "function": fn.name, "line": flag_ln, "fact": f"`{checked_flag}` remains `{init_val!r}`"},
+                                            {"role": "FAILURE_SITE", "path": module_path, "function": fn.name, "line": fstmt.lineno, "fact": f"`finally:` guard on `{checked_flag}` fires with stale state"},
+                                        ),
+                                        violated_invariant=f"Recovery-state coherence invariant: recovering `except` handlers must synchronize `{checked_flag}` before `finally:` evaluates it.",
+                                    ))
+                                    break
 
     return defects
 

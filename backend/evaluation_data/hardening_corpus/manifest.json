@@ -1,0 +1,28 @@
+{
+  "corpus_version": "1.0.0",
+  "purpose": "Independent real-world hardening qualification corpus with strict split separation and leakage protection.",
+  "splits": {
+    "dev": {
+      "role": "DEVELOPMENT",
+      "file": "dev/cases.json",
+      "description": "Development cases and negative controls used during engine hardening."
+    },
+    "regression": {
+      "role": "REGRESSION_TARGET",
+      "file": "regression/wealthgenie_manifest.json",
+      "description": "WealthGenie pinned revision — STRICTLY a regression target, NEVER counted as blind discovery."
+    },
+    "validation": {
+      "role": "VALIDATION",
+      "file": "validation/cases.json",
+      "description": "10 real-world documented historical defect patterns + 6 paired clean/fixed negative controls across Python and JS/TS."
+    },
+    "blind_holdout": {
+      "role": "BLIND_HOLDOUT",
+      "inputs_file": "blind_holdout/inputs.json",
+      "ground_truth_file": "blind_holdout_ground_truth.json",
+      "frozen": true,
+      "description": "8 independently authored unfamiliar multi-file repositories + 5 clean negative controls stripped of all answer metadata; evaluated once without tuning."
+    }
+  }
+}

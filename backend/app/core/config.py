@@ -230,8 +230,9 @@ class Settings(BaseSettings):
     AI_ECONOMY_QUALITY_MAX_CLOUD_CALLS: int = 16
     AI_ECONOMY_QUALITY_MAX_CLOUD_TOKENS: int = 100_000
 
-    # Bounded Evidence Investigator rollout and hard v1 limits.
-    DEEPRESOLVE_PREVIEW_ENABLED: bool = False
+    # Deterministic DeepResolve causal investigation & source proof replay enabled by default.
+    # Production remains fail-closed on deterministic execution + verified Linux host isolation.
+    DEEPRESOLVE_PREVIEW_ENABLED: bool = True
     AGENT_INVESTIGATOR_ENABLED: bool = False
     AGENT_INVESTIGATOR_MAX_TARGETS: int = Field(default=4, ge=1, le=4)
     AGENT_INVESTIGATOR_MAX_STEPS: int = Field(default=6, ge=1, le=6)
@@ -386,8 +387,8 @@ class Settings(BaseSettings):
     # Shared execution authority and resource governance
     # Local process separation is opt-in; production retains its qualified broker.
     EXECUTION_ROLE: Literal["embedded", "api", "worker"] = "embedded"
-    # Opt-in two-way passive stage concurrency; no shared SQL session across tasks.
-    ANALYSIS_PARALLEL_PASSIVE_CHECKS: bool = False
+    # Two-way passive stage concurrency (workflow_security is filesystem-only; chainbrain owns index session).
+    ANALYSIS_PARALLEL_PASSIVE_CHECKS: bool = True
     EXECUTION_LEASE_SECONDS: int = 300
     EXECUTION_RECOVERY_INTERVAL_SECONDS: int = 30
     EXECUTION_MAX_ATTEMPTS: int = 3

@@ -5,9 +5,14 @@ from __future__ import annotations
 import ast
 import hashlib
 import re
+import time
 from pathlib import Path
+from typing import Any
 
-from app.agent_runtime.semantic_core import detect_python_resource_and_finally_defects
+from app.agent_runtime.semantic_core import (
+    _find_fd_producer_functions,
+    detect_python_resource_and_finally_defects,
+)
 from app.analysis.javascript_correctness import javascript_semantic_defects
 from app.analysis.python_correctness import asyncio_import_available, python_correctness_findings, source_tree
 from app.analysis.python_coroutine_flow import cross_file_coroutine_findings
@@ -813,36 +818,6 @@ def analyze_core_repository(
                 findings.extend(_python_taint_flow_findings(path, tree))
                 if source_is_attested:
                     findings.extend(python_correctness_findings(path, tree, stdlib_asyncio=stdlib_asyncio))
-                    if not is_test_file:
-                        for defect in detect_python_resource_and_finally_defects(path, tree):
-                            detector_id = f"python.semantic.{defect.code.lower()}"
-                            findings.append(
-                                StaticFinding(
-                                    tool="repolens-core",
-                                    rule_id=detector_id,
-                                    title=f"{defect.code.replace('_', ' ').title()}: {defect.failure_function}",
-                                    description=defect.condition,
-                                    severity=Severity.HIGH,
-                                    category="correctness",
-                                    evidence=Evidence(
-                                        file_path=path,
-                                        start_line=defect.failure_line,
-                                        end_line=defect.failure_line,
-                                        context_notes=defect.violated_invariant,
-                                    ),
-                                    mitigation=defect.violated_invariant,
-                                    confidence="HIGH",
-                                    source_tool="repolens-core",
-                                    detector_id=detector_id,
-                                    detector_kind="static_scanner",
-                                    raw_details={
-                                        "defect_code": defect.code,
-                                        "root_cause_line": defect.root_cause_line,
-                                        "function": defect.failure_function,
-                                        "trigger_witness": defect.trigger_witness,
-                                    },
-                                )
-                            )
                     attested_py_paths.append(path)
                     if len(seed_trees) < _CROSS_FILE_LRU_CAPACITY:
                         seed_trees[path] = tree
@@ -883,6 +858,45 @@ def analyze_core_repository(
                     )
                 )
         findings.extend(_hardcoded_credential_findings(path, text))
+
+    # Run Python resource double-close (intra- AND cross-module FD producer tracking!),
+    # finally exception-masking, and stale recovery flag detection over all parsed seed modules!
+    if seed_trees:
+        fd_producers = _find_fd_producer_functions(seed_trees)
+        for py_path, py_tree in seed_trees.items():
+            if _NON_PROD_CONFIG_RE.search(py_path):
+                continue
+            for defect in detect_python_resource_and_finally_defects(
+                py_path, py_tree, workspace_modules=seed_trees, fd_producers=fd_producers,
+            ):
+                detector_id = f"python.semantic.{defect.code.lower()}"
+                findings.append(
+                    StaticFinding(
+                        tool="repolens-core",
+                        rule_id=detector_id,
+                        title=f"{defect.code.replace('_', ' ').title()}: {defect.failure_function}",
+                        description=defect.condition,
+                        severity=Severity.HIGH,
+                        category="correctness",
+                        evidence=Evidence(
+                            file_path=py_path,
+                            start_line=defect.failure_line,
+                            end_line=defect.failure_line,
+                            context_notes=defect.violated_invariant,
+                        ),
+                        mitigation=defect.violated_invariant,
+                        confidence="HIGH",
+                        source_tool="repolens-core",
+                        detector_id=detector_id,
+                        detector_kind="static_scanner",
+                        raw_details={
+                            "defect_code": defect.code,
+                            "root_cause_line": defect.root_cause_line,
+                            "function": defect.failure_function,
+                            "trigger_witness": defect.trigger_witness,
+                        },
+                    )
+                )
 
     if cross_file_known_paths is not None and len(cross_file_known_paths) > 1 and attested_py_paths:
         def _demand_load_module(rel_path: str) -> ast.Module | None:
@@ -927,4 +941,318 @@ def analyze_core_repository(
     )
 
 
-__all__ = ["analyze_core_repository"]
+def build_scan_causal_intelligence(
+    repo_dir: str,
+    manifest: RepositoryManifest,
+    *,
+    max_files: int = 96,
+    max_seconds: float = 15.0,
+) -> dict[str, Any]:
+    """Run all qualified deterministic compositional, invariant, contract, cross-language,
+    domain-contract, and interprocedural semantic-flow engines during normal repository scans.
+
+    Strictly fail-closed, bounded, and LLM-independent:
+    - Never inflates conditional hypotheses into unverified `CONFIRMED` canonical findings.
+    - Passes every conclusion through `admit_causal_conclusion(...)` (unified 8-criterion gate).
+    - Records per-engine invocation counts & timings plus shareable compositional facts for
+      downstream causal investigations and Repository Chat.
+    """
+    from app.agent_runtime.causal_root_cause import analyze_workspace_causality
+    from app.agent_runtime.cross_language_contracts import analyze_cross_language_contracts
+    from app.agent_runtime.deepresolve_contracts import attested_contract_analysis
+    from app.agent_runtime.deepresolve_invariants import discover_invariant_defects
+    from app.agent_runtime.domain_contracts import (
+        analyze_fallback_and_enum_contracts,
+        detect_silent_invalid_input_drops,
+        detect_unit_representation_mismatches,
+    )
+    from app.agent_runtime.evidence_authority import admit_causal_conclusion
+    from app.agent_runtime.repo_screener import screen_source_bytes
+    from app.security.redaction import redact_secrets
+    from app.semantics import FlowLimits, analyze_security_flows, build_semantic_program
+    from app.services.source_review import SourceReference
+
+    started_all = time.monotonic()
+    deadline = started_all + max_seconds
+    root = Path(repo_dir).resolve()
+    revision = (manifest.commit_sha or manifest.commit_hash or ("0" * 40))[:40]
+    _JS_EXT = {".js": "javascript", ".jsx": "tsx", ".mjs": "javascript", ".cjs": "javascript", ".ts": "typescript", ".tsx": "tsx"}
+
+    # 1. Screen eligible source files in O(N) and select up to `max_files` highest-risk + partner files
+    screened_items: list[tuple[int, str, str, bytes, SourceReference]] = []
+    for entry in sorted(manifest.files, key=lambda item: item.path):
+        check_stop_requested()
+        if time.monotonic() >= deadline:
+            break
+        if entry.is_binary or entry.skipped_reason or entry.size_bytes <= 0 or entry.size_bytes > 192 * 1024:
+            continue
+        norm_path = entry.path.replace("\\", "/")
+        suffix = Path(norm_path).suffix.lower()
+        lang = "python" if suffix == ".py" else _JS_EXT.get(suffix)
+        if lang is None:
+            continue
+        candidate = (root / entry.path).resolve()
+        if not candidate.is_relative_to(root) or not candidate.is_file():
+            continue
+        try:
+            raw = candidate.read_bytes()
+        except OSError:
+            continue
+        if len(raw) > 192 * 1024:
+            continue
+        blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+        sha256 = hashlib.sha256(raw).hexdigest()
+        line_count = max(1, len(raw.decode("utf-8", errors="replace").splitlines()))
+        sref = SourceReference(
+            path=norm_path,
+            language=lang,
+            start=1,
+            end=line_count,
+            blob=blob,
+            sha256=sha256,
+            projection="scan-causal-intelligence",
+        )
+        summary = screen_source_bytes(norm_path, lang, blob, raw)
+        screened_items.append((summary.risk_score, norm_path, lang, raw, sref))
+
+    screened_items.sort(key=lambda t: (-t[0], t[1]))
+    selected = screened_items[:max_files]
+
+    py_modules: dict[str, ast.Module] = {}
+    py_sources_meta: dict[str, tuple[SourceReference, bytes]] = {}
+    js_sources: dict[str, tuple[str, bytes]] = {}
+    js_refs: dict[str, SourceReference] = {}
+
+    for _, norm_path, lang, raw, sref in selected:
+        if lang == "python":
+            try:
+                py_modules[norm_path] = ast.parse(raw.decode("utf-8"))
+                py_sources_meta[norm_path] = (sref, raw)
+            except (SyntaxError, UnicodeDecodeError, RecursionError):
+                continue
+        else:
+            js_sources[norm_path] = (lang, raw)
+            js_refs[norm_path] = sref
+
+    engines_executed: dict[str, int] = {}
+    engine_timings_ms: dict[str, float] = {}
+    admitted_conclusions: list[dict[str, Any]] = []
+    verified_contract_proofs: list[dict[str, Any]] = []
+    disprovals_list: list[dict[str, Any]] = []
+    disproved_sites: set[tuple[str, str, int]] = set()
+    semantic_flows: list[dict[str, Any]] = []
+    limitations: list[str] = ["BOUNDED_SCAN_CAUSAL_INTELLIGENCE"]
+    seen_conclusions: set[tuple[str, str, int]] = set()
+
+    if len(screened_items) > max_files:
+        limitations.append(f"SCAN_CAUSAL_FILE_BUDGET_CAPPED:{max_files}/{len(screened_items)}")
+
+    # 2. Attested Python contracts & disprovals (deepresolve_contracts)
+    t0 = time.monotonic()
+    contract_obs = 0
+    for path, (sref, raw) in py_sources_meta.items():
+        if time.monotonic() >= deadline:
+            break
+        if _NON_PROD_CONFIG_RE.search(path):
+            continue
+        proofs, disps = attested_contract_analysis(raw, sref, revision)
+        for d in disps:
+            disproved_sites.add((d.code, path, d.line))
+            disprovals_list.append({
+                "code": d.code,
+                "path": path,
+                "line": d.line,
+                "function": d.function,
+                "assumption": d.assumption,
+            })
+        for p in proofs:
+            contract_obs += 1
+            verified_contract_proofs.append({
+                "code": p.code,
+                "path": path,
+                "line": p.line,
+                "function": p.function,
+                "condition": redact_secrets(p.condition),
+                "evidence_class": "SCOPED_MATHEMATICAL_PROOF",
+            })
+    engines_executed["ATTESTED_CONTRACT_ENGINE"] = contract_obs
+    engine_timings_ms["ATTESTED_CONTRACT_ENGINE"] = round((time.monotonic() - t0) * 1000, 2)
+
+    # 3. Structural invariants (deepresolve_invariants)
+    t0 = time.monotonic()
+    inv_obs = 0
+    for path, (sref, raw) in py_sources_meta.items():
+        if time.monotonic() >= deadline:
+            break
+        if _NON_PROD_CONFIG_RE.search(path):
+            continue
+        for inv in discover_invariant_defects(raw, sref, revision):
+            key = (inv.code, path, inv.line)
+            if key in seen_conclusions or key in disproved_sites:
+                continue
+            dec = admit_causal_conclusion(
+                code=inv.code,
+                revision=revision,
+                expected_revision=revision,
+                path=path,
+                start_line=inv.line,
+                end_line=inv.line,
+                symbol=inv.function or path,
+                blob=sref.blob,
+                sha256=sref.sha256,
+                semantic_outcome="RETURNED",
+                behavioral_obligation=inv.condition,
+                triggering_state=inv.certificate,
+                baseline_failed=True,
+                verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+                replay_executed=False,
+                claimed_state="CONDITIONAL",
+                disproved_sites=disproved_sites,
+                remaining_assumptions=("Bounded structural invariant analysis over pinned scan source.",),
+            )
+            if not dec.admitted:
+                continue
+            seen_conclusions.add(key)
+            inv_obs += 1
+            admitted_conclusions.append({
+                "code": inv.code,
+                "path": path,
+                "line": inv.line,
+                "root_cause_path": path,
+                "root_cause_line": inv.line,
+                "function": inv.function,
+                "state": "CONDITIONAL",
+                "evidence_class": dec.evidence_class.value,
+                "symptom": redact_secrets(inv.condition),
+                "violated_invariant": redact_secrets(inv.condition),
+                "engine": "INVARIANT_DISCOVERY_ENGINE",
+            })
+    engines_executed["INVARIANT_DISCOVERY_ENGINE"] = inv_obs
+    engine_timings_ms["INVARIANT_DISCOVERY_ENGINE"] = round((time.monotonic() - t0) * 1000, 2)
+
+    def _admit_explanations(exps: list[Any], engine_name: str) -> int:
+        count = 0
+        for exp in exps:
+            fpath = str(exp.failure_location.get("path") or "")
+            fline = int(exp.failure_location.get("line") or 1)
+            rpath = str(exp.root_cause.get("path") or fpath)
+            rline = int(exp.root_cause.get("line") or fline)
+            sref = py_sources_meta[fpath][0] if fpath in py_sources_meta else js_refs.get(fpath)
+            if sref is None or not (1 <= fline <= sref.end):
+                continue
+            key = (exp.defect_code, fpath, fline)
+            if key in seen_conclusions or key in disproved_sites:
+                continue
+            cf = exp.root_cause.get("counterfactual") if isinstance(exp.root_cause, dict) else {}
+            cf_tier = str(cf.get("verification_tier") or "OPERATIONAL_MODEL_ORACLE") if isinstance(cf, dict) else "STATIC_STRUCTURAL_OBSERVATION"
+            cf_rep = bool(isinstance(cf, dict) and cf.get("replay_executed") is True)
+            cf_base = cf.get("baseline_failed") if isinstance(cf, dict) and "baseline_failed" in cf else True
+            assumptions = list(exp.uncertainty_resolution_plan or ()) or ["Bounded scan-time compositional scope."]
+            dec = admit_causal_conclusion(
+                code=exp.defect_code,
+                revision=revision,
+                expected_revision=revision,
+                path=fpath,
+                start_line=fline,
+                end_line=fline,
+                symbol=str(exp.failure_location.get("function") or exp.root_cause.get("function") or fpath),
+                blob=sref.blob,
+                sha256=sref.sha256,
+                semantic_outcome="RETURNED",
+                behavioral_obligation=exp.violated_invariant or exp.observable_symptom,
+                triggering_state=exp.triggering_condition or exp.observable_symptom,
+                baseline_failed=bool(cf_base),
+                verification_tier=cf_tier,
+                replay_executed=cf_rep,
+                claimed_state="CONDITIONAL",
+                disproved_sites=disproved_sites,
+                remaining_assumptions=assumptions,
+            )
+            if not dec.admitted:
+                continue
+            seen_conclusions.add(key)
+            count += 1
+            admitted_conclusions.append({
+                "code": exp.defect_code,
+                "path": fpath,
+                "line": fline,
+                "root_cause_path": rpath,
+                "root_cause_line": rline,
+                "function": str(exp.failure_location.get("function") or ""),
+                "root_cause_function": str(exp.root_cause.get("function") or ""),
+                "state": "CONDITIONAL",
+                "evidence_class": dec.evidence_class.value,
+                "contract_authority": exp.contract_authority,
+                "symptom": redact_secrets(exp.observable_symptom)[:400],
+                "violated_invariant": redact_secrets(exp.violated_invariant)[:400],
+                "causal_explanation": exp.to_dict(),
+                "engine": engine_name,
+            })
+        return count
+
+    # 4. Workspace compositional causality (causal_root_cause + state-machine + WP/nonlinear)
+    if py_modules and time.monotonic() < deadline:
+        t0 = time.monotonic()
+        ws_exps = analyze_workspace_causality(py_modules)
+        engines_executed["COMPOSITIONAL_CAUSAL_ENGINE"] = _admit_explanations(ws_exps, "COMPOSITIONAL_CAUSAL_ENGINE")
+        engine_timings_ms["COMPOSITIONAL_CAUSAL_ENGINE"] = round((time.monotonic() - t0) * 1000, 2)
+
+    # 5. Cross-language Python <-> JS/TS API contract analysis
+    if py_modules and js_sources and time.monotonic() < deadline:
+        t0 = time.monotonic()
+        cross_exps, _ = analyze_cross_language_contracts(py_modules, js_sources)
+        engines_executed["CROSS_LANGUAGE_CONTRACT_ENGINE"] = _admit_explanations(cross_exps, "CROSS_LANGUAGE_CONTRACT_ENGINE")
+        engine_timings_ms["CROSS_LANGUAGE_CONTRACT_ENGINE"] = round((time.monotonic() - t0) * 1000, 2)
+
+    # 6. Domain contract engines (fallback/enum divergence, silent invalid drops, unit mismatches)
+    if (py_modules or js_sources) and time.monotonic() < deadline:
+        t0 = time.monotonic()
+        dom_exps = [
+            *analyze_fallback_and_enum_contracts(py_modules, js_sources),
+            *detect_silent_invalid_input_drops(py_modules, js_sources),
+            *(detect_unit_representation_mismatches(py_modules) if py_modules else ()),
+        ]
+        engines_executed["DOMAIN_CONTRACT_ENGINE"] = _admit_explanations(dom_exps, "DOMAIN_CONTRACT_ENGINE")
+        engine_timings_ms["DOMAIN_CONTRACT_ENGINE"] = round((time.monotonic() - t0) * 1000, 2)
+
+    # 7. Interprocedural semantic security flow analysis (app.semantics — previously agent-tool-only!)
+    if manifest.files and time.monotonic() < deadline:
+        t0 = time.monotonic()
+        try:
+            sem_program = build_semantic_program(manifest, repo_dir=str(root))
+            flows = analyze_security_flows(sem_program, limits=FlowLimits())
+            for fl in flows[:24]:
+                semantic_flows.append({
+                    "source_kind": getattr(fl, "source_kind", ""),
+                    "sink_kind": getattr(fl, "sink_kind", ""),
+                    "source_file": getattr(fl, "source_file", ""),
+                    "source_line": getattr(fl, "source_line", None),
+                    "sink_file": getattr(fl, "sink_file", ""),
+                    "sink_line": getattr(fl, "sink_line", None),
+                    "certainty": str(getattr(fl, "certainty", "")),
+                    "sanitized": bool(getattr(fl, "sanitized", False)),
+                })
+            engines_executed["SEMANTIC_SECURITY_FLOW_ENGINE"] = len(semantic_flows)
+        except Exception:
+            engines_executed["SEMANTIC_SECURITY_FLOW_ENGINE"] = 0
+        engine_timings_ms["SEMANTIC_SECURITY_FLOW_ENGINE"] = round((time.monotonic() - t0) * 1000, 2)
+
+    total_ms = round((time.monotonic() - started_all) * 1000, 2)
+    return {
+        "revision": revision,
+        "files_screened": len(screened_items),
+        "files_analyzed": len(selected),
+        "engines_executed": engines_executed,
+        "engine_timings_ms": engine_timings_ms,
+        "total_duration_ms": total_ms,
+        "admitted_conclusions": admitted_conclusions[:48],
+        "verified_contract_proofs": verified_contract_proofs[:32],
+        "disprovals": disprovals_list[:48],
+        "semantic_flows": semantic_flows[:24],
+        "disproved_sites_count": len(disproved_sites),
+        "limitations": limitations,
+        "llm_used": False,
+    }
+
+
+__all__ = ["analyze_core_repository", "build_scan_causal_intelligence"]

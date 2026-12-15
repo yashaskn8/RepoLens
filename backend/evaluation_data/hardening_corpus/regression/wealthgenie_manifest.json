@@ -1,0 +1,18 @@
+{
+  "split_role": "REGRESSION_TARGET",
+  "blind_discovery_eligible": false,
+  "repository_url": "https://github.com/yashaskn8/Wealthgenie",
+  "pinned_revision": "69a2470727f265d4303e4f8507eb0735a2a1ad90",
+  "read_only_policy": "Never modify WealthGenie. Retain all previously qualified regression findings without overfitting heuristics or chat keywords.",
+  "regression_defect_groups": [
+    "FINALLY_EXCEPTION_MASKING_WITH_STALE_RECOVERY_FLAG",
+    "POST_FINALLY_CLEANUP_BYPASS",
+    "RESOURCE_DOUBLE_CLOSE_FDOPEN",
+    "FALLBACK_CONTRACT_ENUM_DIVERGENCE",
+    "SILENT_INVALID_INPUT_DROP_NAN_XIRR",
+    "PARTIAL_STATE_MUTATION_ON_ERROR_RELOAD",
+    "ACCUMULATION_ROUNDING_DRIFT",
+    "CROSS_LANGUAGE_CONTRACT_MISMATCH",
+    "INDIRECT_CACHE_STALENESS"
+  ]
+}

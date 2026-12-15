@@ -267,8 +267,18 @@ def javascript_semantic_defects(language: str, raw: bytes, *, file_path: str = "
                         stale_flag = False
                         stale_flag_name = None
                         catch_line = handler.start_point[0] + 1 if handler is not None else None
-                        if kind == "throw" and fn.parent is not None and fn.parent.type == "if_statement":
-                            cond = fn.parent.child_by_field_name("condition")
+                        if_node = None
+                        if kind == "throw" and fn.parent is not None:
+                            if fn.parent.type == "if_statement":
+                                if_node = fn.parent
+                            elif (
+                                fn.parent.type == "statement_block"
+                                and fn.parent.parent is not None
+                                and fn.parent.parent.type == "if_statement"
+                            ):
+                                if_node = fn.parent.parent
+                        if if_node is not None:
+                            cond = if_node.child_by_field_name("condition")
                             if cond is not None and body is not None and handler is not None:
                                 cond_ids = _identifiers_in_subtree(cond, raw)
                                 try_assigned = _assigned_identifiers_in_subtree(body, raw)
@@ -284,8 +294,13 @@ def javascript_semantic_defects(language: str, raw: bytes, *, file_path: str = "
                                     c.type == "if_statement" and "throw" in _js_text(raw, c)
                                     for c in catch_stmts
                                 )
+                                catch_has_recovery_action = any(
+                                    c.type not in {"empty_statement"}
+                                    and not _js_text(raw, c).strip().startswith(("console.", "logger.", "log."))
+                                    for c in catch_stmts
+                                )
                                 unupdated_flags = (cond_ids & try_assigned) - catch_assigned
-                                if unupdated_flags and catch_has_conditional_throw and not catch_always_terminates:
+                                if unupdated_flags and (catch_has_conditional_throw or catch_has_recovery_action) and not catch_always_terminates:
                                     stale_flag = True
                                     stale_flag_name = sorted(unupdated_flags)[0]
 

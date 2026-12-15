@@ -302,9 +302,13 @@ def critical_review_answer(db, scan, user, context):
     focus = context["review_focus"]
     confirmed = db.query(FindingModel).filter_by(scan_id=scan.id, verification_verdict="CONFIRMED")
     confirmed_total = confirmed.count()
-    candidates = (confirmed.filter(FindingModel.severity == "CRITICAL",
-                  FindingModel.source_tool.in_(("repolens-python-correctness", "route_contract")))
-                  .order_by(FindingModel.id).limit(2).all())
+    candidates = (confirmed.filter(FindingModel.severity.in_(("CRITICAL", "HIGH")),
+                  FindingModel.source_tool.in_(("repolens-python-correctness", "route_contract", "repolens-core", "repolens-workflow-security")))
+                  .order_by(FindingModel.id).limit(4).all())
+    # Prefer CRITICAL candidates over HIGH when multiple exist
+    crit_candidates = [c for c in candidates if c.severity == "CRITICAL"]
+    if crit_candidates:
+        candidates = crit_candidates
     if len(candidates) == 1:
         context["finding_id"] = candidates[0].id
         intent = {"impact": "dependency", "repair": "remediation", "alternatives": "related"}.get(focus, "finding")
@@ -331,8 +335,48 @@ def critical_review_answer(db, scan, user, context):
     if unavailable:
         details.append("Incomplete analyzer results · " + ", ".join(unavailable))
 
+    # Surface verified scan-level causal intelligence (compositional root causes, cross-language contracts,
+    # domain contracts, invariant defects, and interprocedural semantic security flows) directly in chat!
+    ci = mapping(metadata.get("causal_intelligence"))
+    ci_conclusions = items(ci.get("admitted_conclusions"), 8)
+    ci_flows = items(ci.get("semantic_flows"), 6)
+    ci_proofs = items(ci.get("verified_contract_proofs"), 6)
+    if ci:
+        eng_map = mapping(ci.get("engines_executed"))
+        if eng_map:
+            details.append("Scan causal intelligence engines · " + ", ".join(f"{k}={v}" for k, v in sorted(eng_map.items())))
+        if ci_conclusions or ci_proofs or ci_flows:
+            for item in ci_proofs[:3]:
+                if isinstance(item, dict) and item.get("path"):
+                    citations.append(reference(item["path"], item.get("line"), href=scan_link, label=f"PROOF · {item.get('code')}"))
+            for item in ci_conclusions[:4]:
+                if isinstance(item, dict) and item.get("path"):
+                    citations.append(reference(item["path"], item.get("line"), href=scan_link, label=f"{item.get('evidence_class', 'CONDITIONAL')} · {item.get('code')}"))
+            for fl in ci_flows[:2]:
+                if isinstance(fl, dict) and fl.get("sink_file"):
+                    citations.append(reference(fl["sink_file"], fl.get("sink_line"), href=scan_link, label=f"FLOW · {fl.get('source_kind')}→{fl.get('sink_kind')}"))
+
     if candidates:
         return answer("UNKNOWN", "Multiple critical correctness candidates", "The snapshot has more than one confirmed critical correctness finding. Name the observed behavior or an affected file so the review can distinguish them.",
+                      citations=citations, details=details)
+    if (ci_conclusions or ci_proofs or ci_flows) and focus in {"overview", "cause", "conditions", "upstream", "subject", "verification", "certainty"}:
+        ci_lines = [
+            f"Recorded scan-level deterministic causal intelligence (`{scan.commit_hash[:12]}`): "
+            f"**{len(ci_proofs)}** verified contract proof(s), **{len(ci_conclusions)}** admitted conditional causal conclusion(s), "
+            f"**{len(ci_flows)}** interprocedural semantic security flow(s), and **{confirmed_total}** confirmed scan finding(s)."
+        ]
+        for p in ci_proofs[:3]:
+            if isinstance(p, dict):
+                ci_lines.append(f"- [PROOF] `{p.get('path')}:{p.get('line')}` (`{p.get('code')}`): {p.get('condition', '')[:220]}")
+        for c in ci_conclusions[:5]:
+            if isinstance(c, dict):
+                rc_note = f" (root cause `{c.get('root_cause_path')}:{c.get('root_cause_line')}`)" if c.get("root_cause_path") else ""
+                ci_lines.append(f"- [{c.get('evidence_class', 'CONDITIONAL')}] `{c.get('path')}:{c.get('line')}` (`{c.get('code')}`){rc_note}: {c.get('symptom', '')[:220]}")
+        for fl in ci_flows[:3]:
+            if isinstance(fl, dict):
+                ci_lines.append(f"- [SEMANTIC_FLOW] `{fl.get('source_file')}:{fl.get('source_line')}` ({fl.get('source_kind')}) → `{fl.get('sink_file')}:{fl.get('sink_line')}` ({fl.get('sink_kind')}) [sanitized={fl.get('sanitized')}]")
+        ci_lines.append("Bounded static/operational scope: runtime impact remains unverified.")
+        return answer("RECORDED" if ci_proofs else "CONDITIONAL", "Recorded scan-level causal intelligence", "\n".join(ci_lines),
                       citations=citations, details=details)
     verification_text = f"The revision has {confirmed_total:,} stored confirmed findings and zero confirmed critical application errors from the supported correctness detectors."
     if verification.get("canonical_confirmed_findings") == confirmed_total:
