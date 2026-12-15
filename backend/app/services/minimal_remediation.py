@@ -315,6 +315,20 @@ _MINIMAL_OBLIGATIONS: dict[str, dict[str, Any]] = {
             "Test a non-zero boundary value (e.g., 1000 ms or 5%) end-to-end across caller and callee and verify the computed magnitude matches the dimensional expectation.",
         ],
     },
+    "MULTI_STEP_INVARIANT_VIOLATION": {
+        "invariant": "Every reachable sequence of public state transitions from a valid initial state must preserve the class invariant.",
+        "minimal_change": "Enforce the missing precondition or state-transition update in the earliest transition step where the invariant stops being inductive.",
+        "verification": [
+            "Replay the exact recorded multi-step call sequence in a unit test and assert the invariant predicate holds after every intermediate and final step.",
+        ],
+    },
+    "TEST_SPEC_IMPLEMENTATION_CONTRADICTION": {
+        "invariant": "Implementation behavior, unit test assertions, and documented specifications must agree on the intended contract.",
+        "minimal_change": "Determine from callers and requirements whether the specification or the test/implementation is authoritative, then align the outdated side.",
+        "verification": [
+            "Confirm callers, specification, and regression tests all agree on the exact witness input.",
+        ],
+    },
 }
 
 

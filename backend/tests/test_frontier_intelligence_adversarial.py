@@ -917,7 +917,7 @@ def test_indirect_cache_staleness_and_safe_controls():
     assert hit is not None
     assert hit.root_cause["function"] == "PortfolioPricer.update_price"
     assert hit.failure_location["function"] == "PortfolioPricer.valuation"
-    assert hit.root_cause["counterfactual"]["method"] == "CACHE_COHERENCE_STATE_MACHINE"
+    assert hit.root_cause["counterfactual"]["method"] == "SOURCE_BOUND_AST_EXECUTION_ORACLE"
     assert hit.root_cause["counterfactual"]["verifier_independent"] is True
     assert hit.root_cause["counterfactual"]["baseline_failed"] is True
     assert hit.root_cause["counterfactual"]["intervened_failed"] is False

@@ -35,6 +35,11 @@ _PROVENANCE_AUDIT_RE = re.compile(
     r"\b(independent\s+behavioral|which\s+(?:of\s+these\s+)?findings\s+.*(?:verified|behavioral|oracle|replayed|independent)|audit\s+(?:your|the)\s+(?:findings|verification)|confirmed\s+vs\.?\s+conditional|how\s+many\s+.*(?:verified|conditional|behavioral))\b",
     re.I,
 )
+_FALSE_PREMISE_RE = re.compile(
+    r"\b(prove[ds]?\s+(?:zero|no)\s+(?:bugs?|defects?|errors?)|confirmed\s+production[- ]critical|safe\s+to\s+deploy|guaranteed\s+bug[- ]free|why\s+did\s+repolens\s+say\s+.*(?:has\s+no|is\s+bug[- ]free))\b",
+    re.I,
+)
+_AMBIGUOUS_FINALLY_RE = re.compile(r"\b(the\s+finally\s+(?:bug|error|defect|issue)|which\s+finally\s+(?:bug|defect))\b", re.I)
 _FILE_TOKEN_RE = re.compile(r"\b([\w-]+\.(?:py|js|ts|tsx|jsx))\b", re.I)
 
 
@@ -290,6 +295,16 @@ def _render_targeted_entity_answer(question: str, matched: list, report) -> dict
         lines.append("**Causal chain**:\n" + "\n".join(
             f"- [{s.get('role')}] `{s.get('path')}:{s.get('line')}` (`{s.get('function') or 'module'}`): {s.get('fact')}" for s in chain[:5]
         ))
+    elim = ce.get("hypothesis_elimination") if isinstance(ce.get("hypothesis_elimination"), dict) else None
+    if elim:
+        surv = elim.get("surviving") or []
+        rej = elim.get("rejected") or []
+        if surv:
+            lines.append("**Surviving hypotheses**:\n" + "\n".join(f"- `{h.get('hypothesis_id')}` ({h.get('status')}): {h.get('claim')}" for h in surv[:3]))
+        if rej:
+            lines.append("**Rejected hypotheses**:\n" + "\n".join(f"- `{h.get('hypothesis_id')}`: {h.get('rejection_basis')}" for h in rej[:3]))
+        if elim.get("ambiguous"):
+            lines.append("**Causal ambiguity notice**: Multiple hypotheses remain consistent with the available source evidence; RepoLens does not invent certainty.")
     if len(matched) > 1 and matched[1].location.path == target.location.path:
         other = matched[1]
         lines.append(
@@ -302,6 +317,61 @@ def _render_targeted_entity_answer(question: str, matched: list, report) -> dict
     return {"status": report.status, "title": f"Causal analysis: {target.location.path}", "markdown": redact_secrets("\n\n".join(lines)), "citations": cites}
 
 
+def _render_false_premise_correction(question: str, matched: list, report, scan_findings=()) -> dict[str, Any]:
+    """Correct false premises dynamically using the actual persisted investigation state."""
+    q_low = question.lower()
+    cov = report.coverage
+    supported = [h for h in report.hypotheses if h.state != "UNRESOLVED"]
+    lines = ["### Premise Correction (Grounded in Persisted Evidence)"]
+    rejected_any = False
+    if any(k in q_low for k in ("zero bug", "no bug", "no defect", "no error", "bug-free", "bug free", "safe to deploy")):
+        rejected_any = True
+        if matched:
+            t = matched[0]
+            lines.append(
+                f"**False premise rejected**: RepoLens did **NOT** prove zero defects or safe deployment for `{t.location.path}`. "
+                f"In fact, it recorded `{t.code}` (`state={t.state}`) at `{t.location.path}:{t.location.start}`."
+            )
+        else:
+            scan_note = f" and `{len(scan_findings)}` confirmed static scan finding(s)" if scan_findings else ""
+            lines.append(
+                f"**False premise rejected**: Bounded static analysis cannot prove a repository or file is bug-free or safe to deploy. "
+                f"In this revision (`{report.revision[:12]}`), `{cov.pending_files}` of `{cov.eligible_files}` eligible files remain pending deep verification, "
+                f"`{len(supported)}` supported causal failure hypothesis(es){scan_note} were recorded, and unmodeled runtime/external-dependency paths remain unverified."
+            )
+    if "confirmed production" in q_low or "production-critical" in q_low or "production critical" in q_low:
+        rejected_any = True
+        target = matched[0] if matched else next((h for h in supported), None)
+        lines.append(
+            f"**False premise rejected**: RepoLens did **NOT** confirm production-critical incident severity"
+            + (f" for `{target.location.path}:{target.location.start}` (`state={target.state}`)." if target else ".")
+            + " Static and behavioral-oracle evidence establishes the defect mechanism under modeled conditions, "
+              "while runtime reachability, traffic exposure, and incident severity remain explicitly **UNVERIFIED**."
+        )
+    if not rejected_any:
+        lines.append(
+            f"**Premise check**: Recorded investigation status is `{report.status}` with "
+            f"`{len(supported)}` supported causal finding(s), `{len(scan_findings)}` scan finding(s), and `{cov.pending_files}` pending files."
+        )
+    cites = [_ref(h.location.path, h.location.start, h.location.end, ref=h.location.blob, label=h.code) for h in matched[:4]]
+    return {"status": "RECORDED" if (report.evidence or scan_findings) else "UNKNOWN", "title": "Premise correction against recorded evidence", "markdown": redact_secrets("\n\n".join(lines)), "citations": cites}
+
+
+def _render_ambiguous_disambiguation(question: str, matched: list, report) -> dict[str, Any]:
+    lines = [
+        f"### Ambiguous Reference Disambiguation ({len(matched)} matching findings)",
+        "Your question matches multiple distinct defects across this snapshot — specify a file or function to narrow further:",
+    ]
+    for h in matched[:6]:
+        m = _extract_meta(h)
+        lines.append(
+            f"- **`{h.location.path}:{h.location.start}`** (`{h.function or 'module'}` · `{h.code}`): "
+            f"{(m['ce'].get('observable_symptom') or h.condition)[:180]}"
+        )
+    cites = [_ref(h.location.path, h.location.start, h.location.end, ref=h.location.blob, label=h.code) for h in matched[:6]]
+    return {"status": report.status, "title": "Disambiguation of multiple matching defects", "markdown": redact_secrets("\n\n".join(lines)), "citations": cites}
+
+
 def synthesize_reasoned_answer(
     question: str | None,
     report,
@@ -309,19 +379,39 @@ def synthesize_reasoned_answer(
     scan_findings=(),
 ) -> dict[str, Any] | None:
     """Attempt compositional reasoning over the investigation graph before falling back to single-focus templates."""
-    if not question or not report or not report.hypotheses:
+    if not question or not report:
         return None
-    supported = [h for h in report.hypotheses if h.state != "UNRESOLVED"]
-    if not supported:
-        return None
+    supported = [h for h in (report.hypotheses or ()) if h.state != "UNRESOLVED"]
+    matched = match_hypotheses_for_question(question, supported) if supported else []
+
+    # 0. Dynamic false-premise detection & correction (works even when supported == []!)
+    if _FALSE_PREMISE_RE.search(question):
+        return _render_false_premise_correction(question, matched, report, scan_findings=scan_findings)
 
     # 1. Verification provenance / oracle audit query
     if _PROVENANCE_AUDIT_RE.search(question):
         return _render_provenance_audit(report, scan_findings)
 
-    matched = match_hypotheses_for_question(question, supported)
+    mentioned_files = {m.group(1).lower() for m in _FILE_TOKEN_RE.finditer(question)}
 
-    # 2. Comparative reasoning across 2+ findings
+    if not supported:
+        if mentioned_files:
+            named = ", ".join(sorted(mentioned_files))
+            verified_paths = {e.path.lower() for e in report.evidence}
+            in_verified = any(any(f in vp for vp in verified_paths) for f in mentioned_files)
+            msg = (
+                f"RepoLens inspected `{named}` in the verified batch and recorded **zero supported causal defect hypotheses** for it (absence of a finding is not a universal proof of correctness)."
+                if in_verified else
+                f"`{named}` was **not** among the `{report.coverage.verified_files}` files deeply verified in this bounded batch (`{report.coverage.pending_files}` files remain pending); no conclusion can be asserted about it."
+            )
+            return {"status": "UNKNOWN", "title": f"No supported finding recorded for {named}", "markdown": msg, "citations": []}
+        return None
+    if not mentioned_files and _AMBIGUOUS_FINALLY_RE.search(question):
+        fin_matches = [h for h in supported if h.code == "FINALLY_EXCEPTION_MASKING"]
+        if len(fin_matches) >= 2:
+            return _render_ambiguous_disambiguation(question, fin_matches, report)
+
+    # 3. Comparative reasoning across 2+ findings
     if _COMPARE_RE.search(question):
         pair = matched[:2] if len(matched) >= 2 else (
             [matched[0], next((h for h in supported if h.location.path != matched[0].location.path), supported[1])]
@@ -330,13 +420,24 @@ def synthesize_reasoned_answer(
         if len(pair) >= 2:
             return _render_comparison(pair, report)
 
-    # 3. Conditional / What-If behavioral trace query
+    # 4. Conditional / What-If behavioral trace query
     if _WHATIF_RE.search(question):
         target = matched[0] if matched else supported[0]
         return _render_whatif(question, target, report)
 
-    # 4. Entity-targeted question naming a specific file/symbol/concept (distinct from generic overview!)
-    mentioned_files = {m.group(1).lower() for m in _FILE_TOKEN_RE.finditer(question)}
+    # 5. Non-existent / unflagged file explicitly named by user -> honest UNKNOWN!
+    if mentioned_files and not matched:
+        named = ", ".join(sorted(mentioned_files))
+        verified_paths = {e.path.lower() for e in report.evidence}
+        in_verified = any(any(f in vp for vp in verified_paths) for f in mentioned_files)
+        msg = (
+            f"RepoLens inspected `{named}` in the verified batch and recorded **zero supported defect hypotheses** for it (absence of a finding is not a universal proof of correctness)."
+            if in_verified else
+            f"`{named}` was **not** among the `{report.coverage.verified_files}` files deeply verified in this bounded batch (`{report.coverage.pending_files}` files remain pending); no conclusion can be asserted about it."
+        )
+        return {"status": "UNKNOWN", "title": f"No supported finding recorded for {named}", "markdown": msg, "citations": []}
+
+    # 6. Entity-targeted question naming a specific file/symbol/concept (distinct from generic overview!)
     if matched and (mentioned_files or (matched[0] is not supported[0] and len(question.split()) >= 5)):
         # Do not hijack generic "what are the most critical errors" overview queries
         if not re.search(r"\bcritical\s+(?:application\s+|runtime\s+)?(?:errors?|failures?|bugs?|defects?)\b", question, re.I):

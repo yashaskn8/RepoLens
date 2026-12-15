@@ -90,7 +90,9 @@ def route_question(question: str, previous: dict) -> dict:
             r"if\s+[\w.()]+\s+(?:succeeds?|passes?|fails?|throws?|does\s+not\s+throw|doesn'?t\s+throw|opens?)|"
             r"what\s+happens\s+(?:to\s+[\w\s]+?)?\s*(?:if|when)|can\s+.*still\s+(?:trigger|fail|happen|occur)|"
             r"independent\s+behavioral|which\s+(?:of\s+these\s+)?findings\s+.*(?:verified|behavioral|oracle|replayed|independent)|"
-            r"audit\s+(?:your|the)\s+(?:findings|verification)|agree\s+with|circuit\s+breaker|corrupted\s+numeric)\b",
+            r"audit\s+(?:your|the)\s+(?:findings|verification)|agree\s+with|circuit\s+breaker|corrupted\s+numeric|"
+            r"prove[ds]?\s+(?:zero|no)\s+(?:bugs?|defects?|errors?)|confirmed\s+production[- ]critical|safe\s+to\s+deploy|guaranteed\s+bug[- ]free|"
+            r"the\s+finally\s+(?:bug|error|defect|issue))\b",
             question,
             re.I,
         ):

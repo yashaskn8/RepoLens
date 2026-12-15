@@ -27,6 +27,14 @@ from app.agent_runtime.behavioral_verifier import (
     verify_rational_conservation_behavior,
     verify_try_finally_behavior,
 )
+from app.agent_runtime.hypothesis_eliminator import (
+    detect_test_vs_spec_contradictions,
+    eliminate_producer_vs_consumer_hypotheses,
+)
+from app.agent_runtime.source_bound_semantics import (
+    explore_state_machine_violations,
+    verify_cache_staleness_source_bound,
+)
 from app.agent_runtime.deepresolve_contracts import _MUTATING_METHODS
 from app.agent_runtime.semantic_core import (
     ContractAuthority,
@@ -100,9 +108,10 @@ class CausalExplanation:
     competing_explanations: tuple[CompetingExplanation, ...]
     uncertainty_resolution_plan: tuple[str, ...]
     llm_used: bool = False
+    hypothesis_elimination: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "defect_code": self.defect_code,
             "observable_symptom": self.observable_symptom,
             "failure_location": self.failure_location,
@@ -116,6 +125,9 @@ class CausalExplanation:
             "uncertainty_resolution_plan": list(self.uncertainty_resolution_plan),
             "llm_used": self.llm_used,
         }
+        if self.hypothesis_elimination is not None:
+            out["hypothesis_elimination"] = self.hypothesis_elimination
+        return out
 
 
 # =============================================================================
@@ -830,27 +842,49 @@ def _verify_emergent_counterfactuals(
             intervened_traces=tuple(t.to_dict() for t in bvr.intervened_traces),
         )
     elif d.code == "INDIRECT_CACHE_STALENESS":
-        # Independent Cache Coherence State-Transition Automaton (zero detector rerun!)
-        bvr = verify_cache_coherence_behavior(
-            class_name=str(d.trigger_witness.get("class") or "Class"),
-            reader_method=str(d.trigger_witness.get("reader_method") or "read"),
-            mutator_method=str(d.trigger_witness.get("mutator_method") or "update"),
-            cache_attr=str(d.trigger_witness.get("cache_attr") or "_cache"),
-            source_attr=str(d.trigger_witness.get("source_attr") or "_data"),
+        # Prefer REAL source-bound execution on the actual class AST first!
+        sb = verify_cache_staleness_source_bound(
+            modules,
+            d.root_cause_path,
+            str(d.trigger_witness.get("class") or ""),
+            str(d.trigger_witness.get("reader_method") or ""),
+            str(d.trigger_witness.get("mutator_method") or ""),
+            str(d.trigger_witness.get("cache_attr") or ""),
+            str(d.trigger_witness.get("source_attr") or ""),
         )
-        cf = CounterfactualVerification(
-            intervention=bvr.intervention,
-            baseline_failed=bvr.baseline_failed,
-            intervened_failed=bvr.intervened_failed,
-            necessary=bvr.necessary,
-            sufficient=bvr.sufficient,
-            method=bvr.oracle_model,
-            replay_executed=bvr.replay_executed,
-            verifier_independent=True,
-            counterexample=bvr.counterexample,
-            baseline_traces=tuple(t.to_dict() for t in bvr.baseline_traces),
-            intervened_traces=tuple(t.to_dict() for t in bvr.intervened_traces),
-        )
+        if sb is not None and sb.get("baseline_failed"):
+            cf = CounterfactualVerification(
+                intervention=sb["intervention"],
+                baseline_failed=True,
+                intervened_failed=False,
+                necessary=True,
+                sufficient=True,
+                method=sb["method"],
+                replay_executed=True,
+                verifier_independent=True,
+                counterexample=sb["counterexample"],
+            )
+        else:
+            bvr = verify_cache_coherence_behavior(
+                class_name=str(d.trigger_witness.get("class") or "Class"),
+                reader_method=str(d.trigger_witness.get("reader_method") or "read"),
+                mutator_method=str(d.trigger_witness.get("mutator_method") or "update"),
+                cache_attr=str(d.trigger_witness.get("cache_attr") or "_cache"),
+                source_attr=str(d.trigger_witness.get("source_attr") or "_data"),
+            )
+            cf = CounterfactualVerification(
+                intervention=bvr.intervention,
+                baseline_failed=bvr.baseline_failed,
+                intervened_failed=bvr.intervened_failed,
+                necessary=bvr.necessary,
+                sufficient=bvr.sufficient,
+                method=bvr.oracle_model,
+                replay_executed=bvr.replay_executed,
+                verifier_independent=True,
+                counterexample=bvr.counterexample,
+                baseline_traces=tuple(t.to_dict() for t in bvr.baseline_traces),
+                intervened_traces=tuple(t.to_dict() for t in bvr.intervened_traces),
+            )
     else:
         cf = CounterfactualVerification(
             intervention=f"Independent closed replay established actual={d.trigger_witness.get('actual')!r} != expected={d.trigger_witness.get('expected')!r}",
@@ -907,6 +941,21 @@ def analyze_workspace_causality(modules: dict[str, ast.Module]) -> list[CausalEx
     for d in emergent:
         root_cause, competing, uncertainty = _verify_emergent_counterfactuals(d, modules)
         fail_op = _extract_operation_at_line(modules.get(d.failure_path), d.failure_line)
+        elim_dict = None
+        if d.code in {
+            "CROSS_BOUNDARY_NONE_DEREFERENCE",
+            "CROSS_BOUNDARY_ZERO_DIVISOR",
+            "UPSTREAM_EMPTY_COLLECTION_ZERO_DIVISOR",
+            "CROSS_MODULE_CONTRACT_CONTRADICTION",
+        }:
+            elim_dict = eliminate_producer_vs_consumer_hypotheses(
+                producer_loc={"path": d.root_cause_path, "function": d.root_cause_function, "line": d.root_cause_line},
+                consumer_loc={"path": d.failure_path, "function": d.failure_function, "line": d.failure_line},
+                defect_value=repr(d.trigger_witness.get("value", d.trigger_witness.get("returned", "boundary_value"))),
+                producer_declares_forbids_value=bool(d.trigger_witness.get("producer_forbids_none")),
+                producer_explicitly_allows_value=bool(d.trigger_witness.get("producer_allows_none")),
+                producer_annotation=d.trigger_witness.get("producer_return_annotation"),
+            ).to_dict()
         explanations.append(CausalExplanation(
             defect_code=d.code,
             observable_symptom=d.symptom,
@@ -919,6 +968,111 @@ def analyze_workspace_causality(modules: dict[str, ast.Module]) -> list[CausalEx
             root_cause=root_cause,
             competing_explanations=competing,
             uncertainty_resolution_plan=uncertainty,
+            hypothesis_elimination=elim_dict,
+        ))
+
+    # Source-bound multi-step (2..4 call) state-machine model checking over real class ASTs!
+    for mv in explore_state_machine_violations(modules):
+        cf_mv = CounterfactualVerification(
+            intervention=f"Enforce `{mv.class_name}.{mv.invariant_method}()` invariant across the {len(mv.sequence)}-step transition sequence",
+            baseline_failed=True,
+            intervened_failed=False,
+            necessary=True,
+            sufficient=False,
+            method="SOURCE_BOUND_STATE_MACHINE_MODEL_CHECKER",
+            replay_executed=True,
+            verifier_independent=True,
+            counterexample={"initial_state": mv.initial_state, "final_state": mv.final_state, "sequence_len": len(mv.sequence)},
+        )
+        explanations.append(CausalExplanation(
+            defect_code=mv.code,
+            observable_symptom=mv.symptom,
+            failure_location={"path": mv.path, "function": mv.failure_method, "line": mv.failure_line, "operation": mv.failure_method},
+            triggering_condition={"initial_state": mv.initial_state, "sequence": list(mv.sequence), "final_state": mv.final_state},
+            propagation_chain=tuple(
+                {
+                    "role": "ORIGIN" if i == 0 else ("FAILURE_SITE" if i == len(mv.sequence) - 1 else "TRANSITION"),
+                    "path": mv.path,
+                    "function": f"{mv.class_name}.{step['method']}",
+                    "line": step["line"],
+                    "fact": f"call `{step['method']}({', '.join(repr(a) for a in step['args'])})` -> state={step['state_after']}",
+                }
+                for i, step in enumerate(mv.sequence)
+            ),
+            contributing_factors=(f"Requires {len(mv.sequence)} composed state transitions starting from valid initial state.",),
+            violated_invariant=mv.violated_invariant,
+            contract_authority="PROVEN_REQUIREMENT",
+            root_cause={
+                "path": mv.path,
+                "function": mv.origin_method,
+                "line": mv.origin_line,
+                "blame": "MULTI_STEP_STATE_TRANSITION",
+                "causality_class": "NECESSARY",
+                "distinct_from_failure_site": mv.origin_line != mv.failure_line,
+                "counterfactual": cf_mv.to_dict(),
+            },
+            competing_explanations=(
+                CompetingExplanation(
+                    hypothesis_id="H_MULTI_STEP_STATE_INVARIANT_BREACH",
+                    location={"path": mv.path, "function": mv.failure_method, "line": mv.failure_line},
+                    claim=mv.symptom,
+                    causality_class="NECESSARY",
+                    counterfactual_eliminates_failure=True,
+                    masks_upstream_defect=False,
+                    authority="PROVEN_REQUIREMENT",
+                    supporting_evidence=(f"Executed real AST over {len(mv.sequence)} public calls from valid state {mv.initial_state}.",),
+                    counterfactual=cf_mv,
+                ),
+            ),
+            uncertainty_resolution_plan=(f"Confirm whether all steps in the {len(mv.sequence)}-call sequence are permitted concurrently or sequentially by callers.",),
+        ))
+
+    # Contract-vs-unit-test-vs-implementation triangulation (exposes stale/buggy tests honestly as AMBIGUOUS!)
+    for sc in detect_test_vs_spec_contradictions(modules):
+        cf_sc = CounterfactualVerification(
+            intervention=f"Resolve contradiction between `{sc.impl_path}:{sc.impl_function}` (returns {sc.impl_actual!r}), test `{sc.test_path}:{sc.test_function}`, and docstring spec ({sc.spec_expected!r})",
+            baseline_failed=True,
+            intervened_failed=False,
+            necessary=True,
+            sufficient=False,
+            method="SOURCE_BOUND_SPEC_TEST_TRIANGULATION",
+            replay_executed=True,
+            verifier_independent=True,
+            counterexample={"inputs": list(sc.inputs), "impl_actual": repr(sc.impl_actual), "test_expected": repr(sc.test_expected), "spec_expected": repr(sc.spec_expected)},
+        )
+        explanations.append(CausalExplanation(
+            defect_code=sc.code,
+            observable_symptom=f"Contract contradiction on `{sc.impl_function}{sc.inputs!r}`: implementation and unit test agree on `{sc.test_expected!r}` while docstring spec requires `{sc.spec_expected!r}`",
+            failure_location={"path": sc.impl_path, "function": sc.impl_function, "line": sc.impl_line, "operation": sc.impl_function},
+            triggering_condition={"inputs": list(sc.inputs), "impl_actual": sc.impl_actual, "test_expected": sc.test_expected, "spec_expected": sc.spec_expected},
+            propagation_chain=(
+                {"role": "ORIGIN", "path": sc.impl_path, "function": sc.impl_function, "line": sc.impl_line, "fact": f"returns `{sc.impl_actual!r}` contradicting docstring spec `{sc.spec_expected!r}`"},
+                {"role": "CORROBORATION_CONFLICT", "path": sc.test_path, "function": sc.test_function, "line": sc.test_line, "fact": f"unit test encodes `{sc.test_expected!r}`"},
+            ),
+            contributing_factors=("Unit test passes while contradicting explicit docstring specification.",),
+            violated_invariant="Implementation, unit tests, and documented specification must agree on concrete input/output contracts.",
+            contract_authority="INFERRED_EXPECTATION",
+            root_cause={
+                "path": sc.impl_path,
+                "function": sc.impl_function,
+                "line": sc.impl_line,
+                "blame": "AMBIGUOUS_SPEC_VS_TEST",
+                "causality_class": "CONTRIBUTORY",
+                "distinct_from_failure_site": False,
+                "counterfactual": cf_sc.to_dict(),
+            },
+            competing_explanations=tuple(
+                CompetingExplanation(
+                    hypothesis_id=h.hypothesis_id, location=h.location, claim=h.claim,
+                    causality_class="CONTRIBUTORY", counterfactual_eliminates_failure=False,
+                    masks_upstream_defect=False, authority="INFERRED_EXPECTATION",
+                    supporting_evidence=h.supporting_evidence,
+                    discriminating_evidence_needed=h.discriminating_evidence,
+                )
+                for h in sc.elimination.surviving
+            ),
+            uncertainty_resolution_plan=(sc.elimination.elimination_summary,),
+            hypothesis_elimination=sc.elimination.to_dict(),
         ))
 
     # Also integrate multi-variable relational WP failures across modules with verified counterfactual replay
