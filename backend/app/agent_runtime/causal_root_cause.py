@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -53,6 +54,7 @@ from app.agent_runtime.semantic_core import (
     detect_cross_boundary_contract_contradictions,
     detect_indirect_cache_staleness,
     detect_python_resource_and_finally_defects,
+    detect_retry_and_auth_contradictions,
     detect_silent_state_and_aliasing_defects,
     detect_unawaited_coroutines,
     discover_wp_relational_failures,
@@ -1024,24 +1026,39 @@ def _verify_emergent_counterfactuals(
     return root_cause, tuple(competing), tuple(uncertainty)
 
 
-def analyze_workspace_causality(modules: dict[str, ast.Module]) -> list[CausalExplanation]:
+def analyze_workspace_causality(
+    modules: dict[str, ast.Module],
+    *,
+    deadline: float | None = None,
+) -> list[CausalExplanation]:
     """Run full compositional analysis across pinned modules and construct verified counterfactual causal explanations."""
+    def _expired() -> bool:
+        return deadline is not None and time.monotonic() >= deadline
+
     explanations: list[CausalExplanation] = []
 
     # Collect emergent cross-boundary, silent state, aliasing, async, and behavioral contract defects
     emergent: list[EmergentDefect] = []
-    emergent.extend(detect_cross_boundary_contract_contradictions(modules))
-    emergent.extend(detect_unawaited_coroutines(modules))
-    fd_producers = _find_fd_producer_functions(modules)
+    if not _expired():
+        emergent.extend(detect_cross_boundary_contract_contradictions(modules))
+    if not _expired():
+        emergent.extend(detect_unawaited_coroutines(modules))
+    fd_producers = _find_fd_producer_functions(modules) if not _expired() else {}
     for path, mod in modules.items():
+        if _expired():
+            break
         emergent.extend(detect_silent_state_and_aliasing_defects(path, mod))
         emergent.extend(detect_hidden_aliasing_defects(path, mod))
         emergent.extend(detect_python_resource_and_finally_defects(path, mod, workspace_modules=modules, fd_producers=fd_producers))
         emergent.extend(detect_accumulation_rounding_drift(path, mod))
         emergent.extend(detect_indirect_cache_staleness(path, mod))
-    emergent.extend(detect_behavioral_contract_mismatches(modules))
+        emergent.extend(detect_retry_and_auth_contradictions(path, mod))
+    if not _expired():
+        emergent.extend(detect_behavioral_contract_mismatches(modules))
 
     for d in emergent:
+        if _expired():
+            break
         root_cause, competing, uncertainty = _verify_emergent_counterfactuals(d, modules)
         fail_op = _extract_operation_at_line(modules.get(d.failure_path), d.failure_line)
         elim_dict = None
@@ -1075,7 +1092,7 @@ def analyze_workspace_causality(modules: dict[str, ast.Module]) -> list[CausalEx
         ))
 
     # Source-bound multi-step (2..4 call) state-machine model checking over real class ASTs!
-    for mv in explore_state_machine_violations(modules):
+    for mv in (explore_state_machine_violations(modules) if not _expired() else ()):
         cf_mv = CounterfactualVerification(
             intervention=f"Enforce `{mv.class_name}.{mv.invariant_method}()` invariant across the minimal {len(mv.sequence)}-step transition sequence",
             baseline_failed=True,
@@ -1156,7 +1173,7 @@ def analyze_workspace_causality(modules: dict[str, ast.Module]) -> list[CausalEx
         ))
 
     # Contract-vs-unit-test-vs-implementation triangulation (exposes stale/buggy tests honestly as AMBIGUOUS!)
-    for sc in detect_test_vs_spec_contradictions(modules):
+    for sc in (detect_test_vs_spec_contradictions(modules) if not _expired() else ()):
         cf_sc = CounterfactualVerification(
             intervention=f"Resolve contradiction between `{sc.impl_path}:{sc.impl_function}` (returns {sc.impl_actual!r}), test `{sc.test_path}:{sc.test_function}`, and docstring spec ({sc.spec_expected!r})",
             baseline_failed=True,
@@ -1206,6 +1223,8 @@ def analyze_workspace_causality(modules: dict[str, ast.Module]) -> list[CausalEx
 
     # Also integrate multi-variable relational WP failures across modules with verified counterfactual replay
     for path, mod in modules.items():
+        if _expired():
+            break
         for rf in discover_wp_relational_failures(mod):
             cf, competing_raw = _verify_wp_counterfactual(mod, rf)
             competing_wp = tuple(

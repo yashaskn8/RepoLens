@@ -97,6 +97,18 @@ def route_question(question: str, previous: dict) -> dict:
             return {**previous, "review_focus": "reasoned"}
     follow_up = bool(FOLLOW_UP.search(question))
     intent = next((name for name, pattern in ROUTES if re.search(pattern, question, re.I)), "unknown")
+    # Route analytical causal/epistemic questions directly to the deterministic chat reasoner
+    # over persisted scan-level causal intelligence even on Turn 1 (without requiring a prior
+    # "critical errors" prompt).
+    if not explicit_finding and intent not in {"change", "chainbrain"}:
+        from app.services.chat_reasoner import should_route_to_reasoner
+        if should_route_to_reasoner(question):
+            return {
+                "intent": "scan_reasoned",
+                "anchor": anchor or (previous.get("anchor", "") if follow_up else ""),
+                "finding_id": "",
+                "question": question,
+            }
     evidence_follow_up = re.search(r"\b(evidence supports|supporting evidence|your conclusion)\b", question, re.I)
     if follow_up and (intent in {"unknown", "source"} or evidence_follow_up) and not anchor and not explicit_finding:
         intent = previous.get("intent", intent)
@@ -1061,8 +1073,214 @@ def investigation_answer(report, focus, *, scan_findings=(), scan_id=None, quest
     return answer(report.status, title, text, citations=citations, details=details)
 
 
+def _report_from_scan_causal_intelligence(scan):
+    """Materialize a read-only causal-investigation view from persisted scan causal_intelligence."""
+    from types import SimpleNamespace
+
+    meta = mapping(scan.model_metadata)
+    ci = mapping(meta.get("causal_intelligence"))
+    sem_cov = mapping(ci.get("semantic_coverage"))
+    rev = str(scan.commit_hash or ci.get("revision") or "")
+
+    def _loc(path: str, line: int | None, blob: str | None = None):
+        ln = int(line) if isinstance(line, int) and line > 0 else 1
+        return SimpleNamespace(path=str(path or ""), start=ln, end=ln, blob=blob)
+
+    hyps = []
+    evidence_items = []
+    seen_ev_paths: set[str] = set()
+
+    for p in items(ci.get("verified_contract_proofs"), 24):
+        if not isinstance(p, dict) or not p.get("path"):
+            continue
+        loc = _loc(p["path"], p.get("line"), p.get("blob"))
+        hyps.append(SimpleNamespace(
+            code=str(p.get("code") or "VERIFIED_CONTRACT_DEFECT"),
+            location=loc,
+            state="VERIFIED_STATIC_DEFECT",
+            function=p.get("function"),
+            condition=str(p.get("condition") or p.get("symptom") or "Verified static contract defect"),
+            dependency_lines=[],
+            witness={
+                "causal_explanation": p.get("causal_explanation") or {},
+                "evidence_class": p.get("evidence_class") or "SCOPED_MATHEMATICAL_PROOF",
+                "engine": p.get("engine") or "ATTESTED_CONTRACT_ENGINE",
+                "certificate": p.get("certificate") or {},
+            },
+            counter_evidence=[],
+        ))
+        if p["path"] not in seen_ev_paths:
+            seen_ev_paths.add(p["path"])
+            evidence_items.append(loc)
+
+    for c in items(ci.get("admitted_conclusions"), 32):
+        if not isinstance(c, dict) or not c.get("path"):
+            continue
+        loc = _loc(c["path"], c.get("line"), c.get("blob"))
+        state = str(c.get("state") or "CONDITIONAL")
+        if state not in {"VERIFIED_STATIC_DEFECT", "CONDITIONAL", "UNRESOLVED"}:
+            state = "CONDITIONAL"
+        hyps.append(SimpleNamespace(
+            code=str(c.get("code") or "CAUSAL_DEFECT"),
+            location=loc,
+            state=state,
+            function=c.get("function") or c.get("root_cause_function"),
+            condition=str(c.get("symptom") or c.get("violated_invariant") or "Admitted causal conclusion"),
+            dependency_lines=[],
+            witness={
+                "causal_explanation": c.get("causal_explanation") or {},
+                "evidence_class": c.get("evidence_class") or "ABSTRACT_OPERATIONAL_MODEL",
+                "engine": c.get("engine") or "COMPOSITIONAL_CAUSAL_ENGINE",
+                "contract_authority": c.get("contract_authority") or "PROVEN_REQUIREMENT",
+            },
+            counter_evidence=[],
+        ))
+        if c["path"] not in seen_ev_paths:
+            seen_ev_paths.add(c["path"])
+            evidence_items.append(loc)
+
+    for fl in items(ci.get("semantic_flows"), 16):
+        if not isinstance(fl, dict) or not fl.get("sink_file"):
+            continue
+        loc = _loc(fl["sink_file"], fl.get("sink_line"), None)
+        hyps.append(SimpleNamespace(
+            code=f"SEMANTIC_FLOW_{fl.get('sink_kind') or 'SINK'}",
+            location=loc,
+            state="CONDITIONAL",
+            function=fl.get("sink_function") or fl.get("source_function"),
+            condition=(
+                f"Unsanitized {fl.get('source_kind')} -> {fl.get('sink_kind')} flow from "
+                f"{fl.get('source_file')}:{fl.get('source_line')} to {fl.get('sink_file')}:{fl.get('sink_line')}"
+            ),
+            dependency_lines=[],
+            witness={
+                "causal_explanation": {
+                    "defect_code": f"SEMANTIC_FLOW_{fl.get('sink_kind') or 'SINK'}",
+                    "observable_symptom": f"Tainted data from {fl.get('source_kind')} reaches {fl.get('sink_kind')}",
+                    "failure_location": {"path": fl.get("sink_file"), "line": fl.get("sink_line"), "function": fl.get("sink_function")},
+                    "root_cause": {
+                        "path": fl.get("source_file"),
+                        "line": fl.get("source_line"),
+                        "function": fl.get("source_function"),
+                        "blame": "UPSTREAM_SOURCE",
+                        "distinct_from_failure_site": fl.get("source_file") != fl.get("sink_file") or fl.get("source_line") != fl.get("sink_line"),
+                    },
+                    "contract_authority": "PROVEN_REQUIREMENT",
+                },
+                "evidence_class": "ABSTRACT_OPERATIONAL_MODEL",
+                "engine": "SEMANTIC_SECURITY_FLOW_ENGINE",
+            },
+            counter_evidence=[],
+        ))
+        if fl["sink_file"] not in seen_ev_paths:
+            seen_ev_paths.add(fl["sink_file"])
+            evidence_items.append(loc)
+
+    engines = []
+    eng_statuses = mapping(ci.get("engine_statuses"))
+    if eng_statuses:
+        for eng_name, st in sorted(eng_statuses.items()):
+            if isinstance(st, dict):
+                engines.append(SimpleNamespace(
+                    engine=eng_name,
+                    path=None,
+                    status=str(st.get("status") or "UNKNOWN"),
+                    observations=int(st.get("observations") or 0),
+                ))
+    else:
+        for eng_name, cnt in sorted(mapping(ci.get("engines_executed")).items()):
+            engines.append(SimpleNamespace(engine=eng_name, path=None, status="COMPLETED", observations=int(cnt or 0)))
+
+    index_cov = mapping(meta.get("index_coverage"))
+    eligible = int(sem_cov.get("eligible_source_files") or ci.get("files_screened") or 0)
+    screened = int(sem_cov.get("screened_files") or ci.get("files_screened") or 0)
+    dispatched = int(sem_cov.get("deeply_analyzed_files") or ci.get("files_analyzed") or 0)
+    verified = int(sem_cov.get("verified_files") or 0)
+    pending = int(sem_cov.get("pending_files") if sem_cov.get("pending_files") is not None else max(0, eligible - dispatched))
+    unsupported = int(sem_cov.get("unsupported_files") or 0)
+    completeness = str(sem_cov.get("semantic_completeness_status") or ("PARTIAL" if dispatched > 0 else "LIMITED"))
+    inv_complete = bool(index_cov.get("complete", pending == 0))
+
+    cov = SimpleNamespace(
+        scope="repository",
+        eligible_files=eligible,
+        screened_files=screened,
+        dispatched_files=dispatched,
+        verified_files=verified,
+        pending_files=pending,
+        unsupported_source_files=unsupported,
+        skipped_path_anchors=0,
+        unmodeled_functions=0,
+        unresolved_candidates=0,
+        omitted_candidates=0,
+        omitted_hypotheses=0,
+        previously_dispatched=0,
+        inventory_complete=inv_complete,
+        semantic_completeness_status=completeness,
+    )
+    status = "RECORDED" if any(h.state == "VERIFIED_STATIC_DEFECT" for h in hyps) else ("CONDITIONAL" if hyps else "UNKNOWN")
+    return SimpleNamespace(
+        revision=rev,
+        status=status,
+        hypotheses=hyps,
+        disprovals=[],
+        evidence=evidence_items,
+        engines=engines,
+        dependencies=[],
+        dependency_slices=[],
+        limitations=list(items(ci.get("limitations"), 16)),
+        coverage=cov,
+    )
+
+
+def _scan_reasoned_answer(db, scan, user, context):
+    from app.services.chat_reasoner import synthesize_reasoned_answer
+
+    report = _report_from_scan_causal_intelligence(scan)
+    confirmed_q = db.query(FindingModel).filter(
+        FindingModel.scan_id == scan.id,
+        FindingModel.verification_verdict == "CONFIRMED",
+    )
+    total_confirmed = confirmed_q.count()
+    rows = confirmed_q.order_by(FindingModel.id).limit(20).all()
+    scan_findings = []
+    for row in rows[:8]:
+        evs = db.query(EvidenceModel).filter(EvidenceModel.finding_id == row.id).order_by(EvidenceModel.id).limit(3).all()
+        scan_findings.append({
+            "id": row.id,
+            "severity": str(row.severity).upper(),
+            "title": row.title,
+            "description": row.description,
+            "mitigation": row.mitigation_guidance,
+            "rule_id": row.rule_id,
+            "source_tool": row.source_tool,
+            "evidences": [{"file_path": ev.file_path, "start_line": ev.start_line, "end_line": ev.end_line} for ev in evs],
+        })
+    report.coverage.total_confirmed_findings = total_confirmed
+    question = str(context.get("question") or "")
+    reasoned = synthesize_reasoned_answer(question, report, scan_findings=scan_findings)
+    cov = report.coverage
+    details = [
+        f"Semantic completeness: {cov.semantic_completeness_status} ({cov.dispatched_files}/{cov.eligible_files} eligible files deeply analyzed; {cov.verified_files} verified-witness; {cov.pending_files} pending).",
+        *[f"{e.engine} · {e.status} ({e.observations})" for e in report.engines[:6]],
+    ]
+    if report.limitations:
+        details.append("Limitations: " + ", ".join(dict.fromkeys(report.limitations[:4])))
+    if reasoned is not None:
+        return answer(
+            reasoned["status"],
+            reasoned["title"],
+            reasoned["markdown"],
+            citations=reasoned.get("citations") or [reference(href="/scans/" + scan.id, label="Open saved scan")],
+            details=details,
+        )
+    return critical_review_answer(db, scan, user, {**context, "intent": "critical_review", "review_focus": "overview"})
+
+
 def compose_answer(db, scan, user, context):
     intent = context["intent"]
+    if intent == "scan_reasoned":
+        return _scan_reasoned_answer(db, scan, user, context)
     if intent == "critical_review":
         return critical_review_answer(db, scan, user, context)
     if intent in {"finding", "remediation", "related"} or (intent in {"source", "dependency"} and context["finding_id"]):

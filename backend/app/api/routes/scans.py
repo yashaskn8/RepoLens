@@ -7,9 +7,10 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 from tempfile import TemporaryDirectory
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
@@ -338,6 +339,7 @@ async def execute_background_scan(
             resolved_branch_or_ref=resolved_branch,
             persistent_index=persistent_index,
             on_stage=report_analysis_stage,
+            tenant_id=tenant_id,
             **({"parallel_passive_checks": True} if get_settings().ANALYSIS_PARALLEL_PASSIVE_CHECKS else {}),
             **({"external_scanner_run": run_isolated_scanners} if isolated is not None else {}),
         )
@@ -485,6 +487,8 @@ async def execute_background_scan(
                             if isinstance(d, dict) and d.get("code") and d.get("path") and isinstance(d.get("line"), int)
                         },
                     },
+                    tenant_id=tenant_id,
+                    repository_url=repo_url,
                 )
             except Exception:
                 pass
@@ -1166,6 +1170,16 @@ async def create_scan(
         )
 
     req_branch = payload.requested_branch if payload.requested_branch is not None else payload.branch
+    raw_commit = payload.commit_sha if payload.commit_sha is not None else payload.commit_hash
+    req_commit: Optional[str] = None
+    if raw_commit is not None and raw_commit.strip():
+        cleaned_commit = raw_commit.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", cleaned_commit):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid commit_sha: must be an exact 40-character hexadecimal SHA-1 hash.",
+            )
+        req_commit = cleaned_commit
     external_identity = idempotency_identity(
         "scan-create",
         idempotency_key,
@@ -1177,6 +1191,8 @@ async def create_scan(
         else str(uuid4())
     )
     request_payload = {"repository_url": normalized_url, "branch": req_branch}
+    if req_commit:
+        request_payload["commit_sha"] = req_commit
     submission_service = WorkSubmissionService()
 
     if external_identity:
@@ -1231,14 +1247,20 @@ async def create_scan(
     require_acquisition_available(get_settings())
 
     check_and_increment_quota(db, current_user.id, UsageOperation.SCAN_CREATE.value)
+    initial_meta: Dict[str, Any] = {}
+    if req_branch:
+        initial_meta["requested_branch"] = req_branch
+    if req_commit:
+        initial_meta["requested_commit_sha"] = req_commit
     scan_model = ScanModel(
         id=scan_id,
         repository_url=normalized_url,
         branch=req_branch,
+        commit_hash=req_commit,
         owner_user_id=get_user_id(current_user),
         status=ScanStatus.PENDING.value,
         created_at=_utc_now(),
-        model_metadata={"requested_branch": req_branch} if req_branch else {},
+        model_metadata=initial_meta,
     )
     db.add(scan_model)
     try:

@@ -1,55 +1,61 @@
-# RepoLens Independent Hardening Evaluation Results (12-Metric Scorecard)
+# RepoLens Controlled Synthetic Hardening Evaluation & Engine Ablation (v2.0.0)
 
-- **Corpus Version**: `1.0.0`
+> **Honest Classification Notice**: The splits below consist of **constructed synthetic multi-file programs** used for deterministic semantic regression, evidence-authority verification, and controlled engine ablation. They are **NOT** independently selected real-world open-source repositories and **NOT** an unseen blind holdout. Real-world open-source repository qualification results (WealthGenie pinned regression + 5 diverse unfamiliar open-source repositories via Playwright Chromium) are recorded separately in `docs/REAL_WORLD_QUALIFICATION_REPORT.md`.
+
+- **Corpus Version**: `2.0.0`
 - **LLM / Embedding Inference**: `false` (100% deterministic model-free execution)
-- **WealthGenie Classification**: `REGRESSION_TARGET` (pinned `69a2470727f265d4303e4f8507eb0735a2a1ad90` — **excluded** from blind discovery metrics)
-- **Blind Holdout Leakage Check**: `PASSED` (zero expected answers, defect locations, or fix commits in `blind_holdout/inputs.json`)
+- **WealthGenie Classification**: `REGRESSION_TARGET` (pinned `69a2470727f265d4303e4f8507eb0735a2a1ad90` — excluded from discovery metrics)
+- **Discovery Input Leakage Check**: `PASSED` (zero expected answers, defect locations, or fix commits in separated inputs)
 
-## 12-Metric Qualification Summary by Split
+## Corrected Metrics with Real Denominators (Zero Inflated Precision / Zero Hardcoded Coverage)
 
-| Metric | `dev` (6 pos / 3 neg) | `validation` (10 pos / 6 neg) | `blind_holdout` (8 pos / 5 neg, FROZEN) |
+| Metric | `dev` (6 pos / 3 neg, synthetic) | `validation` (10 pos / 6 neg, synthetic) | `synthetic_adversarial` (8 pos / 5 neg, synthetic) |
 |---|---:|---:|---:|
-| 1. Confirmed Precision | `1.0` | `1.0` | `1.0` |
-| 2. Conditional Discovery Recall | `1.0` | `1.0` | `1.0` |
-| 3. Exact Root-Cause Operation Accuracy | `1.0` | `0.9` | `0.875` |
-| 4. Causal-Chain Accuracy | `1.0` | `1.0` | `1.0` |
-| 5. Competing-Hypothesis Elimination Rate | `0.5` | `1.0` | `1.0` |
+| 1a. Confirmed Precision (TP / (TP+FP); UNDEFINED if 0 preds) | `1.0` | `UNDEFINED (0 denom)` | `UNDEFINED (0 denom)` |
+| 1b. Confirmed Recall / Confirmation Coverage (confirmed_tp / pos) | `0.1667` | `0.0` | `0.0` |
+| 1c. Confirmed Counts (TP / FP) | `1 / 0` | `0 / 0` | `0 / 0` |
+| 2a. Conditional Precision (TP / (TP+FP), incl. extra FPs) | `1.0` | `1.0` | `1.0` |
+| 2b. Conditional Discovery Recall (matched_tp / pos) | `1.0` | `1.0` | `1.0` |
+| 2c. Extra False Positives on Defective Repos | `0` | `0` | `0` |
+| 3a. Localization Accuracy (root path + symbol) | `1.0` | `0.9` | `0.875` |
+| 3b. Exact Root-Cause Operation & Role Accuracy | `0.6667` | `0.8` | `0.875` |
+| 4. Structurally Validated Causal-Chain Accuracy | `0.5` | `0.7` | `0.75` |
+| 5. Validated Competing-Hypothesis Elimination Rate | `0.1667` | `0.4` | `0.375` |
 | 6. False Disprovals | `0` | `0` | `0` |
 | 7. Unsupported Confirmations | `0` | `0` | `0` |
 | 8. Missed Critical Defects | `0` | `0` | `0` |
 | 9. Appropriate Abstention Rate (Clean Controls) | `1.0` | `1.0` | `1.0` |
-| 10. Verified Semantic Coverage | `1.0` | `1.0` | `1.0` |
+| 10a. Real Deep-Analysis File Coverage (analyzed / eligible) | `1.0 (9/9)` | `1.0 (21/21)` | `1.0 (15/15)` |
+| 10b. Real Verified-Witness File Coverage (verified / eligible) | `0.3333 (3/9)` | `0.2381 (5/21)` | `0.3333 (5/15)` |
 | 11. Cross-Family Generalization | `6/6` | `10/10` | `8/8` |
-| 12a. Wall-Clock Latency (ms) | `627.81` | `939.83` | `713.97` |
-| 12b. Peak Traced Memory (KiB) | `8308.5` | `1857.2` | `1608.7` |
+| 12a. Wall-Clock Latency (ms) | `733.89` | `873.43` | `668.83` |
+| 12b. Peak Traced Memory (KiB) | `21283.2` | `1890.4` | `1696.9` |
 
-## Per-Engine Measured Contribution (`validation` + `blind_holdout`)
+## Controlled Per-Engine Enable/Disable Ablation (`validation` + `synthetic_adversarial`, 29 cases)
 
-| Deterministic Engine | Validation Hits | Blind Holdout Hits | Combined Latency (ms) |
-|---|---:|---:|---:|
-| `ATTESTED_CONTRACT_ENGINE` | 0 | 0 | 43.6 |
-| `COMPOSITIONAL_CAUSAL_ENGINE` | 8 | 7 | 617.92 |
-| `CROSS_LANGUAGE_CONTRACT_ENGINE` | 1 | 1 | 5.29 |
-| `DOMAIN_CONTRACT_ENGINE` | 0 | 0 | 23.22 |
-| `ECMASCRIPT_SEMANTIC_FLOW` | 1 | 0 | 0.0 |
-| `INVARIANT_DISCOVERY_ENGINE` | 0 | 0 | 46.67 |
-| `REPOLENS_CORE_SEMANTIC` | 2 | 1 | 0.0 |
-| `SEMANTIC_SECURITY_FLOW_ENGINE` | 0 | 0 | 1.47 |
+| Deterministic Engine | Full-Run Statuses | Solo Matched | Unique Lost When Disabled | Overlap | Proofs/Disprovals Delta | Solo FPs | Solo ms | Marginal Overhead ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `ATTESTED_CONTRACT_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 195.89 | 54.31 |
+| `INVARIANT_DISCOVERY_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 183.93 | -1.26 |
+| `COMPOSITIONAL_CAUSAL_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 15 | 15 | 0 | 0p / 0d | 0 | 310.28 | 148.15 |
+| `CROSS_LANGUAGE_CONTRACT_ENGINE` | `COMPLETED:2, NOT_APPLICABLE:27` | 2 | 2 | 0 | 0p / 0d | 0 | 177.34 | 41.04 |
+| `DOMAIN_CONTRACT_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 185.36 | 6.32 |
+| `SEMANTIC_SECURITY_FLOW_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 193.06 | 31.73 |
 
-## Blind Holdout Per-Case Breakdown (Evaluated Frozen Without Tuning)
+## Synthetic Adversarial Suite Per-Case Breakdown (Strict Mechanism & Source Matching)
 
-| Case ID | Expected Defect | Expected Family | Detected Codes | Engines |
-|---|---|---|---|---|
-| `bh_01_aviation_telemetry` | `True` | `UPSTREAM_EMPTY_COLLECTION_ZERO_DIVISOR` | `UPSTREAM_EMPTY_COLLECTION_ZERO_DIVISOR` | `COMPOSITIONAL_CAUSAL_ENGINE` |
-| `bh_02_warehouse_robotics` | `True` | `MULTI_STEP_INVARIANT_VIOLATION` | `MULTI_STEP_INVARIANT_VIOLATION` | `COMPOSITIONAL_CAUSAL_ENGINE` |
-| `bh_03_hospital_triage` | `True` | `CROSS_INSTANCE_SHARED_STATE_CORRUPTION` | `CROSS_INSTANCE_SHARED_STATE_CORRUPTION` | `COMPOSITIONAL_CAUSAL_ENGINE` |
-| `bh_04_telecom_billing` | `True` | `ACCUMULATION_ROUNDING_DRIFT` | `ACCUMULATION_ROUNDING_DRIFT` | `COMPOSITIONAL_CAUSAL_ENGINE` |
-| `bh_05_solar_microgrid` | `True` | `ZERO_DIVISOR` | `ZERO_DIVISOR` | `COMPOSITIONAL_CAUSAL_ENGINE` |
-| `bh_06_cargo_customs` | `True` | `CROSS_LANGUAGE_CONTRACT_MISMATCH` | `CROSS_LANGUAGE_MISSING_REQUIRED_FIELD` | `CROSS_LANGUAGE_CONTRACT_ENGINE` |
-| `bh_07_library_reservations` | `True` | `CACHE_INVALIDATION_ASYMMETRY` | `CACHE_INVALIDATION_ASYMMETRY` | `COMPOSITIONAL_CAUSAL_ENGINE` |
-| `bh_08_chemical_batching` | `True` | `STALE_RECOVERY_FLAG_IN_FINALLY` | `STALE_RECOVERY_FLAG_IN_FINALLY` | `COMPOSITIONAL_CAUSAL_ENGINE, REPOLENS_CORE_SEMANTIC` |
-| `bh_09_clean_navigation` | `False` | `CLEAN_CONTROL` | `NONE` | `NONE` |
-| `bh_10_clean_warehouse` | `False` | `CLEAN_CONTROL` | `NONE` | `NONE` |
-| `bh_11_clean_microgrid` | `False` | `CLEAN_CONTROL` | `NONE` | `NONE` |
-| `bh_12_clean_cache` | `False` | `CLEAN_CONTROL` | `NONE` | `NONE` |
-| `bh_13_clean_reactor` | `False` | `CLEAN_CONTROL` | `NONE` | `NONE` |
+| Case ID | Expected Defect | Expected Family | Matched Codes | Extra FP Codes | Engines |
+|---|---|---|---|---|---|
+| `bh_01_aviation_telemetry` | `True` | `UPSTREAM_EMPTY_COLLECTION_ZERO_DIVISOR` | `UPSTREAM_EMPTY_COLLECTION_ZERO_DIVISOR` | `NONE` | `COMPOSITIONAL_CAUSAL_ENGINE` |
+| `bh_02_warehouse_robotics` | `True` | `MULTI_STEP_INVARIANT_VIOLATION` | `MULTI_STEP_INVARIANT_VIOLATION` | `NONE` | `COMPOSITIONAL_CAUSAL_ENGINE` |
+| `bh_03_hospital_triage` | `True` | `CROSS_INSTANCE_SHARED_STATE_CORRUPTION` | `CROSS_INSTANCE_SHARED_STATE_CORRUPTION` | `NONE` | `COMPOSITIONAL_CAUSAL_ENGINE` |
+| `bh_04_telecom_billing` | `True` | `ACCUMULATION_ROUNDING_DRIFT` | `ACCUMULATION_ROUNDING_DRIFT` | `NONE` | `COMPOSITIONAL_CAUSAL_ENGINE` |
+| `bh_05_solar_microgrid` | `True` | `ZERO_DIVISOR` | `ZERO_DIVISOR` | `NONE` | `COMPOSITIONAL_CAUSAL_ENGINE` |
+| `bh_06_cargo_customs` | `True` | `CROSS_LANGUAGE_CONTRACT_MISMATCH` | `CROSS_LANGUAGE_MISSING_REQUIRED_FIELD` | `NONE` | `CROSS_LANGUAGE_CONTRACT_ENGINE` |
+| `bh_07_library_reservations` | `True` | `CACHE_INVALIDATION_ASYMMETRY` | `CACHE_INVALIDATION_ASYMMETRY` | `NONE` | `COMPOSITIONAL_CAUSAL_ENGINE` |
+| `bh_08_chemical_batching` | `True` | `STALE_RECOVERY_FLAG_IN_FINALLY` | `STALE_RECOVERY_FLAG_IN_FINALLY` | `NONE` | `COMPOSITIONAL_CAUSAL_ENGINE` |
+| `bh_09_clean_navigation` | `False` | `CLEAN_CONTROL` | `NONE` | `NONE` | `NONE` |
+| `bh_10_clean_warehouse` | `False` | `CLEAN_CONTROL` | `NONE` | `NONE` | `NONE` |
+| `bh_11_clean_microgrid` | `False` | `CLEAN_CONTROL` | `NONE` | `NONE` | `NONE` |
+| `bh_12_clean_cache` | `False` | `CLEAN_CONTROL` | `NONE` | `NONE` | `NONE` |
+| `bh_13_clean_reactor` | `False` | `CLEAN_CONTROL` | `NONE` | `NONE` | `NONE` |

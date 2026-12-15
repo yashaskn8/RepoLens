@@ -244,10 +244,24 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
   const unresolvedCount = asCount(unresolvedVerification.count) ?? 0;
   const unresolvedObservations = Array.isArray(unresolvedVerification.observations)
     ? unresolvedVerification.observations.map(asRecord) : [];
+  const causalIntelligence = asRecord(metadata.causal_intelligence);
+  const semanticCoverage = asRecord(causalIntelligence.semantic_coverage);
+  const semanticCompletenessStatus = String(semanticCoverage.semantic_completeness_status || '').toUpperCase();
+  const causalEngineStatuses = asRecord(causalIntelligence.engine_statuses);
+  const causalConclusions = Array.isArray(causalIntelligence.admitted_conclusions)
+    ? causalIntelligence.admitted_conclusions.map(asRecord)
+    : [];
+  const causalProofs = Array.isArray(causalIntelligence.verified_contract_proofs)
+    ? causalIntelligence.verified_contract_proofs.map(asRecord)
+    : [];
+  const causalFlows = Array.isArray(causalIntelligence.semantic_flows)
+    ? causalIntelligence.semantic_flows.map(asRecord)
+    : [];
   const coverageLimited = Boolean(
     unresolvedCount > 0 || analysisStatus && analysisStatus !== 'COMPLETE'
     || indexCoverage.manifest_truncated === true
     || graphCoverage.complete === false
+    || (semanticCompletenessStatus && semanticCompletenessStatus !== 'COMPLETE' && semanticCompletenessStatus !== 'NOT_APPLICABLE')
   );
   const dependencyScanner = scannerCoverage.find(
     (tool) => String(tool.tool || '').toLowerCase().includes('osv')
@@ -324,6 +338,14 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
 
           <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
             {scan && <ScanReportAction scanId={scan.id} scanStatus={scan.status} />}
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => router.push(`/deepresolve?scanId=${encodeURIComponent(scan?.id || scanId)}`)}
+              leftIcon={<Activity size={14} />}
+            >
+              DeepResolve &amp; Chat
+            </Button>
             <Button
               variant="secondary"
               size="sm"
@@ -429,6 +451,91 @@ function ScanDetailWorkspace({ scanId }: { scanId: string }) {
             )}
           </div>
         </div>
+
+        {/* Causal Intelligence & Semantic Completeness Summary (Functional Exposure) */}
+        {scan?.status === 'COMPLETED' && Object.keys(causalIntelligence).length > 0 && (
+          <Card
+            title="Deterministic Causal Intelligence & Semantic Completeness"
+            badge={
+              <Badge
+                variant={semanticCompletenessStatus === 'COMPLETE' ? 'success' : 'warning'}
+                size="sm"
+              >
+                Semantic: {semanticCompletenessStatus || 'RECORDED'}
+              </Badge>
+            }
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem', fontSize: '0.8125rem' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1rem', color: 'var(--text-secondary)' }}>
+                <span>
+                  Deeply analyzed:{' '}
+                  <strong>
+                    {asCount(semanticCoverage.deeply_analyzed_files) ?? asCount(causalIntelligence.files_analyzed) ?? 0}
+                    {' / '}
+                    {asCount(semanticCoverage.eligible_source_files) ?? asCount(causalIntelligence.files_screened) ?? 0}
+                  </strong>{' '}
+                  eligible files
+                </span>
+                <span>•</span>
+                <span>Verified-witness files: <strong>{asCount(semanticCoverage.verified_files) ?? 0}</strong></span>
+                <span>•</span>
+                <span>Pending: <strong>{asCount(semanticCoverage.pending_files) ?? 0}</strong></span>
+                <span>•</span>
+                <span>Admitted causal conclusions: <strong>{causalConclusions.length}</strong></span>
+                <span>•</span>
+                <span>Scoped proofs: <strong>{causalProofs.length}</strong></span>
+                <span>•</span>
+                <span>Semantic flows: <strong>{causalFlows.length}</strong></span>
+              </div>
+
+              {Object.keys(causalEngineStatuses).length > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  {Object.entries(causalEngineStatuses).map(([eng, rawInfo]) => {
+                    const info = asRecord(rawInfo);
+                    const st = String(info.status || 'UNKNOWN');
+                    const obs = asCount(info.observations) ?? 0;
+                    return (
+                      <Badge
+                        key={eng}
+                        variant={st === 'FAILED' ? 'error' : st === 'COMPLETED' ? 'cyan' : 'default'}
+                        size="sm"
+                      >
+                        {eng}: {st} ({obs})
+                      </Badge>
+                    );
+                  })}
+                </div>
+              )}
+
+              {causalConclusions.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  {causalConclusions.slice(0, 6).map((c, idx) => (
+                    <div
+                      key={`${String(c.code)}-${String(c.path)}-${String(c.line)}-${idx}`}
+                      style={{
+                        padding: '0.6rem 0.75rem',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'rgba(255,255,255,0.03)',
+                        border: '1px solid var(--border-subtle)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center', marginBottom: '0.2rem' }}>
+                        <strong style={{ color: '#ffffff' }}>{String(c.code || 'CAUSAL_FINDING')}</strong>
+                        <Badge variant="default" size="sm">{String(c.evidence_class || 'CONDITIONAL')}</Badge>
+                        <code style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem', color: 'var(--accent-cyan)' }}>
+                          {String(c.root_cause_path || c.path || '')}:{String(c.root_cause_line || c.line || '')}
+                        </code>
+                      </div>
+                      <div style={{ color: 'var(--text-secondary)' }}>
+                        {String(c.violated_invariant || c.symptom || '')}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </Card>
+        )}
 
         {/* Segmented Workspace Navigation Tabs */}
         <div style={{ borderBottom: '1px solid var(--border-subtle)', paddingBottom: '0.5rem' }}>

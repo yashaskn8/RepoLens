@@ -225,6 +225,33 @@ def _contradictory_and_duplicate_branches(module: ast.Module, source, revision: 
     return findings
 
 
+def _iter_unconditional_expr_nodes(node: ast.AST):
+    """Yield AST nodes guaranteed to evaluate unconditionally within a single statement.
+
+    Never descends into nested function/class/lambda definitions, comprehension loop
+    bodies, conditional expression branches (`IfExp.body`/`orelse`), or short-circuited
+    `BoolOp` operands beyond the first operand.
+    """
+    stack: list[ast.AST] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        yield cur
+        if isinstance(cur, ast.IfExp):
+            stack.append(cur.test)
+        elif isinstance(cur, ast.BoolOp):
+            if cur.values:
+                stack.append(cur.values[0])
+        elif isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # Only the outermost generator's iterable is unconditionally evaluated;
+            # the comprehension element/filters may execute 0 times.
+            if cur.generators:
+                stack.append(cur.generators[0].iter)
+        else:
+            stack.extend(ast.iter_child_nodes(cur))
+
+
 def _unconditional_self_recursion(module: ast.Module, source, revision: str) -> list[InvariantFinding]:
     """Prove unconditional self-recursion when a top-level function calls itself on every path with no base return."""
     findings: list[InvariantFinding] = []
@@ -237,10 +264,13 @@ def _unconditional_self_recursion(module: ast.Module, source, revision: str) -> 
         for stmt in fn.body:
             if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
                 continue
-            if isinstance(stmt, (ast.If, ast.For, ast.While, ast.Try, ast.With, ast.Match)):
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                # Defining a nested function/class does not invoke its body.
+                continue
+            if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.With, ast.AsyncWith, ast.Match)):
                 break
             self_calls = [
-                c for c in ast.walk(stmt)
+                c for c in _iter_unconditional_expr_nodes(stmt)
                 if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == fn.name
             ]
             if self_calls:

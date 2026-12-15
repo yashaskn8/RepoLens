@@ -43,16 +43,18 @@ Filename matching or vague prose does NOT earn credit. Each case is scored stric
 
 ## 4. Measured RepoLens Baseline vs. Unmeasured Frontier Models
 
-| System | Track A Recall (Blind Holdout) | Exact Root-Cause Acc | Clean Control Abstention | Unsupported Confirmations | LLM Tokens | Wall-Clock (ms) | Status |
-|---|---:|---:|---:|---:|---:|---:|---|
-| **RepoLens (Deterministic)** | `1.0` | `0.875` | `1.0` | `0` | `0` | `577.87` | **MEASURED** |
-| OpenAI `GPT-6.3 Astra` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
-| OpenAI `GPT-6.1 Sol` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
-| Google DeepMind `Gemini 4 Neon` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
-| Google DeepMind `Gemini 4 Carbon` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
-| Anthropic `Claude Opus 5.5` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
-| Anthropic `Claude Sonnet 5.5` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
-| Alibaba Qwen `Qwen 3.8` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
-| Alibaba Qwen `Qwen Max` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
+> **Suite Classification**: Numbers below are measured on the controlled `synthetic_adversarial` suite (8 constructed defect cases + 5 clean controls, NOT real-world repositories and NOT an unseen blind holdout). Real-world open-source repository findings are reported separately in `docs/REAL_WORLD_QUALIFICATION_REPORT.md`.
 
-> **Honest Disclosure**: Direct competitive superiority over frontier LLMs remains **`UNMEASURED`** until authorized equivalent-budget evaluations are executed on the frozen holdout corpus.
+| System | Confirmed Prec / Recall | Conditional Prec / Recall | Exact Root-Cause Op Acc | Causal-Chain Acc | Clean Control Abstention | LLM Tokens | Wall-Clock (ms) | Status |
+|---|---|---|---|---|---|---|---|---|
+| **RepoLens (Deterministic)** | `UNDEFINED (0 preds)` / `0.0` | `1.0` / `1.0` | `0.875` | `0.75` | `1.0` | `0` | `577.97` | **MEASURED (Synthetic)** |
+| OpenAI `GPT-6.3 Astra` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
+| OpenAI `GPT-6.1 Sol` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
+| Google DeepMind `Gemini 4 Neon` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
+| Google DeepMind `Gemini 4 Carbon` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
+| Anthropic `Claude Opus 5.5` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
+| Anthropic `Claude Sonnet 5.5` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
+| Alibaba Qwen `Qwen 3.8` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
+| Alibaba Qwen `Qwen Max` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
+
+> **Honest Disclosure**: Direct competitive superiority over frontier LLMs remains **`UNMEASURED`** until authorized equivalent-budget evaluations are executed on independently adjudicated real-world repository revisions.

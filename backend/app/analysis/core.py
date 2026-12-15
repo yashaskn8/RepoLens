@@ -947,15 +947,22 @@ def build_scan_causal_intelligence(
     *,
     max_files: int = 96,
     max_seconds: float = 15.0,
+    tenant_id: str | None = None,
+    enabled_engines: set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Run all qualified deterministic compositional, invariant, contract, cross-language,
     domain-contract, and interprocedural semantic-flow engines during normal repository scans.
 
-    Strictly fail-closed, bounded, and LLM-independent:
-    - Never inflates conditional hypotheses into unverified `CONFIRMED` canonical findings.
-    - Passes every conclusion through `admit_causal_conclusion(...)` (unified 8-criterion gate).
-    - Records per-engine invocation counts & timings plus shareable compositional facts for
-      downstream causal investigations and Repository Chat.
+    Hardened guarantees:
+    - Dependency-aware scheduling pulls cross-module & cross-language partners together.
+    - Fair per-engine time-budget allocation prevents early engines from starving later ones.
+    - Explicit per-engine lifecycle status (`NOT_APPLICABLE`, `NOT_SCHEDULED`, `RUNNING`,
+      `COMPLETED`, `PARTIAL`, `UNSUPPORTED`, `FAILED`, `CANCELLED`, `BUDGET_EXHAUSTED`)
+      never masks exceptions as `0` findings.
+    - Every proof, conclusion, and security flow passes fail-closed `admit_causal_conclusion`
+      bound to actual acquired source bytes, content digests, repository, and tenant identity.
+    - Reports real semantic coverage denominators distinguishing scan completion from
+      semantic completeness.
     """
     from app.agent_runtime.causal_root_cause import analyze_workspace_causality
     from app.agent_runtime.cross_language_contracts import analyze_cross_language_contracts
@@ -967,7 +974,7 @@ def build_scan_causal_intelligence(
         detect_unit_representation_mismatches,
     )
     from app.agent_runtime.evidence_authority import admit_causal_conclusion
-    from app.agent_runtime.repo_screener import screen_source_bytes
+    from app.agent_runtime.repo_screener import FileScreenSummary, link_screen_partners, screen_source_bytes
     from app.security.redaction import redact_secrets
     from app.semantics import FlowLimits, analyze_security_flows, build_semantic_program
     from app.services.source_review import SourceReference
@@ -976,29 +983,54 @@ def build_scan_causal_intelligence(
     deadline = started_all + max_seconds
     root = Path(repo_dir).resolve()
     revision = (manifest.commit_sha or manifest.commit_hash or ("0" * 40))[:40]
+    repo_url = manifest.repository_url
     _JS_EXT = {".js": "javascript", ".jsx": "tsx", ".mjs": "javascript", ".cjs": "javascript", ".ts": "typescript", ".tsx": "tsx"}
 
-    # 1. Screen eligible source files in O(N) and select up to `max_files` highest-risk + partner files
-    screened_items: list[tuple[int, str, str, bytes, SourceReference]] = []
+    _ALL_ENGINES = (
+        "ATTESTED_CONTRACT_ENGINE",
+        "INVARIANT_DISCOVERY_ENGINE",
+        "COMPOSITIONAL_CAUSAL_ENGINE",
+        "CROSS_LANGUAGE_CONTRACT_ENGINE",
+        "DOMAIN_CONTRACT_ENGINE",
+        "SEMANTIC_SECURITY_FLOW_ENGINE",
+    )
+    active_engine_set = set(_ALL_ENGINES) if enabled_engines is None else set(enabled_engines)
+
+    # 1. O(N) screening + dependency-aware partner pairing across eligible files
+    eligible_source_files = 0
+    unsupported_files = 0
+    failed_files = 0
+    screen_deadline = started_all + min(max_seconds * 0.25, 4.0)
+    raw_by_path: dict[str, tuple[str, bytes, SourceReference]] = {}
+    summaries: list[FileScreenSummary] = []
+
     for entry in sorted(manifest.files, key=lambda item: item.path):
         check_stop_requested()
-        if time.monotonic() >= deadline:
-            break
-        if entry.is_binary or entry.skipped_reason or entry.size_bytes <= 0 or entry.size_bytes > 192 * 1024:
+        if entry.is_binary or entry.skipped_reason:
             continue
         norm_path = entry.path.replace("\\", "/")
         suffix = Path(norm_path).suffix.lower()
         lang = "python" if suffix == ".py" else _JS_EXT.get(suffix)
         if lang is None:
+            unsupported_files += 1
+            continue
+        eligible_source_files += 1
+        if entry.size_bytes <= 0 or entry.size_bytes > 192 * 1024:
+            unsupported_files += 1
+            continue
+        if time.monotonic() >= screen_deadline:
             continue
         candidate = (root / entry.path).resolve()
         if not candidate.is_relative_to(root) or not candidate.is_file():
+            failed_files += 1
             continue
         try:
             raw = candidate.read_bytes()
         except OSError:
+            failed_files += 1
             continue
         if len(raw) > 192 * 1024:
+            unsupported_files += 1
             continue
         blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
         sha256 = hashlib.sha256(raw).hexdigest()
@@ -1012,30 +1044,53 @@ def build_scan_causal_intelligence(
             sha256=sha256,
             projection="scan-causal-intelligence",
         )
-        summary = screen_source_bytes(norm_path, lang, blob, raw)
-        screened_items.append((summary.risk_score, norm_path, lang, raw, sref))
+        summaries.append(screen_source_bytes(norm_path, lang, blob, raw))
+        raw_by_path[norm_path] = (lang, raw, sref)
 
-    screened_items.sort(key=lambda t: (-t[0], t[1]))
-    selected = screened_items[:max_files]
+    ranked_summaries, cross_partners = link_screen_partners(summaries)
+
+    # Dependency-aware selection: pick highest-risk files AND co-schedule their
+    # direct cross-module / cross-language partners before lower-priority files!
+    selected_paths: list[str] = []
+    selected_set: set[str] = set()
+    for summ in ranked_summaries:
+        if len(selected_paths) >= max_files:
+            break
+        if summ.path not in selected_set and summ.path in raw_by_path:
+            selected_set.add(summ.path)
+            selected_paths.append(summ.path)
+        for partner in sorted(cross_partners.get(summ.path, ())):
+            if len(selected_paths) >= max_files:
+                break
+            if partner not in selected_set and partner in raw_by_path:
+                selected_set.add(partner)
+                selected_paths.append(partner)
 
     py_modules: dict[str, ast.Module] = {}
     py_sources_meta: dict[str, tuple[SourceReference, bytes]] = {}
     js_sources: dict[str, tuple[str, bytes]] = {}
     js_refs: dict[str, SourceReference] = {}
+    parsed_files = 0
 
-    for _, norm_path, lang, raw, sref in selected:
+    for norm_path in selected_paths:
+        lang, raw, sref = raw_by_path[norm_path]
         if lang == "python":
             try:
                 py_modules[norm_path] = ast.parse(raw.decode("utf-8"))
                 py_sources_meta[norm_path] = (sref, raw)
+                parsed_files += 1
             except (SyntaxError, UnicodeDecodeError, RecursionError):
+                failed_files += 1
                 continue
         else:
             js_sources[norm_path] = (lang, raw)
             js_refs[norm_path] = sref
+            parsed_files += 1
 
+    known_paths = set(py_sources_meta.keys()) | set(js_refs.keys())
     engines_executed: dict[str, int] = {}
     engine_timings_ms: dict[str, float] = {}
+    engine_statuses: dict[str, dict[str, Any]] = {}
     admitted_conclusions: list[dict[str, Any]] = []
     verified_contract_proofs: list[dict[str, Any]] = []
     disprovals_list: list[dict[str, Any]] = []
@@ -1043,92 +1098,61 @@ def build_scan_causal_intelligence(
     semantic_flows: list[dict[str, Any]] = []
     limitations: list[str] = ["BOUNDED_SCAN_CAUSAL_INTELLIGENCE"]
     seen_conclusions: set[tuple[str, str, int]] = set()
+    verified_files_set: set[str] = set()
+    deeply_analyzed_files_set: set[str] = set()
 
-    if len(screened_items) > max_files:
-        limitations.append(f"SCAN_CAUSAL_FILE_BUDGET_CAPPED:{max_files}/{len(screened_items)}")
+    if eligible_source_files > len(selected_paths):
+        limitations.append(f"SCAN_CAUSAL_FILE_BUDGET_CAPPED:{len(selected_paths)}/{eligible_source_files}")
 
-    # 2. Attested Python contracts & disprovals (deepresolve_contracts)
-    t0 = time.monotonic()
-    contract_obs = 0
-    for path, (sref, raw) in py_sources_meta.items():
-        if time.monotonic() >= deadline:
-            break
-        if _NON_PROD_CONFIG_RE.search(path):
-            continue
-        proofs, disps = attested_contract_analysis(raw, sref, revision)
-        for d in disps:
-            disproved_sites.add((d.code, path, d.line))
-            disprovals_list.append({
-                "code": d.code,
-                "path": path,
-                "line": d.line,
-                "function": d.function,
-                "assumption": d.assumption,
-            })
-        for p in proofs:
-            contract_obs += 1
-            verified_contract_proofs.append({
-                "code": p.code,
-                "path": path,
-                "line": p.line,
-                "function": p.function,
-                "condition": redact_secrets(p.condition),
-                "evidence_class": "SCOPED_MATHEMATICAL_PROOF",
-            })
-    engines_executed["ATTESTED_CONTRACT_ENGINE"] = contract_obs
-    engine_timings_ms["ATTESTED_CONTRACT_ENGINE"] = round((time.monotonic() - t0) * 1000, 2)
+    def _record_engine(
+        name: str,
+        *,
+        status: str,
+        observations: int,
+        files_attempted: int,
+        files_completed: int,
+        duration_ms: float,
+        error: str | None = None,
+    ) -> None:
+        engine_statuses[name] = {
+            "status": status,
+            "observations": observations,
+            "files_attempted": files_attempted,
+            "files_completed": files_completed,
+            "duration_ms": round(duration_ms, 2),
+            "error": error,
+        }
+        if status in {"COMPLETED", "PARTIAL"}:
+            engines_executed[name] = observations
+        engine_timings_ms[name] = round(duration_ms, 2)
+        if status == "FAILED":
+            limitations.append(f"ENGINE_FAILED:{name}")
+        elif status == "BUDGET_EXHAUSTED":
+            limitations.append(f"ENGINE_BUDGET_EXHAUSTED:{name}")
 
-    # 3. Structural invariants (deepresolve_invariants)
-    t0 = time.monotonic()
-    inv_obs = 0
-    for path, (sref, raw) in py_sources_meta.items():
-        if time.monotonic() >= deadline:
-            break
-        if _NON_PROD_CONFIG_RE.search(path):
-            continue
-        for inv in discover_invariant_defects(raw, sref, revision):
-            key = (inv.code, path, inv.line)
-            if key in seen_conclusions or key in disproved_sites:
-                continue
-            dec = admit_causal_conclusion(
-                code=inv.code,
-                revision=revision,
-                expected_revision=revision,
-                path=path,
-                start_line=inv.line,
-                end_line=inv.line,
-                symbol=inv.function or path,
-                blob=sref.blob,
-                sha256=sref.sha256,
-                semantic_outcome="RETURNED",
-                behavioral_obligation=inv.condition,
-                triggering_state=inv.certificate,
-                baseline_failed=True,
-                verification_tier="STATIC_STRUCTURAL_OBSERVATION",
-                replay_executed=False,
-                claimed_state="CONDITIONAL",
-                disproved_sites=disproved_sites,
-                remaining_assumptions=("Bounded structural invariant analysis over pinned scan source.",),
-            )
-            if not dec.admitted:
-                continue
-            seen_conclusions.add(key)
-            inv_obs += 1
-            admitted_conclusions.append({
-                "code": inv.code,
-                "path": path,
-                "line": inv.line,
-                "root_cause_path": path,
-                "root_cause_line": inv.line,
-                "function": inv.function,
-                "state": "CONDITIONAL",
-                "evidence_class": dec.evidence_class.value,
-                "symptom": redact_secrets(inv.condition),
-                "violated_invariant": redact_secrets(inv.condition),
-                "engine": "INVARIANT_DISCOVERY_ENGINE",
-            })
-    engines_executed["INVARIANT_DISCOVERY_ENGINE"] = inv_obs
-    engine_timings_ms["INVARIANT_DISCOVERY_ENGINE"] = round((time.monotonic() - t0) * 1000, 2)
+    # Fair per-engine time allocation (unused time rolls over to later engines!)
+    def _engine_deadline(remaining_engines: int, min_share: float = 0.8) -> float:
+        now = time.monotonic()
+        rem = max(0.0, deadline - now)
+        if rem <= 0.0:
+            return now
+        share = max(min_share, rem / max(1, remaining_engines))
+        return min(deadline, now + share)
+
+    def _extract_replay_witness(exp: Any, cf: Any) -> dict[str, Any] | None:
+        if not isinstance(cf, dict) or cf.get("replay_executed") is not True:
+            return None
+        w: dict[str, Any] = {}
+        if isinstance(exp.triggering_condition, dict):
+            w.update(exp.triggering_condition)
+        for k in ("inputs", "witness_inputs", "trace", "steps", "sequence", "baseline_outcome",
+                  "exception_type", "violated_assertion", "concrete_values", "counterexample",
+                  "failing_sequence", "rounded_total", "exact_total", "stale_read", "mismatched_fields"):
+            if k in cf and cf[k] is not None:
+                w[k] = cf[k]
+        if not w and cf.get("baseline_failed") is True:
+            w["baseline_outcome"] = str(cf.get("summary") or exp.observable_symptom or "FAILED")
+        return w or None
 
     def _admit_explanations(exps: list[Any], engine_name: str) -> int:
         count = 0
@@ -1137,8 +1161,13 @@ def build_scan_causal_intelligence(
             fline = int(exp.failure_location.get("line") or 1)
             rpath = str(exp.root_cause.get("path") or fpath)
             rline = int(exp.root_cause.get("line") or fline)
-            sref = py_sources_meta[fpath][0] if fpath in py_sources_meta else js_refs.get(fpath)
-            if sref is None or not (1 <= fline <= sref.end):
+            if fpath in py_sources_meta:
+                sref, raw_src = py_sources_meta[fpath]
+            elif fpath in js_refs and fpath in js_sources:
+                sref, raw_src = js_refs[fpath], js_sources[fpath][1]
+            else:
+                continue
+            if not (1 <= fline <= sref.end):
                 continue
             key = (exp.defect_code, fpath, fline)
             if key in seen_conclusions or key in disproved_sites:
@@ -1148,6 +1177,12 @@ def build_scan_causal_intelligence(
             cf_rep = bool(isinstance(cf, dict) and cf.get("replay_executed") is True)
             cf_base = cf.get("baseline_failed") if isinstance(cf, dict) and "baseline_failed" in cf else True
             assumptions = list(exp.uncertainty_resolution_plan or ()) or ["Bounded scan-time compositional scope."]
+            replay_witness = _extract_replay_witness(exp, cf)
+            dep_paths = sorted({
+                str(step.get("path"))
+                for step in (exp.propagation_chain or ())
+                if isinstance(step, dict) and isinstance(step.get("path"), str) and step.get("path")
+            })
             dec = admit_causal_conclusion(
                 code=exp.defect_code,
                 revision=revision,
@@ -1158,12 +1193,20 @@ def build_scan_causal_intelligence(
                 symbol=str(exp.failure_location.get("function") or exp.root_cause.get("function") or fpath),
                 blob=sref.blob,
                 sha256=sref.sha256,
-                semantic_outcome="RETURNED",
+                source_bytes=raw_src,
+                repository_url=repo_url,
+                expected_repository_url=repo_url,
+                tenant_id=tenant_id,
+                expected_tenant_id=tenant_id,
+                dependency_bindings=dep_paths or None,
+                known_paths=known_paths,
+                semantic_outcome="INVARIANT_VIOLATED" if cf_rep else "ABSTRACT_VIOLATED",
                 behavioral_obligation=exp.violated_invariant or exp.observable_symptom,
                 triggering_state=exp.triggering_condition or exp.observable_symptom,
                 baseline_failed=bool(cf_base),
                 verification_tier=cf_tier,
                 replay_executed=cf_rep,
+                replay_witness=replay_witness,
                 claimed_state="CONDITIONAL",
                 disproved_sites=disproved_sites,
                 remaining_assumptions=assumptions,
@@ -1172,6 +1215,8 @@ def build_scan_causal_intelligence(
                 continue
             seen_conclusions.add(key)
             count += 1
+            if cf_rep:
+                verified_files_set.add(fpath)
             admitted_conclusions.append({
                 "code": exp.defect_code,
                 "path": fpath,
@@ -1187,70 +1232,496 @@ def build_scan_causal_intelligence(
                 "violated_invariant": redact_secrets(exp.violated_invariant)[:400],
                 "causal_explanation": exp.to_dict(),
                 "engine": engine_name,
+                "content_verified": dec.content_verified,
+                "symbol_verified": dec.symbol_verified,
             })
         return count
 
-    # 4. Workspace compositional causality (causal_root_cause + state-machine + WP/nonlinear)
-    if py_modules and time.monotonic() < deadline:
-        t0 = time.monotonic()
-        ws_exps = analyze_workspace_causality(py_modules)
-        engines_executed["COMPOSITIONAL_CAUSAL_ENGINE"] = _admit_explanations(ws_exps, "COMPOSITIONAL_CAUSAL_ENGINE")
-        engine_timings_ms["COMPOSITIONAL_CAUSAL_ENGINE"] = round((time.monotonic() - t0) * 1000, 2)
+    prod_py_items = [(p, meta) for p, meta in py_sources_meta.items() if not _NON_PROD_CONFIG_RE.search(p)]
 
-    # 5. Cross-language Python <-> JS/TS API contract analysis
-    if py_modules and js_sources and time.monotonic() < deadline:
+    # 2. ATTESTED_CONTRACT_ENGINE (deepresolve_contracts) — now gated through admit_causal_conclusion!
+    eng_name = "ATTESTED_CONTRACT_ENGINE"
+    if eng_name not in active_engine_set:
+        _record_engine(eng_name, status="NOT_SCHEDULED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif not prod_py_items:
+        _record_engine(eng_name, status="NOT_APPLICABLE", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    else:
         t0 = time.monotonic()
-        cross_exps, _ = analyze_cross_language_contracts(py_modules, js_sources)
-        engines_executed["CROSS_LANGUAGE_CONTRACT_ENGINE"] = _admit_explanations(cross_exps, "CROSS_LANGUAGE_CONTRACT_ENGINE")
-        engine_timings_ms["CROSS_LANGUAGE_CONTRACT_ENGINE"] = round((time.monotonic() - t0) * 1000, 2)
-
-    # 6. Domain contract engines (fallback/enum divergence, silent invalid drops, unit mismatches)
-    if (py_modules or js_sources) and time.monotonic() < deadline:
-        t0 = time.monotonic()
-        dom_exps = [
-            *analyze_fallback_and_enum_contracts(py_modules, js_sources),
-            *detect_silent_invalid_input_drops(py_modules, js_sources),
-            *(detect_unit_representation_mismatches(py_modules) if py_modules else ()),
-        ]
-        engines_executed["DOMAIN_CONTRACT_ENGINE"] = _admit_explanations(dom_exps, "DOMAIN_CONTRACT_ENGINE")
-        engine_timings_ms["DOMAIN_CONTRACT_ENGINE"] = round((time.monotonic() - t0) * 1000, 2)
-
-    # 7. Interprocedural semantic security flow analysis (app.semantics — previously agent-tool-only!)
-    if manifest.files and time.monotonic() < deadline:
-        t0 = time.monotonic()
+        eng_dl = _engine_deadline(6)
+        contract_obs = 0
+        attempted = 0
+        completed = 0
+        status = "COMPLETED"
+        err_msg = None
         try:
-            sem_program = build_semantic_program(manifest, repo_dir=str(root))
+            for path, (sref, raw) in prod_py_items:
+                check_stop_requested()
+                if time.monotonic() >= eng_dl:
+                    status = "PARTIAL" if completed > 0 else "BUDGET_EXHAUSTED"
+                    break
+                attempted += 1
+                proofs, disps = attested_contract_analysis(raw, sref, revision)
+                completed += 1
+                deeply_analyzed_files_set.add(path)
+                for d in disps:
+                    disproved_sites.add((d.code, path, d.line))
+                    disprovals_list.append({
+                        "code": d.code,
+                        "path": path,
+                        "line": d.line,
+                        "function": d.function,
+                        "assumption": d.assumption,
+                    })
+                for p in proofs:
+                    cert_payload = {
+                        **(p.certificate if isinstance(p.certificate, dict) else {"explanation": str(p.certificate)}),
+                        "kind": (p.certificate or {}).get("kind") if isinstance(p.certificate, dict) else "ATTESTED_CONTRACT_PROOF",
+                        "revision": revision,
+                        "path": path,
+                        "sha256": sref.sha256,
+                        "blob": sref.blob,
+                    }
+                    if not cert_payload.get("kind"):
+                        cert_payload["kind"] = "ATTESTED_CONTRACT_PROOF"
+                    dec = admit_causal_conclusion(
+                        code=p.code,
+                        revision=revision,
+                        expected_revision=revision,
+                        path=path,
+                        start_line=p.line,
+                        end_line=p.line,
+                        symbol=p.function or path,
+                        blob=sref.blob,
+                        sha256=sref.sha256,
+                        source_bytes=raw,
+                        repository_url=repo_url,
+                        expected_repository_url=repo_url,
+                        tenant_id=tenant_id,
+                        expected_tenant_id=tenant_id,
+                        semantic_outcome="CONTRACT_VIOLATED",
+                        behavioral_obligation=p.condition,
+                        triggering_state=cert_payload,
+                        baseline_failed=True,
+                        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+                        replay_executed=False,
+                        proof_certificate=cert_payload,
+                        claimed_evidence_class="SCOPED_MATHEMATICAL_PROOF",
+                        claimed_state="VERIFIED_STATIC_DEFECT",
+                        has_scoped_proof=True,
+                        disproved_sites=disproved_sites,
+                        remaining_assumptions=("Attested closed-world Python AST contract proof over pinned snapshot.",),
+                    )
+                    if not dec.admitted:
+                        continue
+                    contract_obs += 1
+                    verified_files_set.add(path)
+                    verified_contract_proofs.append({
+                        "code": p.code,
+                        "path": path,
+                        "line": p.line,
+                        "function": p.function,
+                        "condition": redact_secrets(p.condition),
+                        "evidence_class": dec.evidence_class.value,
+                        "content_verified": dec.content_verified,
+                        "symbol_verified": dec.symbol_verified,
+                        "certificate": cert_payload,
+                    })
+        except Exception as exc:
+            if type(exc).__name__ in {"CancelledError", "ExecutionStopRequested"}:
+                _record_engine(eng_name, status="CANCELLED", observations=contract_obs, files_attempted=attempted, files_completed=completed, duration_ms=(time.monotonic() - t0) * 1000)
+                raise
+            status = "FAILED"
+            err_msg = type(exc).__name__
+        _record_engine(eng_name, status=status, observations=contract_obs, files_attempted=attempted, files_completed=completed, duration_ms=(time.monotonic() - t0) * 1000, error=err_msg)
+
+    # 3. INVARIANT_DISCOVERY_ENGINE (deepresolve_invariants)
+    eng_name = "INVARIANT_DISCOVERY_ENGINE"
+    if eng_name not in active_engine_set:
+        _record_engine(eng_name, status="NOT_SCHEDULED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif not prod_py_items:
+        _record_engine(eng_name, status="NOT_APPLICABLE", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    else:
+        t0 = time.monotonic()
+        eng_dl = _engine_deadline(5)
+        inv_obs = 0
+        attempted = 0
+        completed = 0
+        status = "COMPLETED"
+        err_msg = None
+        try:
+            for path, (sref, raw) in prod_py_items:
+                check_stop_requested()
+                if time.monotonic() >= eng_dl:
+                    status = "PARTIAL" if completed > 0 else "BUDGET_EXHAUSTED"
+                    break
+                attempted += 1
+                invs = discover_invariant_defects(raw, sref, revision)
+                completed += 1
+                deeply_analyzed_files_set.add(path)
+                for inv in invs:
+                    key = (inv.code, path, inv.line)
+                    if key in seen_conclusions or key in disproved_sites:
+                        continue
+                    dec = admit_causal_conclusion(
+                        code=inv.code,
+                        revision=revision,
+                        expected_revision=revision,
+                        path=path,
+                        start_line=inv.line,
+                        end_line=inv.line,
+                        symbol=inv.function or path,
+                        blob=sref.blob,
+                        sha256=sref.sha256,
+                        source_bytes=raw,
+                        repository_url=repo_url,
+                        expected_repository_url=repo_url,
+                        tenant_id=tenant_id,
+                        expected_tenant_id=tenant_id,
+                        semantic_outcome="STATIC_OBSERVED",
+                        behavioral_obligation=inv.condition,
+                        triggering_state=inv.certificate,
+                        baseline_failed=True,
+                        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+                        replay_executed=False,
+                        claimed_state="CONDITIONAL",
+                        disproved_sites=disproved_sites,
+                        remaining_assumptions=("Bounded structural invariant analysis over pinned scan source.",),
+                    )
+                    if not dec.admitted:
+                        continue
+                    seen_conclusions.add(key)
+                    inv_obs += 1
+                    admitted_conclusions.append({
+                        "code": inv.code,
+                        "path": path,
+                        "line": inv.line,
+                        "root_cause_path": path,
+                        "root_cause_line": inv.line,
+                        "function": inv.function,
+                        "state": "CONDITIONAL",
+                        "evidence_class": dec.evidence_class.value,
+                        "symptom": redact_secrets(inv.condition),
+                        "violated_invariant": redact_secrets(inv.condition),
+                        "engine": eng_name,
+                        "content_verified": dec.content_verified,
+                        "symbol_verified": dec.symbol_verified,
+                    })
+        except Exception as exc:
+            if type(exc).__name__ in {"CancelledError", "ExecutionStopRequested"}:
+                _record_engine(eng_name, status="CANCELLED", observations=inv_obs, files_attempted=attempted, files_completed=completed, duration_ms=(time.monotonic() - t0) * 1000)
+                raise
+            status = "FAILED"
+            err_msg = type(exc).__name__
+        _record_engine(eng_name, status=status, observations=inv_obs, files_attempted=attempted, files_completed=completed, duration_ms=(time.monotonic() - t0) * 1000, error=err_msg)
+
+    # 4. COMPOSITIONAL_CAUSAL_ENGINE (causal_root_cause + state-machine + WP/nonlinear)
+    eng_name = "COMPOSITIONAL_CAUSAL_ENGINE"
+    if eng_name not in active_engine_set:
+        _record_engine(eng_name, status="NOT_SCHEDULED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif not py_modules:
+        _record_engine(eng_name, status="NOT_APPLICABLE", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif time.monotonic() >= deadline:
+        _record_engine(eng_name, status="BUDGET_EXHAUSTED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    else:
+        t0 = time.monotonic()
+        # Reserve fair headroom for downstream engines (cross-language, domain, security flows)
+        # so expensive compositional/WP passes never starve later engines.
+        rem_total = max(0.25, deadline - t0)
+        downstream_reserve = min(3.5, rem_total * 0.35)
+        comp_dl = t0 + max(0.25, rem_total - downstream_reserve)
+        obs = 0
+        status = "COMPLETED"
+        err_msg = None
+        try:
+            check_stop_requested()
+            ws_exps = analyze_workspace_causality(py_modules, deadline=comp_dl)
+            obs = _admit_explanations(ws_exps, eng_name)
+            deeply_analyzed_files_set.update(py_modules.keys())
+            if time.monotonic() >= comp_dl:
+                status = "PARTIAL"
+        except Exception as exc:
+            if type(exc).__name__ in {"CancelledError", "ExecutionStopRequested"}:
+                _record_engine(eng_name, status="CANCELLED", observations=obs, files_attempted=len(py_modules), files_completed=0, duration_ms=(time.monotonic() - t0) * 1000)
+                raise
+            status = "FAILED"
+            err_msg = type(exc).__name__
+        _record_engine(eng_name, status=status, observations=obs, files_attempted=len(py_modules), files_completed=len(py_modules) if status in {"COMPLETED", "PARTIAL"} else 0, duration_ms=(time.monotonic() - t0) * 1000, error=err_msg)
+
+    # 5. CROSS_LANGUAGE_CONTRACT_ENGINE (Python <-> JS/TS API contract analysis)
+    eng_name = "CROSS_LANGUAGE_CONTRACT_ENGINE"
+    if eng_name not in active_engine_set:
+        _record_engine(eng_name, status="NOT_SCHEDULED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif not (py_modules and js_sources):
+        _record_engine(eng_name, status="NOT_APPLICABLE", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif time.monotonic() >= deadline:
+        _record_engine(eng_name, status="BUDGET_EXHAUSTED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    else:
+        t0 = time.monotonic()
+        obs = 0
+        status = "COMPLETED"
+        err_msg = None
+        total_pair_files = len(py_modules) + len(js_sources)
+        try:
+            check_stop_requested()
+            cross_exps, _ = analyze_cross_language_contracts(py_modules, js_sources)
+            obs = _admit_explanations(cross_exps, eng_name)
+            deeply_analyzed_files_set.update(js_sources.keys())
+        except Exception as exc:
+            if type(exc).__name__ in {"CancelledError", "ExecutionStopRequested"}:
+                _record_engine(eng_name, status="CANCELLED", observations=obs, files_attempted=total_pair_files, files_completed=0, duration_ms=(time.monotonic() - t0) * 1000)
+                raise
+            status = "FAILED"
+            err_msg = type(exc).__name__
+        _record_engine(eng_name, status=status, observations=obs, files_attempted=total_pair_files, files_completed=total_pair_files if status == "COMPLETED" else 0, duration_ms=(time.monotonic() - t0) * 1000, error=err_msg)
+
+    # 6. DOMAIN_CONTRACT_ENGINE (fallback/enum divergence, silent invalid drops, unit mismatches)
+    eng_name = "DOMAIN_CONTRACT_ENGINE"
+    if eng_name not in active_engine_set:
+        _record_engine(eng_name, status="NOT_SCHEDULED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif not (py_modules or js_sources):
+        _record_engine(eng_name, status="NOT_APPLICABLE", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif time.monotonic() >= deadline:
+        _record_engine(eng_name, status="BUDGET_EXHAUSTED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    else:
+        t0 = time.monotonic()
+        obs = 0
+        status = "COMPLETED"
+        err_msg = None
+        total_dom_files = len(py_modules) + len(js_sources)
+        try:
+            check_stop_requested()
+            dom_exps = [
+                *analyze_fallback_and_enum_contracts(py_modules, js_sources),
+                *detect_silent_invalid_input_drops(py_modules, js_sources),
+                *(detect_unit_representation_mismatches(py_modules) if py_modules else ()),
+            ]
+            obs = _admit_explanations(dom_exps, eng_name)
+            deeply_analyzed_files_set.update(js_sources.keys())
+        except Exception as exc:
+            if type(exc).__name__ in {"CancelledError", "ExecutionStopRequested"}:
+                _record_engine(eng_name, status="CANCELLED", observations=obs, files_attempted=total_dom_files, files_completed=0, duration_ms=(time.monotonic() - t0) * 1000)
+                raise
+            status = "FAILED"
+            err_msg = type(exc).__name__
+        _record_engine(eng_name, status=status, observations=obs, files_attempted=total_dom_files, files_completed=total_dom_files if status == "COMPLETED" else 0, duration_ms=(time.monotonic() - t0) * 1000, error=err_msg)
+
+    # 7. SEMANTIC_SECURITY_FLOW_ENGINE (app.semantics) — real CodeChunk projection + fail-closed admission!
+    eng_name = "SEMANTIC_SECURITY_FLOW_ENGINE"
+    if eng_name not in active_engine_set:
+        _record_engine(eng_name, status="NOT_SCHEDULED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif not (py_sources_meta or js_sources):
+        _record_engine(eng_name, status="NOT_APPLICABLE", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif time.monotonic() >= deadline:
+        _record_engine(eng_name, status="BUDGET_EXHAUSTED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    else:
+        t0 = time.monotonic()
+        status = "COMPLETED"
+        err_msg = None
+        flow_files_attempted = 0
+        flow_files_completed = 0
+        try:
+            from app.indexing.schemas import ChunkSymbolKind, CodeChunk, content_hash as chunk_content_hash
+
+            check_stop_requested()
+            chunks: list[CodeChunk] = []
+            # Project attested Python functions/files & JS/TS files into bounded CodeChunks
+            for p_path, (p_ref, p_raw) in py_sources_meta.items():
+                flow_files_attempted += 1
+                p_text = p_raw.decode("utf-8", errors="replace")
+                p_lines = p_text.splitlines()
+                p_tree = py_modules.get(p_path)
+                fn_added = False
+                if p_tree is not None:
+                    for node in ast.walk(p_tree):
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            sl = max(1, int(getattr(node, "lineno", 1)))
+                            el = max(sl, int(getattr(node, "end_lineno", sl) or sl))
+                            snippet = "\n".join(p_lines[sl - 1:el])
+                            if not snippet.strip():
+                                continue
+                            chunks.append(CodeChunk(
+                                chunk_id=f"{p_path}:{node.name}:{sl}:{el}",
+                                commit_sha=revision,
+                                file_path=p_path,
+                                language="python",
+                                symbol=node.name,
+                                symbol_kind=ChunkSymbolKind.FUNCTION,
+                                start_line=sl,
+                                end_line=el,
+                                content=snippet,
+                                content_hash=chunk_content_hash(snippet),
+                            ))
+                            fn_added = True
+                            if len(chunks) >= 256:
+                                break
+                if not fn_added and p_text.strip() and len(chunks) < 256:
+                    chunks.append(CodeChunk(
+                        chunk_id=f"{p_path}:file:1:{p_ref.end}",
+                        commit_sha=revision,
+                        file_path=p_path,
+                        language="python",
+                        symbol=p_path.rsplit("/", 1)[-1],
+                        symbol_kind=ChunkSymbolKind.FILE,
+                        start_line=1,
+                        end_line=max(1, p_ref.end),
+                        content=p_text[:32768],
+                        content_hash=chunk_content_hash(p_text[:32768]),
+                    ))
+                flow_files_completed += 1
+                if len(chunks) >= 256:
+                    break
+            for j_path, (j_lang, j_raw) in js_sources.items():
+                if len(chunks) >= 256:
+                    break
+                flow_files_attempted += 1
+                j_ref = js_refs[j_path]
+                j_text = j_raw.decode("utf-8", errors="replace")
+                if j_text.strip():
+                    chunks.append(CodeChunk(
+                        chunk_id=f"{j_path}:file:1:{j_ref.end}",
+                        commit_sha=revision,
+                        file_path=j_path,
+                        language=j_lang,
+                        symbol=j_path.rsplit("/", 1)[-1],
+                        symbol_kind=ChunkSymbolKind.FILE,
+                        start_line=1,
+                        end_line=max(1, j_ref.end),
+                        content=j_text[:32768],
+                        content_hash=chunk_content_hash(j_text[:32768]),
+                    ))
+                flow_files_completed += 1
+
+            sem_program = build_semantic_program(manifest, chunks)
             flows = analyze_security_flows(sem_program, limits=FlowLimits())
             for fl in flows[:24]:
+                src_obj = getattr(fl, "source", None)
+                sink_obj = getattr(fl, "sink", None)
+                sink_file = str(getattr(sink_obj, "file_path", "") or "").replace("\\", "/")
+                sink_line = getattr(sink_obj, "start_line", None)
+                src_file = str(getattr(src_obj, "file_path", "") or "").replace("\\", "/")
+                src_line = getattr(src_obj, "start_line", None)
+                sink_kind = str(getattr(sink_obj, "sink_kind", "") or "SECURITY_SINK")
+                src_kind = str(getattr(src_obj, "source_kind", "") or "UNTRUSTED_SOURCE")
+                sanitized = bool(getattr(fl, "sanitizers", None))
+                if not sink_file or not isinstance(sink_line, int) or sink_line < 1:
+                    continue
+                if sink_file in raw_by_path:
+                    _, raw_sink, sink_ref = raw_by_path[sink_file]
+                else:
+                    cand_sink = (root / sink_file).resolve()
+                    if not cand_sink.is_relative_to(root) or not cand_sink.is_file():
+                        continue
+                    try:
+                        raw_sink = cand_sink.read_bytes()
+                    except OSError:
+                        continue
+                    s_blob = hashlib.sha1(b"blob " + str(len(raw_sink)).encode() + b"\0" + raw_sink).hexdigest()
+                    s_sha = hashlib.sha256(raw_sink).hexdigest()
+                    sink_ref = SourceReference(
+                        path=sink_file, language="unknown", start=1,
+                        end=max(1, len(raw_sink.decode("utf-8", errors="replace").splitlines())),
+                        blob=s_blob, sha256=s_sha, projection="scan-semantic-flow",
+                    )
+                dec = admit_causal_conclusion(
+                    code=f"SEMANTIC_FLOW_{sink_kind.upper()}",
+                    revision=revision,
+                    expected_revision=revision,
+                    path=sink_file,
+                    start_line=sink_line,
+                    end_line=sink_line,
+                    symbol=sink_file,
+                    blob=sink_ref.blob,
+                    sha256=sink_ref.sha256,
+                    source_bytes=raw_sink,
+                    repository_url=repo_url,
+                    expected_repository_url=repo_url,
+                    tenant_id=tenant_id,
+                    expected_tenant_id=tenant_id,
+                    semantic_outcome="FLOW_OBSERVED",
+                    behavioral_obligation=f"Untrusted flow from {src_kind} must be sanitized before reaching {sink_kind}.",
+                    triggering_state={"source_kind": src_kind, "source_file": src_file, "source_line": src_line, "sink_kind": sink_kind},
+                    baseline_failed=not sanitized,
+                    verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+                    replay_executed=False,
+                    claimed_state="CONDITIONAL",
+                    disproved_sites=disproved_sites,
+                    remaining_assumptions=("Bounded interprocedural taint/security flow analysis over manifest scope.",),
+                )
+                if not dec.admitted:
+                    continue
                 semantic_flows.append({
-                    "source_kind": getattr(fl, "source_kind", ""),
-                    "sink_kind": getattr(fl, "sink_kind", ""),
-                    "source_file": getattr(fl, "source_file", ""),
-                    "source_line": getattr(fl, "source_line", None),
-                    "sink_file": getattr(fl, "sink_file", ""),
-                    "sink_line": getattr(fl, "sink_line", None),
+                    "source_kind": src_kind,
+                    "sink_kind": sink_kind,
+                    "source_file": src_file,
+                    "source_line": src_line,
+                    "sink_file": sink_file,
+                    "sink_line": sink_line,
+                    "sink_name": str(getattr(sink_obj, "name", "") or ""),
                     "certainty": str(getattr(fl, "certainty", "")),
-                    "sanitized": bool(getattr(fl, "sanitized", False)),
+                    "sanitized": sanitized,
+                    "evidence_class": dec.evidence_class.value,
+                    "content_verified": dec.content_verified,
                 })
-            engines_executed["SEMANTIC_SECURITY_FLOW_ENGINE"] = len(semantic_flows)
-        except Exception:
-            engines_executed["SEMANTIC_SECURITY_FLOW_ENGINE"] = 0
-        engine_timings_ms["SEMANTIC_SECURITY_FLOW_ENGINE"] = round((time.monotonic() - t0) * 1000, 2)
+        except Exception as exc:
+            if type(exc).__name__ in {"CancelledError", "ExecutionStopRequested"}:
+                _record_engine(eng_name, status="CANCELLED", observations=len(semantic_flows), files_attempted=flow_files_attempted, files_completed=flow_files_completed, duration_ms=(time.monotonic() - t0) * 1000)
+                raise
+            status = "FAILED"
+            err_msg = type(exc).__name__
+        _record_engine(eng_name, status=status, observations=len(semantic_flows), files_attempted=flow_files_attempted, files_completed=flow_files_completed, duration_ms=(time.monotonic() - t0) * 1000, error=err_msg)
+
+    # Real semantic completeness metrics (NEVER conflated with scan lifecycle COMPLETED!)
+    deeply_analyzed_count = len(deeply_analyzed_files_set)
+    pending_files = max(0, eligible_source_files - deeply_analyzed_count - failed_files)
+    any_engine_incomplete = any(
+        es["status"] in {"PARTIAL", "FAILED", "BUDGET_EXHAUSTED", "CANCELLED"}
+        for es in engine_statuses.values()
+    )
+    if eligible_source_files == 0:
+        completeness_status = "NOT_APPLICABLE"
+        cov_ratio: float | None = None
+    elif pending_files == 0 and failed_files == 0 and not any_engine_incomplete and not getattr(manifest, "truncated", False):
+        completeness_status = "COMPLETE"
+        cov_ratio = 1.0
+    elif deeply_analyzed_count > 0:
+        completeness_status = "PARTIAL"
+        cov_ratio = round(deeply_analyzed_count / eligible_source_files, 4)
+    else:
+        completeness_status = "LIMITED"
+        cov_ratio = 0.0
+
+    semantic_coverage = {
+        "eligible_source_files": eligible_source_files,
+        "screened_files": len(summaries),
+        "parsed_files": parsed_files,
+        "modeled_files": len(py_modules) + len(js_sources),
+        "deeply_analyzed_files": deeply_analyzed_count,
+        "verified_files": len(verified_files_set),
+        "unsupported_files": unsupported_files,
+        "failed_files": failed_files,
+        "pending_files": pending_files,
+        "semantic_coverage_ratio": cov_ratio,
+        "semantic_completeness_status": completeness_status,
+        "cross_partner_links": sum(len(v) for v in cross_partners.values()),
+    }
 
     total_ms = round((time.monotonic() - started_all) * 1000, 2)
     return {
         "revision": revision,
-        "files_screened": len(screened_items),
-        "files_analyzed": len(selected),
+        "repository_url": repo_url,
+        "files_screened": len(summaries),
+        "files_analyzed": len(selected_paths),
         "engines_executed": engines_executed,
+        "engine_statuses": engine_statuses,
         "engine_timings_ms": engine_timings_ms,
+        "semantic_coverage": semantic_coverage,
         "total_duration_ms": total_ms,
         "admitted_conclusions": admitted_conclusions[:48],
         "verified_contract_proofs": verified_contract_proofs[:32],
         "disprovals": disprovals_list[:48],
         "semantic_flows": semantic_flows[:24],
         "disproved_sites_count": len(disproved_sites),
-        "limitations": limitations,
+        "limitations": list(dict.fromkeys(limitations)),
         "llm_used": False,
     }
 

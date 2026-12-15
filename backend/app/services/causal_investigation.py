@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import copy
 import logging
 import re
+import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
@@ -17,7 +19,11 @@ from sqlalchemy.exc import DBAPIError, PendingRollbackError
 
 from app.agent_runtime.causal_root_cause import analyze_workspace_causality
 from app.agent_runtime.cross_language_contracts import analyze_cross_language_contracts
-from app.agent_runtime.evidence_authority import EvidenceClass, admit_causal_conclusion
+from app.agent_runtime.evidence_authority import (
+    EvidenceClass,
+    admit_causal_conclusion,
+    normalize_repository_identity,
+)
 from app.agent_runtime.domain_contracts import (
     analyze_fallback_and_enum_contracts,
     detect_silent_invalid_input_drops,
@@ -115,64 +121,194 @@ _EVIDENCE_RANK = {"VERIFIED_STATIC_DEFECT": 0, "CONDITIONAL": 1, "UNRESOLVED": 2
 _DISPOSITION_RANK = {"VERIFIED": 0, "DISPROVED": 0, "CONDITIONAL": 1, "UNRESOLVED": 2}
 AUTHORITY_ERRORS = (DBAPIError, PendingRollbackError, InventoryBound, SnapshotError, OSError, ValueError, KeyError, TypeError)
 
-# Revision-bound cross-batch & cross-engine compositional fact store (keyed strictly by (snapshot, revision))
+# Revision-, tenant-, repository-, engine-version-, and policy-bound fact store.
+# Never shares facts across tenants, repositories, engine versions, or analysis policies;
+# uses monotonic evidence merge so partial batches cannot downgrade or overwrite stronger evidence.
 _MAX_REVISION_FACT_ENTRIES = 64
-_REVISION_FACT_STORE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_SEMANTIC_ENGINE_VERSION = "2026.12.hardened.v2"
+_FACT_STORE_LOCK = threading.RLock()
+_REVISION_FACT_STORE: OrderedDict[tuple[str, str, str, str, str, str], dict[str, Any]] = OrderedDict()
+
+_EVIDENCE_STRENGTH_RANK = {
+    "SCOPED_MATHEMATICAL_PROOF": 5,
+    "VERIFIED_STATIC_DEFECT": 5,
+    "SOURCE_BOUND_CONCRETE_WITNESS": 4,
+    "ABSTRACT_OPERATIONAL_MODEL": 3,
+    "STATIC_STRUCTURAL_OBSERVATION": 2,
+    "CONDITIONAL_HYPOTHESIS": 1,
+    "CONDITIONAL": 1,
+    "UNRESOLVED_EVIDENCE": 0,
+    "UNRESOLVED": 0,
+}
 
 
-def record_revision_facts(snapshot: str, revision: str, facts: dict[str, Any]) -> None:
-    """Persist verified compositional/screening facts strictly scoped to `(snapshot, revision)`."""
+def _fact_store_key(
+    snapshot: str,
+    revision: str,
+    *,
+    tenant_id: str | None = None,
+    repository_url: str | None = None,
+    engine_version: str | None = None,
+    policy_digest: str | None = None,
+) -> tuple[str, str, str, str, str, str]:
+    return (
+        str(tenant_id or "__legacy_local__").strip(),
+        normalize_repository_identity(repository_url),
+        str(snapshot).strip(),
+        str(revision).strip(),
+        str(engine_version or _SEMANTIC_ENGINE_VERSION).strip(),
+        str(policy_digest or "default").strip(),
+    )
+
+
+def _conclusion_strength(item: dict[str, Any]) -> int:
+    ev = str(item.get("evidence_class") or "").upper()
+    st = str(item.get("state") or "").upper()
+    return max(_EVIDENCE_STRENGTH_RANK.get(ev, 0), _EVIDENCE_STRENGTH_RANK.get(st, 0))
+
+
+def record_revision_facts(
+    snapshot: str,
+    revision: str,
+    facts: dict[str, Any],
+    *,
+    tenant_id: str | None = None,
+    repository_url: str | None = None,
+    engine_version: str | None = None,
+    policy_digest: str | None = None,
+) -> None:
+    """Persist verified compositional/screening facts strictly scoped to
+    `(tenant_id, repository_url, snapshot, revision, engine_version, policy_digest)`."""
     if not snapshot or not revision or not isinstance(facts, dict):
         return
-    key = (snapshot, revision)
-    existing = _REVISION_FACT_STORE.get(key)
-    if existing is None:
-        merged: dict[str, Any] = {
-            "screen_summaries": {},
-            "cross_partners": {},
-            "py_modules_meta": {},
-            "scan_causal_conclusions": [],
-            "scan_semantic_flows": [],
-            "disproved_sites": set(),
-        }
-    else:
-        _REVISION_FACT_STORE.move_to_end(key)
-        merged = existing
+    key = _fact_store_key(
+        snapshot,
+        revision,
+        tenant_id=tenant_id,
+        repository_url=repository_url,
+        engine_version=engine_version,
+        policy_digest=policy_digest,
+    )
+    with _FACT_STORE_LOCK:
+        existing = _REVISION_FACT_STORE.get(key)
+        if existing is None:
+            merged: dict[str, Any] = {
+                "tenant_id": key[0],
+                "repository_url": key[1],
+                "snapshot": key[2],
+                "revision": key[3],
+                "engine_version": key[4],
+                "policy_digest": key[5],
+                "screen_summaries": {},
+                "cross_partners": {},
+                "py_modules_meta": {},
+                "scan_causal_conclusions": [],
+                "scan_semantic_flows": [],
+                "disproved_sites": set(),
+            }
+        else:
+            _REVISION_FACT_STORE.move_to_end(key)
+            merged = existing
 
-    if isinstance(facts.get("screen_summaries"), dict):
-        merged["screen_summaries"].update(facts["screen_summaries"])
-    if isinstance(facts.get("cross_partners"), dict):
-        for p, pset in facts["cross_partners"].items():
-            merged["cross_partners"].setdefault(p, set()).update(pset)
-    if isinstance(facts.get("py_modules_meta"), dict):
-        merged["py_modules_meta"].update(facts["py_modules_meta"])
-    if isinstance(facts.get("scan_causal_conclusions"), list):
-        seen_c = {(c.get("code"), c.get("path"), c.get("line")) for c in merged["scan_causal_conclusions"] if isinstance(c, dict)}
-        for item in facts["scan_causal_conclusions"]:
-            if isinstance(item, dict):
+        if isinstance(facts.get("screen_summaries"), dict):
+            merged["screen_summaries"].update(copy.deepcopy(facts["screen_summaries"]))
+        if isinstance(facts.get("cross_partners"), dict):
+            for p, pset in facts["cross_partners"].items():
+                merged["cross_partners"].setdefault(str(p), set()).update(str(x) for x in pset)
+        if isinstance(facts.get("py_modules_meta"), dict):
+            merged["py_modules_meta"].update(copy.deepcopy(facts["py_modules_meta"]))
+        if isinstance(facts.get("scan_causal_conclusions"), list):
+            by_key: dict[tuple[Any, Any, Any], dict[str, Any]] = {
+                (c.get("code"), c.get("path"), c.get("line")): c
+                for c in merged["scan_causal_conclusions"]
+                if isinstance(c, dict)
+            }
+            for item in facts["scan_causal_conclusions"]:
+                if not isinstance(item, dict):
+                    continue
                 ck = (item.get("code"), item.get("path"), item.get("line"))
-                if ck not in seen_c:
-                    seen_c.add(ck)
-                    merged["scan_causal_conclusions"].append(item)
-    if isinstance(facts.get("scan_semantic_flows"), list):
-        merged["scan_semantic_flows"] = list(facts["scan_semantic_flows"])[:32]
-    if isinstance(facts.get("disproved_sites"), (set, list, tuple)):
-        merged["disproved_sites"].update(facts["disproved_sites"])
+                prev = by_key.get(ck)
+                # Monotonic merge: never let a weaker/partial observation replace stronger evidence!
+                if prev is None or _conclusion_strength(item) > _conclusion_strength(prev):
+                    by_key[ck] = copy.deepcopy(item)
+            merged["scan_causal_conclusions"] = list(by_key.values())
+        if isinstance(facts.get("scan_semantic_flows"), list) and facts["scan_semantic_flows"]:
+            # Monotonic merge: never let an empty partial batch overwrite existing flows!
+            seen_fl = {
+                (f.get("source_file"), f.get("source_line"), f.get("sink_file"), f.get("sink_line"), f.get("sink_kind"))
+                for f in merged["scan_semantic_flows"]
+                if isinstance(f, dict)
+            }
+            for fl in facts["scan_semantic_flows"]:
+                if not isinstance(fl, dict):
+                    continue
+                fk = (fl.get("source_file"), fl.get("source_line"), fl.get("sink_file"), fl.get("sink_line"), fl.get("sink_kind"))
+                if fk not in seen_fl:
+                    seen_fl.add(fk)
+                    merged["scan_semantic_flows"].append(copy.deepcopy(fl))
+            merged["scan_semantic_flows"] = merged["scan_semantic_flows"][:32]
+        if isinstance(facts.get("disproved_sites"), (set, list, tuple)):
+            for d in facts["disproved_sites"]:
+                if isinstance(d, (tuple, list)) and len(d) == 3:
+                    merged["disproved_sites"].add((str(d[0]), str(d[1]), int(d[2])))
 
-    _REVISION_FACT_STORE[key] = merged
-    while len(_REVISION_FACT_STORE) > _MAX_REVISION_FACT_ENTRIES:
-        _REVISION_FACT_STORE.popitem(last=False)
+        _REVISION_FACT_STORE[key] = merged
+        while len(_REVISION_FACT_STORE) > _MAX_REVISION_FACT_ENTRIES:
+            _REVISION_FACT_STORE.popitem(last=False)
 
 
-def get_revision_facts(snapshot: str, revision: str) -> dict[str, Any]:
-    """Read revision-bound compositional facts; returns empty dict on revision/snapshot mismatch."""
+def get_revision_facts(
+    snapshot: str,
+    revision: str,
+    *,
+    tenant_id: str | None = None,
+    repository_url: str | None = None,
+    engine_version: str | None = None,
+    policy_digest: str | None = None,
+) -> dict[str, Any]:
+    """Read an isolated deep copy of revision-bound facts; returns empty dict on any boundary mismatch."""
     if not snapshot or not revision:
         return {}
-    entry = _REVISION_FACT_STORE.get((snapshot, revision))
-    if entry is None:
-        return {}
-    _REVISION_FACT_STORE.move_to_end((snapshot, revision))
-    return entry
+    key = _fact_store_key(
+        snapshot,
+        revision,
+        tenant_id=tenant_id,
+        repository_url=repository_url,
+        engine_version=engine_version,
+        policy_digest=policy_digest,
+    )
+    with _FACT_STORE_LOCK:
+        entry = _REVISION_FACT_STORE.get(key)
+        if entry is None:
+            return {}
+        _REVISION_FACT_STORE.move_to_end(key)
+        return copy.deepcopy(entry)
+
+
+def invalidate_revision_facts(
+    *,
+    tenant_id: str | None = None,
+    repository_url: str | None = None,
+    snapshot: str | None = None,
+    revision: str | None = None,
+) -> int:
+    """Remove all cached revision facts matching the supplied boundary filters."""
+    norm_repo = normalize_repository_identity(repository_url) if repository_url is not None else None
+    norm_tenant = str(tenant_id).strip() if tenant_id is not None else None
+    removed = 0
+    with _FACT_STORE_LOCK:
+        for k in list(_REVISION_FACT_STORE.keys()):
+            if norm_tenant is not None and k[0] != norm_tenant:
+                continue
+            if norm_repo is not None and k[1] != norm_repo:
+                continue
+            if snapshot is not None and k[2] != str(snapshot).strip():
+                continue
+            if revision is not None and k[3] != str(revision).strip():
+                continue
+            del _REVISION_FACT_STORE[k]
+            removed += 1
+    return removed
 
 
 class EngineResult(BaseModel):
@@ -934,6 +1070,8 @@ def _eligible_entries(index, db, scan, target, report):
                 "screen_summaries": {s.path: {"risk_score": s.risk_score, "signals": list(s.signals), "py_fn": list(s.py_function_summaries)} for s in screen_summaries},
                 "cross_partners": cross_partners,
             },
+            tenant_id=str(getattr(scan, "owner_user_id", None) or "legacy-local"),
+            repository_url=getattr(scan, "repository_url", None),
         )
     report.engines.append(EngineResult(
         engine="REPO_WIDE_SEMANTIC_SCREENER", status="EXECUTED", observations=high_risk_count,
@@ -1190,25 +1328,54 @@ def _collect_guard_proofs(report, verified, load, exists, deadline):
     return importers
 
 
-def _collect_compositional_causality(report, verified, deadline):
-    """Run compositional semantic, invariant, and verified counterfactual causal analysis over verified Python modules.
+def _collect_compositional_causality(
+    report,
+    verified,
+    deadline,
+    *,
+    tenant_id: str | None = None,
+    repository_url: str | None = None,
+):
+    """Run compositional semantic, invariant, and verified counterfactual causal analysis over verified Python and JS/TS modules.
 
-    Strictly fail-closed: emits CONDITIONAL hypotheses (never inflates VERIFIED_STATIC_DEFECT
-    without an independently attested contract certificate) and attaches structured 7-part
-    causal explanations + minimal remediation scopes (no replacement code).
+    Strictly fail-closed: gates EVERY conclusion across all 4 engines (invariants,
+    compositional causality, cross-language contracts, and domain contracts) through
+    unified `admit_causal_conclusion(...)` bound to acquired source bytes, repository,
+    tenant, and verified replay witnesses.
     """
     from app.services.minimal_remediation import build_minimal_remediation
 
     parsed_modules: dict[str, ast.Module] = {}
     js_sources: dict[str, tuple[str, bytes]] = {}
+    known_paths = set(verified.keys())
     existing_sites = {(h.code, h.location.path, h.location.start) for h in report.hypotheses}
     assessed_sites = {(a.path, a.line) for a in report.candidate_assessments if a.disposition in {"VERIFIED", "CONDITIONAL", "DISPROVED"}}
     proven_sites = {(h.location.path, h.location.start) for h in report.hypotheses if h.state == "VERIFIED_STATIC_DEFECT"}
     disproved_sites = {(d.code, d.location.path, d.location.start) for d in report.disprovals}
-    prior_facts = get_revision_facts(report.snapshot or "", report.revision)
+    prior_facts = get_revision_facts(
+        report.snapshot or "",
+        report.revision,
+        tenant_id=tenant_id,
+        repository_url=repository_url,
+    )
     if isinstance(prior_facts.get("disproved_sites"), set):
         disproved_sites |= prior_facts["disproved_sites"]
     added = 0
+
+    def _build_replay_witness(exp: Any, cf_meta: Any) -> dict[str, Any] | None:
+        if not isinstance(cf_meta, dict) or cf_meta.get("replay_executed") is not True:
+            return None
+        w: dict[str, Any] = {}
+        if isinstance(exp.triggering_condition, dict):
+            w.update(exp.triggering_condition)
+        for k in ("inputs", "witness_inputs", "trace", "steps", "sequence", "baseline_outcome",
+                  "exception_type", "violated_assertion", "concrete_values", "counterexample",
+                  "failing_sequence", "rounded_total", "exact_total", "stale_read", "mismatched_fields"):
+            if k in cf_meta and cf_meta[k] is not None:
+                w[k] = cf_meta[k]
+        if not w and cf_meta.get("baseline_failed") is True:
+            w["baseline_outcome"] = str(cf_meta.get("summary") or exp.observable_symptom or "FAILED")
+        return w or None
 
     for path, (source, raw) in list(verified.items()):
         if source.language in {"javascript", "typescript", "tsx"}:
@@ -1225,12 +1392,10 @@ def _collect_compositional_causality(report, verified, deadline):
             continue
         parsed_modules[path] = tree
 
-        # Per-file structural invariant defects (contradictory guards, duplicate elif, unconditional recursion, mutable defaults)
+        # Per-file structural invariant defects
         for inv in discover_invariant_defects(raw, source, report.revision):
             if (inv.code, source.path, inv.line) in existing_sites or (source.path, inv.line) in proven_sites:
                 continue
-            existing_sites.add((inv.code, source.path, inv.line))
-            # Never inflate CONDITIONAL hypotheses into VERIFIED_STATIC_DEFECT remediation authority!
             remediation = build_minimal_remediation(
                 code=inv.code, state="CONDITIONAL", path=source.path,
                 line=inv.line, function=inv.function, condition=inv.condition,
@@ -1246,7 +1411,12 @@ def _collect_compositional_causality(report, verified, deadline):
                 symbol=inv.function or source.path,
                 blob=source.blob,
                 sha256=source.sha256,
-                semantic_outcome="RETURNED",
+                source_bytes=raw,
+                repository_url=repository_url,
+                expected_repository_url=repository_url,
+                tenant_id=tenant_id,
+                expected_tenant_id=tenant_id,
+                semantic_outcome="STATIC_OBSERVED",
                 behavioral_obligation=inv.condition,
                 triggering_state=inv.certificate,
                 baseline_failed=True,
@@ -1259,6 +1429,7 @@ def _collect_compositional_causality(report, verified, deadline):
             )
             if not admission.admitted:
                 continue
+            existing_sites.add((inv.code, source.path, inv.line))
             report.hypotheses.append(Hypothesis(
                 code=inv.code,
                 location=source.model_copy(update={"start": inv.line, "end": inv.line, "symbol": inv.function}),
@@ -1290,17 +1461,20 @@ def _collect_compositional_causality(report, verified, deadline):
                 continue
             if (exp.defect_code, fpath, fline) in disproved_sites:
                 continue
-            source = verified[fpath][0]
+            source, raw_src = verified[fpath]
             if not 1 <= fline <= source.end:
                 continue
-            existing_sites.add((exp.defect_code, fpath, fline))
             func = redact_secrets(str(exp.failure_location.get("function") or "")[:128]) or None
             dep_lines = sorted({
                 int(step["line"]) for step in exp.propagation_chain
                 if step.get("path") == fpath and isinstance(step.get("line"), int) and step["line"] != fline
             })
+            dep_paths = sorted({
+                str(step.get("path"))
+                for step in (exp.propagation_chain or ())
+                if isinstance(step, dict) and isinstance(step.get("path"), str) and step.get("path")
+            })
             exp_dict = exp.to_dict()
-            # Keep remediation authority strictly aligned with hypothesis state (`CONDITIONAL`, never inflated).
             remediation = build_minimal_remediation(
                 code=exp.defect_code,
                 state="CONDITIONAL",
@@ -1328,12 +1502,20 @@ def _collect_compositional_causality(report, verified, deadline):
                 symbol=func or str(exp.root_cause.get("function") or fpath),
                 blob=source.blob,
                 sha256=source.sha256,
-                semantic_outcome="RETURNED",
+                source_bytes=raw_src,
+                repository_url=repository_url,
+                expected_repository_url=repository_url,
+                tenant_id=tenant_id,
+                expected_tenant_id=tenant_id,
+                dependency_bindings=dep_paths or None,
+                known_paths=known_paths,
+                semantic_outcome="INVARIANT_VIOLATED" if cf_replayed else "ABSTRACT_VIOLATED",
                 behavioral_obligation=exp.violated_invariant or exp.observable_symptom,
                 triggering_state=exp.triggering_condition or exp.observable_symptom,
                 baseline_failed=bool(cf_base_failed),
                 verification_tier=cf_tier,
                 replay_executed=cf_replayed,
+                replay_witness=_build_replay_witness(exp, cf_meta),
                 claimed_state="CONDITIONAL",
                 claimed_remediation_status=remediation.get("status"),
                 disproved_sites=disproved_sites,
@@ -1341,6 +1523,7 @@ def _collect_compositional_causality(report, verified, deadline):
             )
             if not admission.admitted:
                 continue
+            existing_sites.add((exp.defect_code, fpath, fline))
             summary_cond = (
                 f"{exp.observable_symptom}: {exp.violated_invariant} "
                 f"Root cause at `{rpath}:{exp.root_cause.get('function')}` line {rline} "
@@ -1387,12 +1570,11 @@ def _collect_compositional_causality(report, verified, deadline):
             rline = int(exp.root_cause.get("line") or fline)
             if fpath not in verified:
                 continue
-            if (exp.defect_code, fpath, fline) in existing_sites:
+            if (exp.defect_code, fpath, fline) in existing_sites or (exp.defect_code, fpath, fline) in disproved_sites:
                 continue
-            source = verified[fpath][0]
+            source, raw_src = verified[fpath]
             if not 1 <= fline <= source.end:
                 continue
-            existing_sites.add((exp.defect_code, fpath, fline))
             func = redact_secrets(str(exp.failure_location.get("function") or "")[:128]) or None
             remediation = build_minimal_remediation(
                 code=exp.defect_code, state="CONDITIONAL", path=rpath, line=rline,
@@ -1400,6 +1582,44 @@ def _collect_compositional_causality(report, verified, deadline):
                 condition=exp.violated_invariant, dependency_lines=[],
                 witness=exp.triggering_condition,
             ).to_dict()
+            cf_meta = exp.root_cause.get("counterfactual") if isinstance(exp.root_cause, dict) else {}
+            cf_tier = str(cf_meta.get("verification_tier") or "OPERATIONAL_MODEL_ORACLE") if isinstance(cf_meta, dict) else "OPERATIONAL_MODEL_ORACLE"
+            cf_replayed = bool(isinstance(cf_meta, dict) and cf_meta.get("replay_executed") is True)
+            cf_base_failed = cf_meta.get("baseline_failed") if isinstance(cf_meta, dict) and "baseline_failed" in cf_meta else True
+            assumptions = list(exp.uncertainty_resolution_plan or ()) or [
+                "Bounded cross-language HTTP/schema contract analysis over verified snapshot files."
+            ]
+            admission = admit_causal_conclusion(
+                code=exp.defect_code,
+                revision=report.revision,
+                expected_revision=report.revision,
+                path=fpath,
+                start_line=fline,
+                end_line=fline,
+                symbol=func or str(exp.root_cause.get("function") or fpath),
+                blob=source.blob,
+                sha256=source.sha256,
+                source_bytes=raw_src,
+                repository_url=repository_url,
+                expected_repository_url=repository_url,
+                tenant_id=tenant_id,
+                expected_tenant_id=tenant_id,
+                known_paths=known_paths,
+                semantic_outcome="CONTRACT_VIOLATED",
+                behavioral_obligation=exp.violated_invariant or exp.observable_symptom,
+                triggering_state=exp.triggering_condition or exp.observable_symptom,
+                baseline_failed=bool(cf_base_failed),
+                verification_tier=cf_tier,
+                replay_executed=cf_replayed,
+                replay_witness=_build_replay_witness(exp, cf_meta),
+                claimed_state="CONDITIONAL",
+                claimed_remediation_status=remediation.get("status"),
+                disproved_sites=disproved_sites,
+                remaining_assumptions=assumptions,
+            )
+            if not admission.admitted:
+                continue
+            existing_sites.add((exp.defect_code, fpath, fline))
             summary_cond = (
                 f"{exp.observable_symptom}: {exp.violated_invariant} "
                 f"Root cause at `{rpath}` line {rline} ({exp.root_cause.get('causality_class')})."
@@ -1413,6 +1633,8 @@ def _collect_compositional_causality(report, verified, deadline):
                     **exp.triggering_condition,
                     "causal_explanation": exp.to_dict(),
                     "minimal_remediation": remediation,
+                    "evidence_class": admission.evidence_class.value,
+                    "authority_decision": admission.to_dict(),
                 },
             ))
             _record_candidate(report, fpath, fline, exp.defect_code, "CONDITIONAL", "CROSS_LANGUAGE_CONTRACT_MISMATCH",
@@ -1446,12 +1668,11 @@ def _collect_compositional_causality(report, verified, deadline):
             rline = int(exp.root_cause.get("line") or fline)
             if fpath not in verified:
                 continue
-            if (exp.defect_code, fpath, fline) in existing_sites:
+            if (exp.defect_code, fpath, fline) in existing_sites or (exp.defect_code, fpath, fline) in disproved_sites:
                 continue
-            source = verified[fpath][0]
+            source, raw_src = verified[fpath]
             if not 1 <= fline <= source.end:
                 continue
-            existing_sites.add((exp.defect_code, fpath, fline))
             func = redact_secrets(str(exp.failure_location.get("function") or "")[:128]) or None
             remediation = build_minimal_remediation(
                 code=exp.defect_code, state="CONDITIONAL", path=rpath, line=rline,
@@ -1459,6 +1680,44 @@ def _collect_compositional_causality(report, verified, deadline):
                 condition=exp.violated_invariant, dependency_lines=[],
                 witness=exp.triggering_condition,
             ).to_dict()
+            cf_meta = exp.root_cause.get("counterfactual") if isinstance(exp.root_cause, dict) else {}
+            cf_tier = str(cf_meta.get("verification_tier") or "OPERATIONAL_MODEL_ORACLE") if isinstance(cf_meta, dict) else "OPERATIONAL_MODEL_ORACLE"
+            cf_replayed = bool(isinstance(cf_meta, dict) and cf_meta.get("replay_executed") is True)
+            cf_base_failed = cf_meta.get("baseline_failed") if isinstance(cf_meta, dict) and "baseline_failed" in cf_meta else True
+            assumptions = list(exp.uncertainty_resolution_plan or ()) or [
+                "Bounded domain contract analysis over verified snapshot files."
+            ]
+            admission = admit_causal_conclusion(
+                code=exp.defect_code,
+                revision=report.revision,
+                expected_revision=report.revision,
+                path=fpath,
+                start_line=fline,
+                end_line=fline,
+                symbol=func or str(exp.root_cause.get("function") or fpath),
+                blob=source.blob,
+                sha256=source.sha256,
+                source_bytes=raw_src,
+                repository_url=repository_url,
+                expected_repository_url=repository_url,
+                tenant_id=tenant_id,
+                expected_tenant_id=tenant_id,
+                known_paths=known_paths,
+                semantic_outcome="CONTRACT_VIOLATED",
+                behavioral_obligation=exp.violated_invariant or exp.observable_symptom,
+                triggering_state=exp.triggering_condition or exp.observable_symptom,
+                baseline_failed=bool(cf_base_failed),
+                verification_tier=cf_tier,
+                replay_executed=cf_replayed,
+                replay_witness=_build_replay_witness(exp, cf_meta),
+                claimed_state="CONDITIONAL",
+                claimed_remediation_status=remediation.get("status"),
+                disproved_sites=disproved_sites,
+                remaining_assumptions=assumptions,
+            )
+            if not admission.admitted:
+                continue
+            existing_sites.add((exp.defect_code, fpath, fline))
             summary_cond = (
                 f"{exp.observable_symptom}: {exp.violated_invariant} "
                 f"Root cause at `{rpath}:{exp.root_cause.get('function') or 'module'}` line {rline} "
@@ -1473,14 +1732,11 @@ def _collect_compositional_causality(report, verified, deadline):
                     **exp.triggering_condition,
                     "causal_explanation": exp.to_dict(),
                     "minimal_remediation": remediation,
+                    "evidence_class": admission.evidence_class.value,
+                    "authority_decision": admission.to_dict(),
                 },
             ))
-            cf_meta = exp.root_cause.get("counterfactual") if isinstance(exp.root_cause, dict) else {}
-            replayed = bool(
-                isinstance(cf_meta, dict)
-                and cf_meta.get("replay_executed") is True
-                and cf_meta.get("verification_tier", "SOURCE_BOUND_REPLAY") == "SOURCE_BOUND_REPLAY"
-            )
+            replayed = admission.evidence_class == EvidenceClass.SOURCE_BOUND_CONCRETE_WITNESS
             stages = (
                 ("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "WITNESS_REPLAYED", "EVIDENCE_ADMITTED")
                 if replayed else
@@ -1606,12 +1862,20 @@ def investigate(db, scan, investigation_id: str, target: SourceTarget | None = N
                 stage = "guard_proof"
                 importers = _collect_guard_proofs(report, verified, load, exists, deadline)
                 stage = "compositional_causality"
-                _collect_compositional_causality(report, verified, deadline)
+                _collect_compositional_causality(
+                    report, verified, deadline,
+                    tenant_id=str(getattr(scan, "owner_user_id", None) or "legacy-local"),
+                    repository_url=getattr(scan, "repository_url", None),
+                )
                 stage = "dependency_slice"
                 _collect_python_slices(report, load, exists, deadline, importers)
             elif verified:
                 stage = "compositional_causality"
-                _collect_compositional_causality(report, verified, deadline)
+                _collect_compositional_causality(
+                    report, verified, deadline,
+                    tenant_id=str(getattr(scan, "owner_user_id", None) or "legacy-local"),
+                    repository_url=getattr(scan, "repository_url", None),
+                )
         stage = "dependency_lookup"
         _collect_dependencies(db, scan, report)
         stage = "snapshot_recheck"

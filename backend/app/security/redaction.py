@@ -31,6 +31,7 @@ _SECRET_PATTERNS = [
     (re.compile(r"\b(eyJ[a-zA-Z0-9_\-]{10,}\.eyJ[a-zA-Z0-9_\-]{10,}\.[a-zA-Z0-9_\-]{10,})\b"), r"[REDACTED_JWT]"),
     (re.compile(r"\b(cfut_[a-zA-Z0-9_\-]{16,})\b"), r"cfut_[REDACTED]"),
     (re.compile(r"\b(cohere_[a-zA-Z0-9_\-]{16,})\b"), r"cohere_[REDACTED]"),
+    (re.compile(r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b"), r"[REDACTED_AWS_KEY]"),
     (re.compile(r"(?i)\b(api[_-]?key|secret|password|auth[_-]?token)\s*[:=]\s*['\"][^\s'\"]{6,}['\"]"), r"\1='[REDACTED]'"),
 ]
 
@@ -40,10 +41,10 @@ _HOST_PATH_PATTERNS = [
 ]
 
 _SECRET_PREFILTER = re.compile(
-    r"(?i)bearer\s|sk-|gsk_|hf_|nvapi-|aiza|gh[psur]_|github_pat_|eyj|cfut_|cohere_|api[_-]?key|secret|password|auth[_-]?token"
+    r"(?i)bearer\s|sk-|gsk_|hf_|nvapi-|aiza|gh[psur]_|github_pat_|eyj|cfut_|cohere_|akia|asia|api[_-]?key|secret|password|auth[_-]?token"
 )
 _REDACT_PREFILTER = re.compile(
-    r"(?i)bearer\s|sk-|gsk_|hf_|nvapi-|aiza|gh[psur]_|github_pat_|eyj|cfut_|cohere_|api[_-]?key|secret|password|auth[_-]?token|:[\\/]users\\|/home/"
+    r"(?i)bearer\s|sk-|gsk_|hf_|nvapi-|aiza|gh[psur]_|github_pat_|eyj|cfut_|cohere_|akia|asia|api[_-]?key|secret|password|auth[_-]?token|:[\\/]users\\|/home/"
 )
 
 

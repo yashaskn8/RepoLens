@@ -1,28 +1,33 @@
 {
-  "corpus_version": "1.0.0",
-  "purpose": "Independent real-world hardening qualification corpus with strict split separation and leakage protection.",
+  "corpus_version": "2.0.0",
+  "purpose": "Controlled synthetic semantic-correctness, ablation, and regression harness. Explicitly distinguishes constructed synthetic test suites from real-world open-source repository evaluation.",
   "splits": {
     "dev": {
-      "role": "DEVELOPMENT",
+      "role": "SYNTHETIC_DEVELOPMENT",
+      "is_real_world_blind_holdout": false,
       "file": "dev/cases.json",
-      "description": "Development cases and negative controls used during engine hardening."
+      "description": "Constructed synthetic development cases and negative controls used during engine hardening."
     },
     "regression": {
       "role": "REGRESSION_TARGET",
+      "is_real_world_blind_holdout": false,
       "file": "regression/wealthgenie_manifest.json",
       "description": "WealthGenie pinned revision — STRICTLY a regression target, NEVER counted as blind discovery."
     },
     "validation": {
-      "role": "VALIDATION",
+      "role": "SYNTHETIC_VALIDATION",
+      "is_real_world_blind_holdout": false,
       "file": "validation/cases.json",
-      "description": "10 real-world documented historical defect patterns + 6 paired clean/fixed negative controls across Python and JS/TS."
+      "description": "10 constructed synthetic multi-file defect patterns + 6 paired clean/fixed negative controls across Python and JS/TS."
     },
-    "blind_holdout": {
-      "role": "BLIND_HOLDOUT",
+    "synthetic_adversarial": {
+      "legacy_key": "blind_holdout",
+      "role": "SYNTHETIC_ADVERSARIAL_SUITE",
+      "is_real_world_blind_holdout": false,
       "inputs_file": "blind_holdout/inputs.json",
       "ground_truth_file": "blind_holdout_ground_truth.json",
       "frozen": true,
-      "description": "8 independently authored unfamiliar multi-file repositories + 5 clean negative controls stripped of all answer metadata; evaluated once without tuning."
+      "description": "8 constructed synthetic multi-file adversarial programs + 5 clean controls with ground truth separated from discovery inputs. Explicitly NOT real-world repositories and NOT an unseen blind holdout after development inspection."
     }
   }
 }

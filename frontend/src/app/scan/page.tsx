@@ -104,6 +104,7 @@ function ScanWorkspaceContent() {
 
   const [repoUrl, setRepoUrl] = useState(searchParams.get('repo') || 'https://github.com/yashaskn8/RepoLens');
   const [branch, setBranch] = useState(searchParams.get('branch') || 'main');
+  const [commitSha, setCommitSha] = useState(searchParams.get('commit') || '');
   const [activeScan, setActiveScan] = useState<Scan | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -200,9 +201,11 @@ function ScanWorkspaceContent() {
     setIsSubmitting(true);
 
     try {
+      const trimmedSha = typeof commitSha === 'string' ? commitSha.trim() : '';
       const scanResult = await startScan({
         repository_url: repoUrl,
         branch: branch || 'main',
+        ...(trimmedSha ? { commit_sha: trimmedSha } : {}),
       });
       if (generation !== scanRequestGeneration.current) return;
       // Hold the lock until React renders the pending/running scan.
@@ -334,7 +337,7 @@ function ScanWorkspaceContent() {
                 </div>
               )}
 
-              <RepositoryScanFields repoUrl={repoUrl} onRepoUrlChange={setRepoUrl} branch={branch} onBranchChange={setBranch} disabled={isSubmitting || isScanning} />
+              <RepositoryScanFields repoUrl={repoUrl} onRepoUrlChange={setRepoUrl} branch={branch} onBranchChange={setBranch} commitSha={commitSha} onCommitShaChange={setCommitSha} disabled={isSubmitting || isScanning} />
 
               {/* Progressive Disclosure: Analysis Engines */}
               <div style={{ border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)', overflow: 'hidden' }}>

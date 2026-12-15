@@ -17,9 +17,13 @@ export interface RepositoryScanFormProps {
   errorMsg: string | null;
 }
 
-export type RepositoryScanFieldsProps = Pick<RepositoryScanFormProps, 'repoUrl' | 'onRepoUrlChange' | 'branch' | 'onBranchChange'> & { disabled?: boolean };
+export type RepositoryScanFieldsProps = Pick<RepositoryScanFormProps, 'repoUrl' | 'onRepoUrlChange' | 'branch' | 'onBranchChange'> & {
+  commitSha?: string;
+  onCommitShaChange?: (sha: string) => void;
+  disabled?: boolean;
+};
 
-export function RepositoryScanFields({ repoUrl, onRepoUrlChange, branch, onBranchChange, disabled }: RepositoryScanFieldsProps) {
+export function RepositoryScanFields({ repoUrl, onRepoUrlChange, branch, onBranchChange, commitSha, onCommitShaChange, disabled }: RepositoryScanFieldsProps) {
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: '1rem' }}>
       <Input label="Repository URL" aria-label="GitHub repository URL" required value={repoUrl}
@@ -27,6 +31,11 @@ export function RepositoryScanFields({ repoUrl, onRepoUrlChange, branch, onBranc
         placeholder="https://github.com/owner/repository" />
       <Input label="Branch (optional)" aria-label="Repository branch" value={branch}
         onChange={e => onBranchChange(e.target.value)} disabled={disabled} placeholder="main" />
+      {onCommitShaChange && (
+        <Input label="Commit SHA (optional)" aria-label="Pinned commit SHA" value={commitSha || ''}
+          onChange={e => onCommitShaChange(e.target.value)} disabled={disabled}
+          placeholder="40-hex SHA (optional)" />
+      )}
     </div>
   );
 }

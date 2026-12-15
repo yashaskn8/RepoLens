@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import ast
 import re
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 
 _MAX_CACHE_ENTRIES = 8192
+_SCREEN_CACHE_LOCK = threading.RLock()
 _SCREEN_CACHE: OrderedDict[tuple[str, str], "FileScreenSummary"] = OrderedDict()
 
 # Fast, domain-independent structural anomaly markers (zero repo-specific paths/rules)
@@ -203,14 +205,19 @@ def _screen_python_ast_signals(text: str) -> tuple[int, list[str], list[tuple[st
             # Summarize producer return shapes & consumer risky call-uses
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Return):
-                    if sub.value is None or (isinstance(sub.value, ast.Constant) and sub.value.value is None):
-                        fn_summaries.append((node.name, "RETURNS_NONE"))
-                    elif isinstance(sub.value, (ast.List, ast.Dict, ast.Set, ast.ListComp)) and not getattr(sub.value, "elts", [1]):
-                        fn_summaries.append((node.name, "RETURNS_EMPTY"))
-                    elif isinstance(sub.value, ast.ListComp):
-                        fn_summaries.append((node.name, "RETURNS_EMPTY"))
-                    elif isinstance(sub.value, ast.Constant) and sub.value.value == 0:
-                        fn_summaries.append((node.name, "RETURNS_ZERO"))
+                    ret_vals = [sub.value]
+                    while ret_vals:
+                        rv = ret_vals.pop()
+                        if isinstance(rv, ast.IfExp):
+                            ret_vals.extend((rv.body, rv.orelse))
+                        elif rv is None or (isinstance(rv, ast.Constant) and rv.value is None):
+                            fn_summaries.append((node.name, "RETURNS_NONE"))
+                        elif isinstance(rv, (ast.List, ast.Tuple, ast.Dict, ast.Set)) and not getattr(rv, "elts", getattr(rv, "keys", [])):
+                            fn_summaries.append((node.name, "RETURNS_EMPTY"))
+                        elif isinstance(rv, ast.ListComp):
+                            fn_summaries.append((node.name, "RETURNS_EMPTY"))
+                        elif isinstance(rv, ast.Constant) and rv.value == 0:
+                            fn_summaries.append((node.name, "RETURNS_ZERO"))
                 elif isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Div, ast.FloorDiv, ast.Mod)):
                     if isinstance(sub.right, ast.BinOp):
                         score += 85
@@ -263,10 +270,12 @@ def _screen_python_ast_signals(text: str) -> tuple[int, list[str], list[tuple[st
 def screen_source_bytes(path: str, language: str, blob_id: str, raw: bytes) -> FileScreenSummary:
     """Compute (or reuse cached) lightweight semantic screening summary for one pinned file."""
     cache_key = (blob_id, language)
-    cached = _SCREEN_CACHE.get(cache_key)
-    if cached is not None and cached.path == path:
-        _SCREEN_CACHE.move_to_end(cache_key)
-        return cached
+    if blob_id:
+        with _SCREEN_CACHE_LOCK:
+            cached = _SCREEN_CACHE.get(cache_key)
+            if cached is not None and cached.path == path:
+                _SCREEN_CACHE.move_to_end(cache_key)
+                return cached
 
     text = raw.decode("utf-8", errors="replace")
     is_non_prod = bool(_NON_PROD_PATH_RE.search(path))
@@ -381,62 +390,30 @@ def screen_source_bytes(path: str, language: str, blob_id: str, raw: bytes) -> F
         has_doctest=has_doctest,
         is_test_file=is_test_file,
     )
-    _SCREEN_CACHE[cache_key] = summary
-    if len(_SCREEN_CACHE) > _MAX_CACHE_ENTRIES:
-        _SCREEN_CACHE.popitem(last=False)
+    if blob_id:
+        with _SCREEN_CACHE_LOCK:
+            _SCREEN_CACHE[cache_key] = summary
+            _SCREEN_CACHE.move_to_end(cache_key)
+            while len(_SCREEN_CACHE) > _MAX_CACHE_ENTRIES:
+                _SCREEN_CACHE.popitem(last=False)
     return summary
 
 
-def screen_repository_inventory(
-    index,
-    entries: list[tuple[str, object, str]],  # (path, file_entry, language)
-    *,
-    max_file_bytes: int,
-    max_screen_files: int = 2400,
-    deadline: float | None = None,
-    check_stop=None,
+def link_screen_partners(
+    summaries: list[FileScreenSummary],
 ) -> tuple[list[FileScreenSummary], dict[str, set[str]]]:
-    """Screen all eligible repository blobs in O(N) and return ranked summaries + cross-boundary pairs.
-
-    Returns:
-      - summaries: all screened `FileScreenSummary` objects sorted by `(-risk_score, path)`
-      - cross_boundary_partners: mapping `path -> set[partner_paths]` linking callers and
-        providers sharing a normalized HTTP route path across Python and JS/TS!
-    """
-    import time
-
-    summaries: list[FileScreenSummary] = []
-    providers_by_ep: dict[str, list[str]] = {}
-    consumers_by_ep: dict[str, list[str]] = {}
-
-    for path, entry, language in entries[:max_screen_files]:
-        if check_stop is not None:
-            check_stop()
-        if deadline is not None and time.monotonic() >= deadline:
-            break
-        size_bytes = getattr(entry, "size_bytes", 0) or 0
-        if size_bytes <= 0 or size_bytes > max_file_bytes:
-            continue
-        blob_id = getattr(entry, "object_id", None) or ""
-        if not blob_id:
-            continue
-        try:
-            raw = index.inventory.read_object(blob_id, kind="blob", max_bytes=max_file_bytes)
-        except Exception:
-            continue
-        if not raw:
-            continue
-        summ = screen_source_bytes(path, language, blob_id, raw)
-        summaries.append(summ)
-        for ep in summ.api_endpoints_defined:
-            providers_by_ep.setdefault(ep, []).append(path)
-        for ep in summ.api_endpoints_called:
-            consumers_by_ep.setdefault(ep, []).append(path)
-
-    # Link cross-language HTTP pairs AND relative JS contract imports!
+    """Compute cross-language HTTP partners, Python cross-module producer/consumer
+    partners, and JS/TS relative contract partners over screened summaries."""
     import posixpath
 
-    all_paths = {s.path for s in summaries}
+    providers_by_ep: dict[str, list[str]] = {}
+    consumers_by_ep: dict[str, list[str]] = {}
+    for summ in summaries:
+        for ep in summ.api_endpoints_defined:
+            providers_by_ep.setdefault(ep, []).append(summ.path)
+        for ep in summ.api_endpoints_called:
+            consumers_by_ep.setdefault(ep, []).append(summ.path)
+
     partners: dict[str, set[str]] = {}
     boosted_paths: set[str] = set()
     for ep, callers in consumers_by_ep.items():
@@ -451,7 +428,6 @@ def screen_repository_inventory(
                     boosted_paths.add(c)
                     boosted_paths.add(p)
 
-    # Resolve Python cross-module producer/consumer pairs across ALL screened files (filename-agnostic!)
     py_producers_by_fn: dict[str, list[str]] = {}
     for s in summaries:
         if s.language != "python" or s.is_non_prod:
@@ -476,7 +452,6 @@ def screen_repository_inventory(
                         boosted_paths.add(s.path)
                         boosted_paths.add(prod_path)
 
-    # Resolve direct relative sibling imports ONLY to contract/validator/schema partners (never routine middleware)
     summary_by_path = {s.path: s for s in summaries}
     for s in summaries:
         if s.language == "python" or s.risk_score < 80 or s.is_non_prod:
@@ -507,9 +482,57 @@ def screen_repository_inventory(
                 api_endpoints_defined=s.api_endpoints_defined,
                 api_endpoints_called=s.api_endpoints_called,
                 is_non_prod=s.is_non_prod,
+                py_function_summaries=s.py_function_summaries,
+                has_stateful_class=s.has_stateful_class,
+                schema_names=s.schema_names,
+                has_doctest=s.has_doctest,
+                is_test_file=s.is_test_file,
             ))
         else:
             ranked.append(s)
 
     ranked.sort(key=lambda item: (-item.risk_score, item.path))
     return ranked, partners
+
+
+def screen_repository_inventory(
+    index,
+    entries: list[tuple[str, object, str]],  # (path, file_entry, language)
+    *,
+    max_file_bytes: int,
+    max_screen_files: int = 2400,
+    deadline: float | None = None,
+    check_stop=None,
+) -> tuple[list[FileScreenSummary], dict[str, set[str]]]:
+    """Screen all eligible repository blobs in O(N) and return ranked summaries + cross-boundary pairs.
+
+    Returns:
+      - summaries: all screened `FileScreenSummary` objects sorted by `(-risk_score, path)`
+      - cross_boundary_partners: mapping `path -> set[partner_paths]` linking callers and
+        providers sharing a normalized HTTP route path across Python and JS/TS!
+    """
+    import time
+
+    summaries: list[FileScreenSummary] = []
+
+    for path, entry, language in entries[:max_screen_files]:
+        if check_stop is not None:
+            check_stop()
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        size_bytes = getattr(entry, "size_bytes", 0) or 0
+        if size_bytes <= 0 or size_bytes > max_file_bytes:
+            continue
+        blob_id = getattr(entry, "object_id", None) or ""
+        if not blob_id:
+            continue
+        try:
+            raw = index.inventory.read_object(blob_id, kind="blob", max_bytes=max_file_bytes)
+        except Exception:
+            continue
+        if not raw:
+            continue
+        summ = screen_source_bytes(path, language, blob_id, raw)
+        summaries.append(summ)
+
+    return link_screen_partners(summaries)

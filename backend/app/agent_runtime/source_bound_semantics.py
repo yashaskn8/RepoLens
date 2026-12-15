@@ -1750,6 +1750,12 @@ class SafeASTExecutor:
                 outcome="UNSUPPORTED",
                 unsupported_reason=scls.unresolved_base_reason or f"class {cls_name} has unresolved base class",
             )
+        if scls.lookup_method("__new__") is not None:
+            return None, SourceBoundExecResult(
+                ok=False,
+                outcome="UNSUPPORTED",
+                unsupported_reason=f"class {cls_name} defines custom __new__ outside supported subset",
+            )
         inst = SafeInstance(cls_name, scls.cls_node, module_path, safe_cls=scls)
         init_fn = scls.lookup_method("__init__")
         if init_fn is None:
@@ -1956,10 +1962,22 @@ class SafeASTExecutor:
         if self._trace_target_ids is not None and id(inst) in self._trace_target_ids:
             self._trace_writes.add((id(inst), attr))
 
+    @staticmethod
+    def _custom_descriptor_methods(val: Any) -> set[str]:
+        if not isinstance(val, SafeInstance) or val.safe_cls is None:
+            return set()
+        found: set[str] = set()
+        for dunder in ("__get__", "__set__", "__delete__"):
+            if val.safe_cls.lookup_method(dunder) is not None:
+                found.add(dunder)
+        return found
+
     def _set_attribute(self, obj: Any, attr: str, value: Any, lineno: int) -> None:
         if isinstance(obj, SafeInstance):
             scls = obj.safe_cls or self._cls_index.get((obj.module_path, obj.cls_name))
             if scls is not None:
+                if scls.lookup_method("__setattr__") is not None:
+                    raise _ExecUnsupported(f"custom __setattr__ on '{obj.cls_name}' is outside supported subset")
                 prop = scls.lookup_property(attr)
                 if prop is not None:
                     if prop.fset is None:
@@ -1967,6 +1985,9 @@ class SafeASTExecutor:
                     self._invoke_fn(prop.fset, [obj, value], {})
                     self._record_inst_write(obj, attr)
                     return
+                kind, cls_val = scls.lookup_attr_descriptor(attr)
+                if kind == "attr" and self._custom_descriptor_methods(cls_val) & {"__set__", "__delete__"}:
+                    raise _ExecUnsupported(f"custom data descriptor on '{obj.cls_name}.{attr}' is outside supported subset")
             obj.attrs[attr] = value
             self._record_inst_write(obj, attr)
             return
@@ -2087,11 +2108,18 @@ class SafeASTExecutor:
             scls = obj.safe_cls or self._cls_index.get((obj.module_path, obj.cls_name))
             if scls is not None:
                 scls._require_resolved_hierarchy()
-                # Data descriptors (@property) take precedence over instance dict per Python descriptor protocol!
+                if scls.lookup_method("__getattribute__") is not None:
+                    raise _ExecUnsupported(f"custom __getattribute__ on '{obj.cls_name}' is outside supported subset")
+                # Data descriptors (@property or custom __set__/__delete__) take precedence over instance dict!
                 prop = scls.lookup_property(attr)
                 if prop is not None:
                     self._record_inst_read(obj, attr)
                     return self._invoke_fn(prop.fget, [obj], {})
+                cls_kind, cls_val = scls.lookup_attr_descriptor(attr)
+                if cls_kind == "attr":
+                    desc_meths = self._custom_descriptor_methods(cls_val)
+                    if "__get__" in desc_meths and (desc_meths & {"__set__", "__delete__"}):
+                        raise _ExecUnsupported(f"custom data descriptor on '{obj.cls_name}.{attr}' is outside supported subset")
             if attr in obj.attrs:
                 self._record_inst_read(obj, attr)
                 val = obj.attrs[attr]
@@ -2108,10 +2136,15 @@ class SafeASTExecutor:
                         return ("bound_classmethod", scls, val)
                     return ("bound_method", obj, val)
                 if kind == "attr":
+                    if "__get__" in self._custom_descriptor_methods(val):
+                        raise _ExecUnsupported(f"custom descriptor __get__ on '{obj.cls_name}.{attr}' is outside supported subset")
                     self._record_inst_read(obj, attr)
                     if isinstance(val, _UnsupportedValue):
                         raise _ExecUnsupported(val.reason)
                     return val
+                getattr_fn = scls.lookup_method("__getattr__")
+                if getattr_fn is not None:
+                    return self._invoke_fn(getattr_fn, [obj, attr], {})
             raise _SimulatedException("AttributeError", f"'{obj.cls_name}' object has no attribute '{attr}'", lineno)
         if isinstance(obj, SafeClass):
             obj._require_resolved_hierarchy()
@@ -2122,6 +2155,8 @@ class SafeASTExecutor:
                 assert isinstance(val, SafeFunction)
                 return ("bound_classmethod", obj, val) if "classmethod" in val.decorators else val
             if kind == "attr":
+                if "__get__" in self._custom_descriptor_methods(val):
+                    raise _ExecUnsupported(f"custom descriptor __get__ on '{obj.name}.{attr}' is outside supported subset")
                 if isinstance(val, _UnsupportedValue):
                     raise _ExecUnsupported(val.reason)
                 return val
@@ -2225,9 +2260,15 @@ class SafeASTExecutor:
                                     return
                                 raise
                     return _safe_inst_iter()
-                return iter(it_obj)
+                try:
+                    return iter(it_obj)
+                except TypeError as exc:
+                    raise _SimulatedException("TypeError", str(exc), lineno) from None
             raise _SimulatedException("TypeError", f"'{seq_obj.cls_name}' object is not iterable", lineno)
-        return iter(seq_obj)
+        try:
+            return iter(seq_obj)
+        except TypeError as exc:
+            raise _SimulatedException("TypeError", str(exc), lineno) from None
 
     def _apply_binop(self, op: ast.operator, left: Any, right: Any, lineno: int) -> Any:
         _BINOP_DUNDERS: dict[type, tuple[str, str]] = {
@@ -3204,6 +3245,8 @@ class SafeASTExecutor:
             return self._invoke_fn(callee, args, kwargs)
         if isinstance(callee, SafeClass):
             callee._require_resolved_hierarchy()
+            if callee.lookup_method("__new__") is not None:
+                raise _ExecUnsupported(f"class {callee.name} defines custom __new__ outside supported subset")
             if callee.is_exception_class:
                 return self._instantiate_exception_class(callee, args, kwargs, lineno)
             inst = SafeInstance(callee.name, callee.cls_node, callee.module_path, safe_cls=callee)

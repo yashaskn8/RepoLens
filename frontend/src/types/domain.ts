@@ -78,6 +78,7 @@ export interface Finding {
 export interface ScanCreate {
   repository_url: string;
   branch?: string | null;
+  commit_sha?: string | null;
 }
 
 export interface Scan {

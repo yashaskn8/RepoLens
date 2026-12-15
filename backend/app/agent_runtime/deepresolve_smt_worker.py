@@ -47,7 +47,7 @@ def solve(goals, dimensions, bound):
         if not cfg:
             raise RuntimeError('Cannot initialize Z3 configuration')
         try:
-            set_param(cfg, b'timeout', b'75')
+            set_param(cfg, b'timeout', b'250')
             ctx = context(cfg)
         finally:
             del_config(cfg)
@@ -57,7 +57,7 @@ def solve(goals, dimensions, bound):
         callback = callback_type(lambda _, code: errors.append(code))
         try:
             set_error(ctx, callback)
-            script = '(set-option :timeout 75)(set-option :rlimit 40000)' + declarations
+            script = '(set-option :timeout 250)(set-option :rlimit 40000)' + declarations
             script += ''.join(f'(assert {expr})' for expr in goal) + '(check-sat)'
             status = evaluate(ctx, script.encode('ascii'))
             if errors:

@@ -41,6 +41,7 @@ class RepositoryIntelligenceService:
         external_scanner_run: Callable[[], Awaitable[dict[str, ScannerResult]]] | None = None,
         on_stage: Callable[[str, float | None], None] | None = None,
         parallel_passive_checks: bool = False,
+        tenant_id: Optional[str] = None,
     ) -> EvidenceStore:
         """Run structural ingestion parsing and all deterministic scanner adapters in parallel.
 
@@ -200,7 +201,7 @@ class RepositoryIntelligenceService:
         causal_intelligence = None
         try:
             causal_intelligence = await asyncio.to_thread(
-                build_scan_causal_intelligence, repo_dir, manifest,
+                build_scan_causal_intelligence, repo_dir, manifest, tenant_id=tenant_id,
             )
         except Exception:
             logger.warning("Bounded scan causal intelligence stage could not complete.")

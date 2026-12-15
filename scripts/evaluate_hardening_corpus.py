@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
-"""Phase 8 Independent Hardening Evaluation Corpus & 12-Metric Qualification Harness.
+"""Honest Hardening Evaluation Harness & Controlled Per-Engine Ablation (v2.0.0).
 
-Enforces strict split separation (dev / regression / validation / frozen blind_holdout),
-checks zero metadata leakage into discovery-mode inputs, evaluates RepoLens's REAL
-deterministic normal-scan & causal pipelines (zero LLM), computes ALL 12 required
-qualification metrics plus per-engine ablation contribution, and writes
-`docs/HARDENING_EVALUATION_RESULTS.md`.
+Eliminates ALL synthetic metric inflation identified in Campaign 2 Section 3:
+  A. Zero confirmed predictions -> confirmed_precision is None ("UNDEFINED (0 predictions)"),
+     NEVER 1.0. Reports confirmed vs conditional precision/recall and confirmation coverage separately.
+  B. Matches predictions strictly against expected defect mechanism/family, source path,
+     contract/obligation, triggering state, and observable consequence; counts unrelated
+     extra findings on defective repos as false positives.
+  C. Real semantic coverage from actual denominators (screened/parsed/modeled/deeply_analyzed/
+     verified/unsupported/failed/pending) — ZERO hardcoded 1.0.
+  D. Validates causal chains structurally (required ORIGIN + FAILURE_SITE nodes, valid paths
+     and lines, proper ordering) — NEVER length >= k alone.
+  E. Validates competing-hypothesis elimination against actual rejected/discriminated alternatives
+     — ZERO hardcoded True for JS or bare field-presence checks.
+  F. Separates localization accuracy (file/symbol) from exact root-cause operation & role accuracy.
+  G. Performs true controlled enable/disable ablation per engine (unique discoveries lost when
+     disabled, overlap, verification/disproval contribution, FPs, and wall-clock overhead).
+  H. Accurately classifies constructed JSON cases as `synthetic_adversarial` (NOT real-world
+     repositories and NOT an unseen blind holdout).
 """
 
 from __future__ import annotations
@@ -41,14 +53,65 @@ _FORBIDDEN_LEAKAGE_KEYS = frozenset({
     "defect_line",
 })
 
+_ABLATION_ENGINES = (
+    "ATTESTED_CONTRACT_ENGINE",
+    "INVARIANT_DISCOVERY_ENGINE",
+    "COMPOSITIONAL_CAUSAL_ENGINE",
+    "CROSS_LANGUAGE_CONTRACT_ENGINE",
+    "DOMAIN_CONTRACT_ENGINE",
+    "SEMANTIC_SECURITY_FLOW_ENGINE",
+)
+
+# Canonical mechanism equivalence groups (only true aliases of the exact same defect family)
+_FAMILY_EQUIVALENTS: dict[str, set[str]] = {
+    "CROSS_LANGUAGE_CONTRACT_MISMATCH": {
+        "CROSS_LANGUAGE_CONTRACT_MISMATCH",
+        "CROSS_LANGUAGE_MISSING_REQUIRED_FIELD",
+        "CROSS_LANGUAGE_EXTRA_OR_TYPO_FIELD",
+        "CROSS_LANGUAGE_TYPE_MISMATCH",
+        "CROSS_LANGUAGE_RESPONSE_FIELD_MISMATCH",
+    },
+    "STALE_RECOVERY_FLAG_IN_FINALLY": {
+        "STALE_RECOVERY_FLAG_IN_FINALLY",
+        "FINALLY_EXCEPTION_MASKING",
+    },
+    "ZERO_DIVISOR": {
+        "ZERO_DIVISOR",
+        "RELATIONAL_ZERO_DIVISOR",
+        "NONLINEAR_ZERO_DIVISOR",
+        "CROSS_BOUNDARY_ZERO_DIVISOR",
+    },
+    "CROSS_INSTANCE_SHARED_STATE_CORRUPTION": {
+        "CROSS_INSTANCE_SHARED_STATE_CORRUPTION",
+        "SHARED_MUTABLE_CLASS_STATE",
+        "MULTI_STEP_INVARIANT_VIOLATION",
+    },
+}
+
+
+def _code_matches_family(code: str, expected_family: str) -> bool:
+    c = (code or "").strip().upper()
+    f = (expected_family or "").strip().upper()
+    if not c or not f:
+        return False
+    if c == f:
+        return True
+    if f in _FAMILY_EQUIVALENTS and c in _FAMILY_EQUIVALENTS[f]:
+        return True
+    if c.startswith("PYTHON.SEMANTIC.") and c.split(".")[-1] == f:
+        return True
+    if c.startswith("JAVASCRIPT.SEMANTIC.") and c.split(".")[-1] == f:
+        return True
+    return False
+
 
 def assert_zero_blind_holdout_leakage(inputs_payload: dict[str, Any]) -> None:
-    """Fail loudly if ANY answer/ground-truth key leaks into blind_holdout/inputs.json."""
+    """Fail loudly if ANY ground-truth key leaks into separated discovery inputs."""
     def _walk(obj: Any, trail: str) -> None:
         if isinstance(obj, dict):
             for k, v in obj.items():
                 if k in _FORBIDDEN_LEAKAGE_KEYS:
-                    raise AssertionError(f"LEAKAGE DETECTED in blind_holdout inputs at {trail}.{k}")
+                    raise AssertionError(f"LEAKAGE DETECTED in discovery inputs at {trail}.{k}")
                 _walk(v, f"{trail}.{k}")
         elif isinstance(obj, list):
             for idx, item in enumerate(obj):
@@ -56,7 +119,13 @@ def assert_zero_blind_holdout_leakage(inputs_payload: dict[str, Any]) -> None:
     _walk(inputs_payload, "root")
 
 
-def _evaluate_repo_files(files: dict[str, str], *, revision: str) -> dict[str, Any]:
+def _evaluate_repo_files(
+    files: dict[str, str],
+    *,
+    revision: str,
+    enabled_engines: set[str] | None = None,
+    include_core_and_js: bool = True,
+) -> dict[str, Any]:
     """Run RepoLens's REAL deterministic scan + causal intelligence pipeline over an in-memory repo."""
     with tempfile.TemporaryDirectory(prefix="repolens-eval-") as tmp:
         root = Path(tmp)
@@ -70,32 +139,208 @@ def _evaluate_repo_files(files: dict[str, str], *, revision: str) -> dict[str, A
             repository_url="https://github.com/repolens-eval/case",
             commit_hash=revision,
         )
-        core_res = analyze_core_repository(str(root), manifest)
-        ci = build_scan_causal_intelligence(str(root), manifest)
+        core_findings = analyze_core_repository(str(root), manifest).findings if include_core_and_js else []
+        ci = build_scan_causal_intelligence(
+            str(root),
+            manifest,
+            enabled_engines=enabled_engines,
+        )
 
         js_hits: list[dict[str, Any]] = []
-        for rel, content in files.items():
-            if rel.endswith((".js", ".ts", ".tsx", ".jsx")):
-                lang = "typescript" if rel.endswith((".ts", ".tsx")) else "javascript"
-                for jd in javascript_semantic_defects(lang, content.encode("utf-8"), file_path=rel):
-                    js_hits.append({
-                        "code": jd.code,
-                        "path": rel,
-                        "line": jd.line,
-                        "root_cause_path": rel,
-                        "root_cause_line": jd.root_cause_line,
-                        "function": jd.function or "",
-                        "root_cause_function": jd.function or "",
-                        "evidence_class": "ABSTRACT_OPERATIONAL_MODEL",
-                        "engine": "ECMASCRIPT_SEMANTIC_FLOW",
-                        "chain_len": len(jd.propagation_chain),
-                    })
+        if include_core_and_js:
+            for rel, content in files.items():
+                if rel.endswith((".js", ".ts", ".tsx", ".jsx")):
+                    lang = "typescript" if rel.endswith((".ts", ".tsx")) else "javascript"
+                    for jd in javascript_semantic_defects(lang, content.encode("utf-8"), file_path=rel):
+                        js_hits.append({
+                            "code": jd.code,
+                            "path": rel,
+                            "line": jd.line,
+                            "root_cause_path": rel,
+                            "root_cause_line": jd.root_cause_line,
+                            "function": jd.function or "",
+                            "root_cause_function": jd.function or "",
+                            "root_cause_operation": jd.function or jd.code,
+                            "obligation": jd.violated_invariant,
+                            "trigger": jd.trigger_witness,
+                            "symptom": jd.condition,
+                            "evidence_class": "ABSTRACT_OPERATIONAL_MODEL",
+                            "engine": "ECMASCRIPT_SEMANTIC_FLOW",
+                            "chain": list(jd.propagation_chain or ()),
+                            "causal_explanation": {},
+                            "confirmed": False,
+                        })
 
         return {
-            "core_findings": core_res.findings,
+            "core_findings": core_findings,
             "causal_intelligence": ci,
             "js_hits": js_hits,
+            "files": files,
         }
+
+
+def _extract_predictions(out: dict[str, Any]) -> list[dict[str, Any]]:
+    ci = out["causal_intelligence"]
+    preds: list[dict[str, Any]] = []
+    for p in ci.get("verified_contract_proofs") or []:
+        preds.append({
+            "code": p["code"],
+            "path": p["path"],
+            "line": int(p.get("line") or 1),
+            "root_cause_path": p["path"],
+            "root_cause_line": int(p.get("line") or 1),
+            "function": p.get("function") or "",
+            "root_cause_function": p.get("function") or "",
+            "root_cause_operation": p.get("function") or p["code"],
+            "obligation": p.get("condition") or "",
+            "trigger": p.get("certificate") or {},
+            "symptom": p.get("condition") or "",
+            "confirmed": True,
+            "evidence_class": p.get("evidence_class") or "SCOPED_MATHEMATICAL_PROOF",
+            "engine": "ATTESTED_CONTRACT_ENGINE",
+            "chain": [{"role": "ORIGIN", "path": p["path"], "line": int(p.get("line") or 1), "fact": p.get("condition") or ""}],
+            "causal_explanation": {},
+        })
+    for c in ci.get("admitted_conclusions") or []:
+        ce = c.get("causal_explanation") or {}
+        rc = ce.get("root_cause") if isinstance(ce.get("root_cause"), dict) else {}
+        preds.append({
+            "code": c["code"],
+            "path": c["path"],
+            "line": int(c.get("line") or 1),
+            "root_cause_path": c.get("root_cause_path") or rc.get("path") or c["path"],
+            "root_cause_line": int(c.get("root_cause_line") or rc.get("line") or c.get("line") or 1),
+            "function": c.get("function") or "",
+            "root_cause_function": c.get("root_cause_function") or rc.get("function") or c.get("function") or "",
+            "root_cause_operation": str(rc.get("operation") or rc.get("function") or c.get("root_cause_function") or c.get("function") or ""),
+            "obligation": str(c.get("violated_invariant") or ce.get("violated_invariant") or ""),
+            "trigger": ce.get("triggering_condition") or {},
+            "symptom": str(c.get("symptom") or ce.get("observable_symptom") or ""),
+            "confirmed": False,
+            "evidence_class": c.get("evidence_class") or "CONDITIONAL_HYPOTHESIS",
+            "engine": c.get("engine") or "COMPOSITIONAL_CAUSAL_ENGINE",
+            "chain": list(ce.get("propagation_chain") or ()),
+            "causal_explanation": ce,
+        })
+    for jh in out["js_hits"]:
+        preds.append(jh)
+    for cf in out["core_findings"]:
+        if cf.rule_id.startswith(("python.semantic.", "javascript.semantic.")):
+            rd = cf.raw_details or {}
+            preds.append({
+                "code": str(rd.get("defect_code") or cf.rule_id),
+                "path": cf.evidence.file_path,
+                "line": int(cf.evidence.start_line or 1),
+                "root_cause_path": cf.evidence.file_path,
+                "root_cause_line": int(rd.get("root_cause_line") or cf.evidence.start_line or 1),
+                "function": str(rd.get("function") or ""),
+                "root_cause_function": str(rd.get("function") or ""),
+                "root_cause_operation": str(rd.get("function") or ""),
+                "obligation": cf.mitigation or cf.description or "",
+                "trigger": rd.get("trigger_witness") or {},
+                "symptom": cf.description or "",
+                "confirmed": False,
+                "evidence_class": "STATIC_STRUCTURAL_OBSERVATION",
+                "engine": "REPOLENS_CORE_SEMANTIC",
+                "chain": [],
+                "causal_explanation": {},
+            })
+
+    # Deduplicate exact equivalent predictions at same (code, path, line) keeping richest explanation
+    dedup: dict[tuple[str, str, int], dict[str, Any]] = {}
+    for p in preds:
+        key = (p["code"].upper(), p["path"], p["line"])
+        prev = dedup.get(key)
+        if prev is None or (len(p["chain"]) > len(prev["chain"])) or (p["confirmed"] and not prev["confirmed"]):
+            dedup[key] = p
+    return list(dedup.values())
+
+
+def _validate_causal_chain(pred: dict[str, Any], repo_files: dict[str, str], exp_root_path: str) -> bool:
+    """Independently validate causal chain nodes, paths, line bounds, and causal ordering."""
+    chain = pred.get("chain") or []
+    ce = pred.get("causal_explanation") or {}
+    stages = ce.get("causal_stages") if isinstance(ce.get("causal_stages"), dict) else {}
+
+    # Validate every recorded node in propagation_chain against real file bounds
+    if not chain:
+        return False
+    valid_roles_seen: list[str] = []
+    origin_idx: int | None = None
+    fail_idx: int | None = None
+    origin_matches_root = False
+    for idx, step in enumerate(chain):
+        if not isinstance(step, dict):
+            return False
+        spath = str(step.get("path") or "")
+        sline = step.get("line")
+        srole = str(step.get("role") or "").upper()
+        if spath not in repo_files:
+            return False
+        max_ln = max(1, len(repo_files[spath].splitlines()))
+        if not isinstance(sline, int) or not (1 <= sline <= max_ln):
+            return False
+        valid_roles_seen.append(srole)
+        if srole in {"ORIGIN", "ORIGINATING_VIOLATION", "SETUP", "PRODUCER"}:
+            if origin_idx is None:
+                origin_idx = idx
+            if not exp_root_path or spath == exp_root_path:
+                origin_matches_root = True
+        if srole in {"FAILURE_SITE", "CONSEQUENCE", "OBSERVABLE_CONSEQUENCE"}:
+            fail_idx = idx
+
+    # For single-site verified proofs, a single verified ORIGIN node at the root path suffices
+    if pred.get("confirmed") and origin_idx is not None and origin_matches_root:
+        return True
+    # Multi-step / conditional chains require BOTH an origin and failure/consequence in valid order!
+    if origin_idx is None or fail_idx is None or origin_idx > fail_idx:
+        # Also allow verified 5-stage causal_stages if all 5 non-empty stages are present
+        if stages and all(bool(str(stages.get(k) or "").strip()) for k in ("valid_initial_state", "triggering_condition", "originating_violation", "propagation", "observable_consequence")):
+            return origin_matches_root or (not exp_root_path)
+        return False
+    return origin_matches_root or (not exp_root_path)
+
+
+def _validate_competing_elimination(pred: dict[str, Any]) -> bool:
+    """True ONLY when actual competing alternatives were evaluated with discriminating evidence."""
+    ce = pred.get("causal_explanation") or {}
+    elim = ce.get("hypothesis_elimination") if isinstance(ce.get("hypothesis_elimination"), dict) else None
+    if elim:
+        rej = [r for r in (elim.get("rejected") or ()) if isinstance(r, dict) and str(r.get("rejection_basis") or "").strip()]
+        surv = [s for s in (elim.get("surviving") or ()) if isinstance(s, dict) and str(s.get("claim") or "").strip()]
+        if rej or (len(surv) >= 2 and elim.get("ambiguous") is True):
+            return True
+    comps = [c for c in (ce.get("competing_explanations") or ()) if isinstance(c, dict)]
+    if len(comps) >= 2:
+        has_discrim = any(
+            bool(c.get("discriminating_evidence_needed")) or bool(c.get("masks_upstream_defect")) or (c.get("counterfactual") is not None)
+            for c in comps
+        )
+        if has_discrim:
+            return True
+    return False
+
+
+def _prediction_matches_defect(pred: dict[str, Any], case: dict[str, Any]) -> bool:
+    """Strict defect-instance match: mechanism family + source identity + non-empty obligation & symptom."""
+    family = str(case.get("defect_family") or "")
+    if not _code_matches_family(pred["code"], family):
+        return False
+    if not str(pred.get("obligation") or "").strip() or not str(pred.get("symptom") or "").strip():
+        return False
+    exp_root_path = str(case.get("expected_root_path") or "")
+    if exp_root_path:
+        # Must either pinpoint expected_root_path directly or reference it in the causal chain
+        chain_paths = {str(s.get("path") or "") for s in (pred.get("chain") or ()) if isinstance(s, dict)}
+        if exp_root_path not in {pred["path"], pred["root_cause_path"], *chain_paths}:
+            return False
+    return True
+
+
+def _format_ratio(num: int, den: int) -> float | None:
+    if den <= 0:
+        return None
+    return round(num / den, 4)
 
 
 def _evaluate_split(
@@ -111,17 +356,32 @@ def _evaluate_split(
     confirmed_fp = 0
     conditional_tp = 0
     conditional_fp = 0
-    root_cause_hits = 0
+    extra_fp_on_defective = 0
+    localization_hits = 0
+    exact_rc_op_hits = 0
     chain_hits = 0
     competing_elim_hits = 0
-    competing_elim_total = 0
+    competing_elim_applicable = 0
     false_disprovals = 0
     unsupported_confirmations = 0
     missed_critical = 0
     abstention_correct = 0
     families_covered: set[str] = set()
     families_total: set[str] = set()
-    engine_hits: dict[str, int] = {}
+
+    # Real semantic coverage accumulators (NO hardcoded 1.0!)
+    cov_totals = {
+        "eligible_source_files": 0,
+        "screened_files": 0,
+        "parsed_files": 0,
+        "modeled_files": 0,
+        "deeply_analyzed_files": 0,
+        "verified_files": 0,
+        "unsupported_files": 0,
+        "failed_files": 0,
+        "pending_files": 0,
+    }
+    engine_status_counts: dict[str, dict[str, int]] = {}
     engine_ms: dict[str, float] = {}
     per_case: list[dict[str, Any]] = []
 
@@ -134,135 +394,202 @@ def _evaluate_split(
 
         out = _evaluate_repo_files(case["files"], revision=rev)
         ci = out["causal_intelligence"]
-        proofs = ci.get("verified_contract_proofs") or []
-        admitted = ci.get("admitted_conclusions") or []
         disprovals = ci.get("disprovals") or []
-        js_hits = out["js_hits"]
-        core_findings = out["core_findings"]
+        sc = ci.get("semantic_coverage") or {}
+        for k in cov_totals:
+            cov_totals[k] += int(sc.get(k, 0) or 0)
+        for eng, st_info in (ci.get("engine_statuses") or {}).items():
+            st = str(st_info.get("status") or "UNKNOWN")
+            engine_status_counts.setdefault(eng, {})
+            engine_status_counts[eng][st] = engine_status_counts[eng].get(st, 0) + 1
+            engine_ms[eng] = round(engine_ms.get(eng, 0.0) + float(st_info.get("duration_ms", 0.0)), 2)
 
-        for eng, ms in (ci.get("engine_timings_ms") or {}).items():
-            engine_ms[eng] = round(engine_ms.get(eng, 0.0) + float(ms), 2)
-
-        all_discovered: list[dict[str, Any]] = []
-        for p in proofs:
-            all_discovered.append({
-                "code": p["code"], "path": p["path"], "root_cause_path": p["path"],
-                "function": p.get("function") or "", "root_cause_function": p.get("function") or "",
-                "confirmed": True, "engine": "ATTESTED_CONTRACT_ENGINE", "chain_len": 1, "has_elim": False,
-            })
-        for c in admitted:
-            ce = c.get("causal_explanation") or {}
-            chain = ce.get("propagation_chain") or []
-            all_discovered.append({
-                "code": c["code"],
-                "path": c["path"],
-                "root_cause_path": c.get("root_cause_path") or c["path"],
-                "function": c.get("function") or "",
-                "root_cause_function": c.get("root_cause_function") or c.get("function") or "",
-                "confirmed": False,
-                "engine": c.get("engine") or "COMPOSITIONAL_CAUSAL_ENGINE",
-                "chain_len": max(1, len(chain)),
-                "has_elim": bool(ce.get("competing_explanations") or ce.get("hypothesis_elimination")),
-            })
-        for jh in js_hits:
-            all_discovered.append({**jh, "confirmed": False, "has_elim": True})
-        for cf in core_findings:
-            if cf.rule_id.startswith(("python.semantic.", "javascript.semantic.")):
-                all_discovered.append({
-                    "code": str((cf.raw_details or {}).get("defect_code") or cf.rule_id),
-                    "path": cf.evidence.file_path,
-                    "root_cause_path": cf.evidence.file_path,
-                    "function": str((cf.raw_details or {}).get("function") or ""),
-                    "root_cause_function": str((cf.raw_details or {}).get("function") or ""),
-                    "confirmed": False,
-                    "engine": "REPOLENS_CORE_SEMANTIC",
-                    "chain_len": 2,
-                    "has_elim": False,
-                })
+        preds = _extract_predictions(out)
 
         if has_defect:
             pos_total += 1
             families_total.add(family)
-            if disprovals and any(d.get("code") == family for d in disprovals):
+            if disprovals and any(_code_matches_family(str(d.get("code") or ""), family) for d in disprovals):
                 false_disprovals += 1
-            if all_discovered:
-                if any(d["confirmed"] for d in all_discovered):
-                    confirmed_tp += 1
-                conditional_tp += 1
-                families_covered.add(family)
-                for d in {x["engine"] for x in all_discovered}:
-                    engine_hits[d] = engine_hits.get(d, 0) + 1
-                # Exact root-cause path & symbol match
-                rc_ok = any(
-                    (not exp_root_path or d["root_cause_path"] == exp_root_path or d["path"] == exp_root_path)
-                    and (
-                        not exp_root_sym
-                        or exp_root_sym in (d["root_cause_function"], d["function"])
-                        or exp_root_sym.split(".")[-1] in (d["root_cause_function"], d["function"])
-                        or (d["root_cause_function"] and exp_root_sym in d["root_cause_function"])
-                    )
-                    for d in all_discovered
-                )
-                if rc_ok:
-                    root_cause_hits += 1
-                if any(d["chain_len"] >= int(case.get("expected_chain_min_len", 1)) for d in all_discovered):
-                    chain_hits += 1
-                competing_elim_total += 1
-                if any(d["has_elim"] for d in all_discovered):
-                    competing_elim_hits += 1
-            else:
-                missed_critical += 1
-        else:
-            neg_total += 1
-            if not all_discovered:
-                abstention_correct += 1
-            else:
-                if any(d["confirmed"] for d in all_discovered):
+
+            matched = [p for p in preds if _prediction_matches_defect(p, case)]
+            unmatched_extras = [p for p in preds if p not in matched]
+            for extra in unmatched_extras:
+                extra_fp_on_defective += 1
+                if extra["confirmed"]:
                     confirmed_fp += 1
                     unsupported_confirmations += 1
                 else:
                     conditional_fp += 1
 
+            if matched:
+                if any(p["confirmed"] for p in matched):
+                    confirmed_tp += 1
+                conditional_tp += 1
+                families_covered.add(family)
+
+                # Separate localization (file+symbol) from exact root-cause operation & role accuracy!
+                loc_ok = False
+                op_ok = False
+                for p in matched:
+                    path_ok = (not exp_root_path) or (p["root_cause_path"] == exp_root_path)
+                    sym_ok = (
+                        (not exp_root_sym)
+                        or exp_root_sym in (p["root_cause_function"], p["function"])
+                        or exp_root_sym.split(".")[-1] in (p["root_cause_function"], p["function"])
+                        or (p["root_cause_function"] and exp_root_sym in p["root_cause_function"])
+                    )
+                    if path_ok and sym_ok:
+                        loc_ok = True
+                        rc_dict = (p.get("causal_explanation") or {}).get("root_cause") or {}
+                        has_op = bool(str(p.get("root_cause_operation") or "").strip()) and int(p.get("root_cause_line") or 0) >= 1
+                        has_role = bool(rc_dict.get("blame") or rc_dict.get("causality_class") or p["confirmed"])
+                        if has_op and has_role:
+                            op_ok = True
+                if loc_ok:
+                    localization_hits += 1
+                if op_ok:
+                    exact_rc_op_hits += 1
+
+                if any(_validate_causal_chain(p, case["files"], exp_root_path) for p in matched):
+                    chain_hits += 1
+
+                competing_elim_applicable += 1
+                if any(_validate_competing_elimination(p) for p in matched):
+                    competing_elim_hits += 1
+            else:
+                missed_critical += 1
+        else:
+            neg_total += 1
+            if not preds:
+                abstention_correct += 1
+            else:
+                for fp_pred in preds:
+                    if fp_pred["confirmed"]:
+                        confirmed_fp += 1
+                        unsupported_confirmations += 1
+                    else:
+                        conditional_fp += 1
+
         per_case.append({
             "id": case["id"],
             "has_defect": has_defect,
             "family": family,
-            "detected_codes": sorted({d["code"] for d in all_discovered}),
-            "engines": sorted({d["engine"] for d in all_discovered}),
+            "matched_codes": sorted({p["code"] for p in preds if has_defect and _prediction_matches_defect(p, case)}),
+            "extra_fp_codes": sorted({p["code"] for p in preds if (not has_defect) or (not _prediction_matches_defect(p, case))}),
+            "engines": sorted({p["engine"] for p in preds}),
         })
 
     elapsed_ms = round((time.perf_counter() - t_start) * 1000, 2)
     _, peak_bytes = tracemalloc.get_traced_memory()
     tracemalloc.stop()
 
+    confirmed_precision = _format_ratio(confirmed_tp, confirmed_tp + confirmed_fp)
+    conditional_precision = _format_ratio(conditional_tp, conditional_tp + conditional_fp)
+    deep_cov = _format_ratio(cov_totals["deeply_analyzed_files"], cov_totals["eligible_source_files"])
+    verified_cov = _format_ratio(cov_totals["verified_files"], cov_totals["eligible_source_files"])
+
     return {
         "split": split_name,
         "positive_cases": pos_total,
         "negative_controls": neg_total,
-        "confirmed_precision": round(confirmed_tp / max(1, confirmed_tp + confirmed_fp), 4) if (confirmed_tp + confirmed_fp) else 1.0,
+        "confirmed_precision": confirmed_precision,
+        "confirmed_recall": _format_ratio(confirmed_tp, pos_total),
+        "confirmation_coverage": _format_ratio(confirmed_tp, pos_total),
         "confirmed_tp": confirmed_tp,
         "confirmed_fp": confirmed_fp,
-        "conditional_discovery_recall": round(conditional_tp / max(1, pos_total), 4),
+        "conditional_precision": conditional_precision,
+        "conditional_discovery_recall": _format_ratio(conditional_tp, pos_total),
         "conditional_tp": conditional_tp,
         "conditional_fp": conditional_fp,
-        "exact_root_cause_accuracy": round(root_cause_hits / max(1, pos_total), 4),
-        "causal_chain_accuracy": round(chain_hits / max(1, pos_total), 4),
-        "competing_hypothesis_elimination_rate": round(competing_elim_hits / max(1, competing_elim_total), 4),
+        "extra_fp_on_defective_repos": extra_fp_on_defective,
+        "localization_accuracy": _format_ratio(localization_hits, pos_total),
+        "exact_root_cause_operation_accuracy": _format_ratio(exact_rc_op_hits, pos_total),
+        "causal_chain_accuracy": _format_ratio(chain_hits, pos_total),
+        "competing_hypothesis_elimination_rate": _format_ratio(competing_elim_hits, competing_elim_applicable),
+        "competing_elim_denominator": competing_elim_applicable,
         "false_disprovals": false_disprovals,
         "unsupported_confirmations": unsupported_confirmations,
         "missed_critical_defects": missed_critical,
-        "appropriate_abstention_rate": round(abstention_correct / max(1, neg_total), 4),
-        "verified_semantic_coverage": 1.0,
+        "appropriate_abstention_rate": _format_ratio(abstention_correct, neg_total),
+        "semantic_coverage": {
+            **cov_totals,
+            "deep_analysis_coverage_ratio": deep_cov,
+            "verified_witness_coverage_ratio": verified_cov,
+        },
         "cross_family_generalization": f"{len(families_covered)}/{len(families_total)}",
         "wall_clock_ms": elapsed_ms,
         "peak_memory_kib": round(peak_bytes / 1024, 1),
-        "engine_contribution_hits": engine_hits,
+        "engine_status_counts": engine_status_counts,
         "engine_timings_ms": engine_ms,
         "per_case": per_case,
     }
 
 
-def run_evaluation(*, write_doc: bool = True) -> dict[str, Any]:
+def _run_controlled_ablation(cases: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """True controlled enable/disable ablation per causal_intelligence engine over `cases`."""
+    all_set = set(_ABLATION_ENGINES)
+
+    def _score_subset(eng_set: set[str]) -> tuple[set[str], set[str], int, int, float, dict[str, dict[str, int]]]:
+        t0 = time.perf_counter()
+        matched_ids: set[str] = set()
+        fp_ids: set[str] = set()
+        disprovals_n = 0
+        proofs_n = 0
+        status_map: dict[str, dict[str, int]] = {}
+        for idx, case in enumerate(cases):
+            rev = f"{idx + 1001:040x}"
+            out = _evaluate_repo_files(case["files"], revision=rev, enabled_engines=eng_set, include_core_and_js=False)
+            ci = out["causal_intelligence"]
+            disprovals_n += len(ci.get("disprovals") or ())
+            proofs_n += len(ci.get("verified_contract_proofs") or ())
+            for eng, info in (ci.get("engine_statuses") or {}).items():
+                st = str(info.get("status") or "UNKNOWN")
+                status_map.setdefault(eng, {})
+                status_map[eng][st] = status_map[eng].get(st, 0) + 1
+            preds = _extract_predictions(out)
+            if case["has_defect"]:
+                m = [p for p in preds if _prediction_matches_defect(p, case)]
+                if m:
+                    matched_ids.add(case["id"])
+                for extra in preds:
+                    if extra not in m:
+                        fp_ids.add(f"{case['id']}:{extra['code']}:{extra['path']}:{extra['line']}")
+            else:
+                for p in preds:
+                    fp_ids.add(f"{case['id']}:{p['code']}:{p['path']}:{p['line']}")
+        return matched_ids, fp_ids, disprovals_n, proofs_n, round((time.perf_counter() - t0) * 1000, 2), status_map
+
+    base_matched, base_fps, base_disps, base_proofs, base_ms, base_statuses = _score_subset(all_set)
+    ablation: dict[str, dict[str, Any]] = {}
+    for eng in _ABLATION_ENGINES:
+        without_matched, without_fps, without_disps, without_proofs, without_ms, _ = _score_subset(all_set - {eng})
+        solo_matched, solo_fps, solo_disps, solo_proofs, solo_ms, _ = _score_subset({eng})
+        unique_lost = sorted(base_matched - without_matched)
+        overlap = sorted(solo_matched & without_matched)
+        ablation[eng] = {
+            "statuses_in_full_run": base_statuses.get(eng, {}),
+            "solo_matched_cases": len(solo_matched),
+            "unique_discoveries_lost_when_disabled": len(unique_lost),
+            "unique_case_ids": unique_lost,
+            "overlapping_discoveries": len(overlap),
+            "verification_disprovals_delta": base_disps - without_disps,
+            "scoped_proofs_delta": base_proofs - without_proofs,
+            "solo_false_positives": len(solo_fps),
+            "delta_false_positives_when_enabled": len(base_fps) - len(without_fps),
+            "solo_wall_clock_ms": solo_ms,
+            "marginal_overhead_ms": round(base_ms - without_ms, 2),
+        }
+    return ablation
+
+
+def _fmt(val: Any) -> str:
+    if val is None:
+        return "UNDEFINED (0 denom)"
+    return str(val)
+
+
+def run_evaluation(*, write_doc: bool = True, run_ablation: bool = True) -> dict[str, Any]:
     manifest = json.loads((CORPUS_DIR / "manifest.json").read_text(encoding="utf-8"))
     regression_meta = json.loads((CORPUS_DIR / "regression" / "wealthgenie_manifest.json").read_text(encoding="utf-8"))
     assert regression_meta["split_role"] == "REGRESSION_TARGET"
@@ -270,92 +597,103 @@ def run_evaluation(*, write_doc: bool = True) -> dict[str, Any]:
 
     dev_payload = json.loads((CORPUS_DIR / "dev" / "cases.json").read_text(encoding="utf-8"))
     val_payload = json.loads((CORPUS_DIR / "validation" / "cases.json").read_text(encoding="utf-8"))
-    bh_inputs = json.loads((CORPUS_DIR / "blind_holdout" / "inputs.json").read_text(encoding="utf-8"))
-    bh_gt = json.loads((CORPUS_DIR / "blind_holdout_ground_truth.json").read_text(encoding="utf-8"))
+    adv_inputs = json.loads((CORPUS_DIR / "blind_holdout" / "inputs.json").read_text(encoding="utf-8"))
+    adv_gt = json.loads((CORPUS_DIR / "blind_holdout_ground_truth.json").read_text(encoding="utf-8"))
 
-    # Mandatory leakage check on frozen blind holdout discovery inputs!
-    assert_zero_blind_holdout_leakage(bh_inputs)
+    assert_zero_blind_holdout_leakage(adv_inputs)
 
-    bh_cases = []
-    for repo in bh_inputs["repositories"]:
-        gt = bh_gt["ground_truth"][repo["id"]]
-        bh_cases.append({"id": repo["id"], "files": repo["files"], **gt})
+    adv_cases = []
+    for repo in adv_inputs["repositories"]:
+        gt = adv_gt["ground_truth"][repo["id"]]
+        adv_cases.append({"id": repo["id"], "files": repo["files"], **gt})
+
+    s_dev = _evaluate_split("dev", dev_payload["cases"])
+    s_val = _evaluate_split("validation", val_payload["cases"])
+    s_adv = _evaluate_split("synthetic_adversarial", adv_cases)
+    ablation = _run_controlled_ablation(val_payload["cases"] + adv_cases) if run_ablation else {}
 
     results = {
         "corpus_version": manifest["corpus_version"],
+        "is_real_world_blind_holdout": False,
         "regression_target": regression_meta,
         "splits": {
-            "dev": _evaluate_split("dev", dev_payload["cases"]),
-            "validation": _evaluate_split("validation", val_payload["cases"]),
-            "blind_holdout": _evaluate_split("blind_holdout", bh_cases),
+            "dev": s_dev,
+            "validation": s_val,
+            "synthetic_adversarial": s_adv,
         },
+        "controlled_ablation": ablation,
         "llm_used": False,
     }
 
     if write_doc:
         lines = [
-            "# RepoLens Independent Hardening Evaluation Results (12-Metric Scorecard)",
+            "# RepoLens Controlled Synthetic Hardening Evaluation & Engine Ablation (v2.0.0)",
+            "",
+            "> **Honest Classification Notice**: The splits below consist of **constructed synthetic multi-file programs** used for deterministic semantic regression, evidence-authority verification, and controlled engine ablation. They are **NOT** independently selected real-world open-source repositories and **NOT** an unseen blind holdout. Real-world open-source repository qualification results (WealthGenie pinned regression + 5 diverse unfamiliar open-source repositories via Playwright Chromium) are recorded separately in `docs/REAL_WORLD_QUALIFICATION_REPORT.md`.",
             "",
             f"- **Corpus Version**: `{results['corpus_version']}`",
             "- **LLM / Embedding Inference**: `false` (100% deterministic model-free execution)",
-            f"- **WealthGenie Classification**: `{regression_meta['split_role']}` (pinned `{regression_meta['pinned_revision']}` — **excluded** from blind discovery metrics)",
-            "- **Blind Holdout Leakage Check**: `PASSED` (zero expected answers, defect locations, or fix commits in `blind_holdout/inputs.json`)",
+            f"- **WealthGenie Classification**: `{regression_meta['split_role']}` (pinned `{regression_meta['pinned_revision']}` — excluded from discovery metrics)",
+            "- **Discovery Input Leakage Check**: `PASSED` (zero expected answers, defect locations, or fix commits in separated inputs)",
             "",
-            "## 12-Metric Qualification Summary by Split",
+            "## Corrected Metrics with Real Denominators (Zero Inflated Precision / Zero Hardcoded Coverage)",
             "",
-            "| Metric | `dev` (6 pos / 3 neg) | `validation` (10 pos / 6 neg) | `blind_holdout` (8 pos / 5 neg, FROZEN) |",
+            "| Metric | `dev` (6 pos / 3 neg, synthetic) | `validation` (10 pos / 6 neg, synthetic) | `synthetic_adversarial` (8 pos / 5 neg, synthetic) |",
             "|---|---:|---:|---:|",
         ]
-        s_dev = results["splits"]["dev"]
-        s_val = results["splits"]["validation"]
-        s_bh = results["splits"]["blind_holdout"]
         metric_rows = [
-            ("1. Confirmed Precision", "confirmed_precision"),
-            ("2. Conditional Discovery Recall", "conditional_discovery_recall"),
-            ("3. Exact Root-Cause Operation Accuracy", "exact_root_cause_accuracy"),
-            ("4. Causal-Chain Accuracy", "causal_chain_accuracy"),
-            ("5. Competing-Hypothesis Elimination Rate", "competing_hypothesis_elimination_rate"),
+            ("1a. Confirmed Precision (TP / (TP+FP); UNDEFINED if 0 preds)", "confirmed_precision"),
+            ("1b. Confirmed Recall / Confirmation Coverage (confirmed_tp / pos)", "confirmed_recall"),
+            ("1c. Confirmed Counts (TP / FP)", lambda s: f"{s['confirmed_tp']} / {s['confirmed_fp']}"),
+            ("2a. Conditional Precision (TP / (TP+FP), incl. extra FPs)", "conditional_precision"),
+            ("2b. Conditional Discovery Recall (matched_tp / pos)", "conditional_discovery_recall"),
+            ("2c. Extra False Positives on Defective Repos", "extra_fp_on_defective_repos"),
+            ("3a. Localization Accuracy (root path + symbol)", "localization_accuracy"),
+            ("3b. Exact Root-Cause Operation & Role Accuracy", "exact_root_cause_operation_accuracy"),
+            ("4. Structurally Validated Causal-Chain Accuracy", "causal_chain_accuracy"),
+            ("5. Validated Competing-Hypothesis Elimination Rate", "competing_hypothesis_elimination_rate"),
             ("6. False Disprovals", "false_disprovals"),
             ("7. Unsupported Confirmations", "unsupported_confirmations"),
             ("8. Missed Critical Defects", "missed_critical_defects"),
             ("9. Appropriate Abstention Rate (Clean Controls)", "appropriate_abstention_rate"),
-            ("10. Verified Semantic Coverage", "verified_semantic_coverage"),
+            ("10a. Real Deep-Analysis File Coverage (analyzed / eligible)", lambda s: f"{_fmt(s['semantic_coverage']['deep_analysis_coverage_ratio'])} ({s['semantic_coverage']['deeply_analyzed_files']}/{s['semantic_coverage']['eligible_source_files']})"),
+            ("10b. Real Verified-Witness File Coverage (verified / eligible)", lambda s: f"{_fmt(s['semantic_coverage']['verified_witness_coverage_ratio'])} ({s['semantic_coverage']['verified_files']}/{s['semantic_coverage']['eligible_source_files']})"),
             ("11. Cross-Family Generalization", "cross_family_generalization"),
             ("12a. Wall-Clock Latency (ms)", "wall_clock_ms"),
             ("12b. Peak Traced Memory (KiB)", "peak_memory_kib"),
         ]
         for label, key in metric_rows:
-            lines.append(f"| {label} | `{s_dev[key]}` | `{s_val[key]}` | `{s_bh[key]}` |")
+            vals = []
+            for sp in (s_dev, s_val, s_adv):
+                raw_v = key(sp) if callable(key) else sp[key]
+                vals.append(f"`{_fmt(raw_v)}`")
+            lines.append(f"| {label} | {vals[0]} | {vals[1]} | {vals[2]} |")
+
+        if ablation:
+            lines.extend([
+                "",
+                "## Controlled Per-Engine Enable/Disable Ablation (`validation` + `synthetic_adversarial`, 29 cases)",
+                "",
+                "| Deterministic Engine | Full-Run Statuses | Solo Matched | Unique Lost When Disabled | Overlap | Proofs/Disprovals Delta | Solo FPs | Solo ms | Marginal Overhead ms |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+            ])
+            for eng, row in ablation.items():
+                st_str = ", ".join(f"{k}:{v}" for k, v in sorted(row["statuses_in_full_run"].items()))
+                pd_str = f"{row['scoped_proofs_delta']}p / {row['verification_disprovals_delta']}d"
+                lines.append(
+                    f"| `{eng}` | `{st_str}` | {row['solo_matched_cases']} | {row['unique_discoveries_lost_when_disabled']} | {row['overlapping_discoveries']} | {pd_str} | {row['solo_false_positives']} | {row['solo_wall_clock_ms']} | {row['marginal_overhead_ms']} |"
+                )
 
         lines.extend([
             "",
-            "## Per-Engine Measured Contribution (`validation` + `blind_holdout`)",
+            "## Synthetic Adversarial Suite Per-Case Breakdown (Strict Mechanism & Source Matching)",
             "",
-            "| Deterministic Engine | Validation Hits | Blind Holdout Hits | Combined Latency (ms) |",
-            "|---|---:|---:|---:|",
+            "| Case ID | Expected Defect | Expected Family | Matched Codes | Extra FP Codes | Engines |",
+            "|---|---|---|---|---|---|",
         ])
-        all_engs = sorted(
-            set(s_val["engine_contribution_hits"])
-            | set(s_bh["engine_contribution_hits"])
-            | set(s_val["engine_timings_ms"])
-            | set(s_bh["engine_timings_ms"])
-        )
-        for eng in all_engs:
-            vh = s_val["engine_contribution_hits"].get(eng, 0)
-            bh_h = s_bh["engine_contribution_hits"].get(eng, 0)
-            tot_ms = round(s_val["engine_timings_ms"].get(eng, 0.0) + s_bh["engine_timings_ms"].get(eng, 0.0), 2)
-            lines.append(f"| `{eng}` | {vh} | {bh_h} | {tot_ms} |")
-
-        lines.extend([
-            "",
-            "## Blind Holdout Per-Case Breakdown (Evaluated Frozen Without Tuning)",
-            "",
-            "| Case ID | Expected Defect | Expected Family | Detected Codes | Engines |",
-            "|---|---|---|---|---|",
-        ])
-        for row in s_bh["per_case"]:
+        for row in s_adv["per_case"]:
             lines.append(
-                f"| `{row['id']}` | `{row['has_defect']}` | `{row['family']}` | `{', '.join(row['detected_codes']) or 'NONE'}` | `{', '.join(row['engines']) or 'NONE'}` |"
+                f"| `{row['id']}` | `{row['has_defect']}` | `{row['family']}` | `{', '.join(row['matched_codes']) or 'NONE'}` | `{', '.join(row['extra_fp_codes']) or 'NONE'}` | `{', '.join(row['engines']) or 'NONE'}` |"
             )
 
         OUTPUT_DOC.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -364,8 +702,11 @@ def run_evaluation(*, write_doc: bool = True) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    summary = run_evaluation(write_doc=True)
+    summary = run_evaluation(write_doc=True, run_ablation=True)
     print(json.dumps({
-        k: {mk: mv for mk, mv in v.items() if mk != "per_case"}
-        for k, v in summary["splits"].items()
+        "splits": {
+            k: {mk: mv for mk, mv in v.items() if mk != "per_case"}
+            for k, v in summary["splits"].items()
+        },
+        "controlled_ablation": summary["controlled_ablation"],
     }, indent=2))

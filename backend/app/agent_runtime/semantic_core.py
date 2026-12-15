@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 from fractions import Fraction
+import re
 from typing import Any, Literal
 
 from app.agent_runtime.deepresolve_contracts import (
@@ -1288,16 +1289,22 @@ def summarize_module(module_path: str, module: ast.Module) -> dict[str, Function
                 elif isinstance(s, ast.Return):
                     if is_generator:
                         continue
-                    if _expr_may_return_none(s.value):
-                        may_none, none_line = True, none_line or s.lineno
-                    elif isinstance(s.value, ast.Constant) and type(s.value.value) in (int, float) and s.value.value == 0:
-                        may_zero, zero_line = True, zero_line or s.lineno
-                    elif isinstance(s.value, (ast.List, ast.Tuple, ast.Dict, ast.Set)) and not getattr(s.value, "elts", getattr(s.value, "keys", [])):
-                        may_empty, empty_line = True, empty_line or s.lineno
-                    elif isinstance(s.value, ast.ListComp):
-                        # Filtered comprehension `[x for x in items if pred]` can return empty!
-                        if any(gen.ifs for gen in s.value.generators):
+                    def _classify_ret_expr(expr: ast.AST | None) -> None:
+                        nonlocal may_none, none_line, may_zero, zero_line, may_empty, empty_line
+                        if isinstance(expr, ast.IfExp):
+                            _classify_ret_expr(expr.body)
+                            _classify_ret_expr(expr.orelse)
+                            return
+                        if _expr_may_return_none(expr):
+                            may_none, none_line = True, none_line or s.lineno
+                        elif isinstance(expr, ast.Constant) and type(expr.value) in (int, float) and expr.value == 0:
+                            may_zero, zero_line = True, zero_line or s.lineno
+                        elif isinstance(expr, (ast.List, ast.Tuple, ast.Dict, ast.Set)) and not getattr(expr, "elts", getattr(expr, "keys", [])):
                             may_empty, empty_line = True, empty_line or s.lineno
+                        elif isinstance(expr, ast.ListComp):
+                            if any(gen.ifs for gen in expr.generators):
+                                may_empty, empty_line = True, empty_line or s.lineno
+                    _classify_ret_expr(s.value)
                 elif isinstance(s, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)):
                     for attr in ("body", "orelse", "finalbody"):
                         sub = getattr(s, attr, None)
@@ -2536,4 +2543,187 @@ def detect_unawaited_coroutines(modules: dict[str, ast.Module]) -> list[Emergent
                             ),
                             violated_invariant="Async execution contract: calling an `async def` coroutine must be awaited or scheduled so its body executes.",
                         ))
+    return defects
+
+
+_AUTH_PREDICATE_RE = re.compile(
+    r"^(?:is_authorized|check_permission|has_permission|can_access|authorize|verify_access|allow_request|check_access|verify_role|has_role|is_allowed)(?:_|$)",
+    re.I,
+)
+
+
+def detect_retry_and_auth_contradictions(module_path: str, module: ast.Module) -> list[EmergentDefect]:
+    """Detect two generalized system-level defect classes without repo-specific heuristics:
+    1. `RETRY_NON_IDEMPOTENT_STATE_MUTATION`: a retry loop (`for`/`while` containing `try/except`)
+       performs a cumulative state mutation (`self.x +=/-=`, `self.x.append/extend`) BEFORE a
+       fallible operation inside `try:` while `except:` retries without rolling back `self.x`.
+    2. `FAIL_OPEN_AUTHORIZATION_FALLBACK`: an authorization/permission predicate whose `try:`
+       enforces access control (returns `False` or raises) but whose `except:` handler returns
+       literal `True`, granting access when verification fails.
+    """
+    defects: list[EmergentDefect] = []
+
+    def _mutated_self_attrs(stmts: list[ast.stmt], self_name: str) -> list[tuple[str, int, str]]:
+        out: list[tuple[str, int, str]] = []
+        for st in stmts:
+            if isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Attribute):
+                if isinstance(st.target.value, ast.Name) and st.target.value.id == self_name:
+                    if isinstance(st.op, (ast.Add, ast.Sub, ast.Mult)):
+                        out.append((st.target.attr, st.lineno, f"self.{st.target.attr} {type(st.op).__name__}="))
+            elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
+                fn_c = st.value.func
+                if (
+                    isinstance(fn_c, ast.Attribute)
+                    and fn_c.attr in {"append", "extend"}
+                    and isinstance(fn_c.value, ast.Attribute)
+                    and isinstance(fn_c.value.value, ast.Name)
+                    and fn_c.value.value.id == self_name
+                ):
+                    out.append((fn_c.value.attr, st.lineno, f"self.{fn_c.value.attr}.{fn_c.attr}(...)"))
+        return out
+
+    def _attrs_touched_in_stmts(stmts: list[ast.stmt], self_name: str) -> set[str]:
+        touched: set[str] = set()
+        for st in stmts:
+            for n in ast.walk(st):
+                if isinstance(n, (ast.Assign, ast.AugAssign)):
+                    tgts = n.targets if isinstance(n, ast.Assign) else [n.target]
+                    for t in tgts:
+                        if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == self_name:
+                            touched.add(t.attr)
+                elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in {"pop", "remove", "clear"}:
+                    if isinstance(n.func.value, ast.Attribute) and isinstance(n.func.value.value, ast.Name) and n.func.value.value.id == self_name:
+                        touched.add(n.func.value.attr)
+        return touched
+
+    for node in ast.walk(module):
+        if isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) or not item.args.args:
+                    continue
+                self_name = item.args.args[0].arg
+                for sub in ast.walk(item):
+                    if not isinstance(sub, (ast.For, ast.AsyncFor, ast.While)):
+                        continue
+                    for loop_stmt in sub.body:
+                        if not isinstance(loop_stmt, ast.Try) or not loop_stmt.handlers:
+                            continue
+                        retrying_handlers = [
+                            h for h in loop_stmt.handlers
+                            if not _block_always_terminates(
+                                [s for s in h.body if not isinstance(s, ast.Continue)]
+                            )
+                        ]
+                        if not retrying_handlers:
+                            continue
+                        muts = _mutated_self_attrs(loop_stmt.body, self_name)
+                        if not muts:
+                            continue
+                        first_attr, mut_line, mut_desc = muts[0]
+                        later_fallible = None
+                        for st in loop_stmt.body:
+                            if getattr(st, "lineno", 0) <= mut_line:
+                                continue
+                            if any(isinstance(n, (ast.Call, ast.Raise)) for n in ast.walk(st)):
+                                later_fallible = st.lineno
+                                break
+                        if later_fallible is None:
+                            continue
+                        rolled_back = any(
+                            first_attr in _attrs_touched_in_stmts(h.body, self_name)
+                            for h in retrying_handlers
+                        )
+                        if rolled_back:
+                            continue
+                        defects.append(EmergentDefect(
+                            code="RETRY_NON_IDEMPOTENT_STATE_MUTATION",
+                            authority="PROVEN_REQUIREMENT",
+                            symptom=(
+                                f"Duplicate state mutation on retry: `{node.name}.{item.name}` mutates `self.{first_attr}` "
+                                f"at line {mut_line} before fallible operation at line {later_fallible} inside a retry loop without rollback"
+                            ),
+                            failure_path=module_path,
+                            failure_function=f"{node.name}.{item.name}",
+                            failure_line=later_fallible,
+                            root_cause_path=module_path,
+                            root_cause_function=f"{node.name}.{item.name}",
+                            root_cause_line=mut_line,
+                            condition=(
+                                f"Retry loop (line {sub.lineno}) executes cumulative mutation `{mut_desc}` at line {mut_line} "
+                                f"before fallible operation at line {later_fallible}; when the operation raises on attempt 1 and "
+                                f"`except` retries without rolling back `self.{first_attr}`, attempt 2 applies the mutation a second time."
+                            ),
+                            trigger_witness={
+                                "class": node.name,
+                                "method": item.name,
+                                "mutated_attr": first_attr,
+                                "mutation_line": mut_line,
+                                "fallible_line": later_fallible,
+                                "retry_loop_line": sub.lineno,
+                            },
+                            propagation_chain=(
+                                {"role": "ORIGIN", "path": module_path, "function": f"{node.name}.{item.name}", "line": mut_line,
+                                 "fact": f"applies non-idempotent mutation `{mut_desc}` before fallible step"},
+                                {"role": "PROPAGATION", "path": module_path, "function": f"{node.name}.{item.name}", "line": retrying_handlers[0].lineno,
+                                 "fact": f"catches exception and retries loop without rolling back `self.{first_attr}`"},
+                                {"role": "FAILURE_SITE", "path": module_path, "function": f"{node.name}.{item.name}", "line": later_fallible,
+                                 "fact": f"subsequent attempt duplicates mutation on `self.{first_attr}`"},
+                            ),
+                            violated_invariant=(
+                                f"Idempotency invariant: retry loops must not apply cumulative mutation to `self.{first_attr}` "
+                                "before fallible operations without atomic rollback or deduplication."
+                            ),
+                        ))
+                        break
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _AUTH_PREDICATE_RE.match(node.name):
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Try) or not sub.handlers:
+                    continue
+                try_can_deny = any(
+                    (isinstance(n, ast.Return) and isinstance(n.value, ast.Constant) and n.value.value is False)
+                    or isinstance(n, ast.Raise)
+                    for n in ast.walk(ast.Module(body=sub.body, type_ignores=[]))
+                )
+                if not try_can_deny:
+                    continue
+                for h in sub.handlers:
+                    for st in h.body:
+                        if isinstance(st, ast.Return) and isinstance(st.value, ast.Constant) and st.value.value is True:
+                            defects.append(EmergentDefect(
+                                code="FAIL_OPEN_AUTHORIZATION_FALLBACK",
+                                authority="PROVEN_REQUIREMENT",
+                                symptom=(
+                                    f"Fail-open authorization contradiction: `{node.name}` enforces denial in `try` "
+                                    f"but returns `True` in `except` at line {st.lineno}"
+                                ),
+                                failure_path=module_path,
+                                failure_function=node.name,
+                                failure_line=st.lineno,
+                                root_cause_path=module_path,
+                                root_cause_function=node.name,
+                                root_cause_line=st.lineno,
+                                condition=(
+                                    f"Authorization predicate `{node.name}` enforces access denial in `try` (line {sub.lineno}), "
+                                    f"but `except` handler at line {h.lineno} returns literal `True` (line {st.lineno}), "
+                                    "granting privileged access whenever credential/policy evaluation raises an error."
+                                ),
+                                trigger_witness={
+                                    "function": node.name,
+                                    "try_line": sub.lineno,
+                                    "except_line": h.lineno,
+                                    "fail_open_return_line": st.lineno,
+                                },
+                                propagation_chain=(
+                                    {"role": "ORIGIN", "path": module_path, "function": node.name, "line": h.lineno,
+                                     "fact": "exception handler catches authorization evaluation error"},
+                                    {"role": "FAILURE_SITE", "path": module_path, "function": node.name, "line": st.lineno,
+                                     "fact": "returns literal `True`, bypassing access-control check"},
+                                ),
+                                violated_invariant=(
+                                    f"Fail-closed security invariant: authorization predicate `{node.name}` must deny access (`False` or raise) on evaluation failure."
+                                ),
+                            ))
+                            break
+
     return defects

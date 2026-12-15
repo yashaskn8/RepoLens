@@ -32,7 +32,19 @@ _WHATIF_RE = re.compile(
     re.I,
 )
 _PROVENANCE_AUDIT_RE = re.compile(
-    r"\b(independent\s+behavioral|which\s+(?:of\s+these\s+)?findings\s+.*(?:verified|behavioral|oracle|replayed|independent)|audit\s+(?:your|the)\s+(?:findings|verification)|confirmed\s+vs\.?\s+conditional|how\s+many\s+.*(?:verified|conditional|behavioral|replayed))\b",
+    r"\b(independent\s+behavioral|which\s+(?:of\s+these\s+)?findings\s+.*(?:verified|behavioral|oracle|replayed|independent)|which\s+parts?\s+.*(?:independently\s+verified|conditional)|audit\s+(?:your|the)\s+(?:findings|verification)|confirmed\s+vs\.?\s+conditional|how\s+many\s+.*(?:verified|conditional|behavioral|replayed))\b",
+    re.I,
+)
+_COVERAGE_GAPS_RE = re.compile(
+    r"\b(which\s+(?:relevant\s+)?files\s+were\s+not\s+(?:deeply\s+)?analyzed|unanalyzed\s+files|pending\s+files|semantic\s+coverage|coverage\s+gaps?|what\s+(?:files|areas)\s+were\s+(?:skipped|omitted|not\s+analyzed))\b",
+    re.I,
+)
+_COMPETING_ALT_RE = re.compile(
+    r"\b(alternative\s+explanations?|competing\s+(?:causal\s+)?(?:explanations?|hypotheses)|what\s+evidence\s+rules\s+them\s+out|rule\s+out\s+alternatives?)\b",
+    re.I,
+)
+_ORIGIN_VS_SYMPTOM_RE = re.compile(
+    r"\b(exact\s+operation\s+first\s+violates|only\s+a\s+symptom|correcting\s+the\s+downstream\s+failure|leave\s+the\s+underlying\s+state\s+corruption|independently\s+cause\s+the\s+same\s+failure|must\s+they\s+interact|producer\s+behavior\s+genuinely\s+violate\s+its\s+contract)\b",
     re.I,
 )
 _PREMISE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -102,6 +114,8 @@ def should_route_to_reasoner(question: str) -> bool:
     if _extract_structured_premises(question):
         return True
     if _COMPARE_RE.search(question) or _WHATIF_RE.search(question) or _PROVENANCE_AUDIT_RE.search(question):
+        return True
+    if _COVERAGE_GAPS_RE.search(question) or _COMPETING_ALT_RE.search(question) or _ORIGIN_VS_SYMPTOM_RE.search(question):
         return True
     if _UNSUPPORTED_RUNTIME_RE.search(question) or _extract_singular_defect_concepts(question):
         return True
@@ -524,6 +538,159 @@ def _render_ambiguous_disambiguation(question: str, matched: list, report) -> di
     return {"status": report.status, "title": "Disambiguation of multiple matching defects", "markdown": redact_secrets("\n\n".join(lines)), "citations": cites}
 
 
+def _render_coverage_gaps(report, scan_findings) -> dict[str, Any]:
+    cov = report.coverage
+    analyzed_paths = sorted({e.path for e in (report.evidence or ()) if getattr(e, "path", None)})
+    lims = list(dict.fromkeys(report.limitations or ()))
+    engines = report.engines or []
+    eng_lines = [
+        f"- `{e.engine}`: status=`{e.status}`, observations=`{e.observations}`"
+        for e in engines[:10]
+    ]
+    completeness = getattr(cov, "semantic_completeness_status", None) or (
+        "COMPLETE" if cov.pending_files == 0 and cov.unsupported_source_files == 0 and cov.inventory_complete
+        else ("PARTIAL" if (cov.verified_files > 0 or getattr(cov, "dispatched_files", 0) > 0) else "LIMITED")
+    )
+    dispatched = getattr(cov, "dispatched_files", cov.verified_files)
+    total_confirmed = getattr(cov, "total_confirmed_findings", len(scan_findings))
+    lines = [
+        f"### Semantic Coverage & Unanalyzed Scope (`{report.revision[:12]}`)",
+        f"- **Semantic completeness status**: `{completeness}` (distinct from scan lifecycle completion)",
+        f"- **Eligible source files**: `{cov.eligible_files}` | **Screened**: `{cov.screened_files}` | **Deeply analyzed**: `{dispatched}` | **Verified-witness files**: `{cov.verified_files}` | **Pending**: `{cov.pending_files}` | **Unsupported language/size**: `{cov.unsupported_source_files}`",
+        f"- **Inventory complete**: `{cov.inventory_complete}` | **Scan confirmed findings**: `{total_confirmed}`",
+    ]
+    if analyzed_paths:
+        lines.append("**Sample deeply verified files**: " + ", ".join(f"`{p}`" for p in analyzed_paths[:10]) + (f" (+{len(analyzed_paths) - 10} more)" if len(analyzed_paths) > 10 else ""))
+    if eng_lines:
+        lines.append("**Engines executed in this investigation**:\n" + "\n".join(eng_lines))
+    if lims:
+        lines.append("**Explicit coverage limitations**: " + ", ".join(f"`{x}`" for x in lims[:10]))
+    lines.append("Any file in the pending or unsupported sets was **not** deeply verified; absence of findings outside verified scope does not imply correctness.")
+    return {
+        "status": "RECORDED" if report.evidence else "UNKNOWN",
+        "title": "Semantic coverage and unanalyzed files",
+        "markdown": redact_secrets("\n\n".join(lines)),
+        "citations": [_ref(e.path, e.start, e.end, ref=e.blob, label="Verified file") for e in (report.evidence or ())[:6]],
+    }
+
+
+def _render_causal_depth_answer(question: str, target, matched: list, report) -> dict[str, Any]:
+    """Answer originating-violation-vs-symptom, competing-alternatives, downstream-masking,
+    joint-vs-independent causes, and producer-contract questions directly from verified facts."""
+    m = _extract_meta(target)
+    ce = m["ce"]
+    rc = m["rc"]
+    cf = m["cf"]
+    chain = m["chain"]
+    stages = ce.get("causal_stages") if isinstance(ce.get("causal_stages"), dict) else {}
+    q_low = question.lower()
+
+    lines = [
+        f"### Causal Root-Cause & Attribution Analysis — `{target.location.path}:{target.location.start}` (`{target.code}` · state=`{target.state}`)",
+    ]
+    r_path = rc.get("path") or target.location.path
+    r_line = rc.get("line") or target.location.start
+    r_fn = rc.get("function") or target.function or "module"
+    distinct = bool(rc.get("distinct_from_failure_site"))
+
+    if stages:
+        lines.append(
+            "**Reconstructed 5-stage causal flow**:\n"
+            + f"1. **Valid initial state**: {stages.get('valid_initial_state', 'Recorded initial object/input state')}\n"
+            + f"2. **Triggering condition**: {stages.get('triggering_condition', ce.get('triggering_condition'))}\n"
+            + f"3. **Originating violation**: {stages.get('originating_violation', f'`{r_path}:{r_fn}` line {r_line}')}\n"
+            + f"4. **Propagation**: {stages.get('propagation', 'State/data flows from origin to exposing site')}\n"
+            + f"5. **Observable consequence**: {stages.get('observable_consequence', ce.get('observable_symptom') or target.condition)}"
+        )
+    else:
+        lines.append(
+            f"**Originating operation vs observable symptom**: Originating operation is `{r_path}:{r_fn}` line {r_line} "
+            f"(distinct from failure site: `{distinct}`), whereas `{target.location.path}:{target.location.start}` exposes the consequence (`{ce.get('observable_symptom') or target.condition}`)."
+        )
+
+    if any(k in q_low for k in ("downstream", "intact", "mask", "symptom")):
+        if distinct:
+            lines.append(
+                f"**Downstream-fix counterfactual**: Suppressing or patching only the downstream exposing site (`{target.location.path}:{target.location.start}`) "
+                f"would **leave the upstream originating violation at `{r_path}:{r_line}` intact** and risk masking corrupted state for other consumers."
+            )
+        else:
+            lines.append(
+                f"**Origin/exposing site alignment**: Within the modeled scope, `{target.location.path}:{target.location.start}` is both the originating violation and exposing site "
+                f"(blame=`{rc.get('blame', 'PRIMARY_ORIGIN')}`, causality=`{rc.get('causality_class', 'UNVERIFIED')}`)."
+            )
+
+    if any(k in q_low for k in ("interact", "independently", "two defects", "joint")):
+        if rc.get("attribution_ambiguity") == "JOINT_MULTI_STEP_CAUSE" and rc.get("joint_causal_steps"):
+            steps = ", ".join(str(s.get("method", s)) if isinstance(s, dict) else str(s) for s in rc["joint_causal_steps"])
+            lines.append(
+                f"**Interaction requirement (`JOINT_MULTI_STEP_CAUSE`)**: On the recorded witness, neither step alone breaks the invariant — `{steps}` must interact to produce the failure."
+            )
+        elif len(matched) >= 2:
+            a, b = matched[0], matched[1]
+            lines.append(
+                f"**Independent vs joint analysis**: `{a.location.path}:{a.location.start}` (`{a.code}`) and `{b.location.path}:{b.location.start}` (`{b.code}`) "
+                "were recorded as distinct hypotheses; unless a shared witness explicitly binds both in a joint causal set, cross-defect interaction remains **UNVERIFIED**."
+            )
+        else:
+            lines.append(
+                f"**Single-origin witness scope**: Recorded witness attributes `{target.code}` to `{r_path}:{r_line}` (`{rc.get('causality_class', 'UNVERIFIED')}`); "
+                "multi-defect interaction beyond this witness is not established."
+            )
+
+    if any(k in q_low for k in ("producer", "contract")):
+        auth = ce.get("contract_authority") or ("PROVEN_REQUIREMENT" if target.state == "VERIFIED_STATIC_DEFECT" else "INFERRED_EXPECTATION")
+        lines.append(
+            f"**Contract & blame assessment**: Contract authority is `{auth}` with blame=`{rc.get('blame', 'UNSPECIFIED')}`. "
+            + (
+                "An explicit language, schema, type, or test obligation is violated."
+                if auth == "PROVEN_REQUIREMENT" else
+                "Boundary ownership between producer contract and consumer assumption remains conditional on undocumented caller expectations."
+            )
+        )
+
+    comps = ce.get("competing_explanations") if isinstance(ce.get("competing_explanations"), list) else []
+    elim = ce.get("hypothesis_elimination") if isinstance(ce.get("hypothesis_elimination"), dict) else None
+    if elim:
+        surv = elim.get("surviving") or []
+        rej = elim.get("rejected") or []
+        if surv:
+            lines.append("**Surviving explanations**:\n" + "\n".join(f"- `{h.get('hypothesis_id')}` ({h.get('status')}): {h.get('claim')}" for h in surv[:4]))
+        if rej:
+            lines.append("**Ruled-out explanations & discriminating evidence**:\n" + "\n".join(f"- `{h.get('hypothesis_id')}`: {h.get('rejection_basis')}" for h in rej[:4]))
+    elif comps:
+        lines.append("**Evaluated competing explanations**:\n" + "\n".join(
+            f"- `{c.get('hypothesis_id')}` (authority=`{c.get('authority')}`, causality=`{c.get('causality_class')}`): {c.get('claim')}"
+            for c in comps[:4] if isinstance(c, dict)
+        ))
+    else:
+        lines.append("**Competing explanations**: No alternative causal explanation was independently falsified for this site; remaining explanations stay open.")
+
+    if cf:
+        lines.append(
+            f"**Verification tier**: `{cf.get('verification_tier') or 'STATIC_STRUCTURAL_OBSERVATION'}` "
+            f"(replay_executed=`{bool(cf.get('replay_executed'))}`, baseline_failed=`{cf.get('baseline_failed')}`, intervened_failed=`{cf.get('intervened_failed')}`)."
+        )
+    if chain:
+        lines.append("**Causal chain**:\n" + "\n".join(
+            f"- [{s.get('role')}] `{s.get('path')}:{s.get('line')}` (`{s.get('function') or 'module'}`): {s.get('fact')}" for s in chain[:5]
+        ))
+    co_located = [
+        h for h in matched[1:4]
+        if h.location.path == target.location.path and (h.code != target.code or h.location.start != target.location.start)
+    ]
+    if co_located:
+        lines.append(
+            "**Additional admitted defect(s) in the same file**:\n"
+            + "\n".join(
+                f"- `{h.location.path}:{h.location.start}` (`{h.function or 'module'}` · `{h.code}` · state=`{h.state}`): {h.condition[:180]}"
+                for h in co_located
+            )
+        )
+    cites = [_ref(h.location.path, h.location.start, h.location.end, ref=h.location.blob, label=h.code) for h in matched[:4]]
+    return {"status": report.status, "title": "Causal root-cause and attribution analysis", "markdown": redact_secrets("\n\n".join(lines)), "citations": cites}
+
+
 def synthesize_reasoned_answer(
     question: str | None,
     report,
@@ -554,13 +721,19 @@ def synthesize_reasoned_answer(
     if premises:
         return _render_false_premise_correction(question, matched, report, scan_findings=scan_findings, premises=premises)
 
-    # 2. Verification provenance / oracle audit query
+    # 2. Coverage gaps / unanalyzed files query
+    if _COVERAGE_GAPS_RE.search(question):
+        return _render_coverage_gaps(report, scan_findings)
+
+    # 2b. Verification provenance / oracle audit query
     if _PROVENANCE_AUDIT_RE.search(question):
         return _render_provenance_audit(report, scan_findings)
 
     mentioned_files = {m.group(1).lower().rsplit("/", 1)[-1] for m in _FILE_TOKEN_RE.finditer(question)}
 
     if not supported:
+        cov = report.coverage
+        dispatched = getattr(cov, "dispatched_files", cov.verified_files)
         if mentioned_files:
             named = ", ".join(sorted(mentioned_files))
             verified_paths = {e.path.lower() for e in report.evidence}
@@ -568,9 +741,18 @@ def synthesize_reasoned_answer(
             msg = (
                 f"RepoLens inspected `{named}` in the verified batch and recorded **zero supported causal defect hypotheses** for it (absence of a finding is not a universal proof of correctness)."
                 if in_verified else
-                f"`{named}` was **not** among the `{report.coverage.verified_files}` files deeply verified in this bounded batch (`{report.coverage.pending_files}` files remain pending); no conclusion can be asserted about it."
+                f"`{named}` was **not** among the `{dispatched}` files deeply analyzed in this bounded batch (`{cov.pending_files}` files remain pending); no conclusion can be asserted about it."
             )
             return {"status": "UNKNOWN", "title": f"No supported finding recorded for {named}", "markdown": msg, "citations": []}
+        if _COMPETING_ALT_RE.search(question) or _ORIGIN_VS_SYMPTOM_RE.search(question):
+            msg = (
+                f"Revision `{report.revision[:12]}` recorded **0 admitted causal defect conclusions** across "
+                f"`{dispatched}` deeply analyzed / `{cov.eligible_files}` eligible files (`{cov.pending_files}` pending, `{cov.unsupported_source_files}` unsupported) "
+                f"and `{len(scan_findings)}` confirmed scan finding(s).\n\n"
+                "Because no causal violation was admitted within the analyzed scope, no originating defect operation or competing-hypothesis falsification can be asserted; "
+                "unanalyzed files and runtime behavior remain outside verified coverage."
+            )
+            return {"status": "UNKNOWN", "title": "No admitted causal defect established in analyzed scope", "markdown": msg, "citations": []}
         return None
 
     # 3. General dynamic multi-location disambiguation for ANY defect family/concept!
@@ -600,6 +782,11 @@ def synthesize_reasoned_answer(
     if _WHATIF_RE.search(question):
         target = matched[0] if matched else supported[0]
         return _render_whatif(question, target, report)
+
+    # 4b. Deep causal attribution (origin vs symptom, competing alternatives, downstream fix, joint vs independent, producer contract)
+    if _COMPETING_ALT_RE.search(question) or _ORIGIN_VS_SYMPTOM_RE.search(question):
+        target = matched[0] if matched else supported[0]
+        return _render_causal_depth_answer(question, target, matched or supported[:2], report)
 
     # 5. Non-existent / unflagged file explicitly named by user -> honest UNKNOWN!
     if mentioned_files and not matched:
