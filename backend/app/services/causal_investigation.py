@@ -17,6 +17,11 @@ from sqlalchemy.exc import DBAPIError, PendingRollbackError
 
 from app.agent_runtime.causal_root_cause import analyze_workspace_causality
 from app.agent_runtime.cross_language_contracts import analyze_cross_language_contracts
+from app.agent_runtime.domain_contracts import (
+    analyze_fallback_and_enum_contracts,
+    detect_silent_invalid_input_drops,
+    detect_unit_representation_mismatches,
+)
 from app.agent_runtime.deepresolve_clock_history import clock_history_candidates
 from app.agent_runtime.deepresolve_concurrency import (
     find_concurrency_witness,
@@ -891,18 +896,46 @@ def _eligible_entries(index, db, scan, target, report):
                         break
         except Exception:
             pass
+        # Stratified multi-language risk scheduling:
+        # Phase 1: primary Python anomalies (up to 16) + primary JS/TS anomalies (up to 22) FIRST,
+        # so partner co-loading can NEVER crowd out a primary high-risk defect file.
+        # Phase 2: co-load direct contract/cross-language partners of Phase 1 files (up to 52 total).
+        py_ranked = [s for s in screen_summaries if s.language == "python" and s.risk_score > 0]
+        js_ranked = [s for s in screen_summaries if s.language != "python" and s.risk_score > 0]
+        phase1_paths: list[str] = []
+        py_picked = 0
+        for summary in py_ranked:
+            if py_picked >= 16 or len(selected) >= 44:
+                break
+            if summary.path in available and summary.path not in selected:
+                selected.add(summary.path)
+                phase1_paths.append(summary.path)
+                py_picked += 1
+                yield summary.path, available[summary.path]
+        js_picked = 0
+        for summary in js_ranked:
+            if js_picked >= 22 or len(selected) >= 44:
+                break
+            if summary.path in available and summary.path not in selected:
+                selected.add(summary.path)
+                phase1_paths.append(summary.path)
+                js_picked += 1
+                yield summary.path, available[summary.path]
+        for p_src in phase1_paths:
+            if len(selected) >= 52:
+                break
+            for partner_path in sorted(cross_partners.get(p_src, ()))[:2]:
+                if len(selected) >= 52:
+                    break
+                if partner_path in available and partner_path not in selected:
+                    selected.add(partner_path)
+                    yield partner_path, available[partner_path]
         for summary in screen_summaries:
             if summary.risk_score <= 0 or len(selected) >= 52:
                 break
             if summary.path in available and summary.path not in selected:
                 selected.add(summary.path)
                 yield summary.path, available[summary.path]
-                for partner_path in sorted(cross_partners.get(summary.path, ())):
-                    if len(selected) >= 52:
-                        break
-                    if partner_path in available and partner_path not in selected:
-                        selected.add(partner_path)
-                        yield partner_path, available[partner_path]
     # Sample across each sorted inventory when the whole set cannot fit.
     # Keep the existing runtime interleave and exhaust every queue if time permits.
     if report.coverage.eligible_files > MAX_FILES:
@@ -1256,6 +1289,66 @@ def _collect_compositional_causality(report, verified, deadline):
             engine="CROSS_LANGUAGE_CONTRACT_ENGINE", status="EXECUTED", observations=cross_added,
         ))
         if cross_added:
+            _retain_hypotheses(report)
+
+    # Generalized domain-contract engines: fallback/primary enum divergence, silent invalid-input drops, unit mismatches
+    if (parsed_modules or js_sources) and time.monotonic() < deadline:
+        domain_exps = [
+            *analyze_fallback_and_enum_contracts(parsed_modules, js_sources),
+            *detect_silent_invalid_input_drops(parsed_modules, js_sources),
+            *(detect_unit_representation_mismatches(parsed_modules) if parsed_modules else ()),
+        ]
+        domain_added = 0
+        for exp in domain_exps:
+            fpath = str(exp.failure_location.get("path") or "")
+            fline = int(exp.failure_location.get("line") or 1)
+            rpath = str(exp.root_cause.get("path") or fpath)
+            rline = int(exp.root_cause.get("line") or fline)
+            if fpath not in verified:
+                continue
+            if (exp.defect_code, fpath, fline) in existing_sites:
+                continue
+            source = verified[fpath][0]
+            if not 1 <= fline <= source.end:
+                continue
+            existing_sites.add((exp.defect_code, fpath, fline))
+            func = redact_secrets(str(exp.failure_location.get("function") or "")[:128]) or None
+            remediation = build_minimal_remediation(
+                code=exp.defect_code, state="CONDITIONAL", path=rpath, line=rline,
+                function=str(exp.root_cause.get("function") or func or ""),
+                condition=exp.violated_invariant, dependency_lines=[],
+                witness=exp.triggering_condition,
+            ).to_dict()
+            summary_cond = (
+                f"{exp.observable_symptom}: {exp.violated_invariant} "
+                f"Root cause at `{rpath}:{exp.root_cause.get('function') or 'module'}` line {rline} "
+                f"({exp.root_cause.get('causality_class')}, blame={exp.root_cause.get('blame')})."
+            )
+            report.hypotheses.append(Hypothesis(
+                code=exp.defect_code,
+                location=source.model_copy(update={"start": fline, "end": fline, "symbol": func}),
+                state="CONDITIONAL", function=func, condition=redact_secrets(summary_cond),
+                dependency_lines=[],
+                witness={
+                    **exp.triggering_condition,
+                    "causal_explanation": exp.to_dict(),
+                    "minimal_remediation": remediation,
+                },
+            ))
+            cf_meta = exp.root_cause.get("counterfactual") if isinstance(exp.root_cause, dict) else {}
+            replayed = bool(isinstance(cf_meta, dict) and cf_meta.get("replay_executed") is True)
+            stages = (
+                ("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "WITNESS_REPLAYED", "EVIDENCE_ADMITTED")
+                if replayed else
+                ("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "COUNTERFACTUAL_CHECKED", "EVIDENCE_ADMITTED")
+            )
+            _record_candidate(report, fpath, fline, exp.defect_code, "CONDITIONAL", "DOMAIN_CONTRACT_ANALYSIS",
+                              stages=stages)
+            domain_added += 1
+        report.engines.append(EngineResult(
+            engine="DOMAIN_CONTRACT_ENGINE", status="EXECUTED", observations=domain_added,
+        ))
+        if domain_added:
             _retain_hypotheses(report)
 
 

@@ -27,21 +27,79 @@ _SCREEN_CACHE: OrderedDict[tuple[str, str], "FileScreenSummary"] = OrderedDict()
 _PY_FINALLY_RE = re.compile(r"\bfinally\s*:")
 _PY_FINALLY_ABRUPT_RE = re.compile(r"\bfinally\s*:[\s\S]{0,600}?\b(raise\s+\w|return\b)")
 _PY_FDOPEN_RE = re.compile(r"\bos\.open\b[\s\S]{0,800}?\bos\.fdopen\b[\s\S]{0,800}?\bos\.close\b")
-_PY_SELF_MUT_RAISE_RE = re.compile(r"\bself\.\w+\s*(?:[+\-*]?=|\.append\(|\.pop\()[\s\S]{0,500}?\braise\b")
+_PY_SELF_MUT_RAISE_RE = re.compile(r"\bself\.\w+\s*(?:[+\-*]?=|\.append\(|\.pop\()[\s\S]{0,700}?\bif\b[^\n]*:[\s\S]{0,200}?\braise\b[\s\S]{0,300}?\bself\.\w+\s*=")
 _PY_LOOP_ROUND_RE = re.compile(r"\bfor\b[\s\S]{0,400}?\b(?:round|int)\s*\(")
 _PY_CACHE_POP_RE = re.compile(r"\bself\.\w+\[[^\]]+\]\s*=[\s\S]{0,1200}?\b(?:\.pop\(|del\s+self\.)")
+_PY_SCHEMA_VALIDATOR_RE = re.compile(r"\bclass\s+\w+\([^)]*BaseModel[^)]*\)[\s\S]{0,2500}?\bmodel_validator\b")
 _PY_ASYNC_DEF_RE = re.compile(r"\basync\s+def\s+\w+")
 _PY_IMPORT_RE = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.]+))", re.M)
 _PY_ROUTE_RE = re.compile(r"@\w+\.(?:get|post|put|patch|delete)\(\s*['\"](/[^'\"]{1,120})['\"]")
 
-_JS_FINALLY_THROW_RE = re.compile(r"\bfinally\s*\{[\s\S]{0,500}?\b(?:throw\b|return\b)")
-_JS_STALE_RECOVERY_RE = re.compile(r"\bcatch\s*\([^)]*\)[\s\S]{0,600}?\bfinally\s*\{[\s\S]{0,400}?\bif\s*\(\s*!\w+\s*\)\s*throw\b")
+_JS_FINALLY_KW_RE = re.compile(r"\bfinally\s*\{")
 _JS_NAN_CMP_RE = re.compile(r"(?:===|!==|==|!=)\s*NaN\b|\bNaN\s*(?:===|!==|==|!=)")
 _JS_ASYNC_PROMISE_RE = re.compile(r"\bnew\s+Promise\s*\(\s*async\b")
 _JS_LOOP_ROUND_RE = re.compile(r"\bfor\s*\([\s\S]{0,400}?\bMath\.(?:round|floor|trunc)\s*\(")
+_JS_FALLBACK_CONTRACT_RE = re.compile(r"\bfallback\s*:\s*true\b")
+_JS_FINITE_SET_VALIDATOR_RE = re.compile(r"\bnew\s+Set\s*\(\s*\[[\s\S]{0,4000}?\bObject\.keys\([^)]+\)\.length\s*!==?")
+_JS_FINITE_GUARD_RE = re.compile(r"\bif\s*\(\s*Number\.isFinite\(")
+_JS_FINITE_REJECT_RE = re.compile(r"!Number\.isFinite\(")
 _JS_IMPORT_RE = re.compile(r"""(?:from\s+['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\))""")
 _JS_HTTP_CALL_RE = re.compile(r"""(?:fetch|axios\.(?:get|post|put|patch|delete)|request|postJson)\s*\(\s*(?:`[^`]*?(/[^`'"\s?$]{1,100})`|['"]([^'"]*?/[^'"\s?]{1,100})['"])""")
 _JS_ROUTE_RE = re.compile(r"""\b(?:router|app)\.(?:get|post|put|patch|delete)\(\s*['"](/[^'"]{1,120})['"]""")
+
+
+def _extract_balanced_brace_block(text: str, open_brace_idx: int, *, max_len: int = 2000) -> tuple[str, int] | None:
+    """Extract the exact brace-balanced `{ ... }` slice starting at `open_brace_idx` in O(len)."""
+    if open_brace_idx < 0 or open_brace_idx >= len(text) or text[open_brace_idx] != "{":
+        return None
+    depth = 0
+    end = min(len(text), open_brace_idx + max_len)
+    for i in range(open_brace_idx, end):
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace_idx + 1:i], i + 1
+    return None
+
+
+def _js_finally_abrupt_signals(text: str) -> tuple[bool, bool]:
+    """Return (has_abrupt_in_finally, has_conditional_flag_throw_in_finally) using exact brace balancing."""
+    has_abrupt = False
+    has_flag_throw = False
+    for m in _JS_FINALLY_KW_RE.finditer(text):
+        blk = _extract_balanced_brace_block(text, m.end() - 1)
+        if blk is None:
+            continue
+        body, _ = blk
+        if re.search(r"\b(?:throw|return)\b", body):
+            has_abrupt = True
+            if re.search(r"\bif\s*\(\s*!\w+\s*\)\s*throw\b", body):
+                has_flag_throw = True
+    return has_abrupt, has_flag_throw
+
+
+def _js_has_silent_finite_drop(text: str) -> bool:
+    """True when a file both strictly checks `!Number.isFinite(...)` and has an `if (Number.isFinite(...)) { ... }` without `else`."""
+    if not _JS_FINITE_REJECT_RE.search(text):
+        return False
+    for m in _JS_FINITE_GUARD_RE.finditer(text):
+        # Find the `{` after the `if (...)` condition
+        brace_idx = text.find("{", m.end(), min(len(text), m.end() + 120))
+        if brace_idx < 0:
+            continue
+        blk = _extract_balanced_brace_block(text, brace_idx)
+        if blk is None:
+            continue
+        body, after_idx = blk
+        trailing = text[after_idx:after_idx + 24].lstrip()
+        if trailing.startswith("else"):
+            continue
+        if not re.search(r"\b(?:return|throw)\b", body) and re.search(r"(?:\.set\(|\.push\(|\+=)", body):
+            return True
+    return False
 
 _NON_PROD_PATH_RE = re.compile(
     r"(?:^|/)(?:tests?|__tests__|testing|fixtures?|mocks?|examples?|benchmarks?|docs?|node_modules|dist|build)(?:/|$)",
@@ -80,22 +138,25 @@ def screen_source_bytes(path: str, language: str, blob_id: str, raw: bytes) -> F
 
     if language == "python":
         if _PY_FDOPEN_RE.search(text):
-            score += 95
+            score += 110
             signals.append("FD_OWNERSHIP_TRANSFER_CLOSE")
         if _PY_FINALLY_RE.search(text) and _PY_FINALLY_ABRUPT_RE.search(text):
-            score += 90
+            score += 105
             signals.append("PYTHON_FINALLY_ABRUPT")
         if _PY_SELF_MUT_RAISE_RE.search(text):
-            score += 75
+            score += 105
             signals.append("PYTHON_MUTATION_BEFORE_RAISE")
+        if _PY_SCHEMA_VALIDATOR_RE.search(text):
+            score += 90
+            signals.append("PYTHON_SCHEMA_CONTRACT")
         if _PY_CACHE_POP_RE.search(text):
-            score += 70
+            score += 75
             signals.append("PYTHON_CACHE_LIFECYCLE")
         if _PY_LOOP_ROUND_RE.search(text):
-            score += 55
+            score += 60
             signals.append("PYTHON_LOOP_ROUNDING")
         if _PY_ASYNC_DEF_RE.search(text):
-            score += 10
+            score += 8
             signals.append("PYTHON_ASYNC_MODULE")
         for m in _PY_IMPORT_RE.finditer(text):
             mod = (m.group(1) or m.group(2) or "").strip(".")
@@ -104,23 +165,33 @@ def screen_source_bytes(path: str, language: str, blob_id: str, raw: bytes) -> F
         for m in _PY_ROUTE_RE.finditer(text):
             defined_eps.append(m.group(1))
         if defined_eps:
-            score += 45
+            score += 20
             signals.append("PYTHON_HTTP_BOUNDARY_PROVIDER")
     else:
-        if _JS_STALE_RECOVERY_RE.search(text):
-            score += 115
+        has_abrupt, has_flag_throw = _js_finally_abrupt_signals(text)
+        if has_flag_throw:
+            score += 120
             signals.append("JS_STALE_RECOVERY_FINALLY_THROW")
-        elif _JS_FINALLY_THROW_RE.search(text):
-            score += 95
+        elif has_abrupt:
+            score += 100
             signals.append("JS_FINALLY_ABRUPT")
+        if _JS_FALLBACK_CONTRACT_RE.search(text):
+            score += 105
+            signals.append("JS_FALLBACK_PRODUCER")
+        if _JS_FINITE_SET_VALIDATOR_RE.search(text):
+            score += 100
+            signals.append("JS_FINITE_SET_VALIDATOR")
+        if _js_has_silent_finite_drop(text):
+            score += 105
+            signals.append("JS_SILENT_FINITE_DROP")
         if _JS_NAN_CMP_RE.search(text):
-            score += 85
+            score += 90
             signals.append("JS_NAN_COMPARISON")
         if _JS_ASYNC_PROMISE_RE.search(text):
-            score += 85
+            score += 90
             signals.append("JS_ASYNC_PROMISE_EXECUTOR")
         if _JS_LOOP_ROUND_RE.search(text):
-            score += 50
+            score += 55
             signals.append("JS_LOOP_ROUNDING")
         for m in _JS_IMPORT_RE.finditer(text):
             ref = (m.group(1) or m.group(2) or "").strip()
@@ -135,10 +206,10 @@ def screen_source_bytes(path: str, language: str, blob_id: str, raw: bytes) -> F
                 if idx >= 0:
                     called_eps.append(ep[idx:])
         if defined_eps:
-            score += 35
+            score += 12
             signals.append("JS_HTTP_BOUNDARY_PROVIDER")
         if called_eps:
-            score += 40
+            score += 18
             signals.append("JS_HTTP_BOUNDARY_CONSUMER")
 
     if is_non_prod and score > 0:
@@ -208,7 +279,10 @@ def screen_repository_inventory(
         for ep in summ.api_endpoints_called:
             consumers_by_ep.setdefault(ep, []).append(path)
 
-    # Link cross-language / cross-service HTTP caller-provider pairs and boost their rank!
+    # Link cross-language HTTP pairs AND relative JS contract imports!
+    import posixpath
+
+    all_paths = {s.path for s in summaries}
     partners: dict[str, set[str]] = {}
     boosted_paths: set[str] = set()
     for ep, callers in consumers_by_ep.items():
@@ -223,12 +297,32 @@ def screen_repository_inventory(
                     boosted_paths.add(c)
                     boosted_paths.add(p)
 
+    # Resolve direct relative sibling imports ONLY to contract/validator/schema partners (never routine middleware)
+    summary_by_path = {s.path: s for s in summaries}
+    for s in summaries:
+        if s.language == "python" or s.risk_score < 80 or s.is_non_prod:
+            continue
+        base_dir = posixpath.dirname(s.path)
+        for rel in s.imported_stems:
+            if not rel.startswith("."):
+                continue
+            resolved = posixpath.normpath(posixpath.join(base_dir, rel))
+            for cand in (resolved, f"{resolved}.js", f"{resolved}.ts", f"{resolved}.tsx", f"{resolved}/index.js", f"{resolved}/index.ts"):
+                target_s = summary_by_path.get(cand)
+                if target_s is not None and cand != s.path and (
+                    "JS_FINITE_SET_VALIDATOR" in target_s.signals
+                    or "JS_FALLBACK_PRODUCER" in target_s.signals
+                    or target_s.risk_score >= 80
+                ):
+                    partners.setdefault(s.path, set()).add(cand)
+                    break
+
     ranked: list[FileScreenSummary] = []
     for s in summaries:
         if s.path in boosted_paths and not s.is_non_prod:
             ranked.append(FileScreenSummary(
                 path=s.path, language=s.language, blob_id=s.blob_id,
-                risk_score=s.risk_score + 60,
+                risk_score=s.risk_score + 30,
                 signals=(*s.signals, "CROSS_BOUNDARY_API_PAIR"),
                 imported_stems=s.imported_stems,
                 api_endpoints_defined=s.api_endpoints_defined,

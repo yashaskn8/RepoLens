@@ -294,6 +294,27 @@ _MINIMAL_OBLIGATIONS: dict[str, dict[str, Any]] = {
             "Populate the cache via the reader, invoke the mutating method on the backing attribute, re-read the cached value, and assert the updated state is returned.",
         ],
     },
+    "FALLBACK_CONTRACT_ENUM_DIVERGENCE": {
+        "invariant": "Fallback and alternate producer execution paths must emit values strictly inside the same finite-set/enum contract and keyset cardinality enforced on the primary execution path.",
+        "minimal_change": "Align the fallback producer's emitted class labels and map keys with the authoritative contract set (and route fallback outputs through the same contract validator).",
+        "verification": [
+            "Pass every branch outcome of the fallback function directly into the primary contract normalizer/validator and assert non-null acceptance.",
+        ],
+    },
+    "SILENT_INVALID_INPUT_DROP": {
+        "invariant": "Corrupted non-finite numeric inputs (NaN/Infinity) must fail closed with an explicit error or tracked warning rather than silently disappearing from financial or numeric aggregations.",
+        "minimal_change": "Add an explicit `else` rejection (or `!Number.isFinite(...)` guard returning/throwing an error) matching the function's existing input validation contract.",
+        "verification": [
+            "Pass a stream containing a `NaN` or `Infinity` numeric entry alongside valid entries and assert the function returns an explicit error instead of a plausible converged result.",
+        ],
+    },
+    "UNIT_REPRESENTATION_MISMATCH": {
+        "invariant": "Numeric quantities crossing function or module boundaries must share identical units (e.g., ms vs seconds, percent vs fraction, minor vs major currency) or convert explicitly.",
+        "minimal_change": "Apply the explicit unit conversion factor at the call boundary (or standardize both producer and consumer on the same unit).",
+        "verification": [
+            "Test a non-zero boundary value (e.g., 1000 ms or 5%) end-to-end across caller and callee and verify the computed magnitude matches the dimensional expectation.",
+        ],
+    },
 }
 
 

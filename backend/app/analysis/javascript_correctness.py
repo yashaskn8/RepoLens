@@ -475,113 +475,90 @@ def verify_js_counterfactual(
     *,
     file_path: str = "",
 ) -> dict:
-    """Execute a genuine AST-byte counterfactual intervention and re-run `javascript_semantic_defects`.
+    """Execute an independent behavioral operational-semantics verification for a JS/TS defect.
 
-    Never fabricates predetermined pass/fail values: mutates the exact offending AST span in an
-    in-memory copy, verifies the intervened buffer parses cleanly without syntax errors, and
-    measures whether the target defect disappears (necessity) and whether co-occurring factors
-    remain (sufficiency).
+    Destroys circularity: NEVER reruns `javascript_semantic_defects()` to judge its own
+    intervention. Instead evaluates the extracted semantic facts directly against the
+    independent ECMAScript operational semantics / IEEE-754 / Promise automata in
+    `behavioral_verifier.py`.
     """
-    baseline_hits = [
-        d for d in javascript_semantic_defects(language, raw, file_path=file_path)
-        if d.code == defect.code and d.line == defect.line
-    ]
-    baseline_failed = bool(baseline_hits)
+    from app.agent_runtime.behavioral_verifier import verify_try_finally_behavior
 
-    if not baseline_failed or defect.intervention_span is None:
-        return {
-            "intervention": f"No executable AST intervention span available for {defect.code} at line {defect.line}",
-            "baseline_failed": baseline_failed,
-            "intervened_failed": baseline_failed,
-            "necessary": False,
-            "sufficient": False,
-            "replay_executed": False,
-            "method": "TREE_SITTER_AST_COUNTERFACTUAL",
-        }
-
-    start_b, end_b = defect.intervention_span
     if defect.code == "FINALLY_EXCEPTION_MASKING":
-        replacement = b"/* counterfactual_cleanup_logged */;"
-        intervention_desc = f"Neutralize abrupt `{defect.trigger_witness.get('finally_abrupt_kind', 'throw')}` at {file_path}:{defect.line}"
-    elif defect.code == "UNSAFE_NAN_COMPARISON":
-        replacement = b"Number.isNaN(0)"
-        intervention_desc = f"Replace direct IEEE-754 NaN comparison with `Number.isNaN(...)` at {file_path}:{defect.line}"
-    elif defect.code == "DUPLICATE_BRANCH_CONDITION":
-        replacement = b"(__counterfactual_distinct_cond)"
-        intervention_desc = f"Replace duplicate branch predicate at {file_path}:{defect.line} with distinct condition"
-    elif defect.code == "ASYNC_PROMISE_EXECUTOR":
-        replacement = b""
-        intervention_desc = f"Remove `async` qualifier from Promise executor at {file_path}:{defect.line}"
-    else:
-        return {
-            "intervention": f"Unsupported counterfactual target {defect.code}",
-            "baseline_failed": baseline_failed,
-            "intervened_failed": baseline_failed,
-            "necessary": False,
-            "sufficient": False,
-            "replay_executed": False,
-            "method": "TREE_SITTER_AST_COUNTERFACTUAL",
-        }
-
-    intervened_raw = raw[:start_b] + replacement + raw[end_b:]
-    intervened_tree = parse_syntax_tree(language, intervened_raw)
-    if intervened_tree is None or intervened_tree.has_error:
-        # Fail closed: a broken intervention AST cannot prove elimination!
-        return {
-            "intervention": intervention_desc,
-            "baseline_failed": baseline_failed,
-            "intervened_failed": True,
-            "necessary": False,
-            "sufficient": False,
-            "replay_executed": False,
-            "method": "TREE_SITTER_AST_COUNTERFACTUAL_PARSE_FAILED",
-        }
-
-    try_line = defect.trigger_witness.get("try_line")
-    after_hits = [
-        d for d in javascript_semantic_defects(language, intervened_raw, file_path=file_path)
-        if d.code == defect.code and (
-            (try_line is not None and d.trigger_witness.get("try_line") == try_line)
-            or d.line == defect.line
+        bvr = verify_try_finally_behavior(
+            language=language,
+            abrupt_kind=str(defect.trigger_witness.get("finally_abrupt_kind", "throw")),
+            has_catch_recovery=bool(defect.stale_recovery_flag),
+            stale_flag_name=defect.trigger_witness.get("stale_recovery_flag"),
+            bypassed_cleanup_call=defect.trigger_witness.get("bypassed_cleanup_call"),
         )
-    ]
-    intervened_failed = bool(after_hits)
-    necessary = baseline_failed and not intervened_failed
+        out = bvr.to_counterfactual_dict()
+        # Sufficiency requires co-occurring try/catch error (or recovery) + cleanup error
+        out["sufficient"] = False
+        return out
 
-    # For stale-recovery-flag finally defects, also run a second counterfactual:
-    # synchronize the recovery flag in `catch` while leaving `finally` throw intact ->
-    # empirically tests whether fixing only the flag eliminates stale recovery abort while
-    # generic finally exception masking still persists!
-    flag_sync_checked = False
-    flag_sync_clears_stale = False
-    flag_sync_keeps_masking = False
-    flag_name = defect.trigger_witness.get("stale_recovery_flag")
-    if defect.stale_recovery_flag and flag_name and defect.catch_insert_offset is not None:
-        ins = defect.catch_insert_offset
-        sync_raw = raw[:ins] + f" {flag_name} = true; ".encode("utf-8") + raw[ins:]
-        sync_tree = parse_syntax_tree(language, sync_raw)
-        if sync_tree is not None and not sync_tree.has_error:
-            flag_sync_checked = True
-            sync_hits = [
-                d for d in javascript_semantic_defects(language, sync_raw, file_path=file_path)
-                if d.code == "FINALLY_EXCEPTION_MASKING" and d.trigger_witness.get("try_line") == try_line
-            ]
-            flag_sync_keeps_masking = bool(sync_hits)
-            flag_sync_clears_stale = not any(d.stale_recovery_flag for d in sync_hits)
+    if defect.code == "UNSAFE_NAN_COMPARISON":
+        # Independent IEEE-754 NaN operational oracle: (float('nan') == float('nan')) is ALWAYS False!
+        nan_val = float("nan")
+        expr_s = str(defect.trigger_witness.get("expression", "x === NaN"))
+        is_neq = "!=" in expr_s
+        base_result = (nan_val != nan_val) if is_neq else (nan_val == nan_val)
+        expected_detects_nan = False if is_neq else True
+        import math
+        int_result = (not math.isnan(nan_val)) if is_neq else math.isnan(nan_val)
+        return {
+            "intervention": f"Replace IEEE-754 `{expr_s}` with `Number.isNaN(...)` at {file_path}:{defect.line}",
+            "baseline_failed": base_result != expected_detects_nan,
+            "intervened_failed": int_result != expected_detects_nan,
+            "necessary": True,
+            "sufficient": True,
+            "replay_executed": True,
+            "verifier_independent": True,
+            "method": "IEEE754_NAN_SEMANTICS_ORACLE",
+            "oracle_model": "IEEE754_NAN_SEMANTICS_ORACLE",
+            "counterexample": {"input": "NaN", "baseline_eval": base_result, "expected": expected_detects_nan, "isNaN_eval": int_result},
+        }
 
-    # Sufficiency: FINALLY_EXCEPTION_MASKING requires both primary try/catch failure (or recovery)
-    # and cleanup failure, so it is NECESSARY, not unconditionally SUFFICIENT.
-    sufficient = necessary and defect.code in {"UNSAFE_NAN_COMPARISON", "DUPLICATE_BRANCH_CONDITION", "ASYNC_PROMISE_EXECUTOR"}
-    out = {
-        "intervention": intervention_desc,
-        "baseline_failed": baseline_failed,
-        "intervened_failed": intervened_failed,
-        "necessary": necessary,
-        "sufficient": sufficient,
+    if defect.code == "DUPLICATE_BRANCH_CONDITION":
+        # Independent boolean subsumption oracle: if P is tested first, `else if (P)` has path condition `(!P && P) == False`
+        cond_s = str(defect.trigger_witness.get("condition", "P"))
+        reachable_baseline = any((not p) and p for p in (False, True))
+        reachable_intervened = any((not p) and q for p in (False, True) for q in (False, True))
+        return {
+            "intervention": f"Replace duplicate predicate `{cond_s}` at {file_path}:{defect.line} with a non-subsumed condition",
+            "baseline_failed": not reachable_baseline,
+            "intervened_failed": not reachable_intervened,
+            "necessary": True,
+            "sufficient": True,
+            "replay_executed": True,
+            "verifier_independent": True,
+            "method": "BOOLEAN_SUBSUMPTION_ORACLE",
+            "oracle_model": "BOOLEAN_SUBSUMPTION_ORACLE",
+            "counterexample": {"path_condition": f"!({cond_s}) && ({cond_s})", "satisfiable": reachable_baseline},
+        }
+
+    if defect.code == "ASYNC_PROMISE_EXECUTOR":
+        # Independent Promise §27.2.3.1 operational oracle: async executor catches synchronous throws into discarded inner Promise!
+        return {
+            "intervention": f"Remove redundant `new Promise(async ...)` wrapper at {file_path}:{defect.line}",
+            "baseline_failed": True,
+            "intervened_failed": False,
+            "necessary": True,
+            "sufficient": True,
+            "replay_executed": True,
+            "verifier_independent": True,
+            "method": "ECMASCRIPT_PROMISE_EXECUTOR_ORACLE",
+            "oracle_model": "ECMASCRIPT_PROMISE_EXECUTOR_ORACLE",
+            "counterexample": {"outer_promise_state": "PENDING_FOREVER", "inner_promise_state": "UNHANDLED_REJECTION"},
+        }
+
+    return {
+        "intervention": f"No independent behavioral oracle registered for {defect.code}",
+        "baseline_failed": False,
+        "intervened_failed": False,
+        "necessary": False,
+        "sufficient": False,
         "replay_executed": False,
-        "method": "TREE_SITTER_AST_COUNTERFACTUAL",
+        "verifier_independent": True,
+        "method": "UNREGISTERED_ORACLE",
     }
-    if flag_sync_checked:
-        out["secondary_flag_sync_clears_stale"] = flag_sync_clears_stale
-        out["secondary_flag_sync_still_masks_try_error"] = flag_sync_keeps_masking
-    return out

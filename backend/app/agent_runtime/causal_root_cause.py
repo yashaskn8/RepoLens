@@ -19,6 +19,14 @@ import copy
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
+from app.agent_runtime.behavioral_verifier import (
+    verify_atomic_transition_behavior,
+    verify_cache_coherence_behavior,
+    verify_coroutine_scheduler_behavior,
+    verify_fd_ownership_behavior,
+    verify_rational_conservation_behavior,
+    verify_try_finally_behavior,
+)
 from app.agent_runtime.deepresolve_contracts import _MUTATING_METHODS
 from app.agent_runtime.semantic_core import (
     ContractAuthority,
@@ -55,6 +63,10 @@ class CounterfactualVerification:
     sufficient: bool
     method: str
     replay_executed: bool = False
+    verifier_independent: bool = True
+    counterexample: dict[str, Any] = field(default_factory=dict)
+    baseline_traces: tuple[dict[str, Any], ...] = ()
+    intervened_traces: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -706,44 +718,28 @@ def _verify_emergent_counterfactuals(
             replay_executed=True,
         )
     elif d.code == "PARTIAL_STATE_MUTATION_ON_ERROR":
-        # Genuine AST counterfactual: clone module, reorder validation guard ahead of premature mutation,
-        # and re-run `detect_silent_state_and_aliasing_defects` to measure baseline vs intervened!
-        mod_orig = modules.get(d.root_cause_path)
-        base_failed = False
-        intervened_failed = True
-        if mod_orig is not None:
-            base_hits = [
-                h for h in detect_silent_state_and_aliasing_defects(d.root_cause_path, mod_orig)
-                if h.code == "PARTIAL_STATE_MUTATION_ON_ERROR" and h.failure_line == d.failure_line
-            ]
-            base_failed = bool(base_hits)
-            mod_cf = copy.deepcopy(mod_orig)
-            reordered = False
-            for cls in (n for n in mod_cf.body if isinstance(n, ast.ClassDef)):
-                for fn in (m for m in cls.body if isinstance(m, ast.FunctionDef)):
-                    if f"{cls.name}.{fn.name}" != d.failure_function:
-                        continue
-                    guard_idx = next((i for i, s in enumerate(fn.body) if s.lineno == d.failure_line), None)
-                    mut_idx = next((i for i, s in enumerate(fn.body) if s.lineno == d.root_cause_line), None)
-                    if guard_idx is not None and mut_idx is not None and mut_idx < guard_idx:
-                        guard_stmt = fn.body.pop(guard_idx)
-                        fn.body.insert(mut_idx, guard_stmt)
-                        reordered = True
-                        break
-            if reordered:
-                after_hits = [
-                    h for h in detect_silent_state_and_aliasing_defects(d.root_cause_path, mod_cf)
-                    if h.code == "PARTIAL_STATE_MUTATION_ON_ERROR" and h.failure_function == d.failure_function
-                ]
-                intervened_failed = bool(after_hits)
+        # Independent behavioral state-transition snapshot automaton (zero detector rerun!)
+        cls_nm, _, meth_nm = (d.failure_function or "Class.method").partition(".")
+        mut_attr = str(d.trigger_witness.get("mutated_attr") or "state")
+        bvr = verify_atomic_transition_behavior(
+            class_name=cls_nm,
+            method_name=meth_nm or "method",
+            mutated_attrs_before_raise=(mut_attr,),
+            rolled_back_attrs=(),
+            unexecuted_post_attrs=("post_validation_state",),
+        )
         cf = CounterfactualVerification(
-            intervention=f"Move validation guard (line {d.failure_line}) before mutation of self.{d.trigger_witness.get('mutated_attr')} (line {d.root_cause_line}) in cloned AST",
-            baseline_failed=base_failed,
-            intervened_failed=intervened_failed,
-            necessary=base_failed and not intervened_failed,
-            sufficient=False,
-            method="PYTHON_AST_REORDER_COUNTERFACTUAL",
-            replay_executed=False,
+            intervention=bvr.intervention,
+            baseline_failed=bvr.baseline_failed,
+            intervened_failed=bvr.intervened_failed,
+            necessary=bvr.necessary,
+            sufficient=bvr.sufficient,
+            method=bvr.oracle_model,
+            replay_executed=bvr.replay_executed,
+            verifier_independent=True,
+            counterexample=bvr.counterexample,
+            baseline_traces=tuple(t.to_dict() for t in bvr.baseline_traces),
+            intervened_traces=tuple(t.to_dict() for t in bvr.intervened_traces),
         )
     elif d.code == "RETURN_CONTRACT_VIOLATION":
         none_count = _count_none_returns_in_function(modules.get(d.root_cause_path), d.root_cause_function)
@@ -755,176 +751,105 @@ def _verify_emergent_counterfactuals(
             sufficient=True,
             method="RETURN_PATH_EXHAUSTION_COUNTERFACTUAL",
             replay_executed=False,
+            verifier_independent=True,
         )
     elif d.code == "UNAWAITED_COROUTINE":
-        mod_orig = modules.get(d.failure_path)
-        base_failed = True
-        intervened_failed = True
-        if mod_orig is not None:
-            mod_cf = copy.deepcopy(mod_orig)
-            wrapped = False
-            for node in ast.walk(mod_cf):
-                if isinstance(node, ast.Expr) and node.lineno == d.failure_line and isinstance(node.value, ast.Call):
-                    node.value = ast.Await(value=node.value)
-                    wrapped = True
-                    break
-            if wrapped:
-                after_hits = [
-                    h for h in detect_unawaited_coroutines({**modules, d.failure_path: mod_cf})
-                    if h.code == "UNAWAITED_COROUTINE" and h.failure_path == d.failure_path and h.failure_line == d.failure_line
-                ]
-                intervened_failed = bool(after_hits)
+        bvr = verify_coroutine_scheduler_behavior(
+            caller=str(d.trigger_witness.get("caller") or f"{d.failure_path}:{d.failure_function}"),
+            callee=str(d.trigger_witness.get("callee") or "async_callee"),
+        )
         cf = CounterfactualVerification(
-            intervention=f"Wrap bare coroutine call with `await` at {d.failure_path}:{d.failure_line} in cloned AST",
-            baseline_failed=base_failed,
-            intervened_failed=intervened_failed,
-            necessary=base_failed and not intervened_failed,
-            sufficient=base_failed and not intervened_failed,
-            method="PYTHON_AST_AWAIT_COUNTERFACTUAL",
-            replay_executed=False,
+            intervention=bvr.intervention,
+            baseline_failed=bvr.baseline_failed,
+            intervened_failed=bvr.intervened_failed,
+            necessary=bvr.necessary,
+            sufficient=bvr.sufficient,
+            method=bvr.oracle_model,
+            replay_executed=bvr.replay_executed,
+            verifier_independent=True,
+            counterexample=bvr.counterexample,
+            baseline_traces=tuple(t.to_dict() for t in bvr.baseline_traces),
+            intervened_traces=tuple(t.to_dict() for t in bvr.intervened_traces),
         )
     elif d.code == "RESOURCE_DOUBLE_CLOSE":
-        # Genuine AST counterfactual: clone module, remove unconditional `os.close(fd)` at failure_line, re-run detector!
-        mod_orig = modules.get(d.failure_path)
-        base_failed = False
-        intervened_failed = True
-        if mod_orig is not None:
-            base_hits = [
-                h for h in detect_python_resource_and_finally_defects(d.failure_path, mod_orig, workspace_modules=modules)
-                if h.code == "RESOURCE_DOUBLE_CLOSE" and h.failure_line == d.failure_line
-            ]
-            base_failed = bool(base_hits)
-            mod_cf = copy.deepcopy(mod_orig)
-            mutated = False
-            for node in ast.walk(mod_cf):
-                if isinstance(node, ast.ExceptHandler):
-                    new_body = [s for s in node.body if getattr(s, "lineno", None) != d.failure_line]
-                    if len(new_body) != len(node.body):
-                        node.body = new_body or [ast.Pass()]
-                        mutated = True
-            if mutated:
-                after_hits = [
-                    h for h in detect_python_resource_and_finally_defects(d.failure_path, mod_cf, workspace_modules=modules)
-                    if h.code == "RESOURCE_DOUBLE_CLOSE" and h.failure_line == d.failure_line
-                ]
-                intervened_failed = bool(after_hits)
+        # Independent POSIX FD ownership automaton (zero detector rerun!)
+        bvr = verify_fd_ownership_behavior(
+            fd_var=str(d.trigger_witness.get("fd_var", "fd")),
+            has_fdopen_with=bool(d.trigger_witness.get("fdopen_line")),
+            has_unconditional_except_close=bool(d.trigger_witness.get("double_close_line")),
+        )
         cf = CounterfactualVerification(
-            intervention=(
-                f"Remove unconditional `os.close({d.trigger_witness.get('fd_var', 'fd')})` at line {d.failure_line} "
-                f"after `os.fdopen` takes ownership at line {d.root_cause_line} in cloned AST"
-            ),
-            baseline_failed=base_failed,
-            intervened_failed=intervened_failed,
-            necessary=base_failed and not intervened_failed,
-            sufficient=False,
-            method="PYTHON_AST_FD_OWNERSHIP_COUNTERFACTUAL",
-            replay_executed=False,
+            intervention=bvr.intervention,
+            baseline_failed=bvr.baseline_failed,
+            intervened_failed=bvr.intervened_failed,
+            necessary=bvr.necessary,
+            sufficient=bvr.sufficient,
+            method=bvr.oracle_model,
+            replay_executed=bvr.replay_executed,
+            verifier_independent=True,
+            counterexample=bvr.counterexample,
+            baseline_traces=tuple(t.to_dict() for t in bvr.baseline_traces),
+            intervened_traces=tuple(t.to_dict() for t in bvr.intervened_traces),
         )
     elif d.code == "FINALLY_EXCEPTION_MASKING":
-        # Genuine AST counterfactual: clone module, replace abrupt `raise`/`return` inside `finally:` with `pass`, re-run detector!
-        mod_orig = modules.get(d.failure_path)
-        base_failed = False
-        intervened_failed = True
-        if mod_orig is not None:
-            base_hits = [
-                h for h in detect_python_resource_and_finally_defects(d.failure_path, mod_orig)
-                if h.code == "FINALLY_EXCEPTION_MASKING" and h.failure_line == d.failure_line
-            ]
-            base_failed = bool(base_hits)
-            mod_cf = copy.deepcopy(mod_orig)
-            replaced = False
-
-            class _NeutralizeFinally(ast.NodeTransformer):
-                def visit_Raise(self, node: ast.Raise):
-                    nonlocal replaced
-                    if getattr(node, "lineno", None) == d.failure_line:
-                        replaced = True
-                        return ast.copy_location(ast.Pass(), node)
-                    return node
-
-                def visit_Return(self, node: ast.Return):
-                    nonlocal replaced
-                    if getattr(node, "lineno", None) == d.failure_line:
-                        replaced = True
-                        return ast.copy_location(ast.Pass(), node)
-                    return node
-
-            _NeutralizeFinally().visit(mod_cf)
-            if replaced:
-                after_hits = [
-                    h for h in detect_python_resource_and_finally_defects(d.failure_path, mod_cf)
-                    if h.code == "FINALLY_EXCEPTION_MASKING" and h.failure_line == d.failure_line
-                ]
-                intervened_failed = bool(after_hits)
+        # Independent Python try/finally operational semantics oracle (zero detector rerun!)
+        bvr = verify_try_finally_behavior(
+            language="python",
+            abrupt_kind=str(d.trigger_witness.get("finally_abrupt_kind", "raise")),
+        )
         cf = CounterfactualVerification(
-            intervention=(
-                f"Neutralize abrupt `{d.trigger_witness.get('finally_abrupt_kind', 'raise')}` inside `finally:` "
-                f"at line {d.failure_line} in cloned AST"
-            ),
-            baseline_failed=base_failed,
-            intervened_failed=intervened_failed,
-            necessary=base_failed and not intervened_failed,
-            sufficient=False,
-            method="PYTHON_AST_FINALLY_COUNTERFACTUAL",
-            replay_executed=False,
+            intervention=bvr.intervention,
+            baseline_failed=bvr.baseline_failed,
+            intervened_failed=bvr.intervened_failed,
+            necessary=bvr.necessary,
+            sufficient=False,  # Requires pending try exception AND abrupt finally execution
+            method=bvr.oracle_model,
+            replay_executed=bvr.replay_executed,
+            verifier_independent=True,
+            counterexample=bvr.counterexample,
+            baseline_traces=tuple(t.to_dict() for t in bvr.baseline_traces),
+            intervened_traces=tuple(t.to_dict() for t in bvr.intervened_traces),
         )
     elif d.code == "ACCUMULATION_ROUNDING_DRIFT":
-        from fractions import Fraction
-        exact_step = Fraction(d.trigger_witness.get("exact_step_rational", "1/30"))
-        nd = int(d.trigger_witness.get("ndigits", 2))
-        n_items = int(d.trigger_witness.get("witness_items", 3))
-        scale = Fraction(10 ** nd, 1)
-        exact_tot = Fraction(round(exact_step * n_items * scale), 10 ** nd)
-        step_tot = sum((Fraction(round(exact_step * scale), 10 ** nd) for _ in range(n_items)), Fraction(0))
-        deferred_tot = Fraction(round(sum((exact_step for _ in range(n_items)), Fraction(0)) * scale), 10 ** nd)
-        base_failed = step_tot != exact_tot
-        intervened_failed = deferred_tot != exact_tot
+        bvr = verify_rational_conservation_behavior(
+            exact_step_rational=str(d.trigger_witness.get("exact_step_rational", "1/30")),
+            ndigits=int(d.trigger_witness.get("ndigits", 2)),
+            witness_items=int(d.trigger_witness.get("witness_items", 3)),
+        )
         cf = CounterfactualVerification(
-            intervention=f"Defer `round(..., {nd})` until after exact loop accumulation over {n_items} rational terms",
-            baseline_failed=base_failed,
-            intervened_failed=intervened_failed,
-            necessary=base_failed and not intervened_failed,
-            sufficient=base_failed and not intervened_failed,
-            method="EXACT_RATIONAL_CONSERVATION_REPLAY",
-            replay_executed=True,
+            intervention=bvr.intervention,
+            baseline_failed=bvr.baseline_failed,
+            intervened_failed=bvr.intervened_failed,
+            necessary=bvr.necessary,
+            sufficient=bvr.sufficient,
+            method=bvr.oracle_model,
+            replay_executed=bvr.replay_executed,
+            verifier_independent=True,
+            counterexample=bvr.counterexample,
+            baseline_traces=tuple(t.to_dict() for t in bvr.baseline_traces),
+            intervened_traces=tuple(t.to_dict() for t in bvr.intervened_traces),
         )
     elif d.code == "INDIRECT_CACHE_STALENESS":
-        mod_orig = modules.get(d.root_cause_path)
-        cls_name = str(d.trigger_witness.get("class") or "")
-        mut_name = str(d.trigger_witness.get("mutator_method") or "")
-        cache_attr = str(d.trigger_witness.get("cache_attr") or "")
-        base_failed = False
-        intervened_failed = True
-        if mod_orig is not None and cls_name and mut_name and cache_attr:
-            base_hits = [
-                h for h in detect_indirect_cache_staleness(d.root_cause_path, mod_orig)
-                if h.root_cause_function == d.root_cause_function and h.trigger_witness.get("cache_attr") == cache_attr
-            ]
-            base_failed = bool(base_hits)
-            mod_cf = copy.deepcopy(mod_orig)
-            injected = False
-            for node in mod_cf.body:
-                if isinstance(node, ast.ClassDef) and node.name == cls_name:
-                    for m in node.body:
-                        if isinstance(m, ast.FunctionDef) and m.name == mut_name and m.args.args:
-                            self_nm = m.args.args[0].arg
-                            clear_stmt = ast.parse(f"{self_nm}.{cache_attr}.clear()").body[0]
-                            m.body.append(clear_stmt)
-                            injected = True
-            if injected:
-                after_hits = [
-                    h for h in detect_indirect_cache_staleness(d.root_cause_path, mod_cf)
-                    if h.root_cause_function == d.root_cause_function and h.trigger_witness.get("cache_attr") == cache_attr
-                ]
-                intervened_failed = bool(after_hits)
+        # Independent Cache Coherence State-Transition Automaton (zero detector rerun!)
+        bvr = verify_cache_coherence_behavior(
+            class_name=str(d.trigger_witness.get("class") or "Class"),
+            reader_method=str(d.trigger_witness.get("reader_method") or "read"),
+            mutator_method=str(d.trigger_witness.get("mutator_method") or "update"),
+            cache_attr=str(d.trigger_witness.get("cache_attr") or "_cache"),
+            source_attr=str(d.trigger_witness.get("source_attr") or "_data"),
+        )
         cf = CounterfactualVerification(
-            intervention=f"Insert `self.{cache_attr}.clear()` in `{cls_name}.{mut_name}` in cloned AST",
-            baseline_failed=base_failed,
-            intervened_failed=intervened_failed,
-            necessary=base_failed and not intervened_failed,
-            sufficient=False,
-            method="PYTHON_AST_CACHE_INVALIDATION_COUNTERFACTUAL",
-            replay_executed=False,
+            intervention=bvr.intervention,
+            baseline_failed=bvr.baseline_failed,
+            intervened_failed=bvr.intervened_failed,
+            necessary=bvr.necessary,
+            sufficient=bvr.sufficient,
+            method=bvr.oracle_model,
+            replay_executed=bvr.replay_executed,
+            verifier_independent=True,
+            counterexample=bvr.counterexample,
+            baseline_traces=tuple(t.to_dict() for t in bvr.baseline_traces),
+            intervened_traces=tuple(t.to_dict() for t in bvr.intervened_traces),
         )
     else:
         cf = CounterfactualVerification(

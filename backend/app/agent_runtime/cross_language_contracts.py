@@ -222,17 +222,106 @@ def _extract_js_object_keys(raw: bytes, obj_node) -> tuple[tuple[str, ...] | Non
     return tuple(dict.fromkeys(keys)), tuple(dict.fromkeys(null_keys))
 
 
+def _resolve_symbolic_js_route_vars(raw: bytes, root) -> tuple[dict[str, tuple[str, str | None]], dict[str, tuple[tuple[str, ...] | None, tuple[str, ...]]]]:
+    """Symbolically propagate env-default route strings (`process.env.X || '/route'`) and helper payload object keys.
+
+    Returns:
+      - route_vars: var_name -> (resolved_route_str, env_var_name_or_None)
+      - payload_builders: fn_name -> (returned_object_keys, returned_null_keys)
+    """
+    route_vars: dict[str, tuple[str, str | None]] = {}
+    payload_builders: dict[str, tuple[tuple[str, ...] | None, tuple[str, ...]]] = {}
+
+    stack = [root]
+    visited = 0
+    while stack and visited < 12_000:
+        n = stack.pop()
+        visited += 1
+        # Resolve `const ep = process.env.FOO || '/path'` or `const ep = '/path'`
+        if n.type == "variable_declarator":
+            nm = n.child_by_field_name("name")
+            val = n.child_by_field_name("value")
+            if nm is not None and nm.type == "identifier" and val is not None:
+                vname = _js_str(raw, nm)
+                vtxt = _js_str(raw, val).strip()
+                if val.type == "string":
+                    s = vtxt.strip("'\"")
+                    if s.startswith("/"):
+                        route_vars[vname] = (s, None)
+                else:
+                    env_m = re.search(r"process\.env\.([A-Z0-9_]+)\s*(?:\|\||\?\?)\s*['\"](/[^'\"]+)['\"]", vtxt)
+                    if env_m:
+                        route_vars[vname] = (env_m.group(2), env_m.group(1))
+                    else:
+                        # Ternary normalization: `ep.startsWith('/') ? ep : `/${ep}``
+                        tern_m = re.match(r"([A-Za-z_]\w*)\.startsWith\(['\"]\/['\"]\)\s*\?\s*\1\s*:", vtxt)
+                        if tern_m and tern_m.group(1) in route_vars:
+                            route_vars[vname] = route_vars[tern_m.group(1)]
+        # Extract helper payload builder functions (`function buildReq(...) { const req = { ... }; return req; }` or `return { ... }`)
+        if n.type == "function_declaration":
+            fn_nm = n.child_by_field_name("name")
+            body = n.child_by_field_name("body")
+            if fn_nm is not None and body is not None:
+                fname = _js_str(raw, fn_nm)
+                local_objs: dict[str, tuple[tuple[str, ...] | None, tuple[str, ...]]] = {}
+                for sub in body.named_children:
+                    if sub.type in {"lexical_declaration", "variable_declaration"}:
+                        for decl in sub.named_children:
+                            if decl.type == "variable_declarator":
+                                dnm = decl.child_by_field_name("name")
+                                dval = decl.child_by_field_name("value")
+                                if dnm and dnm.type == "identifier" and dval and dval.type == "object":
+                                    local_objs[_js_str(raw, dnm)] = _extract_js_object_keys(raw, dval)
+                    elif sub.type == "return_statement" and sub.named_children:
+                        rv = sub.named_children[0]
+                        if rv.type == "object":
+                            payload_builders[fname] = _extract_js_object_keys(raw, rv)
+                        elif rv.type == "identifier" and _js_str(raw, rv) in local_objs:
+                            payload_builders[fname] = local_objs[_js_str(raw, rv)]
+        stack.extend(reversed(n.named_children))
+
+    return route_vars, payload_builders
+
+
 def extract_js_boundary_calls(
     js_sources: dict[str, tuple[str, bytes]],  # path -> (language, raw_bytes)
 ) -> tuple[list[BoundaryCall], list[dict[str, Any]]]:
-    """Extract HTTP client calls and literal payloads from JS/TS files via Tree-sitter."""
+    """Extract HTTP client calls, symbolically resolved env-default routes, and literal/helper payloads from JS/TS."""
     calls: list[BoundaryCall] = []
     unresolved: list[dict[str, Any]] = []
 
+    # Pre-pass: collect payload-builder helpers across all loaded JS modules!
+    global_builders: dict[str, tuple[tuple[str, ...] | None, tuple[str, ...]]] = {}
+    parsed_roots: dict[str, tuple[str, bytes, Any, dict[str, tuple[str, str | None]]]] = {}
     for path, (lang, raw) in js_sources.items():
         root = parse_syntax_tree(lang, raw)
         if root is None or root.has_error:
             continue
+        rvars, builders = _resolve_symbolic_js_route_vars(raw, root)
+        global_builders.update(builders)
+        parsed_roots[path] = (lang, raw, root, rvars)
+
+    for path, (lang, raw, root, route_vars) in parsed_roots.items():
+        # Track local payload variables assigned from builder helpers: `const request = buildReq(...)`
+        local_payload_vars: dict[str, tuple[tuple[str, ...] | None, tuple[str, ...]]] = {}
+        stack = [root]
+        visited = 0
+        while stack and visited < 10_000:
+            node = stack.pop()
+            visited += 1
+            if node.type == "variable_declarator":
+                nm = node.child_by_field_name("name")
+                val = node.child_by_field_name("value")
+                if nm is not None and nm.type == "identifier" and val is not None:
+                    vname = _js_str(raw, nm)
+                    if val.type == "object":
+                        local_payload_vars[vname] = _extract_js_object_keys(raw, val)
+                    elif val.type == "call_expression" and val.child_by_field_name("function") is not None:
+                        callee = _js_str(raw, val.child_by_field_name("function")).rsplit(".", 1)[-1]
+                        if callee in global_builders:
+                            local_payload_vars[vname] = global_builders[callee]
+            stack.extend(node.named_children)
+
         stack = [root]
         visited = 0
         while stack and visited < 10_000:
@@ -253,8 +342,9 @@ def extract_js_boundary_calls(
                         url_arg = args.named_children[0]
                         url_txt = _js_str(raw, url_arg).strip()
                         ln = node.start_point[0] + 1
-                        # Extract route path from string or template string like `${BASE_URL}/predict`
+                        # Extract route path from string, template literal, OR symbolic env-default var (`${base}${ep}`)
                         route_match = None
+                        is_literal_route = True
                         if url_arg.type in {"string", "template_string"}:
                             inner = url_txt[1:-1]
                             if re.match(r"^https?://", inner, re.I):
@@ -264,6 +354,15 @@ def extract_js_boundary_calls(
                                 route_match = inner
                             elif re.match(r"^\$\{[^}]+\}(/.*)$", inner):
                                 route_match = re.match(r"^\$\{[^}]+\}(/.*)$", inner).group(1)
+                            else:
+                                # Symbolic template `${base}${endpointVar}` where endpointVar resolved from env-default!
+                                sym_m = re.match(r"^\$\{[^}]+\}\$\{([A-Za-z_]\w*)\}$", inner)
+                                if sym_m and sym_m.group(1) in route_vars:
+                                    route_match, env_nm = route_vars[sym_m.group(1)]
+                                    is_literal_route = env_nm is None
+                        elif url_arg.type == "identifier" and url_txt in route_vars:
+                            route_match, env_nm = route_vars[url_txt]
+                            is_literal_route = env_nm is None
                         if route_match is None:
                             unresolved.append({"path": path, "line": ln, "call": fn_txt[:80], "reason": "DYNAMIC_URL_UNRESOLVED"})
                         else:
@@ -282,18 +381,27 @@ def extract_js_boundary_calls(
                                     elif k == "body" and v is not None:
                                         if v.type == "call_expression" and _js_str(raw, v.child_by_field_name("function")) == "JSON.stringify":
                                             sargs = v.child_by_field_name("arguments")
-                                            if sargs and sargs.named_children and sargs.named_children[0].type == "object":
-                                                payload_keys, null_keys = _extract_js_object_keys(raw, sargs.named_children[0])
+                                            if sargs and sargs.named_children:
+                                                if sargs.named_children[0].type == "object":
+                                                    payload_keys, null_keys = _extract_js_object_keys(raw, sargs.named_children[0])
+                                                elif sargs.named_children[0].type == "identifier" and _js_str(raw, sargs.named_children[0]) in local_payload_vars:
+                                                    payload_keys, null_keys = local_payload_vars[_js_str(raw, sargs.named_children[0])]
                                         elif v.type == "object":
                                             payload_keys, null_keys = _extract_js_object_keys(raw, v)
+                                        elif v.type == "identifier" and _js_str(raw, v) in local_payload_vars:
+                                            payload_keys, null_keys = local_payload_vars[_js_str(raw, v)]
                             elif axios_m and method in {"POST", "PUT", "PATCH"} and len(args.named_children) >= 2:
-                                if args.named_children[1].type == "object":
-                                    payload_keys, null_keys = _extract_js_object_keys(raw, args.named_children[1])
+                                p_arg = args.named_children[1]
+                                if p_arg.type == "object":
+                                    payload_keys, null_keys = _extract_js_object_keys(raw, p_arg)
+                                elif p_arg.type == "identifier" and _js_str(raw, p_arg) in local_payload_vars:
+                                    payload_keys, null_keys = local_payload_vars[_js_str(raw, p_arg)]
 
                             calls.append(BoundaryCall(
                                 language=lang, path=path, line=ln, function=None,
                                 method=method, route=_normalize_route(route_match),
                                 payload_keys=payload_keys, payload_null_keys=null_keys,
+                                is_literal_route=is_literal_route,
                             ))
             stack.extend(node.named_children)
 

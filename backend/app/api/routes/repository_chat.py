@@ -158,7 +158,7 @@ def _ranked_scan_findings(db, scan) -> list[dict]:
     return out
 
 
-def _investigation_answer(db, chat, scan, context):
+def _investigation_answer(db, chat, scan, context, *, question: str | None = None):
     job_id = context["investigation_job_id"]
     job = _owned_investigation(db, chat, job_id) if scan is not None else None
     report = None
@@ -183,6 +183,7 @@ def _investigation_answer(db, chat, scan, context):
         context["review_focus"],
         scan_findings=_ranked_scan_findings(db, scan),
         scan_id=scan.id if scan is not None else None,
+        question=question,
     )
 
 
@@ -194,7 +195,7 @@ def _detail(db, chat):
         if turn["context"].get("investigation_job_id"):
             if scan is None:
                 scan = db.get(ScanModel, chat.scan_id)
-            result = _investigation_answer(db, chat, scan, turn["context"])
+            result = _investigation_answer(db, chat, scan, turn["context"], question=turn.get("question"))
         turns.append({"id": turn["id"], "question": turn["question"], "answer": result})
     return {**_summary(chat), "turns": turns}
 
@@ -336,7 +337,7 @@ def ask(chat_id: UUID, body: ChatTurn, response: Response,
             if retry is not None:
                 context["investigation_job_id"] = retry.work_item_id
                 wake_worker = True
-        result = _investigation_answer(db, chat, scan, context)
+        result = _investigation_answer(db, chat, scan, context, question=question)
     elif context["intent"] == "critical_review" and investigation_enabled:
         anchor = context["anchor"]
         try:
@@ -346,7 +347,7 @@ def ask(chat_id: UUID, body: ChatTurn, response: Response,
         except (NewWorkPaused, WorkPolicyViolation, ValueError) as exc:
             raise HTTPException(409, str(exc)) from exc
         context["investigation_job_id"] = job.work_item_id
-        result = _investigation_answer(db, chat, scan, context)
+        result = _investigation_answer(db, chat, scan, context, question=question)
         wake_worker = True
     else:
         result = compose_answer(db, scan, user.id, context)

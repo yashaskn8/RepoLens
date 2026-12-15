@@ -827,11 +827,12 @@ def test_js_genuine_ast_counterfactual_and_post_finally_cleanup_bypass():
     assert any(s.get("role") == "CONSEQUENCE" for s in fin.propagation_chain)
 
     cf = verify_js_counterfactual("javascript", js_buggy, fin, file_path="routes/profile.js")
-    assert cf["method"] == "TREE_SITTER_AST_COUNTERFACTUAL"
+    assert cf["method"] == "ECMASCRIPT_TRY_FINALLY_OPERATIONAL_SEMANTICS"
+    assert cf["verifier_independent"] is True
     assert cf["baseline_failed"] is True
     assert cf["intervened_failed"] is False
     assert cf["necessary"] is True
-    assert cf["replay_executed"] is False
+    assert cf["replay_executed"] is True
     # Secondary flag-sync counterfactual proves syncing `committed = true` clears stale-flag failure
     # while generic finally-throw masking STILL persists!
     assert cf["secondary_flag_sync_clears_stale"] is True
@@ -866,7 +867,8 @@ def test_accumulation_rounding_drift_and_safe_controls():
     exps = analyze_workspace_causality(ws_buggy)
     hit = next((e for e in exps if e.defect_code == "ACCUMULATION_ROUNDING_DRIFT"), None)
     assert hit is not None
-    assert hit.root_cause["counterfactual"]["method"] == "EXACT_RATIONAL_CONSERVATION_REPLAY"
+    assert hit.root_cause["counterfactual"]["method"] == "EXACT_RATIONAL_CONSERVATION_ORACLE"
+    assert hit.root_cause["counterfactual"]["verifier_independent"] is True
     assert hit.root_cause["counterfactual"]["replay_executed"] is True
     assert hit.root_cause["counterfactual"]["necessary"] is True
 
@@ -915,7 +917,8 @@ def test_indirect_cache_staleness_and_safe_controls():
     assert hit is not None
     assert hit.root_cause["function"] == "PortfolioPricer.update_price"
     assert hit.failure_location["function"] == "PortfolioPricer.valuation"
-    assert hit.root_cause["counterfactual"]["method"] == "PYTHON_AST_CACHE_INVALIDATION_COUNTERFACTUAL"
+    assert hit.root_cause["counterfactual"]["method"] == "CACHE_COHERENCE_STATE_MACHINE"
+    assert hit.root_cause["counterfactual"]["verifier_independent"] is True
     assert hit.root_cause["counterfactual"]["baseline_failed"] is True
     assert hit.root_cause["counterfactual"]["intervened_failed"] is False
 

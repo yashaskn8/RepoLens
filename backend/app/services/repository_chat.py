@@ -83,12 +83,26 @@ def route_question(question: str, previous: dict) -> dict:
         focus = interpret_critical_followup_facets(question)
         if focus == "unsupported_scope":
             return {**previous, "review_focus": "unsupported_scope"}
+        # Compositional analytical queries inside an active investigation (comparative, what-if,
+        # provenance audit, or entity-targeted reasoning over the investigation findings).
+        if previous.get("investigation_job_id") and re.search(
+            r"\b(compare|versus|\bvs\.?\b|difference\s+between|worse\s+than|contrast|"
+            r"if\s+[\w.()]+\s+(?:succeeds?|passes?|fails?|throws?|does\s+not\s+throw|doesn'?t\s+throw|opens?)|"
+            r"what\s+happens\s+(?:to\s+[\w\s]+?)?\s*(?:if|when)|can\s+.*still\s+(?:trigger|fail|happen|occur)|"
+            r"independent\s+behavioral|which\s+(?:of\s+these\s+)?findings\s+.*(?:verified|behavioral|oracle|replayed|independent)|"
+            r"audit\s+(?:your|the)\s+(?:findings|verification)|agree\s+with|circuit\s+breaker|corrupted\s+numeric)\b",
+            question,
+            re.I,
+        ):
+            return {**previous, "review_focus": "reasoned"}
         if focus and not (anchor or explicit_finding):
             return {**previous, "review_focus": focus}
         # Preserve analytical follow-up context when an active investigation exists and the user
         # probes a causal/epistemic facet while naming a specific file/symbol from the repo.
         if focus in {"coverage", "falsification", "guard_critique", "state_origin", "intent_check", "assumptions", "certainty", "alternatives"} and previous.get("investigation_job_id"):
             return {**previous, "review_focus": focus}
+        if previous.get("investigation_job_id") and (path or anchor) and not explicit_finding and not re.search(r"\b(chang(?:e[ds]?|ing)|diff|chainbrain|architecture)\b", question, re.I):
+            return {**previous, "review_focus": "reasoned"}
     follow_up = bool(FOLLOW_UP.search(question))
     intent = next((name for name, pattern in ROUTES if re.search(pattern, question, re.I)), "unknown")
     evidence_follow_up = re.search(r"\b(evidence supports|supporting evidence|your conclusion)\b", question, re.I)
@@ -754,11 +768,11 @@ def _format_scan_findings_fallback(scan_findings, focus: str, scan_id: str | Non
     return "", "", "", []
 
 
-def investigation_answer(report, focus, *, scan_findings=(), scan_id=None):
+def investigation_answer(report, focus, *, scan_findings=(), scan_id=None, question: str | None = None):
     """Render persisted results without promoting witnesses into incidents."""
     supported = [hypothesis for hypothesis in report.hypotheses if hypothesis.state != "UNRESOLVED"]
     descriptions = [f"`{item.function or item.location.path}` at line {item.location.start}. {item.condition}"
-                    for item in supported[:5]]
+                    for item in supported[:10]]
     details = [f"Verified {report.coverage.verified_files} source files at revision {report.revision[:12]}."]
     coverage = report.coverage
     if coverage.scope != "unknown":
@@ -778,9 +792,23 @@ def investigation_answer(report, focus, *, scan_findings=(), scan_id=None):
         details.append("Analysis limits include " + ", ".join(dict.fromkeys(report.limitations)))
     details.extend(f"{engine.engine} · {engine.path or 'snapshot'} · {engine.status}"
                    for engine in report.engines[:12])
+
+    # Compositional reasoning synthesizer for comparative, what-if, provenance-audit, and entity-targeted questions
+    if focus == "reasoned" and question:
+        from app.services.chat_reasoner import synthesize_reasoned_answer
+        reasoned = synthesize_reasoned_answer(question, report, scan_findings=scan_findings)
+        if reasoned is not None:
+            return answer(
+                reasoned["status"],
+                reasoned["title"],
+                reasoned["markdown"],
+                citations=reasoned.get("citations") or [],
+                details=details,
+            )
+
     citations = [reference(item.location.path, item.location.start, item.location.end, ref=item.location.blob,
-                           label=item.state) for item in supported[:5]]
-    for position, item in enumerate(supported[:5]):
+                           label=item.state) for item in supported[:10]]
+    for position, item in enumerate(supported[:10]):
         witness = item.witness or {}
         contract = witness.get("contract") or (witness.get("certificate") or {}).get("contract")
         if item.code == "PYTHON_DUPLICATE_BINDING" and contract and contract["start"] != item.location.start:
