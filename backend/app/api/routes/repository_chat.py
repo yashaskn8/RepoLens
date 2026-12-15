@@ -15,6 +15,7 @@ from app.execution.application import NewWorkPaused, WorkPolicyViolation
 from app.execution.dispatcher import DurableWorkDispatcher
 from app.execution.types import TERMINAL_STATES, WorkKind
 from app.models.execution import WorkItemModel
+from app.models.finding import EvidenceModel, FindingModel
 from app.models.repository_chat import RepositoryChatModel, now
 from app.models.scan import ScanModel
 from app.schemas.auth import CurrentUser
@@ -110,6 +111,53 @@ def _batch_chain(db, chat, scan, job, report):
     return job, reports
 
 
+_SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+
+
+def _ranked_scan_findings(db, scan) -> list[dict]:
+    if scan is None:
+        return []
+    rows = (
+        db.query(FindingModel)
+        .filter(FindingModel.scan_id == scan.id, FindingModel.verification_verdict == "CONFIRMED")
+        .order_by(FindingModel.id)
+        .limit(40)
+        .all()
+    )
+    if not rows:
+        return []
+    rows.sort(key=lambda r: (_SEVERITY_ORDER.get(str(r.severity).upper(), 9), r.id))
+    out: list[dict] = []
+    for row in rows[:8]:
+        evs = (
+            db.query(EvidenceModel)
+            .filter(EvidenceModel.finding_id == row.id)
+            .order_by(EvidenceModel.id)
+            .limit(4)
+            .all()
+        )
+        out.append({
+            "id": row.id,
+            "severity": str(row.severity).upper(),
+            "title": row.title,
+            "description": row.description,
+            "mitigation": row.mitigation_guidance,
+            "rule_id": row.rule_id,
+            "source_tool": row.source_tool,
+            "evidences": [
+                {
+                    "file_path": ev.file_path,
+                    "start_line": ev.start_line,
+                    "end_line": ev.end_line,
+                    "code_snippet": ev.code_snippet,
+                    "context_notes": ev.context_notes,
+                }
+                for ev in evs
+            ],
+        })
+    return out
+
+
 def _investigation_answer(db, chat, scan, context):
     job_id = context["investigation_job_id"]
     job = _owned_investigation(db, chat, job_id) if scan is not None else None
@@ -130,7 +178,12 @@ def _investigation_answer(db, chat, scan, context):
                 "investigation_job_id": tip.id}
     if len(reports) > 1:
         report = combined_investigation(reports)
-    return investigation_answer(report, context["review_focus"])
+    return investigation_answer(
+        report,
+        context["review_focus"],
+        scan_findings=_ranked_scan_findings(db, scan),
+        scan_id=scan.id if scan is not None else None,
+    )
 
 
 def _detail(db, chat):

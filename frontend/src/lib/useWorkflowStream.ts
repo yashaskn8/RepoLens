@@ -26,6 +26,7 @@ export function useWorkflowStream(
   const [error, setError] = useState<string | null>(null);
 
   const lastEventIdRef = useRef<number>(0);
+  const lastTargetIdRef = useRef<string | null | undefined>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
   const retryTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const terminalReceivedRef = useRef<boolean>(false);
@@ -39,23 +40,35 @@ export function useWorkflowStream(
   };
 
   useEffect(() => {
-    // Reset state for new scan or disabled stream
-    terminalReceivedRef.current = false;
-    lastEventIdRef.current = 0;
-    setEvents([]);
+    const targetChanged = lastTargetIdRef.current !== targetId;
+    lastTargetIdRef.current = targetId;
 
     if (retryTimeoutRef.current) {
       clearTimeout(retryTimeoutRef.current);
       retryTimeoutRef.current = null;
     }
 
+    // Only clear accumulated events when switching to a different scan/target
+    // (or clearing targetId). When a running scan completes and `enabled` turns
+    // false for the same scanId, preserve its completed progress steps in UI!
+    if (targetChanged || !targetId) {
+      terminalReceivedRef.current = false;
+      lastEventIdRef.current = 0;
+      setEvents([]);
+    }
+
     if (!targetId || !enabled) {
-      setStatus('idle');
+      setStatus((prev) => (prev === 'completed' && !targetChanged ? 'completed' : 'idle'));
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
         eventSourceRef.current = null;
       }
       return;
+    }
+
+    if (!targetChanged) {
+      terminalReceivedRef.current = false;
+      lastEventIdRef.current = 0;
     }
 
     let isMounted = true;

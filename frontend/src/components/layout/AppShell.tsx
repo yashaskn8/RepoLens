@@ -58,7 +58,7 @@ const navItems = [
   },
   { label: 'DeepResolve', href: '/deepresolve', icon: <Layers size={18} /> },
   {
-    label: 'Suggested Fixes',
+    label: 'Remediation Scope',
     href: '/remediation',
     icon: <Wrench size={18} />,
   },

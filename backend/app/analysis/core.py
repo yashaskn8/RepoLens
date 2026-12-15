@@ -7,6 +7,8 @@ import hashlib
 import re
 from pathlib import Path
 
+from app.agent_runtime.semantic_core import detect_python_resource_and_finally_defects
+from app.analysis.javascript_correctness import javascript_semantic_defects
 from app.analysis.python_correctness import asyncio_import_available, python_correctness_findings, source_tree
 from app.analysis.python_coroutine_flow import cross_file_coroutine_findings
 from app.analysis.schemas import ScannerResult, StaticFinding, ToolStatus
@@ -796,9 +798,12 @@ def analyze_core_repository(
     attested_py_paths: list[str] = []
     seed_trees: dict[str, ast.Module] = {}
     stdlib_asyncio = bool(cross_file_known_paths) and asyncio_import_available(cross_file_known_paths)
+    _JS_EXT_TO_LANG = {".js": "javascript", ".jsx": "tsx", ".mjs": "javascript", ".cjs": "javascript", ".ts": "typescript", ".tsx": "tsx"}
     for path, text, source_is_attested in contents:
         check_stop_requested()
-        if Path(path).suffix.lower() == ".py":
+        suffix = Path(path).suffix.lower()
+        is_test_file = bool(_NON_PROD_CONFIG_RE.search(path))
+        if suffix == ".py":
             try:
                 tree = source_tree(text)
             except (SyntaxError, ValueError, RecursionError):
@@ -808,9 +813,75 @@ def analyze_core_repository(
                 findings.extend(_python_taint_flow_findings(path, tree))
                 if source_is_attested:
                     findings.extend(python_correctness_findings(path, tree, stdlib_asyncio=stdlib_asyncio))
+                    if not is_test_file:
+                        for defect in detect_python_resource_and_finally_defects(path, tree):
+                            detector_id = f"python.semantic.{defect.code.lower()}"
+                            findings.append(
+                                StaticFinding(
+                                    tool="repolens-core",
+                                    rule_id=detector_id,
+                                    title=f"{defect.code.replace('_', ' ').title()}: {defect.failure_function}",
+                                    description=defect.condition,
+                                    severity=Severity.HIGH,
+                                    category="correctness",
+                                    evidence=Evidence(
+                                        file_path=path,
+                                        start_line=defect.failure_line,
+                                        end_line=defect.failure_line,
+                                        context_notes=defect.violated_invariant,
+                                    ),
+                                    mitigation=defect.violated_invariant,
+                                    confidence="HIGH",
+                                    source_tool="repolens-core",
+                                    detector_id=detector_id,
+                                    detector_kind="static_scanner",
+                                    raw_details={
+                                        "defect_code": defect.code,
+                                        "root_cause_line": defect.root_cause_line,
+                                        "function": defect.failure_function,
+                                        "trigger_witness": defect.trigger_witness,
+                                    },
+                                )
+                            )
                     attested_py_paths.append(path)
                     if len(seed_trees) < _CROSS_FILE_LRU_CAPACITY:
                         seed_trees[path] = tree
+        elif suffix in _JS_EXT_TO_LANG and source_is_attested and not is_test_file:
+            js_lang = _JS_EXT_TO_LANG[suffix]
+            raw_bytes = text.encode("utf-8", errors="replace")
+            for jd in javascript_semantic_defects(js_lang, raw_bytes, file_path=path):
+                detector_id = f"javascript.semantic.{jd.code.lower()}"
+                findings.append(
+                    StaticFinding(
+                        tool="repolens-core",
+                        rule_id=detector_id,
+                        title=(
+                            f"{jd.code.replace('_', ' ').title()}"
+                            + (f" ({jd.function})" if jd.function else "")
+                        ),
+                        description=jd.condition,
+                        severity=Severity.HIGH if jd.stale_recovery_flag or jd.code in {"FINALLY_EXCEPTION_MASKING", "ASYNC_PROMISE_EXECUTOR"} else Severity.MEDIUM,
+                        category="correctness",
+                        evidence=Evidence(
+                            file_path=path,
+                            start_line=jd.line,
+                            end_line=jd.line,
+                            context_notes=jd.violated_invariant,
+                        ),
+                        mitigation=jd.violated_invariant,
+                        confidence="HIGH",
+                        source_tool="repolens-core",
+                        detector_id=detector_id,
+                        detector_kind="static_scanner",
+                        raw_details={
+                            "defect_code": jd.code,
+                            "root_cause_line": jd.root_cause_line,
+                            "function": jd.function,
+                            "stale_recovery_flag": jd.stale_recovery_flag,
+                            "trigger_witness": jd.trigger_witness,
+                        },
+                    )
+                )
         findings.extend(_hardcoded_credential_findings(path, text))
 
     if cross_file_known_paths is not None and len(cross_file_known_paths) > 1 and attested_py_paths:

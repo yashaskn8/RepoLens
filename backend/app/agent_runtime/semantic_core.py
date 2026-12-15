@@ -642,6 +642,9 @@ class FunctionSummary:
     requires_non_empty: tuple[tuple[str, int], ...]  # (param, index_line)
     mutates_params: tuple[tuple[str, int], ...]  # (param, mutate_line)
     return_annotation: str | None
+    is_async: bool = False
+    declares_non_none_return: bool = False
+    allows_none_return: bool = False
 
 
 @dataclass(frozen=True)
@@ -755,10 +758,42 @@ def _node_inline_guarded_non_none(stmt: ast.AST, target: ast.AST, var_name: str)
     return _walk(stmt, False)
 
 
+def _stmt_defaults_var_non_none(stmt: ast.stmt, var_name: str) -> bool:
+    """True iff `stmt` guarantees `var_name` is reassigned to a non-None fallback when None."""
+    if isinstance(stmt, ast.If) and _test_exits_when_none(stmt.test, var_name):
+        for s in stmt.body:
+            if (isinstance(s, ast.Assign) and len(s.targets) == 1
+                    and isinstance(s.targets[0], ast.Name) and s.targets[0].id == var_name
+                    and not (isinstance(s.value, ast.Constant) and s.value.value is None)):
+                return True
+    if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == var_name):
+        if (isinstance(stmt.value, ast.BoolOp) and isinstance(stmt.value.op, ast.Or)
+                and len(stmt.value.values) >= 2
+                and not (isinstance(stmt.value.values[-1], ast.Constant) and stmt.value.values[-1].value is None)):
+            return True
+        if (isinstance(stmt.value, ast.IfExp)
+                and (_test_guards_non_none(stmt.value.test, var_name) or _test_exits_when_none(stmt.value.test, var_name))):
+            return True
+    return False
+
+
+def _stmt_reassigns_var(stmt: ast.stmt, var_name: str) -> bool:
+    if isinstance(stmt, ast.Assign):
+        return any(isinstance(t, ast.Name) and t.id == var_name for t in stmt.targets)
+    if isinstance(stmt, ast.AnnAssign):
+        return isinstance(stmt.target, ast.Name) and stmt.target.id == var_name and stmt.value is not None
+    if isinstance(stmt, ast.AugAssign):
+        return isinstance(stmt.target, ast.Name) and stmt.target.id == var_name
+    return False
+
+
 def _is_guarded_none_before(stmts: list[ast.stmt], idx: int, var_name: str) -> bool:
-    """True iff an earlier statement in stmts terminates when `var_name is None` or `not var_name`."""
+    """True iff an earlier statement in stmts terminates or defaults `var_name` when None."""
     for prev in stmts[:idx]:
         if isinstance(prev, ast.If) and _block_always_terminates(prev.body) and _test_exits_when_none(prev.test, var_name):
+            return True
+        if _stmt_defaults_var_non_none(prev, var_name):
             return True
     return False
 
@@ -767,13 +802,50 @@ def _is_guarded_zero_or_empty_before(stmts: list[ast.stmt], idx: int, var_name: 
     for prev in stmts[:idx]:
         if isinstance(prev, ast.If) and _block_always_terminates(prev.body) and _test_exits_when_zero_or_empty(prev.test, var_name):
             return True
+        if isinstance(prev, ast.If) and _test_exits_when_zero_or_empty(prev.test, var_name):
+            if any(isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+                   and s.targets[0].id == var_name for s in prev.body):
+                return True
     return False
 
 
+def _expr_may_return_none(expr: ast.AST | None) -> bool:
+    """Return True if a return expression is provably capable of yielding None."""
+    if expr is None:
+        return True
+    if isinstance(expr, ast.Constant) and expr.value is None:
+        return True
+    if isinstance(expr, ast.Call):
+        # dict.get(k) or dict.get(k, None)
+        if (isinstance(expr.func, ast.Attribute) and expr.func.attr == "get"
+                and (len(expr.args) == 1
+                     or (len(expr.args) == 2 and isinstance(expr.args[1], ast.Constant) and expr.args[1].value is None))
+                and not expr.keywords):
+            return True
+        # next(it, None)
+        if (isinstance(expr.func, ast.Name) and expr.func.id == "next"
+                and len(expr.args) == 2 and isinstance(expr.args[1], ast.Constant) and expr.args[1].value is None):
+            return True
+    return False
+
+
+def _annotation_allows_none(ann: str | None) -> tuple[bool, bool]:
+    """Return (declares_non_none, allows_none) from a Python return annotation string."""
+    if not ann:
+        return False, False
+    clean = ann.replace(" ", "")
+    allows = (
+        clean in {"None", "Any", "object"}
+        or "None" in clean.split("|")
+        or clean.startswith(("Optional[", "typing.Optional["))
+    )
+    return (not allows), allows
+
+
 def summarize_module(module_path: str, module: ast.Module) -> dict[str, FunctionSummary]:
-    """Extract reusable, sound interprocedural summaries for top-level functions in a module."""
+    """Extract reusable, sound interprocedural summaries for top-level sync/async functions in a module."""
     summaries: dict[str, FunctionSummary] = {}
-    for fn in (n for n in module.body if isinstance(n, ast.FunctionDef) and not n.decorator_list):
+    for fn in (n for n in module.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not n.decorator_list):
         params = tuple(a.arg for a in (*fn.args.posonlyargs, *fn.args.args))
         param_set = set(params)
         may_none, none_line = False, None
@@ -789,7 +861,7 @@ def summarize_module(module_path: str, module: ast.Module) -> dict[str, Function
                         _scan_returns(s.body)
                     _scan_returns(s.orelse)
                 elif isinstance(s, ast.Return):
-                    if s.value is None or (isinstance(s.value, ast.Constant) and s.value.value is None):
+                    if _expr_may_return_none(s.value):
                         may_none, none_line = True, none_line or s.lineno
                     elif isinstance(s.value, ast.Constant) and type(s.value.value) in (int, float) and s.value.value == 0:
                         may_zero, zero_line = True, zero_line or s.lineno
@@ -799,7 +871,7 @@ def summarize_module(module_path: str, module: ast.Module) -> dict[str, Function
                         # Filtered comprehension `[x for x in items if pred]` can return empty!
                         if any(gen.ifs for gen in s.value.generators):
                             may_empty, empty_line = True, empty_line or s.lineno
-                elif isinstance(s, (ast.For, ast.While, ast.With, ast.Try)):
+                elif isinstance(s, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)):
                     for attr in ("body", "orelse", "finalbody"):
                         sub = getattr(s, attr, None)
                         if isinstance(sub, list):
@@ -817,36 +889,63 @@ def summarize_module(module_path: str, module: ast.Module) -> dict[str, Function
         req_zero: list[tuple[str, int]] = []
         req_empty: list[tuple[str, int]] = []
         mut_params: list[tuple[str, int]] = []
+        # Track reassigned parameters (kills stale assumptions about original param value) and local aliases
+        reassigned: set[str] = set()
+        aliases_of_param: dict[str, str] = {}
 
         for idx, stmt in enumerate(fn.body):
-            # Only inspect unguarded top-level statements (skip conditional branches that may guard the param)
-            if isinstance(stmt, ast.If):
+            # Skip conditional branches and try/except blocks that may guard or catch failures on the param
+            if isinstance(stmt, (ast.If, ast.Try)):
+                for p in param_set:
+                    if _stmt_defaults_var_non_none(stmt, p):
+                        reassigned.add(p)
                 continue
+            # Track simple local alias `alias = param` for hidden mutation detection
+            if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name) and isinstance(stmt.value, ast.Name)):
+                src_p = aliases_of_param.get(stmt.value.id, stmt.value.id)
+                if src_p in param_set and src_p not in reassigned:
+                    aliases_of_param[stmt.targets[0].id] = src_p
+
+            # Check RHS before killing reassigned LHS on same statement (`x = x.strip()` still reads old `x`!)
             for node in ast.walk(stmt):
-                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in param_set:
-                    if not _is_guarded_none_before(fn.body, idx, node.value.id):
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in param_set and node.value.id not in reassigned:
+                    if not _is_guarded_none_before(fn.body, idx, node.value.id) and not _node_inline_guarded_non_none(stmt, node, node.value.id):
                         req_none.append((node.value.id, node.lineno))
-                if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in param_set):
-                    if not _is_guarded_none_before(fn.body, idx, node.value.id):
+                if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in param_set and node.value.id not in reassigned:
+                    if not _is_guarded_none_before(fn.body, idx, node.value.id) and not _node_inline_guarded_non_none(stmt, node, node.value.id):
                         req_none.append((node.value.id, node.lineno))
                     if (isinstance(node.slice, ast.Constant) and type(node.slice.value) is int
                             and not _is_guarded_zero_or_empty_before(fn.body, idx, node.value.id)):
                         req_empty.append((node.value.id, node.lineno))
                 if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
-                    if isinstance(node.right, ast.Name) and node.right.id in param_set:
+                    if isinstance(node.right, ast.Name) and node.right.id in param_set and node.right.id not in reassigned:
                         if not _is_guarded_zero_or_empty_before(fn.body, idx, node.right.id):
                             req_zero.append((node.right.id, node.lineno))
                     elif (isinstance(node.right, ast.Call) and isinstance(node.right.func, ast.Name)
                           and node.right.func.id == "len" and len(node.right.args) == 1
-                          and isinstance(node.right.args[0], ast.Name) and node.right.args[0].id in param_set):
+                          and isinstance(node.right.args[0], ast.Name) and node.right.args[0].id in param_set
+                          and node.right.args[0].id not in reassigned):
                         if not _is_guarded_zero_or_empty_before(fn.body, idx, node.right.args[0].id):
                             req_empty.append((node.right.args[0].id, node.lineno))
                 if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                         and node.func.attr in _MUTATING_METHODS
-                        and isinstance(node.func.value, ast.Name) and node.func.value.id in param_set):
-                    mut_params.append((node.func.value.id, node.lineno))
+                        and isinstance(node.func.value, ast.Name)):
+                    origin_p = aliases_of_param.get(node.func.value.id, node.func.value.id)
+                    if origin_p in param_set and origin_p not in reassigned:
+                        mut_params.append((origin_p, node.lineno))
+                if (isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del))
+                        and isinstance(node.value, ast.Name)):
+                    origin_p = aliases_of_param.get(node.value.id, node.value.id)
+                    if origin_p in param_set and origin_p not in reassigned:
+                        mut_params.append((origin_p, node.lineno))
+
+            for p in param_set:
+                if _stmt_reassigns_var(stmt, p):
+                    reassigned.add(p)
 
         ret_ann = ast.unparse(fn.returns) if fn.returns is not None else None
+        decl_non_none, allows_none = _annotation_allows_none(ret_ann)
         summaries[fn.name] = FunctionSummary(
             module_path=module_path, name=fn.name, lineno=fn.lineno, params=params,
             may_return_none=may_none, none_return_line=none_line,
@@ -857,6 +956,9 @@ def summarize_module(module_path: str, module: ast.Module) -> dict[str, Function
             requires_non_empty=tuple(dict.fromkeys(req_empty)),
             mutates_params=tuple(dict.fromkeys(mut_params)),
             return_annotation=ret_ann,
+            is_async=isinstance(fn, ast.AsyncFunctionDef),
+            declares_non_none_return=decl_non_none,
+            allows_none_return=allows_none,
         )
     return summaries
 
@@ -924,26 +1026,31 @@ def detect_cross_boundary_contract_contradictions(
 
     for path, mod in modules.items():
         imports_map, mod_aliases = _build_import_bindings(path, mod, avail)
-        for fn in (n for n in mod.body if isinstance(n, ast.FunctionDef) and not n.decorator_list):
+        for fn in (n for n in mod.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not n.decorator_list):
             # Track `var -> (producer_summary, bind_line)` with reaching-def kills on guards/reassignments
             bound: dict[str, tuple[FunctionSummary, int]] = {}
             for idx, stmt in enumerate(fn.body):
                 if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
                     dest = stmt.targets[0].id
-                    if isinstance(stmt.value, ast.Call):
-                        prod = _resolve_cross_module_call_name(stmt.value, path, imports_map, mod_aliases, all_summaries)
-                        if prod is not None:
+                    call_node = stmt.value.value if isinstance(stmt.value, ast.Await) else stmt.value
+                    if isinstance(call_node, ast.Call):
+                        prod = _resolve_cross_module_call_name(call_node, path, imports_map, mod_aliases, all_summaries)
+                        if prod is not None and (prod.is_async == isinstance(stmt.value, ast.Await)):
                             bound[dest] = (prod, stmt.lineno)
                             continue
                     bound.pop(dest, None)
                     continue
 
                 if isinstance(stmt, ast.If):
-                    # If an early-exit guard checks `not var` or `var is None` or `len(var) == 0`, kill that hazard
-                    if _branch_terminates(stmt.body):
-                        for var_name in list(bound):
-                            if _is_guarded_none_before([stmt, ast.Pass()], 1, var_name) or _is_guarded_zero_or_empty_before([stmt, ast.Pass()], 1, var_name):
-                                bound.pop(var_name, None)
+                    # If an early-exit guard OR defaulting assignment checks `not var` / `var is None` / `len(var) == 0`, kill that hazard
+                    for var_name in list(bound):
+                        if (_branch_terminates(stmt.body) and (
+                                _is_guarded_none_before([stmt, ast.Pass()], 1, var_name)
+                                or _is_guarded_zero_or_empty_before([stmt, ast.Pass()], 1, var_name))) or _stmt_defaults_var_non_none(stmt, var_name):
+                            bound.pop(var_name, None)
+                    continue
+
+                if isinstance(stmt, ast.Try):
                     continue
 
                 # Check direct unguarded consumption OR passing into a callee with proven precondition
@@ -965,7 +1072,15 @@ def detect_cross_boundary_contract_contradictions(
                                     f"{prod.module_path}:{prod.name} can return None (line {prod.none_return_line}), "
                                     f"which flows unguarded through '{node.value.id}' (line {bind_ln}) into attribute access '.{node.attr}' at line {node.lineno}."
                                 ),
-                                trigger_witness={"producer": f"{prod.module_path}:{prod.name}", "returned": None, "deref": f"{node.value.id}.{node.attr}"},
+                                trigger_witness={
+                                    "producer": f"{prod.module_path}:{prod.name}",
+                                    "producer_return_annotation": prod.return_annotation,
+                                    "producer_allows_none": prod.allows_none_return,
+                                    "producer_forbids_none": prod.declares_non_none_return,
+                                    "returned": None,
+                                    "deref": f"{node.value.id}.{node.attr}",
+                                    "consumer": f"{path}:{fn.name}",
+                                },
                                 propagation_chain=(
                                     {"role": "ORIGIN", "path": prod.module_path, "function": prod.name, "line": prod.none_return_line or prod.lineno, "fact": "returns None"},
                                     {"role": "PROPAGATION", "path": path, "function": fn.name, "line": bind_ln, "fact": f"binds {node.value.id} without None guard"},
@@ -1052,7 +1167,14 @@ def detect_cross_boundary_contract_contradictions(
                                             f"Producer {prod.module_path}:{prod.name} can return None, forwarded via {path}:{fn.name} "
                                             f"(line {node.lineno}) into {callee.module_path}:{callee.name}({pname}) which dereferences '{pname}' unguarded at line {req_ln}."
                                         ),
-                                        trigger_witness={"producer": f"{prod.module_path}:{prod.name}", "consumer": f"{callee.module_path}:{callee.name}", "value": None},
+                                        trigger_witness={
+                                            "producer": f"{prod.module_path}:{prod.name}",
+                                            "producer_return_annotation": prod.return_annotation,
+                                            "producer_allows_none": prod.allows_none_return,
+                                            "producer_forbids_none": prod.declares_non_none_return,
+                                            "consumer": f"{callee.module_path}:{callee.name}",
+                                            "value": None,
+                                        },
                                         propagation_chain=(
                                             {"role": "ORIGIN", "path": prod.module_path, "function": prod.name, "line": prod.none_return_line or prod.lineno, "fact": "returns None"},
                                             {"role": "PROPAGATION", "path": path, "function": fn.name, "line": node.lineno, "fact": f"forwards {arg_node.id} to {callee.name}"},
@@ -1116,6 +1238,151 @@ def _apply_key_transform(sample: str, chain: tuple[str, ...]) -> str:
     for fn_name in chain:
         val = _KEY_NORM_FUNCS[fn_name](val)
     return val
+
+
+def _is_sentinel_reset_value(node: ast.AST) -> bool:
+    """True if `node` is an empty/sentinel literal used for fail-closed state clearing (`[]`, `{}`, `None`, `0`, `False`, `True`, `""`)."""
+    if isinstance(node, ast.Constant) and node.value in (None, 0, 0.0, False, True, ""):
+        return True
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and not node.elts:
+        return True
+    if isinstance(node, ast.Dict) and not node.keys:
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"set", "dict", "list"} and not node.args and not node.keywords:
+        return True
+    return False
+
+
+def detect_python_resource_and_finally_defects(module_path: str, module: ast.Module) -> list[EmergentDefect]:
+    """Detect sound Python file-descriptor double-close and finally-block exception-masking defects.
+
+    1. RESOURCE_DOUBLE_CLOSE: `fd = os.open(...)` -> `try: with os.fdopen(fd, ...): ...` ->
+       `except/finally: os.close(fd)` without checking whether `os.fdopen` already took ownership
+       and closed `fd` when exiting `with`, causing `OSError: [Errno 9] Bad file descriptor` and
+       destroying the original I/O exception.
+    2. FINALLY_EXCEPTION_MASKING: direct `return` or `raise` inside a `finally:` clause,
+       which silently discards any pending exception raised inside the `try:` block.
+    """
+    defects: list[EmergentDefect] = []
+
+    for fn in (n for n in ast.walk(module) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        # Track `fd_var = os.open(...)` bindings inside function scope
+        opened_fds: dict[str, int] = {}
+        for stmt in ast.walk(fn):
+            if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and isinstance(stmt.value, ast.Call)
+                    and isinstance(stmt.value.func, ast.Attribute)
+                    and stmt.value.func.attr == "open"
+                    and isinstance(stmt.value.func.value, ast.Name)
+                    and stmt.value.func.value.id == "os"):
+                opened_fds[stmt.targets[0].id] = stmt.lineno
+
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Try):
+                continue
+
+            # --- A. RESOURCE_DOUBLE_CLOSE via os.fdopen inside `with` + unconditional os.close in handler ---
+            transferred: dict[str, int] = {}
+            for sub in ast.walk(ast.Module(body=node.body, type_ignores=[])):
+                if isinstance(sub, ast.With):
+                    for item in sub.items:
+                        ctx = item.context_expr
+                        if (isinstance(ctx, ast.Call) and isinstance(ctx.func, ast.Attribute)
+                                and ctx.func.attr == "fdopen"
+                                and isinstance(ctx.func.value, ast.Name) and ctx.func.value.id == "os"
+                                and ctx.args and isinstance(ctx.args[0], ast.Name)):
+                            fd_name = ctx.args[0].id
+                            if fd_name in opened_fds:
+                                transferred[fd_name] = ctx.lineno
+            if transferred:
+                for handler in node.handlers:
+                    # Check if handler calls `os.close(fd_name)` unconditionally (not guarded by `if not owned` / `fd is not None`)
+                    for hstmt in handler.body:
+                        if (isinstance(hstmt, ast.Expr) and isinstance(hstmt.value, ast.Call)
+                                and isinstance(hstmt.value.func, ast.Attribute)
+                                and hstmt.value.func.attr == "close"
+                                and isinstance(hstmt.value.func.value, ast.Name)
+                                and hstmt.value.func.value.id == "os"
+                                and hstmt.value.args and isinstance(hstmt.value.args[0], ast.Name)
+                                and hstmt.value.args[0].id in transferred):
+                            fd_name = hstmt.value.args[0].id
+                            open_ln = opened_fds[fd_name]
+                            fdopen_ln = transferred[fd_name]
+                            defects.append(EmergentDefect(
+                                code="RESOURCE_DOUBLE_CLOSE",
+                                authority="PROVEN_REQUIREMENT",
+                                symptom="OSError: [Errno 9] Bad file descriptor on error path (destroys original write exception and risks closing reused FD)",
+                                failure_path=module_path, failure_function=fn.name, failure_line=hstmt.lineno,
+                                root_cause_path=module_path, root_cause_function=fn.name, root_cause_line=fdopen_ln,
+                                condition=(
+                                    f"{module_path}:{fn.name} transfers ownership of OS file descriptor `{fd_name}` (opened at line {open_ln}) "
+                                    f"to `with os.fdopen({fd_name}, ...)` at line {fdopen_ln}, which already closes `{fd_name}` on exit; "
+                                    f"the `except` handler at line {hstmt.lineno} then unconditionally calls `os.close({fd_name})` a second time."
+                                ),
+                                trigger_witness={
+                                    "fd_var": fd_name,
+                                    "open_line": open_ln,
+                                    "fdopen_line": fdopen_ln,
+                                    "double_close_line": hstmt.lineno,
+                                },
+                                propagation_chain=(
+                                    {"role": "ORIGIN", "path": module_path, "function": fn.name, "line": open_ln, "fact": f"opens raw OS descriptor `{fd_name} = os.open(...)`"},
+                                    {"role": "PROPAGATION", "path": module_path, "function": fn.name, "line": fdopen_ln, "fact": f"`with os.fdopen({fd_name}, ...)` takes ownership and closes `{fd_name}` on exception"},
+                                    {"role": "FAILURE_SITE", "path": module_path, "function": fn.name, "line": hstmt.lineno, "fact": f"unconditional `os.close({fd_name})` double-closes FD and overwrites original exception"},
+                                ),
+                                violated_invariant="FD ownership invariant: once `os.fdopen(fd)` succeeds inside `with`, the file object owns and closes `fd`; error handlers must not call `os.close(fd)` again.",
+                            ))
+
+            # --- B. FINALLY_EXCEPTION_MASKING (`return` or `raise` directly inside `finally:`) ---
+            if node.finalbody:
+                def _walk_finally(stmts: list[ast.stmt], *, in_inner_handler: bool = False) -> list[tuple[str, int]]:
+                    hits: list[tuple[str, int]] = []
+                    for s in stmts:
+                        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            continue
+                        if isinstance(s, ast.Return):
+                            hits.append(("return", s.lineno))
+                        elif isinstance(s, ast.Raise):
+                            # Bare `raise` inside an inner `try/except` inside `finally:` is transparent
+                            # observation/re-raise of the inner cleanup error, not an invented raise.
+                            if not (in_inner_handler and s.exc is None):
+                                hits.append(("raise", s.lineno))
+                        elif isinstance(s, ast.If):
+                            if not _is_constant_falsy(s.test):
+                                hits.extend(_walk_finally(s.body, in_inner_handler=in_inner_handler))
+                            hits.extend(_walk_finally(s.orelse, in_inner_handler=in_inner_handler))
+                        elif isinstance(s, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+                            hits.extend(_walk_finally(s.body, in_inner_handler=in_inner_handler))
+                            if hasattr(s, "orelse"):
+                                hits.extend(_walk_finally(s.orelse, in_inner_handler=in_inner_handler))
+                        elif isinstance(s, ast.Try):
+                            for h in s.handlers:
+                                hits.extend(_walk_finally(h.body, in_inner_handler=True))
+                            hits.extend(_walk_finally(s.finalbody, in_inner_handler=in_inner_handler))
+                    return hits
+
+                for kind, fline in _walk_finally(node.finalbody):
+                    defects.append(EmergentDefect(
+                        code="FINALLY_EXCEPTION_MASKING",
+                        authority="PROVEN_REQUIREMENT",
+                        symptom=f"Abrupt `{kind}` inside `finally:` silently overwrites/discards pending exceptions from `try:` block (line {node.lineno})",
+                        failure_path=module_path, failure_function=fn.name, failure_line=fline,
+                        root_cause_path=module_path, root_cause_function=fn.name, root_cause_line=fline,
+                        condition=(
+                            f"{module_path}:{fn.name} executes `{kind}` inside a `finally:` block at line {fline} "
+                            f"(for `try:` at line {node.lineno}), silently suppressing any exception raised inside `try:`."
+                        ),
+                        trigger_witness={"try_line": node.lineno, "finally_abrupt_kind": kind, "finally_line": fline},
+                        propagation_chain=(
+                            {"role": "ORIGIN", "path": module_path, "function": fn.name, "line": node.lineno, "fact": "protected `try:` body may raise an exception"},
+                            {"role": "FAILURE_SITE", "path": module_path, "function": fn.name, "line": fline, "fact": f"`finally:` executes `{kind}`, discarding pending `try:` exception"},
+                        ),
+                        violated_invariant="Exception-preservation invariant: `finally:` blocks must perform cleanup without executing `return` or `raise` that masks pending exceptions from `try:`.",
+                    ))
+                    break
+
+    return defects
 
 
 def detect_silent_state_and_aliasing_defects(module_path: str, module: ast.Module) -> list[EmergentDefect]:
@@ -1234,7 +1501,14 @@ def detect_silent_state_and_aliasing_defects(module_path: str, module: ast.Modul
                                 f"(transform {wtr}), while {cls.name}.{im} invalidates under {i_out!r} (transform {itr}) "
                                 f"for input {witness_key!r}; the stale entry silently survives invalidation."
                             ),
-                            trigger_witness={"input_key": witness_key, "stored_key": w_out, "invalidated_key": i_out, "store": store},
+                            trigger_witness={
+                                "input_key": witness_key,
+                                "stored_key": w_out,
+                                "invalidated_key": i_out,
+                                "store": store,
+                                "write_transform": list(wtr),
+                                "invalidate_transform": list(itr),
+                            },
                             propagation_chain=(
                                 {"role": "ORIGIN", "path": module_path, "function": f"{cls.name}.{wm}", "line": wline, "fact": f"writes self.{store}[{w_out!r}]"},
                                 {"role": "FAILURE_SITE", "path": module_path, "function": f"{cls.name}.{im}", "line": iline, "fact": f"evicts self.{store}[{i_out!r}] (miss!)"},
@@ -1249,24 +1523,26 @@ def detect_silent_state_and_aliasing_defects(module_path: str, module: ast.Modul
                 continue
             self_name = fn.args.args[0].arg
             # Only inspect straight-line top-level body (exclude try/except rollback blocks)
-            mutated_before: list[tuple[str, int]] = []
+            # Track `(attr, line, is_sentinel_reset)` so intentional fail-closed reset-to-empty
+            # patterns (e.g. `self._cache = []; self._idx = None` at top of reload) are NOT misclassified!
+            mutated_before: list[tuple[str, int, bool]] = []
             for idx, stmt in enumerate(fn.body):
                 if isinstance(stmt, ast.Try):
                     # Try/except blocks may implement explicit rollback; skip to avoid false positives.
                     break
                 # Detect mutation of self.<attr>
                 if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Attribute) and isinstance(stmt.target.value, ast.Name) and stmt.target.value.id == self_name:
-                    mutated_before.append((stmt.target.attr, stmt.lineno))
+                    mutated_before.append((stmt.target.attr, stmt.lineno, False))
                 elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Attribute) and isinstance(stmt.targets[0].value, ast.Name) and stmt.targets[0].value.id == self_name:
-                    mutated_before.append((stmt.targets[0].attr, stmt.lineno))
+                    mutated_before.append((stmt.targets[0].attr, stmt.lineno, _is_sentinel_reset_value(stmt.value)))
                 elif (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
                       and isinstance(stmt.value.func, ast.Attribute) and stmt.value.func.attr in _MUTATING_METHODS
                       and isinstance(stmt.value.func.value, ast.Attribute)
                       and isinstance(stmt.value.func.value.value, ast.Name)
                       and stmt.value.func.value.value.id == self_name):
-                    mutated_before.append((stmt.value.func.value.attr, stmt.lineno))
-                # Detect raising validation AFTER state mutation, WITH another state mutation remaining afterward!
-                elif isinstance(stmt, ast.If) and not _is_constant_falsy(stmt.test) and mutated_before:
+                    mutated_before.append((stmt.value.func.value.attr, stmt.lineno, False))
+                # Detect raising validation AFTER non-reset state mutation, WITH another state mutation remaining afterward!
+                elif isinstance(stmt, ast.If) and not _is_constant_falsy(stmt.test) and any(not is_rst for _, _, is_rst in mutated_before):
                     raises_in_if = any(isinstance(s, ast.Raise) for s in stmt.body)
                     rest_mutates = any(
                         (isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Attribute) and isinstance(s.target.value, ast.Name) and s.target.value.id == self_name)
@@ -1276,7 +1552,7 @@ def detect_silent_state_and_aliasing_defects(module_path: str, module: ast.Modul
                         for s in fn.body[idx + 1:]
                     )
                     # Check whether the raising branch explicitly rolls back the mutated attribute before raising
-                    first_attr, mut_line = mutated_before[0]
+                    first_attr, mut_line, _ = next(m for m in mutated_before if not m[2])
                     rolled_back = any(
                         (isinstance(s, (ast.Assign, ast.AugAssign))
                          and any(isinstance(n, ast.Attribute) and n.attr == first_attr and isinstance(n.value, ast.Name) and n.value.id == self_name
@@ -1303,4 +1579,46 @@ def detect_silent_state_and_aliasing_defects(module_path: str, module: ast.Modul
                         ))
                         break
 
+    return defects
+
+
+def detect_unawaited_coroutines(modules: dict[str, ast.Module]) -> list[EmergentDefect]:
+    """Detect workspace `async def` calls whose coroutine object is discarded without `await`.
+
+    Strictly sound: only fires on bare expression statements (`foo(...)`) calling a
+    verified `async def` defined in the workspace (local or imported) where the
+    returned coroutine is neither awaited, returned, assigned, nor passed to a scheduler.
+    """
+    all_summaries = {path: summarize_module(path, mod) for path, mod in modules.items()}
+    avail = set(modules)
+    defects: list[EmergentDefect] = []
+    for path, mod in modules.items():
+        imports_map, mod_aliases = _build_import_bindings(path, mod, avail)
+        for fn in (n for n in ast.walk(mod) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+            for stmt in ast.walk(fn):
+                if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                    callee = _resolve_cross_module_call_name(stmt.value, path, imports_map, mod_aliases, all_summaries)
+                    if callee is not None and callee.is_async:
+                        defects.append(EmergentDefect(
+                            code="UNAWAITED_COROUTINE",
+                            authority="PROVEN_REQUIREMENT",
+                            symptom="Silent skipped async execution (coroutine object created and immediately discarded)",
+                            failure_path=path, failure_function=fn.name, failure_line=stmt.lineno,
+                            root_cause_path=path, root_cause_function=fn.name, root_cause_line=stmt.lineno,
+                            condition=(
+                                f"{path}:{fn.name} (line {stmt.lineno}) invokes coroutine {callee.module_path}:{callee.name} "
+                                f"(defined async at line {callee.lineno}) as a bare statement without `await`; the coroutine never executes."
+                            ),
+                            trigger_witness={
+                                "caller": f"{path}:{fn.name}",
+                                "callee": f"{callee.module_path}:{callee.name}",
+                                "callee_async_line": callee.lineno,
+                                "call_line": stmt.lineno,
+                            },
+                            propagation_chain=(
+                                {"role": "ORIGIN", "path": callee.module_path, "function": callee.name, "line": callee.lineno, "fact": f"declared async def {callee.name}"},
+                                {"role": "FAILURE_SITE", "path": path, "function": fn.name, "line": stmt.lineno, "fact": f"calls {callee.name}(...) without await and discards coroutine"},
+                            ),
+                            violated_invariant="Async execution contract: calling an `async def` coroutine must be awaited or scheduled so its body executes.",
+                        ))
     return defects

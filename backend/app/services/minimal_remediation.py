@@ -166,6 +166,104 @@ _MINIMAL_OBLIGATIONS: dict[str, dict[str, Any]] = {
             "Invoke the function twice omitting the optional argument and verify the second call starts with an empty container.",
         ],
     },
+    "CROSS_BOUNDARY_NONE_DEREFERENCE": {
+        "invariant": "Values returned as Optional/None across module boundaries must be narrowed before attribute or subscript access (or the upstream producer must uphold its non-None return contract).",
+        "minimal_change": "Restore the violated contract at the responsible boundary: either enforce a non-None return in the upstream producer when its declared contract forbids None, or guard the None case at the consumer before dereferencing.",
+        "verification": [
+            "Exercise the producer path returning None and verify either the producer raises/returns a valid object per contract or the consumer handles None without AttributeError.",
+        ],
+    },
+    "CROSS_BOUNDARY_ZERO_DIVISOR": {
+        "invariant": "A denominator produced across a module boundary must be proven non-zero before division.",
+        "minimal_change": "Enforce a positive/non-zero postcondition in the upstream producer if zero is invalid, or guard the zero branch before division at the consumer.",
+        "verification": [
+            "Test the producer returning 0 and verify the downstream division handles or rejects the zero denominator cleanly.",
+        ],
+    },
+    "UPSTREAM_EMPTY_COLLECTION_ZERO_DIVISOR": {
+        "invariant": "Aggregations dividing by len(collection) must remain valid when upstream filters produce an empty collection.",
+        "minimal_change": "Establish whether an empty filtered result is an upstream invariant breach or a valid empty domain, then either prevent empty emission upstream or guard `not collection` before dividing by `len(collection)`.",
+        "verification": [
+            "Run the pipeline with inputs that match zero filter elements and confirm no ZeroDivisionError occurs.",
+        ],
+    },
+    "CROSS_MODULE_CONTRACT_CONTRADICTION": {
+        "invariant": "Composed producer postconditions must satisfy downstream consumer preconditions across module boundaries.",
+        "minimal_change": "Align the shared interface contract: either tighten the producer's return postcondition or add explicit domain validation at the consumer boundary.",
+        "verification": [
+            "Add an integration test exercising the exact cross-module call path with the recorded boundary value.",
+        ],
+    },
+    "CACHE_INVALIDATION_ASYMMETRY": {
+        "invariant": "Cache write, read, and invalidation paths must derive keys using the exact same normalization function.",
+        "minimal_change": "Route both write and invalidation through a single shared key-normalization helper so identical logical keys map identically.",
+        "verification": [
+            "Store a mixed-case or whitespace-padded key, call invalidate with the same input, and assert the cached entry is evicted.",
+        ],
+    },
+    "PARTIAL_STATE_MUTATION_ON_ERROR": {
+        "invariant": "State transitions that can raise validation errors must remain atomic (no persistent fields mutated before validation succeeds, or full rollback on error).",
+        "minimal_change": "Move every raising validation check ahead of the first `self.<attr>` mutation (or add explicit rollback in an exception handler).",
+        "verification": [
+            "Trigger the failing validation branch and assert all object attributes remain identical to their pre-call snapshot.",
+        ],
+    },
+    "SHARED_MUTABLE_ALIAS_CORRUPTION": {
+        "invariant": "Encapsulated mutable collections must not share mutable object identity across constructor or read-accessor boundaries.",
+        "minimal_change": "Return or store a defensive copy (or immutable view/tuple) at the boundary where the mutable container crosses ownership.",
+        "verification": [
+            "Mutate the caller's input or returned view and assert the internal object state remains unchanged.",
+        ],
+    },
+    "RETURN_CONTRACT_VIOLATION": {
+        "invariant": "Every reachable return path of a function must satisfy its declared non-Optional return type annotation.",
+        "minimal_change": "Either return a valid value matching the declared return type on the offending path (or raise an explicit domain error), or widen the return annotation to Optional and update callers.",
+        "verification": [
+            "Exercise the path that previously returned None and verify the return value satisfies the declared contract.",
+        ],
+    },
+    "TEST_CONTRACT_VIOLATION": {
+        "invariant": "Function output must match its corroborated behavioral specification on valid inputs.",
+        "minimal_change": "Inspect the minimal divergent expression along the recorded replay trace and correct the logic (or update the test specification if the requirement changed).",
+        "verification": [
+            "Re-run the recorded test case and verify the returned value equals the expected output.",
+        ],
+    },
+    "UNAWAITED_COROUTINE": {
+        "invariant": "Every call to an `async def` coroutine must be awaited or explicitly scheduled so its body executes.",
+        "minimal_change": "Await the coroutine call (or schedule it explicitly via a task supervisor) at the recorded call site.",
+        "verification": [
+            "Run the calling path in an async test with warnings-as-errors and assert the coroutine side effect executes and no RuntimeWarning is emitted.",
+        ],
+    },
+    "RESOURCE_DOUBLE_CLOSE": {
+        "invariant": "Once `os.fdopen(fd, ...)` takes ownership of an OS file descriptor inside a `with` block, the `with` context manager closes `fd`; error handlers must never call `os.close(fd)` again.",
+        "minimal_change": "Track whether `os.fdopen` succeeded (or close `fd` only in an `except` around `os.fdopen(...)` itself before entering the `with` block) so `os.close(fd)` is never executed after `os.fdopen` takes ownership.",
+        "verification": [
+            "Simulate a write exception inside the `with os.fdopen(...)` block and assert the original write exception propagates intact without `OSError: [Errno 9] Bad file descriptor`.",
+        ],
+    },
+    "FINALLY_EXCEPTION_MASKING": {
+        "invariant": "`finally` cleanup blocks must not execute `throw`/`raise` or `return` that overwrites a pending `try`/`catch` exception or aborts an already-recovered state.",
+        "minimal_change": "Never `throw`/`raise`/`return` directly out of `finally` when a `try`/`catch` failure or recovery is in progress: log or attach the cleanup error without discarding the primary outcome, and keep any commit/recovery flag synchronized across both `try` and `catch` recovery branches.",
+        "verification": [
+            "Inject simultaneous failures in both the `try` body (or post-commit recovery path) and the `finally` cleanup call, and assert the primary domain error or recovered committed response is preserved and post-finally cleanup runs.",
+        ],
+    },
+    "UNSAFE_NAN_COMPARISON": {
+        "invariant": "IEEE-754 NaN values must be checked using `Number.isNaN(x)`, never `=== NaN` or `!== NaN`.",
+        "minimal_change": "Replace the direct `NaN` equality/inequality comparison with `Number.isNaN(...)`.",
+        "verification": [
+            "Pass `NaN` and finite numbers into the function and confirm the NaN branch executes as intended.",
+        ],
+    },
+    "ASYNC_PROMISE_EXECUTOR": {
+        "invariant": "Promise constructors must not wrap `async` executor functions whose rejections bypass the outer Promise's `reject` handler.",
+        "minimal_change": "Remove the redundant `new Promise(async ...)` wrapper and use an `async` function directly (or catch inside a synchronous executor and forward to `reject`).",
+        "verification": [
+            "Trigger an exception inside the async body and assert the returned Promise rejects cleanly without hanging or emitting an unhandled rejection.",
+        ],
+    },
 }
 
 

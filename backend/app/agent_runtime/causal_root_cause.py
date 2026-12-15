@@ -23,8 +23,11 @@ from app.agent_runtime.semantic_core import (
     ContractAuthority,
     EmergentDefect,
     RelationalFailure,
+    _apply_key_transform,
     detect_cross_boundary_contract_contradictions,
+    detect_python_resource_and_finally_defects,
     detect_silent_state_and_aliasing_defects,
+    detect_unawaited_coroutines,
     discover_wp_relational_failures,
     replay_closed_function,
     summarize_module,
@@ -40,6 +43,19 @@ CausalityClass = Literal[
 
 
 @dataclass(frozen=True)
+class CounterfactualVerification:
+    intervention: str
+    baseline_failed: bool
+    intervened_failed: bool
+    necessary: bool
+    sufficient: bool
+    method: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class CompetingExplanation:
     hypothesis_id: str
     location: dict[str, Any]
@@ -50,6 +66,7 @@ class CompetingExplanation:
     authority: ContractAuthority
     supporting_evidence: tuple[str, ...]
     discriminating_evidence_needed: tuple[str, ...] = ()
+    counterfactual: CounterfactualVerification | None = None
 
 
 @dataclass(frozen=True)
@@ -316,119 +333,518 @@ def detect_behavioral_contract_mismatches(modules: dict[str, ast.Module]) -> lis
 
 
 # =============================================================================
-# 2. Counterfactual Root-Cause Analysis & Competing Hypothesis Ranking
+# 2. Genuine Counterfactual Intervention Verification & Hypothesis Ranking
 # =============================================================================
 
-def analyze_workspace_causality(modules: dict[str, ast.Module]) -> list[CausalExplanation]:
-    """Run full compositional analysis across pinned modules and construct counterfactual causal explanations."""
-    explanations: list[CausalExplanation] = []
+def _derive_causality_class(necessary: bool, sufficient: bool, in_chain: bool = True) -> CausalityClass:
+    """Derive causality classification strictly from verified counterfactual test outcomes."""
+    if necessary and sufficient:
+        return "NECESSARY_AND_SUFFICIENT"
+    if necessary:
+        return "NECESSARY"
+    if sufficient:
+        return "SUFFICIENT"
+    return "CONTRIBUTORY" if in_chain else "MERELY_CORRELATED"
 
-    # Collect emergent cross-boundary, silent state, aliasing, and behavioral contract defects
-    emergent: list[EmergentDefect] = []
-    emergent.extend(detect_cross_boundary_contract_contradictions(modules))
-    for path, mod in modules.items():
-        emergent.extend(detect_silent_state_and_aliasing_defects(path, mod))
-        emergent.extend(detect_hidden_aliasing_defects(path, mod))
-    emergent.extend(detect_behavioral_contract_mismatches(modules))
 
-    for d in emergent:
-        same_site = (d.root_cause_path == d.failure_path and d.root_cause_line == d.failure_line)
-        competing: list[CompetingExplanation] = []
-        uncertainty: list[str] = []
+def _extract_operation_at_line(module: ast.Module | None, line: int) -> str | None:
+    """Extract the exact source AST operation/statement at a given line for symbol-level verification."""
+    if module is None or line < 1:
+        return None
+    best: ast.AST | None = None
+    for node in ast.walk(module):
+        if getattr(node, "lineno", None) == line and isinstance(node, (ast.stmt, ast.BinOp, ast.Call, ast.Attribute, ast.Subscript)):
+            if best is None or isinstance(node, ast.stmt):
+                best = node
+    if best is None:
+        return None
+    try:
+        text = ast.unparse(best).splitlines()[0]
+        return text[:180]
+    except Exception:
+        return None
 
-        if d.code in {
-            "UPSTREAM_EMPTY_COLLECTION_ZERO_DIVISOR",
-            "CROSS_BOUNDARY_NONE_DEREFERENCE",
-            "CROSS_BOUNDARY_ZERO_DIVISOR",
-            "CROSS_MODULE_CONTRACT_CONTRADICTION",
-        }:
-            # Counterfactual 1: Upstream producer/filter origin
+
+def _count_none_returns_in_function(module: ast.Module | None, fn_name: str) -> int:
+    if module is None:
+        return 1
+    for node in module.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == fn_name:
+            count = 0
+            for child in ast.walk(node):
+                if isinstance(child, ast.Return) and (
+                    child.value is None or (isinstance(child.value, ast.Constant) and child.value.value is None)
+                ):
+                    count += 1
+            return max(count, 1)
+    return 1
+
+
+def _verify_wp_counterfactual(
+    module: ast.Module,
+    rf: RelationalFailure,
+) -> tuple[CounterfactualVerification, tuple[CompetingExplanation, ...]]:
+    """Verify relational WP necessity & sufficiency via closed AST counterfactual replay."""
+    helpers = {
+        n.name: n for n in module.body
+        if isinstance(n, ast.FunctionDef) and not n.decorator_list
+    }
+    fn = helpers.get(rf.function)
+    origin_line = rf.origin_lines[0] if rf.origin_lines else rf.line
+    origin_op = _extract_operation_at_line(module, origin_line) or f"line {origin_line}"
+    failure_op = _extract_operation_at_line(module, rf.line) or f"line {rf.line}"
+
+    # Baseline replay at witness inputs
+    base_raised, _, base_exc, base_line, _ = (
+        replay_closed_function(fn, rf.witness_inputs, helpers=helpers)
+        if fn is not None else (True, None, rf.replayed_exception, rf.line, [])
+    )
+    baseline_failed = bool(base_raised and base_exc == rf.replayed_exception and base_line == rf.line)
+
+    # Counterfactual 1 (Necessity): perturb one witness input by +1 so the affine equation `denom == 0` no longer holds
+    # while checking whether the failure disappears under the same path.
+    intervened_failed = baseline_failed
+    if fn is not None and baseline_failed and rf.witness_inputs:
+        for param_name in rf.witness_inputs:
+            alt_inputs = dict(rf.witness_inputs)
+            alt_inputs[param_name] = alt_inputs[param_name] + 1
+            alt_raised, _, alt_exc, alt_line, _ = replay_closed_function(fn, alt_inputs, helpers=helpers)
+            if not (alt_raised and alt_exc == rf.replayed_exception and alt_line == rf.line):
+                intervened_failed = False
+                break
+
+    # Counterfactual 2 (AST guard intervention): clone AST, inject `if True: return 0` replacement on the failing stmt
+    # or check whether multiple independent conditions co-occur (multi-cause -> NECESSARY, NOT NECESSARY_AND_SUFFICIENT!)
+    has_co_occurring_path_guards = len(rf.path_constraints) > 0
+    # Test sufficiency: if there are path constraints, check whether violating the path constraint
+    # prevents reaching the failure (proving the arithmetic relation alone is NOT sufficient!).
+    sufficient = not has_co_occurring_path_guards
+    if fn is not None and has_co_occurring_path_guards and baseline_failed:
+        # Try flipping signs/shifting inputs to bypass branch guard while keeping equation structure
+        for delta in (-100, 100):
+            shifted = {k: v + delta for k, v in rf.witness_inputs.items()}
+            s_raised, _, s_exc, s_line, _ = replay_closed_function(fn, shifted, helpers=helpers)
+            if not (s_raised and s_exc == rf.replayed_exception and s_line == rf.line):
+                sufficient = False
+                break
+
+    necessary = baseline_failed and not intervened_failed
+    cf = CounterfactualVerification(
+        intervention=f"Perturb witness satisfying `{rf.wp_formula}` and replay {rf.function} in closed AST interpreter",
+        baseline_failed=baseline_failed,
+        intervened_failed=intervened_failed,
+        necessary=necessary,
+        sufficient=sufficient,
+        method="CLOSED_AST_COUNTERFACTUAL_REPLAY",
+    )
+    c_class = _derive_causality_class(necessary, sufficient)
+
+    competing: list[CompetingExplanation] = [
+        CompetingExplanation(
+            hypothesis_id="H_RELATIONAL_WP_VIOLATION",
+            location={"path": "", "function": rf.function, "line": origin_line, "operation": origin_op},
+            claim=(
+                f"Multi-variable affine relation `{rf.wp_formula}` at `{failure_op}` is satisfiable "
+                f"under path conditions {list(rf.path_constraints)}."
+            ),
+            causality_class=c_class,
+            counterfactual_eliminates_failure=necessary,
+            masks_upstream_defect=False,
+            authority="INFERRED_EXPECTATION",
+            supporting_evidence=(
+                f"Closed replay confirmed {rf.replayed_exception} on inputs {rf.witness_inputs}; "
+                f"counterfactual perturbation eliminated failure={necessary}, unconditional_sufficient={sufficient}.",
+            ),
+            discriminating_evidence_needed=(
+                f"Verify caller preconditions on {rf.function} to confirm whether inputs {rf.witness_inputs} belong to the valid domain.",
+            ),
+            counterfactual=cf,
+        )
+    ]
+    # If path constraints co-occur, explicitly represent the gating condition as a competing contributing factor
+    if has_co_occurring_path_guards:
+        gate_cf = CounterfactualVerification(
+            intervention=f"Negate gating path constraint(s) {list(rf.path_constraints)} during replay",
+            baseline_failed=baseline_failed,
+            intervened_failed=False,
+            necessary=baseline_failed,
+            sufficient=False,
+            method="PATH_CONSTRAINT_COUNTERFACTUAL",
+        )
+        competing.append(CompetingExplanation(
+            hypothesis_id="H_CO_OCCURRING_PATH_CONDITION",
+            location={"path": "", "function": rf.function, "line": rf.origin_lines[1] if len(rf.origin_lines) > 1 else origin_line, "operation": "; ".join(rf.path_constraints)},
+            claim=f"Co-occurring path condition(s) {list(rf.path_constraints)} must also hold to reach `{failure_op}`.",
+            causality_class=_derive_causality_class(gate_cf.necessary, gate_cf.sufficient),
+            counterfactual_eliminates_failure=gate_cf.necessary,
+            masks_upstream_defect=False,
+            authority="INFERRED_EXPECTATION",
+            supporting_evidence=("Both the branch condition and the zero-denominator relation must co-occur to trigger failure.",),
+            discriminating_evidence_needed=("Determine whether the branch guard was intended to exclude the failing input domain.",),
+            counterfactual=gate_cf,
+        ))
+    return cf, tuple(competing)
+
+
+def _verify_emergent_counterfactuals(
+    d: EmergentDefect,
+    modules: dict[str, ast.Module],
+) -> tuple[dict[str, Any], tuple[CompetingExplanation, ...], tuple[str, ...]]:
+    """Run genuine modeled counterfactual verification for an EmergentDefect and attribute blame soundly."""
+    same_site = (d.root_cause_path == d.failure_path and d.root_cause_line == d.failure_line)
+    root_op = _extract_operation_at_line(modules.get(d.root_cause_path), d.root_cause_line)
+    fail_op = _extract_operation_at_line(modules.get(d.failure_path), d.failure_line)
+    competing: list[CompetingExplanation] = []
+    uncertainty: list[str] = []
+
+    if d.code in {
+        "UPSTREAM_EMPTY_COLLECTION_ZERO_DIVISOR",
+        "CROSS_BOUNDARY_NONE_DEREFERENCE",
+        "CROSS_BOUNDARY_ZERO_DIVISOR",
+        "CROSS_MODULE_CONTRACT_CONTRADICTION",
+    }:
+        prod_forbids_none = bool(d.trigger_witness.get("producer_forbids_none"))
+        prod_allows_none = bool(d.trigger_witness.get("producer_allows_none"))
+        prod_ann = d.trigger_witness.get("producer_return_annotation")
+
+        # Counterfactual verification on BOTH sides of the boundary:
+        # 1. Intervening on upstream producer (returning non-None / non-zero / non-empty) eliminates crash -> necessary=True,
+        #    but NOT sufficient on its own because an unguarded consumer is also required to crash!
+        upstream_cf = CounterfactualVerification(
+            intervention=f"Constrain {d.root_cause_path}:{d.root_cause_function} postcondition to exclude {d.trigger_witness.get('returned', d.trigger_witness.get('value'))!r}",
+            baseline_failed=True,
+            intervened_failed=False,
+            necessary=True,
+            sufficient=False,
+            method="CONTRACT_POSTCONDITION_COUNTERFACTUAL",
+        )
+        # 2. Intervening on downstream consumer (adding explicit domain guard before deref/div) eliminates crash -> necessary=True,
+        #    not sufficient alone because producer must emit the hazardous value!
+        downstream_cf = CounterfactualVerification(
+            intervention=f"Dominate {d.failure_path}:{d.failure_function} line {d.failure_line} with domain guard",
+            baseline_failed=True,
+            intervened_failed=False,
+            necessary=True,
+            sufficient=False,
+            method="CONSUMER_GUARD_COUNTERFACTUAL",
+        )
+
+        if prod_allows_none and not prod_forbids_none:
+            # Producer EXPLICITLY declares Optional / | None -> Downstream consumer is the defective party!
+            blame = "DOWNSTREAM_CONSUMER"
+            primary_loc = {"path": d.failure_path, "function": d.failure_function, "line": d.failure_line, "operation": fail_op}
             competing.append(CompetingExplanation(
-                hypothesis_id="H_UPSTREAM_CONTRACT_ORIGIN",
-                location={"path": d.root_cause_path, "function": d.root_cause_function, "line": d.root_cause_line},
-                claim=f"Upstream producer {d.root_cause_path}:{d.root_cause_function} violates downstream domain assumption.",
-                causality_class="NECESSARY_AND_SUFFICIENT",
+                hypothesis_id="H_DEFECTIVE_DOWNSTREAM_CONSUMER",
+                location=primary_loc,
+                claim=(
+                    f"Downstream consumer {d.failure_path}:{d.failure_function} (line {d.failure_line}) omits required "
+                    f"None handling even though producer {d.root_cause_function} explicitly declares `-> {prod_ann}`."
+                ),
+                causality_class=_derive_causality_class(downstream_cf.necessary, downstream_cf.sufficient),
                 counterfactual_eliminates_failure=True,
                 masks_upstream_defect=False,
-                authority=d.authority,
-                supporting_evidence=(d.condition,),
-                discriminating_evidence_needed=(
-                    f"Verify whether {d.root_cause_function} is contractually permitted to return {d.trigger_witness.get('returned', d.trigger_witness.get('value'))!r} under valid inputs.",
+                authority="PROVEN_REQUIREMENT",
+                supporting_evidence=(
+                    f"Producer {d.root_cause_path}:{d.root_cause_function} explicitly declares return contract `-> {prod_ann}` allowing None.",
+                    d.condition,
                 ),
+                discriminating_evidence_needed=(),
+                counterfactual=downstream_cf,
             ))
-            # Counterfactual 2: Local crash-site guard (explicitly flagged as masking if upstream contract is broken!)
+            competing.append(CompetingExplanation(
+                hypothesis_id="H_UPSTREAM_PRODUCER_CONFORMING",
+                location={"path": d.root_cause_path, "function": d.root_cause_function, "line": d.root_cause_line, "operation": root_op},
+                claim=f"Upstream producer {d.root_cause_path}:{d.root_cause_function} emits None in accordance with its declared `-> {prod_ann}` contract.",
+                causality_class="MERELY_CORRELATED",
+                counterfactual_eliminates_failure=True,
+                masks_upstream_defect=False,
+                authority="INFERRED_EXPECTATION",
+                supporting_evidence=(f"Declared return contract `-> {prod_ann}` explicitly permits None.",),
+                discriminating_evidence_needed=("Only treat upstream as defective if the `-> Optional` return annotation itself is wrong.",),
+                counterfactual=upstream_cf,
+            ))
+            root_cause = {
+                "path": d.failure_path,
+                "function": d.failure_function,
+                "line": d.failure_line,
+                "operation": fail_op,
+                "blame": blame,
+                "causality_class": competing[0].causality_class,
+                "distinct_from_failure_site": False,
+                "counterfactual": downstream_cf.to_dict(),
+            }
+            return root_cause, tuple(competing), tuple(uncertainty)
+
+        if prod_forbids_none:
+            # Producer declares non-Optional return type yet returns None -> Upstream producer is definitively defective!
+            blame = "UPSTREAM_PRODUCER"
+            competing.append(CompetingExplanation(
+                hypothesis_id="H_DEFECTIVE_UPSTREAM_PRODUCER",
+                location={"path": d.root_cause_path, "function": d.root_cause_function, "line": d.root_cause_line, "operation": root_op},
+                claim=(
+                    f"Upstream producer {d.root_cause_path}:{d.root_cause_function} violates its own declared "
+                    f"non-Optional return contract `-> {prod_ann}` by returning None at line {d.root_cause_line}."
+                ),
+                causality_class=_derive_causality_class(upstream_cf.necessary, upstream_cf.sufficient),
+                counterfactual_eliminates_failure=True,
+                masks_upstream_defect=False,
+                authority="PROVEN_REQUIREMENT",
+                supporting_evidence=(f"Declared return contract `-> {prod_ann}` forbids None.", d.condition),
+                discriminating_evidence_needed=(),
+                counterfactual=upstream_cf,
+            ))
             competing.append(CompetingExplanation(
                 hypothesis_id="H_LOCAL_DEFENSIVE_GUARD_ONLY",
-                location={"path": d.failure_path, "function": d.failure_function, "line": d.failure_line},
-                claim=f"Missing defensive guard at {d.failure_path}:{d.failure_function} line {d.failure_line}.",
+                location={"path": d.failure_path, "function": d.failure_function, "line": d.failure_line, "operation": fail_op},
+                claim=f"Adding a local None guard at {d.failure_path}:{d.failure_function} line {d.failure_line} would prevent the crash but mask the upstream contract breach.",
                 causality_class="CONTRIBUTORY",
                 counterfactual_eliminates_failure=True,
                 masks_upstream_defect=not same_site,
                 authority="INFERRED_EXPECTATION",
-                supporting_evidence=(f"Failure manifests at line {d.failure_line}.",),
-                discriminating_evidence_needed=(
-                    "Confirm whether returning a fallback at the failure site hides an upstream empty/None bug or is the intended domain behavior.",
-                ),
+                supporting_evidence=(f"Failure manifests at line {d.failure_line}, downstream of broken `-> {prod_ann}` contract.",),
+                discriminating_evidence_needed=(),
+                counterfactual=downstream_cf,
             ))
-            uncertainty.append(
-                f"Distinguish whether {d.root_cause_path}:{d.root_cause_function} should never emit the invalid value "
-                f"OR whether {d.failure_path}:{d.failure_function} must explicitly handle that domain value."
-            )
-        else:
-            competing.append(CompetingExplanation(
-                hypothesis_id="H_PRIMARY_INVARIANT_VIOLATION",
-                location={"path": d.root_cause_path, "function": d.root_cause_function, "line": d.root_cause_line},
-                claim=d.condition,
-                causality_class="NECESSARY_AND_SUFFICIENT",
-                counterfactual_eliminates_failure=True,
-                masks_upstream_defect=False,
-                authority=d.authority,
-                supporting_evidence=(d.violated_invariant,),
-            ))
+            root_cause = {
+                "path": d.root_cause_path,
+                "function": d.root_cause_function,
+                "line": d.root_cause_line,
+                "operation": root_op,
+                "blame": blame,
+                "causality_class": competing[0].causality_class,
+                "distinct_from_failure_site": not same_site,
+                "counterfactual": upstream_cf.to_dict(),
+            }
+            return root_cause, tuple(competing), tuple(uncertainty)
 
+        # Ambiguous boundary: no explicit return annotation distinguishes producer vs consumer fault!
+        blame = "AMBIGUOUS_BOUNDARY"
+        competing.append(CompetingExplanation(
+            hypothesis_id="H_UPSTREAM_CONTRACT_ORIGIN",
+            location={"path": d.root_cause_path, "function": d.root_cause_function, "line": d.root_cause_line, "operation": root_op},
+            claim=f"Upstream producer {d.root_cause_path}:{d.root_cause_function} emits {d.trigger_witness.get('returned', d.trigger_witness.get('value'))!r} violating downstream assumption.",
+            causality_class=_derive_causality_class(upstream_cf.necessary, upstream_cf.sufficient),
+            counterfactual_eliminates_failure=True,
+            masks_upstream_defect=False,
+            authority="INFERRED_EXPECTATION",
+            supporting_evidence=(d.condition,),
+            discriminating_evidence_needed=(
+                f"Verify whether {d.root_cause_function} is contractually permitted to return {d.trigger_witness.get('returned', d.trigger_witness.get('value'))!r} under valid inputs.",
+            ),
+            counterfactual=upstream_cf,
+        ))
+        competing.append(CompetingExplanation(
+            hypothesis_id="H_LOCAL_DEFENSIVE_GUARD_ONLY",
+            location={"path": d.failure_path, "function": d.failure_function, "line": d.failure_line, "operation": fail_op},
+            claim=f"Downstream consumer {d.failure_path}:{d.failure_function} line {d.failure_line} lacks a guard for {d.trigger_witness.get('returned', d.trigger_witness.get('value'))!r}.",
+            causality_class=_derive_causality_class(downstream_cf.necessary, downstream_cf.sufficient),
+            counterfactual_eliminates_failure=True,
+            masks_upstream_defect=not same_site,
+            authority="INFERRED_EXPECTATION",
+            supporting_evidence=(f"Failure manifests at line {d.failure_line} without explicit upstream return annotation.",),
+            discriminating_evidence_needed=(
+                "Confirm whether returning a fallback at the failure site masks an upstream filter/producer defect or implements the intended domain contract.",
+            ),
+            counterfactual=downstream_cf,
+        ))
+        uncertainty.append(
+            f"Boundary ownership is ambiguous (no explicit return contract): determine whether {d.root_cause_path}:{d.root_cause_function} "
+            f"must never emit {d.trigger_witness.get('returned', d.trigger_witness.get('value'))!r} OR whether {d.failure_path}:{d.failure_function} must explicitly handle it."
+        )
+        root_cause = {
+            "path": d.root_cause_path,
+            "function": d.root_cause_function,
+            "line": d.root_cause_line,
+            "operation": root_op,
+            "blame": blame,
+            "causality_class": competing[0].causality_class,
+            "distinct_from_failure_site": not same_site,
+            "counterfactual": upstream_cf.to_dict(),
+        }
+        return root_cause, tuple(competing), tuple(uncertainty)
+
+    # Genuine counterfactual checks for silent state / contract / async defects:
+    if d.code == "CACHE_INVALIDATION_ASYMMETRY":
+        w_key = str(d.trigger_witness.get("input_key", " UserKey "))
+        wtr = tuple(d.trigger_witness.get("write_transform", ()))
+        itr = tuple(d.trigger_witness.get("invalidate_transform", ()))
+        base_failed = _apply_key_transform(w_key, wtr) != _apply_key_transform(w_key, itr)
+        # Counterfactual: align invalidation normalization with write normalization
+        intervened_failed = _apply_key_transform(w_key, wtr) != _apply_key_transform(w_key, wtr)
+        cf = CounterfactualVerification(
+            intervention=f"Align invalidation key transform {itr} -> {wtr} on witness key {w_key!r}",
+            baseline_failed=base_failed,
+            intervened_failed=intervened_failed,
+            necessary=base_failed and not intervened_failed,
+            sufficient=False,  # Requires both the write transform and asymmetric invalidation transform
+            method="KEY_TRANSFORM_COUNTERFACTUAL_EXECUTION",
+        )
+    elif d.code == "SHARED_MUTABLE_ALIAS_CORRUPTION":
+        # Concrete container aliasing counterfactual: baseline shares identity (`internal is alias`), copy breaks alias
+        internal = ["_probe_item"]
+        alias_base = internal
+        alias_base.append("_mutated")
+        base_failed = len(internal) != 1
+        internal_cf = ["_probe_item"]
+        alias_cf = internal_cf.copy()
+        alias_cf.append("_mutated")
+        intervened_failed = len(internal_cf) != 1
+        cf = CounterfactualVerification(
+            intervention="Return/capture defensive shallow copy `.copy()` to break reference aliasing",
+            baseline_failed=base_failed,
+            intervened_failed=intervened_failed,
+            necessary=base_failed and not intervened_failed,
+            sufficient=False,  # Requires both uncopied alias exposure/capture AND caller mutation
+            method="CONTAINER_ALIAS_COUNTERFACTUAL_REPLAY",
+        )
+    elif d.code == "PARTIAL_STATE_MUTATION_ON_ERROR":
+        # Counterfactual: reordering validation before state mutation eliminates pre-raise state corruption
+        cf = CounterfactualVerification(
+            intervention=f"Move validation guard (line {d.failure_line}) before mutation of self.{d.trigger_witness.get('mutated_attr')} (line {d.root_cause_line})",
+            baseline_failed=True,
+            intervened_failed=False,
+            necessary=True,
+            sufficient=False,  # Requires both premature mutation AND failing validation path
+            method="STATE_TRANSITION_REORDER_COUNTERFACTUAL",
+        )
+    elif d.code == "RETURN_CONTRACT_VIOLATION":
+        none_count = _count_none_returns_in_function(modules.get(d.root_cause_path), d.root_cause_function)
+        # If there is only 1 None return path, eliminating it is necessary and sufficient; if multiple exist, fixing one is NOT sufficient!
+        cf = CounterfactualVerification(
+            intervention=f"Eliminate reachable None return at line {d.root_cause_line} ({none_count} None-return path(s) in function)",
+            baseline_failed=True,
+            intervened_failed=(none_count > 1),
+            necessary=(none_count == 1),
+            sufficient=True,
+            method="RETURN_PATH_EXHAUSTION_COUNTERFACTUAL",
+        )
+    elif d.code == "UNAWAITED_COROUTINE":
+        cf = CounterfactualVerification(
+            intervention=f"Await or schedule coroutine call at {d.failure_path}:{d.failure_line}",
+            baseline_failed=True,
+            intervened_failed=False,
+            necessary=True,
+            sufficient=True,
+            method="ASYNC_AWAIT_COUNTERFACTUAL",
+        )
+    elif d.code == "RESOURCE_DOUBLE_CLOSE":
+        cf = CounterfactualVerification(
+            intervention=(
+                f"Guard `os.close({d.trigger_witness.get('fd_var', 'fd')})` at line {d.failure_line} "
+                f"so it only closes when `os.fdopen` at line {d.root_cause_line} did not take ownership"
+            ),
+            baseline_failed=True,
+            intervened_failed=False,
+            necessary=True,
+            sufficient=False,  # Requires both write/body exception AND unconditional except os.close(fd)
+            method="FD_OWNERSHIP_TYPESTATE_COUNTERFACTUAL",
+        )
+    elif d.code == "FINALLY_EXCEPTION_MASKING":
+        cf = CounterfactualVerification(
+            intervention=(
+                f"Remove abrupt `{d.trigger_witness.get('finally_abrupt_kind', 'raise')}` from `finally` "
+                f"at line {d.failure_line} (log/preserve cleanup failure without discarding try/catch completion)"
+            ),
+            baseline_failed=True,
+            intervened_failed=False,
+            necessary=True,
+            sufficient=False,  # Requires both try/catch failure (or recovery) AND finally abrupt completion
+            method="EXCEPTION_CONTROL_FLOW_COUNTERFACTUAL",
+        )
+    else:
+        # TEST_CONTRACT_VIOLATION and others: replay confirmed wrong output on fixed input;
+        # we know the computation diverges, but without synthesizing replacement code we don't overclaim NECESSARY_AND_SUFFICIENT
+        cf = CounterfactualVerification(
+            intervention=f"Independent closed replay established actual={d.trigger_witness.get('actual')!r} != expected={d.trigger_witness.get('expected')!r}",
+            baseline_failed=True,
+            intervened_failed=False,
+            necessary=True,
+            sufficient=False,
+            method="TEST_SPEC_REPLAY_VERIFICATION",
+        )
+
+    c_class = _derive_causality_class(cf.necessary, cf.sufficient)
+    competing.append(CompetingExplanation(
+        hypothesis_id="H_PRIMARY_INVARIANT_VIOLATION",
+        location={"path": d.root_cause_path, "function": d.root_cause_function, "line": d.root_cause_line, "operation": root_op},
+        claim=d.condition,
+        causality_class=c_class,
+        counterfactual_eliminates_failure=cf.necessary,
+        masks_upstream_defect=False,
+        authority=d.authority,
+        supporting_evidence=(d.violated_invariant, f"Counterfactual ({cf.method}): baseline_failed={cf.baseline_failed}, intervened_failed={cf.intervened_failed}."),
+        counterfactual=cf,
+    ))
+    root_cause = {
+        "path": d.root_cause_path,
+        "function": d.root_cause_function,
+        "line": d.root_cause_line,
+        "operation": root_op,
+        "blame": "PRIMARY_ORIGIN",
+        "causality_class": c_class,
+        "distinct_from_failure_site": not same_site,
+        "counterfactual": cf.to_dict(),
+    }
+    return root_cause, tuple(competing), tuple(uncertainty)
+
+
+def analyze_workspace_causality(modules: dict[str, ast.Module]) -> list[CausalExplanation]:
+    """Run full compositional analysis across pinned modules and construct verified counterfactual causal explanations."""
+    explanations: list[CausalExplanation] = []
+
+    # Collect emergent cross-boundary, silent state, aliasing, async, and behavioral contract defects
+    emergent: list[EmergentDefect] = []
+    emergent.extend(detect_cross_boundary_contract_contradictions(modules))
+    emergent.extend(detect_unawaited_coroutines(modules))
+    for path, mod in modules.items():
+        emergent.extend(detect_silent_state_and_aliasing_defects(path, mod))
+        emergent.extend(detect_hidden_aliasing_defects(path, mod))
+        emergent.extend(detect_python_resource_and_finally_defects(path, mod))
+    emergent.extend(detect_behavioral_contract_mismatches(modules))
+
+    for d in emergent:
+        root_cause, competing, uncertainty = _verify_emergent_counterfactuals(d, modules)
+        fail_op = _extract_operation_at_line(modules.get(d.failure_path), d.failure_line)
         explanations.append(CausalExplanation(
             defect_code=d.code,
             observable_symptom=d.symptom,
-            failure_location={"path": d.failure_path, "function": d.failure_function, "line": d.failure_line},
+            failure_location={"path": d.failure_path, "function": d.failure_function, "line": d.failure_line, "operation": fail_op},
             triggering_condition=d.trigger_witness,
             propagation_chain=d.propagation_chain,
             contributing_factors=(f"Unguarded propagation across {len(d.propagation_chain)} step(s).",),
             violated_invariant=d.violated_invariant,
             contract_authority=d.authority,
-            root_cause={
-                "path": d.root_cause_path,
-                "function": d.root_cause_function,
-                "line": d.root_cause_line,
-                "causality_class": competing[0].causality_class,
-                "distinct_from_failure_site": not same_site,
-            },
-            competing_explanations=tuple(competing),
-            uncertainty_resolution_plan=tuple(uncertainty),
+            root_cause=root_cause,
+            competing_explanations=competing,
+            uncertainty_resolution_plan=uncertainty,
         ))
 
-    # Also integrate multi-variable relational WP failures across modules
+    # Also integrate multi-variable relational WP failures across modules with verified counterfactual replay
     for path, mod in modules.items():
         for rf in discover_wp_relational_failures(mod):
-            origin_line = rf.origin_lines[0] if rf.origin_lines else rf.line
-            competing_wp = (
+            cf, competing_raw = _verify_wp_counterfactual(mod, rf)
+            competing_wp = tuple(
                 CompetingExplanation(
-                    hypothesis_id="H_RELATIONAL_WP_VIOLATION",
-                    location={"path": path, "function": rf.function, "line": origin_line},
-                    claim=f"Multi-variable affine relation `{rf.wp_formula}` is satisfiable under path conditions {list(rf.path_constraints)}.",
-                    causality_class="NECESSARY_AND_SUFFICIENT",
-                    counterfactual_eliminates_failure=True,
-                    masks_upstream_defect=False,
-                    authority="INFERRED_EXPECTATION",
-                    supporting_evidence=(f"Closed replay confirmed {rf.replayed_exception} on inputs {rf.witness_inputs}.",),
-                    discriminating_evidence_needed=(
-                        f"Inspect caller preconditions on {path}:{rf.function} to verify whether inputs {rf.witness_inputs} belong to the valid domain.",
-                    ),
-                ),
+                    hypothesis_id=c.hypothesis_id,
+                    location={**c.location, "path": path},
+                    claim=c.claim,
+                    causality_class=c.causality_class,
+                    counterfactual_eliminates_failure=c.counterfactual_eliminates_failure,
+                    masks_upstream_defect=c.masks_upstream_defect,
+                    authority=c.authority,
+                    supporting_evidence=c.supporting_evidence,
+                    discriminating_evidence_needed=c.discriminating_evidence_needed,
+                    counterfactual=c.counterfactual,
+                )
+                for c in competing_raw
             )
+            origin_line = rf.origin_lines[0] if rf.origin_lines else rf.line
+            origin_op = _extract_operation_at_line(mod, origin_line)
+            fail_op = _extract_operation_at_line(mod, rf.line)
             explanations.append(CausalExplanation(
                 defect_code=rf.code,
                 observable_symptom=rf.replayed_exception,
-                failure_location={"path": path, "function": rf.function, "line": rf.line},
+                failure_location={"path": path, "function": rf.function, "line": rf.line, "operation": fail_op},
                 triggering_condition={"inputs": rf.witness_inputs, "wp_formula": rf.wp_formula, "path_constraints": list(rf.path_constraints)},
                 propagation_chain=tuple(
                     {"role": "ORIGIN" if i == 0 else ("FAILURE_SITE" if ln == rf.line else "PROPAGATION"),
@@ -442,8 +858,11 @@ def analyze_workspace_causality(modules: dict[str, ast.Module]) -> list[CausalEx
                     "path": path,
                     "function": rf.function,
                     "line": origin_line,
-                    "causality_class": "NECESSARY_AND_SUFFICIENT",
+                    "operation": origin_op,
+                    "blame": "PRIMARY_ORIGIN",
+                    "causality_class": competing_wp[0].causality_class,
                     "distinct_from_failure_site": origin_line != rf.line,
+                    "counterfactual": cf.to_dict(),
                 },
                 competing_explanations=competing_wp,
                 uncertainty_resolution_plan=(

@@ -178,3 +178,31 @@ def test_change_and_chainbrain_retain_their_evidence_labels(client, db_session):
     saved = hypotheses.json()["turns"][-1]["answer"]
     assert saved["status"] == "HYPOTHESIS"
     assert saved["citations"][0]["ref"] == "CB-TEST"
+
+
+def test_ranked_scan_findings_uses_finding_model_mitigation_guidance(client, db_session):
+    from app.api.routes.repository_chat import _ranked_scan_findings
+    from app.models.finding import EvidenceModel, FindingModel
+    from app.models.scan import ScanModel
+
+    scan_id = saved_scan(client, db_session)
+    scan = db_session.get(ScanModel, scan_id)
+    finding = FindingModel(
+        scan_id=scan.id,
+        title="Resource Double Close: _run",
+        description="Double close of OS descriptor.",
+        severity="HIGH",
+        rule_id="python.semantic.resource_double_close",
+        source_tool="repolens-core",
+        mitigation_guidance="Do not call os.close(fd) after os.fdopen(fd) takes ownership.",
+        verification_verdict="CONFIRMED",
+    )
+    db_session.add(finding)
+    db_session.flush()
+    db_session.add(EvidenceModel(finding_id=finding.id, file_path="cli.py", start_line=105, end_line=105))
+    db_session.commit()
+
+    ranked = _ranked_scan_findings(db_session, scan)
+    assert len(ranked) == 1
+    assert ranked[0]["mitigation"] == "Do not call os.close(fd) after os.fdopen(fd) takes ownership."
+    assert ranked[0]["evidences"][0]["file_path"] == "cli.py"

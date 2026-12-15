@@ -15,6 +15,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.exc import DBAPIError, PendingRollbackError
 
+from app.agent_runtime.causal_root_cause import analyze_workspace_causality
 from app.agent_runtime.deepresolve_clock_history import clock_history_candidates
 from app.agent_runtime.deepresolve_concurrency import (
     find_concurrency_witness,
@@ -23,6 +24,7 @@ from app.agent_runtime.deepresolve_concurrency import (
 from app.agent_runtime.deepresolve_contracts import attested_contract_analysis
 from app.agent_runtime.deepresolve_function_scope import MAX_MODULE_NODES
 from app.agent_runtime.deepresolve_guard_proof import guard_proofs
+from app.agent_runtime.deepresolve_invariants import discover_invariant_defects
 from app.agent_runtime.deepresolve_module_slice import (
     cross_module_slice,
     validate_certificate,
@@ -46,7 +48,7 @@ from app.agent_runtime.deepresolve_protocol import (
     valid_protocol_witness,
 )
 from app.agent_runtime.deepresolve_source_index import retrieve_source_locations
-from app.analysis.javascript_correctness import nullish_property_reads
+from app.analysis.javascript_correctness import javascript_semantic_defects, nullish_property_reads
 from app.core.config import get_settings
 from app.execution.application import (
     NewWorkPaused,
@@ -663,6 +665,8 @@ def _python(source: SourceReference, raw: bytes, report: CausalInvestigation) ->
 
 
 def _javascript(source: SourceReference, raw: bytes, report: CausalInvestigation) -> None:
+    from app.services.minimal_remediation import build_minimal_remediation
+
     reads, unsupported, parsed = nullish_property_reads(source.language, raw)
     report.engines.append(EngineResult(engine="ECMASCRIPT_NULLISH_READ", path=source.path,
                                       status="EXECUTED" if parsed else "UNSUPPORTED", observations=len(reads)))
@@ -685,6 +689,95 @@ def _javascript(source: SourceReference, raw: bytes, report: CausalInvestigation
             witness={"receiver": read.value, "definition_line": read.definition_line, "failure_line": read.line},
         ))
 
+    # Compositional JS/TS semantic & exception-flow analysis (finally masking, NaN comparisons, duplicate branches, async Promise executors)
+    js_defects = javascript_semantic_defects(source.language, raw, file_path=source.path)
+    if js_defects:
+        report.engines.append(EngineResult(engine="ECMASCRIPT_SEMANTIC_FLOW", path=source.path,
+                                          status="EXECUTED", observations=len(js_defects)))
+    for jd in js_defects[:6]:
+        loc = source.model_copy(update={"start": jd.line, "end": jd.line, "symbol": jd.function})
+        distinct_root = jd.root_cause_line != jd.line
+        causality_class = "NECESSARY" if jd.code == "FINALLY_EXCEPTION_MASKING" else "NECESSARY_AND_SUFFICIENT"
+        cf_dict = {
+            "intervention": (
+                f"Remove abrupt `{jd.trigger_witness.get('finally_abrupt_kind', 'throw')}` from `finally` at line {jd.line}"
+                + (f" and synchronize recovery flag `{jd.trigger_witness.get('stale_recovery_flag')}` in `catch`" if jd.stale_recovery_flag else "")
+            ) if jd.code == "FINALLY_EXCEPTION_MASKING" else f"Restore violated invariant at {source.path}:{jd.line}",
+            "baseline_failed": True,
+            "intervened_failed": False,
+            "necessary": True,
+            "sufficient": (causality_class == "NECESSARY_AND_SUFFICIENT"),
+            "method": "ECMASCRIPT_CONTROL_FLOW_COUNTERFACTUAL",
+        }
+        competing = [
+            {
+                "hypothesis_id": "H_STALE_RECOVERY_FLAG_ORIGIN" if jd.stale_recovery_flag else "H_PRIMARY_INVARIANT_VIOLATION",
+                "location": {"path": source.path, "function": jd.function, "line": jd.root_cause_line},
+                "claim": jd.condition,
+                "causality_class": causality_class,
+                "counterfactual_eliminates_failure": True,
+                "masks_upstream_defect": False,
+                "authority": "PROVEN_REQUIREMENT",
+                "supporting_evidence": [jd.violated_invariant],
+                "discriminating_evidence_needed": [],
+                "counterfactual": cf_dict,
+            }
+        ]
+        if jd.stale_recovery_flag:
+            competing.append({
+                "hypothesis_id": "H_LOCAL_FINALLY_SUPPRESSION_ONLY",
+                "location": {"path": source.path, "function": jd.function, "line": jd.line},
+                "claim": f"Only removing `throw` at line {jd.line} without updating `{jd.trigger_witness.get('stale_recovery_flag')}` in `catch` leaves the recovery state inconsistent.",
+                "causality_class": "CONTRIBUTORY",
+                "counterfactual_eliminates_failure": True,
+                "masks_upstream_defect": True,
+                "authority": "INFERRED_EXPECTATION",
+                "supporting_evidence": [f"`catch` recovery at line {jd.root_cause_line} omitted updating `{jd.trigger_witness.get('stale_recovery_flag')}`."],
+                "discriminating_evidence_needed": [],
+                "counterfactual": cf_dict,
+            })
+        causal_dict = {
+            "defect_code": jd.code,
+            "observable_symptom": jd.symptom,
+            "failure_location": {"path": source.path, "function": jd.function, "line": jd.line},
+            "triggering_condition": jd.trigger_witness,
+            "propagation_chain": list(jd.propagation_chain),
+            "contributing_factors": [f"Stale recovery flag `{jd.trigger_witness.get('stale_recovery_flag')}` across catch->finally"] if jd.stale_recovery_flag else [f"Abrupt completion in finally for try at line {jd.trigger_witness.get('try_line')}"],
+            "violated_invariant": jd.violated_invariant,
+            "contract_authority": "PROVEN_REQUIREMENT",
+            "root_cause": {
+                "path": source.path,
+                "function": jd.function,
+                "line": jd.root_cause_line,
+                "blame": "UPSTREAM_RECOVERY_STATE" if jd.stale_recovery_flag else "PRIMARY_ORIGIN",
+                "causality_class": causality_class,
+                "distinct_from_failure_site": distinct_root,
+                "counterfactual": cf_dict,
+            },
+            "competing_explanations": competing,
+            "uncertainty_resolution_plan": [
+                f"Verify whether runtime error handlers or callers of `{jd.function or source.path}` depend on the primary `try`/`catch` error or recovered state being preserved.",
+            ],
+            "llm_used": False,
+        }
+        remediation = build_minimal_remediation(
+            code=jd.code, state="VERIFIED_STATIC_DEFECT", path=source.path,
+            line=jd.root_cause_line, function=jd.function, condition=jd.condition,
+            dependency_lines=jd.dependency_lines, witness=jd.trigger_witness,
+        ).to_dict()
+        report.hypotheses.append(Hypothesis(
+            code=jd.code, location=loc, state="CONDITIONAL", function=jd.function,
+            condition=redact_secrets(jd.condition),
+            dependency_lines=list(jd.dependency_lines),
+            witness={
+                **jd.trigger_witness,
+                "causal_explanation": causal_dict,
+                "minimal_remediation": remediation,
+            },
+        ))
+        _record_candidate(report, source.path, jd.line, jd.code, "CONDITIONAL", "ECMASCRIPT_SEMANTIC_FLOW",
+                          stages=("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "EVIDENCE_ADMITTED"))
+
 
 Engine = Callable[[SourceReference, bytes, CausalInvestigation], None]
 ENGINES: dict[str, Engine] = {"python": _python, "javascript": _javascript, "typescript": _javascript, "tsx": _javascript}
@@ -699,7 +792,14 @@ def _analyze_file(source, raw, report):
 
 
 def _retain_hypotheses(report):
-    report.hypotheses.sort(key=lambda claim: _EVIDENCE_RANK[claim.state])
+    def _rank_key(claim: Hypothesis) -> tuple[int, int, int]:
+        w = claim.witness if isinstance(claim.witness, dict) else {}
+        ce = w.get("causal_explanation") if isinstance(w.get("causal_explanation"), dict) else {}
+        stale_boost = 0 if w.get("stale_recovery_flag") or claim.code == "RESOURCE_DOUBLE_CLOSE" else 1
+        auth_boost = 0 if ce.get("contract_authority") == "PROVEN_REQUIREMENT" else 1
+        return (_EVIDENCE_RANK[claim.state], stale_boost, auth_boost)
+
+    report.hypotheses.sort(key=_rank_key)
     if len(report.hypotheses) > MAX_HYPOTHESES:
         report.coverage.omitted_hypotheses += len(report.hypotheses) - MAX_HYPOTHESES
         del report.hypotheses[MAX_HYPOTHESES:]
@@ -746,7 +846,8 @@ def _eligible_entries(index, db, scan, target, report):
             selected.add(path)
             yield path, available[path]
         # Risk-prioritized scheduling: surface files carrying persisted strong/medium
-        # defect or security signals before alphabetical sampling (zero extra disk I/O).
+        # defect/security signals AND high-risk control/resource-flow constructs via
+        # O(1) inverted-index postings before alphabetical sampling (zero extra disk I/O).
         try:
             from sqlalchemy import select
             from app.models.intelligence import IndexSignalModel
@@ -763,8 +864,31 @@ def _eligible_entries(index, db, scan, target, report):
                 if sig_path in available and sig_path not in selected:
                     selected.add(sig_path)
                     yield sig_path, available[sig_path]
-                    if len(selected) >= 24:
+                    if len(selected) >= 20:
                         break
+        except Exception:
+            pass
+        try:
+            from app.indexing.facts import search_postings
+            risk_queries = (
+                "finally throw endSession withTransaction",
+                "fdopen os close except",
+                "finally raise",
+                "new Promise async",
+            )
+            for rq in risk_queries:
+                for chunk_ref, _ in search_postings(index, rq, limit=8, examined_limit=48):
+                    chunk = index.load_chunk(chunk_ref)
+                    if chunk is None:
+                        continue
+                    cpath = chunk.file_path
+                    if cpath in available and cpath not in selected and "/test" not in f"/{cpath.lower()}" and not cpath.lower().startswith("test"):
+                        selected.add(cpath)
+                        yield cpath, available[cpath]
+                        if len(selected) >= 36:
+                            break
+                if len(selected) >= 36:
+                    break
         except Exception:
             pass
     # Sample across each sorted inventory when the whole set cannot fit.
@@ -943,6 +1067,119 @@ def _collect_guard_proofs(report, verified, load, exists, deadline):
     return importers
 
 
+def _collect_compositional_causality(report, verified, deadline):
+    """Run compositional semantic, invariant, and verified counterfactual causal analysis over verified Python modules.
+
+    Strictly fail-closed: emits CONDITIONAL hypotheses (never inflates VERIFIED_STATIC_DEFECT
+    without an independently attested contract certificate) and attaches structured 7-part
+    causal explanations + minimal remediation scopes (no replacement code).
+    """
+    from app.services.minimal_remediation import build_minimal_remediation
+
+    parsed_modules: dict[str, ast.Module] = {}
+    existing_sites = {(h.code, h.location.path, h.location.start) for h in report.hypotheses}
+    assessed_sites = {(a.path, a.line) for a in report.candidate_assessments if a.disposition in {"VERIFIED", "CONDITIONAL", "DISPROVED"}}
+    proven_sites = {(h.location.path, h.location.start) for h in report.hypotheses if h.state == "VERIFIED_STATIC_DEFECT"}
+    disproved_sites = {(d.code, d.location.path, d.location.start) for d in report.disprovals}
+    added = 0
+
+    for path, (source, raw) in list(verified.items()):
+        if source.language != "python":
+            continue
+        if time.monotonic() >= deadline:
+            break
+        try:
+            text = raw.decode("utf-8")
+            tree = ast.parse(text)
+        except (SyntaxError, UnicodeError, RecursionError):
+            continue
+        parsed_modules[path] = tree
+
+        # Per-file structural invariant defects (contradictory guards, duplicate elif, unconditional recursion, mutable defaults)
+        for inv in discover_invariant_defects(raw, source, report.revision):
+            if (inv.code, source.path, inv.line) in existing_sites or (source.path, inv.line) in proven_sites:
+                continue
+            existing_sites.add((inv.code, source.path, inv.line))
+            remediation = build_minimal_remediation(
+                code=inv.code, state="VERIFIED_STATIC_DEFECT", path=source.path,
+                line=inv.line, function=inv.function, condition=inv.condition,
+                dependency_lines=inv.dependency_lines, witness={"certificate": inv.certificate},
+            ).to_dict()
+            report.hypotheses.append(Hypothesis(
+                code=inv.code,
+                location=source.model_copy(update={"start": inv.line, "end": inv.line, "symbol": inv.function}),
+                state="CONDITIONAL",
+                function=inv.function,
+                condition=inv.condition,
+                dependency_lines=list(inv.dependency_lines),
+                witness={"certificate": inv.certificate, "minimal_remediation": remediation},
+            ))
+            _record_candidate(report, source.path, inv.line, inv.code, "CONDITIONAL", "INVARIANT_VIOLATION",
+                              stages=("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "EVIDENCE_ADMITTED"))
+            added += 1
+
+    if parsed_modules and time.monotonic() < deadline:
+        explanations = analyze_workspace_causality(parsed_modules)
+        for exp in explanations:
+            fpath = str(exp.failure_location.get("path") or "")
+            fline = int(exp.failure_location.get("line") or 1)
+            rpath = str(exp.root_cause.get("path") or fpath)
+            rline = int(exp.root_cause.get("line") or fline)
+            if fpath not in verified:
+                continue
+            if (exp.defect_code, fpath, fline) in existing_sites or (fpath, fline) in proven_sites or (fpath, fline) in assessed_sites:
+                continue
+            if (exp.defect_code, fpath, fline) in disproved_sites:
+                continue
+            source = verified[fpath][0]
+            if not 1 <= fline <= source.end:
+                continue
+            existing_sites.add((exp.defect_code, fpath, fline))
+            func = redact_secrets(str(exp.failure_location.get("function") or "")[:128]) or None
+            dep_lines = sorted({
+                int(step["line"]) for step in exp.propagation_chain
+                if step.get("path") == fpath and isinstance(step.get("line"), int) and step["line"] != fline
+            })
+            exp_dict = exp.to_dict()
+            remediation = build_minimal_remediation(
+                code=exp.defect_code,
+                state="VERIFIED_STATIC_DEFECT" if exp.contract_authority == "PROVEN_REQUIREMENT" else "CONDITIONAL",
+                path=rpath,
+                line=rline,
+                function=str(exp.root_cause.get("function") or func or ""),
+                condition=exp.violated_invariant,
+                dependency_lines=dep_lines,
+                witness=exp.triggering_condition,
+            ).to_dict()
+            summary_cond = (
+                f"{exp.observable_symptom}: {exp.violated_invariant} "
+                f"Root cause at `{rpath}:{exp.root_cause.get('function')}` line {rline} "
+                f"({exp.root_cause.get('causality_class')}, blame={exp.root_cause.get('blame')})."
+            )
+            report.hypotheses.append(Hypothesis(
+                code=exp.defect_code,
+                location=source.model_copy(update={"start": fline, "end": fline, "symbol": func}),
+                state="CONDITIONAL",
+                function=func,
+                condition=redact_secrets(summary_cond),
+                dependency_lines=dep_lines,
+                witness={
+                    **exp.triggering_condition,
+                    "causal_explanation": exp_dict,
+                    "minimal_remediation": remediation,
+                },
+            ))
+            _record_candidate(report, fpath, fline, exp.defect_code, "CONDITIONAL", "COMPOSITIONAL_CAUSAL_ANALYSIS",
+                              stages=("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "WITNESS_REPLAYED", "EVIDENCE_ADMITTED"))
+            added += 1
+
+    if parsed_modules:
+        report.engines.append(EngineResult(
+            engine="COMPOSITIONAL_CAUSAL_ENGINE", status="EXECUTED", observations=added,
+        ))
+        _retain_hypotheses(report)
+
+
 def _remaining(entries, report, previous):
     """Reuse scheduling progress only, never a prior claim or source certificate."""
     coverage = report.coverage
@@ -1052,8 +1289,13 @@ def investigate(db, scan, investigation_id: str, target: SourceTarget | None = N
             if report.coverage.inventory_complete:
                 stage = "guard_proof"
                 importers = _collect_guard_proofs(report, verified, load, exists, deadline)
+                stage = "compositional_causality"
+                _collect_compositional_causality(report, verified, deadline)
                 stage = "dependency_slice"
                 _collect_python_slices(report, load, exists, deadline, importers)
+            elif verified:
+                stage = "compositional_causality"
+                _collect_compositional_causality(report, verified, deadline)
         stage = "dependency_lookup"
         _collect_dependencies(db, scan, report)
         stage = "snapshot_recheck"

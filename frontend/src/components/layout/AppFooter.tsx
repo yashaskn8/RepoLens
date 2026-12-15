@@ -21,7 +21,7 @@ export const AppFooter: React.FC<AppFooterProps> = ({ health }) => {
           </div>
           <div>
             <div className="text-sm font-bold text-white font-display">RepoLens</div>
-            <div className="text-xs text-slate-400">AI Code Intelligence &amp; Security Platform</div>
+            <div className="text-xs text-slate-400">Deterministic Software Intelligence &amp; Verification</div>
           </div>
         </div>
 
@@ -51,7 +51,7 @@ export const AppFooter: React.FC<AppFooterProps> = ({ health }) => {
       </div>
 
       <div className={styles.footerBottom}>
-        <p>© {new Date().getFullYear()} RepoLens. Deterministic Multi-Agent Code Intelligence.</p>
+        <p>© {new Date().getFullYear()} RepoLens. Deterministic, LLM-Independent Software Intelligence.</p>
         <p className="font-mono">Evidence-first analysis • Verification has limits</p>
       </div>
     </footer>

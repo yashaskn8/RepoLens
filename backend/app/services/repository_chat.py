@@ -35,11 +35,13 @@ UUID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
 CRITICAL_REVIEW = re.compile(r"\bcritical\s+(?:application\s+|runtime\s+)?(?:errors?|failures?|bugs?|defects?|incidents?)\b", re.I)
 CRITICAL_FOLLOWUPS = (
     ("continue", r"^\s*(?:continue|resume)(?: (?:the )?(?:investigation|analysis|remaining files))?[.!?]?\s*$"),
+    ("upstream", r"\b(upstream|hiding|mask\w*|apparent failure|symptom)\b"),
+    ("conditions", r"\b(under (?:exactly )?what conditions?|exact conditions?|trigger\w* conditions?|when does .* occur)\b"),
+    ("repair", r"\b(correction scope|fix\w*|repair\w*|correction|remediat\w*)\b"),
+    ("verification", r"\b(verif\w*|evidence|conclusion|uncertain\w*)\b"),
     ("cause", r"\b(why|root cause|conditions?)\b"),
-    ("subject", r"\b(responsible|which function|which files?)\b"),
+    ("subject", r"\b(responsible|which function|which files?|contribute|dependencies)\b"),
     ("impact", r"\b(affected|impact|blast radius|other modules)\b"),
-    ("verification", r"\b(verif\w*|evidence|conclusion)\b"),
-    ("repair", r"\b(fix\w*|repair\w*|correction|remediat\w*)\b"),
     ("alternatives", r"\b(competing|alternative|other explanations)\b"),
 )
 
@@ -309,17 +311,280 @@ def critical_review_answer(db, scan, user, context):
     outcomes = {
         "overview": ("No critical application error established", verification_text + " Coverage was bounded, so the scan cannot establish that the repository has no critical errors."),
         "cause": ("Cause and triggering conditions remain unknown", "The selected scan did not establish a critical application error to explain. No triggering condition was verified for this question."),
+        "conditions": ("Triggering conditions remain unknown", "No established critical defect exists in this scan from which to derive triggering conditions."),
+        "upstream": ("No upstream defect chain established", "The selected scan did not establish an apparent failure site or upstream producer-consumer defect chain."),
         "subject": ("No responsible function established", "The recorded evidence does not identify a function or source line responsible for a critical failure. A file or function can be explored separately as source navigation."),
         "impact": ("No affected modules established", "The graph contains recorded relationships, but the scan established no failure anchor from which to calculate an affected set."),
         "verification": ("Scan record cross-check", verification_text + " There is no eligible finding for DeepResolve to replay for this question."),
         "repair": ("No verified correction for this question", "There is no established failure to repair and no verified patch can be attributed to it. An observed symptom or specific file would give the next review a concrete subject."),
         "alternatives": ("No competing cause supported by this scan", "Incomplete coverage leaves possible failures outside the observed scope. The saved evidence does not support a specific competing cause."),
     }
-    title, summary = outcomes[focus]
+    title, summary = outcomes.get(focus, outcomes["overview"])
     return answer("UNKNOWN", title, summary, citations=citations, details=details)
 
 
-def investigation_answer(report, focus):
+def _format_causal_focus(item, focus: str, *, report=None) -> tuple[str, list[dict]]:
+    """Render structured compositional CausalExplanation & MinimalRemediation fields for a specific focus."""
+    witness = item.witness if isinstance(item.witness, dict) else {}
+    causal = witness.get("causal_explanation") if isinstance(witness.get("causal_explanation"), dict) else None
+    remediation = witness.get("minimal_remediation") if isinstance(witness.get("minimal_remediation"), dict) else None
+    if remediation is None:
+        from app.services.minimal_remediation import build_minimal_remediation
+        remediation = build_minimal_remediation(
+            code=item.code, state=item.state, path=item.location.path,
+            line=item.location.start, function=item.function,
+            condition=item.condition, dependency_lines=item.dependency_lines,
+            witness=witness,
+        ).to_dict()
+
+    extra_citations: list[dict] = []
+    if causal:
+        rc = mapping(causal.get("root_cause"))
+        fl = mapping(causal.get("failure_location"))
+        if rc.get("path") and rc.get("line"):
+            extra_citations.append(reference(
+                rc["path"], rc["line"], label=f"Root cause ({rc.get('blame') or rc.get('causality_class') or 'origin'})"
+            ))
+        for step in items(causal.get("propagation_chain"), 6):
+            if isinstance(step, dict) and step.get("path") and step.get("line"):
+                extra_citations.append(reference(
+                    step["path"], step["line"], label=f"{step.get('role', 'STEP')} · {step.get('fact', '')}"[:120]
+                ))
+
+    if focus == "cause":
+        if causal:
+            rc = mapping(causal.get("root_cause"))
+            cf = mapping(rc.get("counterfactual"))
+            op = f" (`{rc['operation']}`)" if rc.get("operation") else ""
+            parts = [
+                f"**Primary defect (`{item.code}`)**: {causal.get('observable_symptom') or item.condition}",
+                f"**Root cause origin**: `{rc.get('path')}:{rc.get('function')}` line {rc.get('line')}{op}.",
+                f"**Violated invariant**: {causal.get('violated_invariant')}",
+                f"**Causality classification**: `{rc.get('causality_class', 'UNVERIFIED')}` (blame attribution: `{rc.get('blame', 'UNKNOWN')}`, contract authority: `{causal.get('contract_authority', 'INFERRED_EXPECTATION')}`).",
+            ]
+            if cf:
+                parts.append(
+                    f"**Counterfactual check ({cf.get('method')})**: {cf.get('intervention')} → "
+                    f"baseline_failed={cf.get('baseline_failed')}, intervened_failed={cf.get('intervened_failed')}, "
+                    f"necessary={cf.get('necessary')}, sufficient={cf.get('sufficient')}."
+                )
+            return "\n\n".join(parts), extra_citations
+        return f"**Primary defect (`{item.code}`)** at `{item.location.path}:{item.location.start}` (`{item.function or 'module'}`): {remediation['why']}", extra_citations
+
+    if focus == "subject":
+        lines = [f"**Primary failure site**: `{item.location.path}:{item.location.start}` in `{item.function or 'module'}` (`{item.code}`). {item.condition}"]
+        if causal:
+            rc = mapping(causal.get("root_cause"))
+            lines.append(f"**Root-cause origin**: `{rc.get('path')}:{rc.get('line')}` in `{rc.get('function') or 'module'}`.")
+            chain = items(causal.get("propagation_chain"), 8)
+            if chain:
+                lines.append("**Propagation chain**:\n" + "\n".join(
+                    f"- [{s.get('role')}] `{s.get('path')}:{s.get('line')}` (`{s.get('function')}`): {s.get('fact', '')}"
+                    for s in chain if isinstance(s, dict)
+                ))
+        elif item.dependency_lines:
+            lines.append(f"**Contributing source lines in `{item.location.path}`**: {', '.join(str(ln) for ln in item.dependency_lines[:12])}.")
+        if report and report.dependencies:
+            lines.append("**Recorded incoming graph dependencies**:\n" + "\n".join(
+                f"- `{dep.path}:{dep.line}` ({dep.relationship})" for dep in report.dependencies[:8]
+            ))
+        return "\n\n".join(lines), extra_citations
+
+    if focus == "conditions":
+        lines = [f"**Triggering conditions for `{item.code}`** at `{item.location.path}:{item.location.start}`:"]
+        lines.append(remediation["when"])
+        if causal:
+            trig = mapping(causal.get("triggering_condition"))
+            if trig:
+                kv = ", ".join(f"`{k}={v!r}`" for k, v in list(trig.items())[:8])
+                lines.append(f"**Recorded witness parameters**: {kv}.")
+            factors = items(causal.get("contributing_factors"), 6)
+            if factors:
+                lines.append("**Required co-occurring factors**:\n" + "\n".join(f"- {f}" for f in factors))
+        elif isinstance(witness, dict) and witness.get("inputs") is not None:
+            lines.append(f"**Modeled inputs**: `{witness['inputs']!r}`.")
+        return "\n\n".join(lines), extra_citations
+
+    if focus == "upstream":
+        if causal:
+            rc = mapping(causal.get("root_cause"))
+            fl = mapping(causal.get("failure_location"))
+            distinct = bool(rc.get("distinct_from_failure_site"))
+            header = (
+                f"**Yes — the apparent failure site (`{fl.get('path')}:{fl.get('line')}`) is downstream of an upstream origin (`{rc.get('path')}:{rc.get('line')}` in `{rc.get('function')}`).**"
+                if distinct else
+                f"**Failure and primary origin coincide at `{fl.get('path')}:{fl.get('line')}`** (blame attribution: `{rc.get('blame')}`)."
+            )
+            comps = items(causal.get("competing_explanations"), 4)
+            comp_lines = []
+            for c in comps:
+                if not isinstance(c, dict):
+                    continue
+                loc = mapping(c.get("location"))
+                mask_note = " — **WARNING: a local defensive guard here would mask the upstream defect**" if c.get("masks_upstream_defect") else ""
+                comp_lines.append(
+                    f"- **{c.get('hypothesis_id')}** (`{loc.get('path')}:{loc.get('line')}`, `{c.get('causality_class')}`, authority=`{c.get('authority')}`): "
+                    f"{c.get('claim')}{mask_note}"
+                )
+            parts = [header]
+            if comp_lines:
+                parts.append("**Competing causal hypotheses (counterfactually evaluated)**:\n" + "\n".join(comp_lines))
+            unc = items(causal.get("uncertainty_resolution_plan"), 4)
+            if unc:
+                parts.append("**Evidence needed to resolve boundary ownership**:\n" + "\n".join(f"- {u}" for u in unc))
+            return "\n\n".join(parts), extra_citations
+        dep_note = (
+            f"Recorded upstream dependency lines in `{item.location.path}`: {', '.join(str(ln) for ln in item.dependency_lines[:10])}."
+            if item.dependency_lines else
+            "No distinct cross-file upstream producer was established within the bounded snapshot; inspect callers to check whether invalid values enter from upstream."
+        )
+        return f"**Failure site**: `{item.location.path}:{item.location.start}` (`{item.code}`). {dep_note}", extra_citations
+
+    if focus == "repair":
+        what = mapping(remediation.get("what"))
+        where = mapping(remediation.get("where"))
+        lines = [
+            f"**Minimal correction scope (`{remediation['status']}`, no replacement code generated)**:",
+            f"- **WHY**: {remediation['why']}",
+            f"- **WHERE**: `{where.get('file_path')}` · `{where.get('function') or 'module'}` · fault line {where.get('fault_line')} · minimal causal slice lines {where.get('causal_slice_lines')}",
+            f"- **WHEN**: {remediation['when']}",
+            f"- **WHAT must change ({what.get('scope_kind')})**: {what.get('guidance')}",
+        ]
+        if what.get("invariant_to_restore"):
+            lines.append(f"- **Invariant to restore**: {what['invariant_to_restore']}")
+        verify_steps = items(remediation.get("how_to_verify"), 5)
+        if verify_steps:
+            lines.append("**HOW to independently verify**:\n" + "\n".join(f"- {step}" for step in verify_steps))
+        unc = items(remediation.get("uncertainty_reasons"), 4)
+        if unc:
+            lines.append("**Remaining remediation uncertainty**:\n" + "\n".join(f"- {u}" for u in unc))
+        return "\n\n".join(lines), extra_citations
+
+    if focus == "verification":
+        parts = [f"**Evidence status for `{item.code}` at `{item.location.path}:{item.location.start}`**: `{item.state}`."]
+        if causal:
+            rc = mapping(causal.get("root_cause"))
+            cf = mapping(rc.get("counterfactual"))
+            parts.append(
+                f"**Contract authority**: `{causal.get('contract_authority')}` · **Causality class**: `{rc.get('causality_class')}`."
+            )
+            if cf:
+                parts.append(
+                    f"**Counterfactual verification (`{cf.get('method')}`)**: {cf.get('intervention')} "
+                    f"(baseline_failed={cf.get('baseline_failed')}, intervened_failed={cf.get('intervened_failed')}, "
+                    f"necessary={cf.get('necessary')}, sufficient={cf.get('sufficient')})."
+                )
+            unc = items(causal.get("uncertainty_resolution_plan"), 4)
+            if unc:
+                parts.append("**What remains uncertain**:\n" + "\n".join(f"- {u}" for u in unc))
+            else:
+                parts.append("**What remains uncertain**: Application reachability, production input distribution, and unmodeled external runtime state remain outside static proof scope.")
+        else:
+            parts.append(item.condition)
+            parts.append("**What remains uncertain**: External caller contracts, runtime reachability, and any files outside the bounded inspection scope remain unverified.")
+        return "\n\n".join(parts), extra_citations
+
+    return f"`{item.function or item.location.path}` at line {item.location.start}. {item.condition}", extra_citations
+
+
+def _format_scan_findings_fallback(scan_findings, focus: str, scan_id: str | None) -> tuple[str, str, str, list[dict]]:
+    """Synthesize deterministic answers from recorded scan FindingModel records when CausalInvestigation has no hypotheses."""
+    if not scan_findings:
+        return "", "", "", []
+    primary = scan_findings[0]
+    ev_rows = list(primary.get("evidences") or [])
+    primary_ev = ev_rows[0] if ev_rows else {}
+    fpath = primary_ev.get("file_path")
+    fstart = primary_ev.get("start_line")
+    fend = primary_ev.get("end_line")
+    inspector = f"/deepresolve/evidence?findingId={primary['id']}"
+    citations = [
+        reference(ev.get("file_path"), ev.get("start_line"), ev.get("end_line"),
+                  ref=f"finding:{primary['id']}", href=inspector,
+                  label=f"{primary['severity']} · {primary['source_tool']}", snippet=ev.get("code_snippet"))
+        for ev in ev_rows[:4]
+    ]
+    for other in scan_findings[1:5]:
+        o_ev = (other.get("evidences") or [{}])[0]
+        citations.append(reference(
+            o_ev.get("file_path"), o_ev.get("start_line"), o_ev.get("end_line"),
+            ref=f"finding:{other['id']}", href=f"/deepresolve/evidence?findingId={other['id']}",
+            label=f"{other['severity']} · {other['title'][:80]}",
+        ))
+
+    loc_str = f"`{fpath}:{fstart}`" if fpath and fstart else f"`{fpath}`" if fpath else "recorded scan artifact"
+    if focus == "overview":
+        rows = [
+            f"- **[{f['severity']}] {f['title']}** ({f['source_tool']}) at `{(f['evidences'][0]['file_path'] + ':' + str(f['evidences'][0]['start_line'])) if f.get('evidences') and f['evidences'][0].get('file_path') else 'scan'}` — {f['description'][:220]}"
+            for f in scan_findings[:6]
+        ]
+        return (
+            "RECORDED",
+            "Recorded repository findings",
+            f"The pinned scan recorded {len(scan_findings)} confirmed finding(s) ranked by severity:\n\n" + "\n".join(rows),
+            citations,
+        )
+    if focus == "cause":
+        return (
+            "RECORDED",
+            "Root cause of highest-severity recorded finding",
+            f"**Highest-severity recorded finding**: [{primary['severity']}] **{primary['title']}** (`{primary['rule_id']}` via `{primary['source_tool']}`) at {loc_str}.\n\n"
+            f"**Recorded cause**: {primary['description']}\n\n"
+            f"**Note**: This finding comes from static scanner evidence (`{primary['source_tool']}`); an independent cross-module causal witness was not established for this defect.",
+            citations,
+        )
+    if focus == "subject":
+        files = sorted({ev["file_path"] for f in scan_findings[:6] for ev in f.get("evidences", []) if ev.get("file_path")})
+        return (
+            "RECORDED",
+            "Contributing files and evidence locations",
+            f"**Primary finding location**: {loc_str} (`{primary['title']}`).\n\n"
+            f"**Files carrying recorded findings**: " + (", ".join(f"`{p}`" for p in files[:8]) or "none recorded") + ".",
+            citations,
+        )
+    if focus == "conditions":
+        ctx = primary_ev.get("context_notes") or primary["description"]
+        return (
+            "CONDITIONAL",
+            "Recorded triggering conditions",
+            f"**Finding**: {primary['title']} at {loc_str}.\n\n**Recorded condition / context**: {ctx}\n\n"
+            "Exact runtime input reachability and exploitability depend on deployment configuration and caller paths outside static scanner scope.",
+            citations,
+        )
+    if focus == "upstream":
+        return (
+            "CONDITIONAL",
+            "Upstream vs local defect attribution",
+            f"**Apparent failure / risk site**: {loc_str} (`{primary['title']}`).\n\n"
+            "Static scanner evidence alone identifies the local violation site (`" + primary["rule_id"] + "`), not whether an upstream producer or configuration source introduced the defective state. "
+            "Inspect callers, configuration inputs, and upstream data producers before applying only a local defensive guard.",
+            citations,
+        )
+    if focus == "repair":
+        mit = primary.get("mitigation") or "Restore the violated invariant at the recorded location and add a regression test covering both failing and safe paths."
+        return (
+            "RECORDED",
+            "Minimal correction scope (no replacement code)",
+            f"**Target defect**: [{primary['severity']}] {primary['title']} at {loc_str}.\n\n"
+            f"- **WHY**: {primary['description']}\n"
+            f"- **WHERE**: {loc_str} (lines {fstart}–{fend or fstart})\n"
+            f"- **WHAT must change**: {mit}\n"
+            f"- **HOW to verify**: Add a targeted regression test reproducing the recorded condition and re-run the pinned scan.\n\n"
+            "No replacement code is generated; the developer retains implementation authority.",
+            citations,
+        )
+    if focus == "verification":
+        return (
+            "RECORDED",
+            "Supporting evidence and remaining uncertainty",
+            f"**What establishes this conclusion**: Confirmed finding `{primary['id']}` produced by deterministic detector `{primary['source_tool']}` (`{primary['rule_id']}`) grounded in pinned source {loc_str}.\n\n"
+            "**What remains uncertain**: Runtime reachability, external input constraints, and any files or languages outside the completed scanner/investigation scope remain unverified.",
+            citations,
+        )
+    return "", "", "", []
+
+
+def investigation_answer(report, focus, *, scan_findings=(), scan_id=None):
     """Render persisted results without promoting witnesses into incidents."""
     supported = [hypothesis for hypothesis in report.hypotheses if hypothesis.state != "UNRESOLVED"]
     descriptions = [f"`{item.function or item.location.path}` at line {item.location.start}. {item.condition}"
@@ -415,6 +680,13 @@ def investigation_answer(report, focus):
                 sites.setdefault(edge["read"], "Read during the query")
             citations.extend(reference(item.location.path, line, ref=item.location.blob, label=label)
                              for line, label in list(sites.items())[:7])
+
+    # If CausalInvestigation produced no supported hypotheses, surface confirmed scan findings truthfully
+    if not supported and scan_findings and focus in {"overview", "cause", "subject", "conditions", "upstream", "repair", "verification"}:
+        fb_status, fb_title, fb_text, fb_cites = _format_scan_findings_fallback(scan_findings, focus, scan_id)
+        if fb_text:
+            return answer(fb_status, fb_title, fb_text, citations=[*fb_cites, *citations], details=details)
+
     if focus == "impact":
         title = "Recorded dependencies"
         text = ("These recorded edges identify places to review for impact. Runtime impact remains unverified."
@@ -428,10 +700,44 @@ def investigation_answer(report, focus):
                                  if site["file_path"] != item.path and site["file_path"] in sources)
             citations.extend(reference(path, line, ref=sources[path].blob, label="Static value dependency")
                              for path, line in list(sites)[:8])
+    elif focus in {"cause", "subject", "conditions", "upstream", "repair", "verification"} and supported:
+        titles = {
+            "cause": "Root cause analysis",
+            "subject": "Contributing files, functions and dependencies",
+            "conditions": "Triggering conditions",
+            "upstream": "Upstream vs local attribution",
+            "repair": "Minimal correction scope",
+            "verification": "Supporting evidence and uncertainty",
+        }
+        title = titles[focus]
+        focused_blocks = []
+        for idx, item in enumerate(supported[:3]):
+            block, extra = _format_causal_focus(item, focus, report=report if idx == 0 else None)
+            if idx == 0 and focus in {"cause", "subject", "verification", "repair"} and descriptions[0] not in block:
+                # Preserve detailed certificate notes (e.g., polynomial/range reduction) alongside structured causal brief
+                if len(descriptions[0]) > len(f"`{item.function or item.location.path}` at line {item.location.start}. {item.condition}"):
+                    block = block + "\n\n" + descriptions[0]
+            focused_blocks.append(block)
+            citations.extend(extra)
+        text = "\n\n".join(focused_blocks)
+        if focus == "repair":
+            text += "\n\nNo replacement implementation was generated; the developer retains implementation authority."
+        else:
+            text += "\n\nApplication reachability, incident occurrence, and critical severity remain unverified."
+        if report.disprovals:
+            checks = {"ZERO_DIVISOR": "A zero divisor", "MISSING_MAPPING_KEY": "A missing dictionary key",
+                      "INDEX_OUT_OF_RANGE": "An out-of-range index"}
+            for proof in report.disprovals[:5]:
+                loc = proof.location
+                failure = checks.get(proof.code, "The checked failure")
+                text += f"\n\n{failure} is ruled out at `{loc.path}:{loc.start}`. {proof.assumption}"
+                citations.append(reference(loc.path, loc.start, ref=loc.blob, label="Guard proof"))
+                citations.extend(reference(site.path, site.start, ref=site.blob, label="Guard or value definition")
+                                 for site in proof.dependencies if (site.path, site.start) != (loc.path, loc.start))
+        return answer(report.status, title, text, citations=citations, details=details)
     elif focus == "repair":
         title = "Correction and validation"
-        text = ("No correction has been independently verified. A regression test should exercise the recorded failing condition and a safe path."
-                if supported else "No correction can be attributed to the current investigation results.")
+        text = "No correction can be attributed to the current investigation results."
     elif focus == "alternatives":
         title = "Competing explanations"
         unresolved = [item for item in report.hypotheses if item.state == "UNRESOLVED"]
@@ -442,11 +748,18 @@ def investigation_answer(report, focus):
         details.extend(f"{item.location.path}:{item.location.start} · {item.condition}" for item in unresolved[:5])
     else:
         title = {"cause": "Failure conditions", "subject": "Responsible source locations",
+                 "conditions": "Triggering conditions", "upstream": "Upstream attribution",
                  "verification": "Source and reasoning verification"}.get(focus, "Causal investigation")
         text = ("The investigation examined verified source and did not establish a supported failure condition in its bounded scope."
                 if report.evidence else "The investigation could not obtain authoritative source for this snapshot.")
     if descriptions:
         text = (text + "\n\n" if focus in {"repair", "alternatives", "impact"} else "") + "\n\n".join(descriptions)
+        if scan_findings and focus == "overview":
+            fb_lines = [
+                f"- **[{f['severity']}] {f['title']}** ({f['source_tool']}) at `{(f['evidences'][0]['file_path'] + ':' + str(f['evidences'][0]['start_line'])) if f.get('evidences') and f['evidences'][0].get('file_path') else 'scan'}`"
+                for f in scan_findings[:4]
+            ]
+            text += "\n\n**Also recorded by pinned scan detectors**:\n" + "\n".join(fb_lines)
         text += "\n\nApplication reachability, incident occurrence, and critical severity remain unverified."
     if report.disprovals:
         checks = {"ZERO_DIVISOR": "A zero divisor", "MISSING_MAPPING_KEY": "A missing dictionary key",
