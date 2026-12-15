@@ -171,6 +171,8 @@ class JSSemanticDefect:
     trigger_witness: dict
     propagation_chain: tuple[dict, ...]
     stale_recovery_flag: bool = False
+    intervention_span: tuple[int, int] | None = None
+    catch_insert_offset: int | None = None
 
 
 def _js_text(raw: bytes, node) -> str:
@@ -271,35 +273,63 @@ def javascript_semantic_defects(language: str, raw: bytes, *, file_path: str = "
                                 cond_ids = _identifiers_in_subtree(cond, raw)
                                 try_assigned = _assigned_identifiers_in_subtree(body, raw)
                                 catch_assigned = _assigned_identifiers_in_subtree(handler, raw)
-                                # Does catch assign a recovery variable AND only conditionally rethrow?
+                                catch_body_node = handler.child_by_field_name("body")
+                                catch_stmts = list(catch_body_node.named_children) if catch_body_node is not None else []
+                                # If `catch` unconditionally terminates on fallthrough (ends with `throw` or `return`),
+                                # it NEVER recovers into post-try execution -> pure FINALLY_EXCEPTION_MASKING, NOT stale recovery flag!
+                                catch_always_terminates = bool(
+                                    catch_stmts and catch_stmts[-1].type in {"throw_statement", "return_statement"}
+                                )
                                 catch_has_conditional_throw = any(
                                     c.type == "if_statement" and "throw" in _js_text(raw, c)
-                                    for c in handler.named_children
-                                    for _ in (0,)
-                                ) or (
-                                    handler.child_by_field_name("body") is not None
-                                    and any(c.type == "if_statement" and "throw" in _js_text(raw, c)
-                                            for c in handler.child_by_field_name("body").named_children)
+                                    for c in catch_stmts
                                 )
                                 unupdated_flags = (cond_ids & try_assigned) - catch_assigned
-                                if unupdated_flags and catch_has_conditional_throw:
+                                if unupdated_flags and catch_has_conditional_throw and not catch_always_terminates:
                                     stale_flag = True
                                     stale_flag_name = sorted(unupdated_flags)[0]
 
+                        bypassed_cleanup = None
+                        if stale_flag and node.parent is not None:
+                            siblings = list(node.parent.named_children)
+                            try:
+                                idx_try = siblings.index(node)
+                            except ValueError:
+                                idx_try = -1
+                            if idx_try >= 0:
+                                for sib in siblings[idx_try + 1: idx_try + 5]:
+                                    stxt = _js_text(raw, sib)
+                                    for cleanup_tok in ("clearInterval", "clearTimeout", ".release(", ".close(", ".end(", ".endSession(", ".disconnect(", ".abort("):
+                                        if cleanup_tok in stxt:
+                                            bypassed_cleanup = (sib.start_point[0] + 1, cleanup_tok.strip("("))
+                                            break
+                                    if bypassed_cleanup is not None:
+                                        break
+
                         if stale_flag:
+                            cleanup_note = (
+                                f" and bypasses post-finally `{bypassed_cleanup[1]}` cleanup at line {bypassed_cleanup[0]}"
+                                if bypassed_cleanup else " and bypasses post-finally cleanup"
+                            )
                             symptom = (
                                 f"`finally` {kind} at line {fline} uses stale flag `{stale_flag_name}` not updated by `catch` recovery "
-                                f"(line {catch_line}), aborting an already-recovered/committed state and bypassing post-finally cleanup"
+                                f"(line {catch_line}), aborting an already-recovered/committed state{cleanup_note}"
                             )
                             root_ln = catch_line or try_line
-                            chain = (
+                            chain_items = [
                                 {"role": "ORIGIN", "path": file_path, "function": func, "line": catch_line or try_line,
                                  "fact": f"`catch` recovery branch can succeed without setting `{stale_flag_name}`"},
                                 {"role": "PROPAGATION", "path": file_path, "function": func, "line": try_line,
                                  "fact": f"`try` block exits into `finally` with stale `{stale_flag_name}`"},
                                 {"role": "FAILURE_SITE", "path": file_path, "function": func, "line": fline,
                                  "fact": f"`finally` executes `{kind}` on stale `{stale_flag_name}`, overwriting recovery/original error"},
-                            )
+                            ]
+                            if bypassed_cleanup:
+                                chain_items.append({
+                                    "role": "CONSEQUENCE", "path": file_path, "function": func, "line": bypassed_cleanup[0],
+                                    "fact": f"post-finally `{bypassed_cleanup[1]}` cleanup is bypassed when `finally` throws",
+                                })
+                            chain = tuple(chain_items)
                         else:
                             symptom = f"Abrupt `{kind}` inside `finally` (line {fline}) silently overwrites any pending `try`/`catch` exception"
                             root_ln = fline
@@ -310,6 +340,8 @@ def javascript_semantic_defects(language: str, raw: bytes, *, file_path: str = "
                                  "fact": f"`finally` executes `{kind}`, discarding the original error"},
                             )
 
+                        catch_body = handler.child_by_field_name("body") if handler is not None else None
+                        catch_insert = (catch_body.start_byte + 1) if catch_body is not None else None
                         defects.append(JSSemanticDefect(
                             code="FINALLY_EXCEPTION_MASKING",
                             line=fline,
@@ -333,9 +365,12 @@ def javascript_semantic_defects(language: str, raw: bytes, *, file_path: str = "
                                 "finally_abrupt_kind": kind,
                                 "finally_line": fline,
                                 "stale_recovery_flag": stale_flag_name,
+                                **({"bypassed_cleanup_line": bypassed_cleanup[0], "bypassed_cleanup_call": bypassed_cleanup[1]} if bypassed_cleanup else {}),
                             },
                             propagation_chain=chain,
                             stale_recovery_flag=stale_flag,
+                            intervention_span=(fn.start_byte, fn.end_byte),
+                            catch_insert_offset=catch_insert,
                         ))
                         break
                     fstack.extend(fn.named_children)
@@ -363,6 +398,7 @@ def javascript_semantic_defects(language: str, raw: bytes, *, file_path: str = "
                             dependency_lines=(ln,),
                             trigger_witness={"expression": f"{ls} {op_s} {rs}", "line": ln},
                             propagation_chain=({"role": "FAILURE_SITE", "path": file_path, "function": func, "line": ln, "fact": f"compares with NaN via `{op_s}`"},),
+                            intervention_span=(node.start_byte, node.end_byte),
                         ))
 
         # 3. DUPLICATE_BRANCH_CONDITION in if / else if chain
@@ -389,6 +425,7 @@ def javascript_semantic_defects(language: str, raw: bytes, *, file_path: str = "
                                 {"role": "ORIGIN", "path": file_path, "function": func, "line": seen_conds[ct], "fact": f"first branch tests `{ct}`"},
                                 {"role": "FAILURE_SITE", "path": file_path, "function": func, "line": ln, "fact": f"subsequent branch repeats `{ct}` (dead code)"},
                             ),
+                            intervention_span=(cond.start_byte, cond.end_byte),
                         ))
                     else:
                         seen_conds[ct] = ln
@@ -409,6 +446,7 @@ def javascript_semantic_defects(language: str, raw: bytes, *, file_path: str = "
                     if ("ASYNC_PROMISE_EXECUTOR", ln) not in seen:
                         seen.add(("ASYNC_PROMISE_EXECUTOR", ln))
                         func = _enclosing_js_function(node, raw)
+                        async_tok = next((c for c in arg0.children if c.type == "async"), None)
                         defects.append(JSSemanticDefect(
                             code="ASYNC_PROMISE_EXECUTOR",
                             line=ln, root_cause_line=ln, function=func,
@@ -418,6 +456,7 @@ def javascript_semantic_defects(language: str, raw: bytes, *, file_path: str = "
                             dependency_lines=(ln,),
                             trigger_witness={"line": ln},
                             propagation_chain=({"role": "FAILURE_SITE", "path": file_path, "function": func, "line": ln, "fact": "async function passed to `new Promise(...)`"},),
+                            intervention_span=(async_tok.start_byte, async_tok.end_byte) if async_tok is not None else None,
                         ))
 
         stack.extend(node.named_children)
@@ -427,3 +466,122 @@ def javascript_semantic_defects(language: str, raw: bytes, *, file_path: str = "
     # Prioritize stale-recovery-flag finally defects first (highest severity causal impact)
     defects.sort(key=lambda d: (not d.stale_recovery_flag, d.line))
     return defects
+
+
+def verify_js_counterfactual(
+    language: str,
+    raw: bytes,
+    defect: JSSemanticDefect,
+    *,
+    file_path: str = "",
+) -> dict:
+    """Execute a genuine AST-byte counterfactual intervention and re-run `javascript_semantic_defects`.
+
+    Never fabricates predetermined pass/fail values: mutates the exact offending AST span in an
+    in-memory copy, verifies the intervened buffer parses cleanly without syntax errors, and
+    measures whether the target defect disappears (necessity) and whether co-occurring factors
+    remain (sufficiency).
+    """
+    baseline_hits = [
+        d for d in javascript_semantic_defects(language, raw, file_path=file_path)
+        if d.code == defect.code and d.line == defect.line
+    ]
+    baseline_failed = bool(baseline_hits)
+
+    if not baseline_failed or defect.intervention_span is None:
+        return {
+            "intervention": f"No executable AST intervention span available for {defect.code} at line {defect.line}",
+            "baseline_failed": baseline_failed,
+            "intervened_failed": baseline_failed,
+            "necessary": False,
+            "sufficient": False,
+            "replay_executed": False,
+            "method": "TREE_SITTER_AST_COUNTERFACTUAL",
+        }
+
+    start_b, end_b = defect.intervention_span
+    if defect.code == "FINALLY_EXCEPTION_MASKING":
+        replacement = b"/* counterfactual_cleanup_logged */;"
+        intervention_desc = f"Neutralize abrupt `{defect.trigger_witness.get('finally_abrupt_kind', 'throw')}` at {file_path}:{defect.line}"
+    elif defect.code == "UNSAFE_NAN_COMPARISON":
+        replacement = b"Number.isNaN(0)"
+        intervention_desc = f"Replace direct IEEE-754 NaN comparison with `Number.isNaN(...)` at {file_path}:{defect.line}"
+    elif defect.code == "DUPLICATE_BRANCH_CONDITION":
+        replacement = b"(__counterfactual_distinct_cond)"
+        intervention_desc = f"Replace duplicate branch predicate at {file_path}:{defect.line} with distinct condition"
+    elif defect.code == "ASYNC_PROMISE_EXECUTOR":
+        replacement = b""
+        intervention_desc = f"Remove `async` qualifier from Promise executor at {file_path}:{defect.line}"
+    else:
+        return {
+            "intervention": f"Unsupported counterfactual target {defect.code}",
+            "baseline_failed": baseline_failed,
+            "intervened_failed": baseline_failed,
+            "necessary": False,
+            "sufficient": False,
+            "replay_executed": False,
+            "method": "TREE_SITTER_AST_COUNTERFACTUAL",
+        }
+
+    intervened_raw = raw[:start_b] + replacement + raw[end_b:]
+    intervened_tree = parse_syntax_tree(language, intervened_raw)
+    if intervened_tree is None or intervened_tree.has_error:
+        # Fail closed: a broken intervention AST cannot prove elimination!
+        return {
+            "intervention": intervention_desc,
+            "baseline_failed": baseline_failed,
+            "intervened_failed": True,
+            "necessary": False,
+            "sufficient": False,
+            "replay_executed": False,
+            "method": "TREE_SITTER_AST_COUNTERFACTUAL_PARSE_FAILED",
+        }
+
+    try_line = defect.trigger_witness.get("try_line")
+    after_hits = [
+        d for d in javascript_semantic_defects(language, intervened_raw, file_path=file_path)
+        if d.code == defect.code and (
+            (try_line is not None and d.trigger_witness.get("try_line") == try_line)
+            or d.line == defect.line
+        )
+    ]
+    intervened_failed = bool(after_hits)
+    necessary = baseline_failed and not intervened_failed
+
+    # For stale-recovery-flag finally defects, also run a second counterfactual:
+    # synchronize the recovery flag in `catch` while leaving `finally` throw intact ->
+    # empirically tests whether fixing only the flag eliminates stale recovery abort while
+    # generic finally exception masking still persists!
+    flag_sync_checked = False
+    flag_sync_clears_stale = False
+    flag_sync_keeps_masking = False
+    flag_name = defect.trigger_witness.get("stale_recovery_flag")
+    if defect.stale_recovery_flag and flag_name and defect.catch_insert_offset is not None:
+        ins = defect.catch_insert_offset
+        sync_raw = raw[:ins] + f" {flag_name} = true; ".encode("utf-8") + raw[ins:]
+        sync_tree = parse_syntax_tree(language, sync_raw)
+        if sync_tree is not None and not sync_tree.has_error:
+            flag_sync_checked = True
+            sync_hits = [
+                d for d in javascript_semantic_defects(language, sync_raw, file_path=file_path)
+                if d.code == "FINALLY_EXCEPTION_MASKING" and d.trigger_witness.get("try_line") == try_line
+            ]
+            flag_sync_keeps_masking = bool(sync_hits)
+            flag_sync_clears_stale = not any(d.stale_recovery_flag for d in sync_hits)
+
+    # Sufficiency: FINALLY_EXCEPTION_MASKING requires both primary try/catch failure (or recovery)
+    # and cleanup failure, so it is NECESSARY, not unconditionally SUFFICIENT.
+    sufficient = necessary and defect.code in {"UNSAFE_NAN_COMPARISON", "DUPLICATE_BRANCH_CONDITION", "ASYNC_PROMISE_EXECUTOR"}
+    out = {
+        "intervention": intervention_desc,
+        "baseline_failed": baseline_failed,
+        "intervened_failed": intervened_failed,
+        "necessary": necessary,
+        "sufficient": sufficient,
+        "replay_executed": False,
+        "method": "TREE_SITTER_AST_COUNTERFACTUAL",
+    }
+    if flag_sync_checked:
+        out["secondary_flag_sync_clears_stale"] = flag_sync_clears_stale
+        out["secondary_flag_sync_still_masks_try_error"] = flag_sync_keeps_masking
+    return out

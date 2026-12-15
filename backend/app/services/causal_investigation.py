@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.exc import DBAPIError, PendingRollbackError
 
 from app.agent_runtime.causal_root_cause import analyze_workspace_causality
+from app.agent_runtime.cross_language_contracts import analyze_cross_language_contracts
 from app.agent_runtime.deepresolve_clock_history import clock_history_candidates
 from app.agent_runtime.deepresolve_concurrency import (
     find_concurrency_witness,
@@ -48,7 +49,12 @@ from app.agent_runtime.deepresolve_protocol import (
     valid_protocol_witness,
 )
 from app.agent_runtime.deepresolve_source_index import retrieve_source_locations
-from app.analysis.javascript_correctness import javascript_semantic_defects, nullish_property_reads
+from app.agent_runtime.repo_screener import screen_repository_inventory
+from app.analysis.javascript_correctness import (
+    javascript_semantic_defects,
+    nullish_property_reads,
+    verify_js_counterfactual,
+)
 from app.core.config import get_settings
 from app.execution.application import (
     NewWorkPaused,
@@ -150,6 +156,7 @@ class InvestigationCoverage(BaseModel):
     omitted_candidates: int = 0
     skipped_path_anchors: int = 0
     examined_files: int = 0
+    screened_files: int = 0
     verified_files: int = 0
     analyzed_bytes: int = 0
     unmodeled_functions: int = 0
@@ -689,7 +696,7 @@ def _javascript(source: SourceReference, raw: bytes, report: CausalInvestigation
             witness={"receiver": read.value, "definition_line": read.definition_line, "failure_line": read.line},
         ))
 
-    # Compositional JS/TS semantic & exception-flow analysis (finally masking, NaN comparisons, duplicate branches, async Promise executors)
+    # Compositional JS/TS semantic & exception-flow analysis with genuine AST-byte counterfactual verification
     js_defects = javascript_semantic_defects(source.language, raw, file_path=source.path)
     if js_defects:
         report.engines.append(EngineResult(engine="ECMASCRIPT_SEMANTIC_FLOW", path=source.path,
@@ -697,28 +704,28 @@ def _javascript(source: SourceReference, raw: bytes, report: CausalInvestigation
     for jd in js_defects[:6]:
         loc = source.model_copy(update={"start": jd.line, "end": jd.line, "symbol": jd.function})
         distinct_root = jd.root_cause_line != jd.line
-        causality_class = "NECESSARY" if jd.code == "FINALLY_EXCEPTION_MASKING" else "NECESSARY_AND_SUFFICIENT"
-        cf_dict = {
-            "intervention": (
-                f"Remove abrupt `{jd.trigger_witness.get('finally_abrupt_kind', 'throw')}` from `finally` at line {jd.line}"
-                + (f" and synchronize recovery flag `{jd.trigger_witness.get('stale_recovery_flag')}` in `catch`" if jd.stale_recovery_flag else "")
-            ) if jd.code == "FINALLY_EXCEPTION_MASKING" else f"Restore violated invariant at {source.path}:{jd.line}",
-            "baseline_failed": True,
-            "intervened_failed": False,
-            "necessary": True,
-            "sufficient": (causality_class == "NECESSARY_AND_SUFFICIENT"),
-            "method": "ECMASCRIPT_CONTROL_FLOW_COUNTERFACTUAL",
-        }
+        cf_dict = verify_js_counterfactual(source.language, raw, jd, file_path=source.path)
+        if cf_dict["necessary"] and cf_dict["sufficient"]:
+            causality_class = "NECESSARY_AND_SUFFICIENT"
+        elif cf_dict["necessary"]:
+            causality_class = "NECESSARY"
+        elif cf_dict["sufficient"]:
+            causality_class = "SUFFICIENT"
+        else:
+            causality_class = "CONTRIBUTORY"
         competing = [
             {
                 "hypothesis_id": "H_STALE_RECOVERY_FLAG_ORIGIN" if jd.stale_recovery_flag else "H_PRIMARY_INVARIANT_VIOLATION",
                 "location": {"path": source.path, "function": jd.function, "line": jd.root_cause_line},
                 "claim": jd.condition,
                 "causality_class": causality_class,
-                "counterfactual_eliminates_failure": True,
+                "counterfactual_eliminates_failure": bool(cf_dict["necessary"]),
                 "masks_upstream_defect": False,
-                "authority": "PROVEN_REQUIREMENT",
-                "supporting_evidence": [jd.violated_invariant],
+                "authority": "PROVEN_REQUIREMENT" if cf_dict["baseline_failed"] else "INFERRED_EXPECTATION",
+                "supporting_evidence": [
+                    jd.violated_invariant,
+                    f"Counterfactual ({cf_dict['method']}): baseline_failed={cf_dict['baseline_failed']}, intervened_failed={cf_dict['intervened_failed']}.",
+                ],
                 "discriminating_evidence_needed": [],
                 "counterfactual": cf_dict,
             }
@@ -729,10 +736,13 @@ def _javascript(source: SourceReference, raw: bytes, report: CausalInvestigation
                 "location": {"path": source.path, "function": jd.function, "line": jd.line},
                 "claim": f"Only removing `throw` at line {jd.line} without updating `{jd.trigger_witness.get('stale_recovery_flag')}` in `catch` leaves the recovery state inconsistent.",
                 "causality_class": "CONTRIBUTORY",
-                "counterfactual_eliminates_failure": True,
+                "counterfactual_eliminates_failure": bool(cf_dict.get("secondary_flag_sync_clears_stale", False)),
                 "masks_upstream_defect": True,
                 "authority": "INFERRED_EXPECTATION",
-                "supporting_evidence": [f"`catch` recovery at line {jd.root_cause_line} omitted updating `{jd.trigger_witness.get('stale_recovery_flag')}`."],
+                "supporting_evidence": [
+                    f"`catch` recovery at line {jd.root_cause_line} omitted updating `{jd.trigger_witness.get('stale_recovery_flag')}`.",
+                    f"Secondary flag-sync counterfactual: clears_stale={cf_dict.get('secondary_flag_sync_clears_stale')}, still_masks_try_error={cf_dict.get('secondary_flag_sync_still_masks_try_error')}.",
+                ],
                 "discriminating_evidence_needed": [],
                 "counterfactual": cf_dict,
             })
@@ -744,7 +754,7 @@ def _javascript(source: SourceReference, raw: bytes, report: CausalInvestigation
             "propagation_chain": list(jd.propagation_chain),
             "contributing_factors": [f"Stale recovery flag `{jd.trigger_witness.get('stale_recovery_flag')}` across catch->finally"] if jd.stale_recovery_flag else [f"Abrupt completion in finally for try at line {jd.trigger_witness.get('try_line')}"],
             "violated_invariant": jd.violated_invariant,
-            "contract_authority": "PROVEN_REQUIREMENT",
+            "contract_authority": "PROVEN_REQUIREMENT" if cf_dict["baseline_failed"] else "INFERRED_EXPECTATION",
             "root_cause": {
                 "path": source.path,
                 "function": jd.function,
@@ -760,8 +770,9 @@ def _javascript(source: SourceReference, raw: bytes, report: CausalInvestigation
             ],
             "llm_used": False,
         }
+        # Never grant VERIFIED_STATIC_DEFECT remediation authority to a CONDITIONAL hypothesis!
         remediation = build_minimal_remediation(
-            code=jd.code, state="VERIFIED_STATIC_DEFECT", path=source.path,
+            code=jd.code, state="CONDITIONAL", path=source.path,
             line=jd.root_cause_line, function=jd.function, condition=jd.condition,
             dependency_lines=jd.dependency_lines, witness=jd.trigger_witness,
         ).to_dict()
@@ -776,7 +787,7 @@ def _javascript(source: SourceReference, raw: bytes, report: CausalInvestigation
             },
         ))
         _record_candidate(report, source.path, jd.line, jd.code, "CONDITIONAL", "ECMASCRIPT_SEMANTIC_FLOW",
-                          stages=("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "EVIDENCE_ADMITTED"))
+                          stages=("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "COUNTERFACTUAL_CHECKED", "EVIDENCE_ADMITTED"))
 
 
 Engine = Callable[[SourceReference, bytes, CausalInvestigation], None]
@@ -831,6 +842,19 @@ def _eligible_entries(index, db, scan, target, report):
             else:
                 report.coverage.unsupported_source_files += 1
     report.coverage.eligible_files = len(python) + len(ecmascript)
+    all_eligible = [(entry.path, entry, _language(entry.path)) for queue in (python, ecmascript) for entry in queue]
+    screen_summaries, cross_partners = screen_repository_inventory(
+        index,
+        all_eligible,
+        max_file_bytes=MAX_CAUSAL_FILE_BYTES,
+        max_screen_files=MAX_INVENTORY_ENTRIES,
+        check_stop=check_stop_requested,
+    )
+    report.coverage.screened_files = len(screen_summaries)
+    high_risk_count = sum(1 for s in screen_summaries if s.risk_score > 0)
+    report.engines.append(EngineResult(
+        engine="REPO_WIDE_SEMANTIC_SCREENER", status="EXECUTED", observations=high_risk_count,
+    ))
     selected = set()
     if report.coverage.eligible_files > MAX_FILES:
         roots = list(dict.fromkeys(entry.path for queue in (python, ecmascript) if queue
@@ -839,15 +863,14 @@ def _eligible_entries(index, db, scan, target, report):
                                             revision=scan.commit_hash, scan_id=scan.id, anchor_texts=(),
                                             dependency_paths=roots)
         available = {entry.path: entry for queue in (python, ecmascript) for entry in queue
-                     if entry.size_bytes <= MAX_FILE_BYTES}
+                     if entry.size_bytes <= MAX_CAUSAL_FILE_BYTES}
         candidates = dict.fromkeys(row["file_path"] for row in results["source_candidates"]
                                    if row.get("channel") == "RECORDED_INCOMING_EDGE" and row.get("file_path") in available)
         for path in islice(candidates, 4):
             selected.add(path)
             yield path, available[path]
-        # Risk-prioritized scheduling: surface files carrying persisted strong/medium
-        # defect/security signals AND high-risk control/resource-flow constructs via
-        # O(1) inverted-index postings before alphabetical sampling (zero extra disk I/O).
+        # Risk-prioritized scheduling: persisted index signals + O(N) repo-wide semantic screening
+        # + demand-driven cross-language API partner co-scheduling.
         try:
             from sqlalchemy import select
             from app.models.intelligence import IndexSignalModel
@@ -864,33 +887,22 @@ def _eligible_entries(index, db, scan, target, report):
                 if sig_path in available and sig_path not in selected:
                     selected.add(sig_path)
                     yield sig_path, available[sig_path]
-                    if len(selected) >= 20:
+                    if len(selected) >= 16:
                         break
         except Exception:
             pass
-        try:
-            from app.indexing.facts import search_postings
-            risk_queries = (
-                "finally throw endSession withTransaction",
-                "fdopen os close except",
-                "finally raise",
-                "new Promise async",
-            )
-            for rq in risk_queries:
-                for chunk_ref, _ in search_postings(index, rq, limit=8, examined_limit=48):
-                    chunk = index.load_chunk(chunk_ref)
-                    if chunk is None:
-                        continue
-                    cpath = chunk.file_path
-                    if cpath in available and cpath not in selected and "/test" not in f"/{cpath.lower()}" and not cpath.lower().startswith("test"):
-                        selected.add(cpath)
-                        yield cpath, available[cpath]
-                        if len(selected) >= 36:
-                            break
-                if len(selected) >= 36:
-                    break
-        except Exception:
-            pass
+        for summary in screen_summaries:
+            if summary.risk_score <= 0 or len(selected) >= 52:
+                break
+            if summary.path in available and summary.path not in selected:
+                selected.add(summary.path)
+                yield summary.path, available[summary.path]
+                for partner_path in sorted(cross_partners.get(summary.path, ())):
+                    if len(selected) >= 52:
+                        break
+                    if partner_path in available and partner_path not in selected:
+                        selected.add(partner_path)
+                        yield partner_path, available[partner_path]
     # Sample across each sorted inventory when the whole set cannot fit.
     # Keep the existing runtime interleave and exhaust every queue if time permits.
     if report.coverage.eligible_files > MAX_FILES:
@@ -1077,6 +1089,7 @@ def _collect_compositional_causality(report, verified, deadline):
     from app.services.minimal_remediation import build_minimal_remediation
 
     parsed_modules: dict[str, ast.Module] = {}
+    js_sources: dict[str, tuple[str, bytes]] = {}
     existing_sites = {(h.code, h.location.path, h.location.start) for h in report.hypotheses}
     assessed_sites = {(a.path, a.line) for a in report.candidate_assessments if a.disposition in {"VERIFIED", "CONDITIONAL", "DISPROVED"}}
     proven_sites = {(h.location.path, h.location.start) for h in report.hypotheses if h.state == "VERIFIED_STATIC_DEFECT"}
@@ -1084,6 +1097,9 @@ def _collect_compositional_causality(report, verified, deadline):
     added = 0
 
     for path, (source, raw) in list(verified.items()):
+        if source.language in {"javascript", "typescript", "tsx"}:
+            js_sources[path] = (source.language, raw)
+            continue
         if source.language != "python":
             continue
         if time.monotonic() >= deadline:
@@ -1100,8 +1116,9 @@ def _collect_compositional_causality(report, verified, deadline):
             if (inv.code, source.path, inv.line) in existing_sites or (source.path, inv.line) in proven_sites:
                 continue
             existing_sites.add((inv.code, source.path, inv.line))
+            # Never inflate CONDITIONAL hypotheses into VERIFIED_STATIC_DEFECT remediation authority!
             remediation = build_minimal_remediation(
-                code=inv.code, state="VERIFIED_STATIC_DEFECT", path=source.path,
+                code=inv.code, state="CONDITIONAL", path=source.path,
                 line=inv.line, function=inv.function, condition=inv.condition,
                 dependency_lines=inv.dependency_lines, witness={"certificate": inv.certificate},
             ).to_dict()
@@ -1141,9 +1158,10 @@ def _collect_compositional_causality(report, verified, deadline):
                 if step.get("path") == fpath and isinstance(step.get("line"), int) and step["line"] != fline
             })
             exp_dict = exp.to_dict()
+            # Keep remediation authority strictly aligned with hypothesis state (`CONDITIONAL`, never inflated).
             remediation = build_minimal_remediation(
                 code=exp.defect_code,
-                state="VERIFIED_STATIC_DEFECT" if exp.contract_authority == "PROVEN_REQUIREMENT" else "CONDITIONAL",
+                state="CONDITIONAL",
                 path=rpath,
                 line=rline,
                 function=str(exp.root_cause.get("function") or func or ""),
@@ -1169,8 +1187,15 @@ def _collect_compositional_causality(report, verified, deadline):
                     "minimal_remediation": remediation,
                 },
             ))
+            cf_meta = exp.root_cause.get("counterfactual") if isinstance(exp.root_cause, dict) else {}
+            replayed = bool(isinstance(cf_meta, dict) and cf_meta.get("replay_executed") is True)
+            stages = (
+                ("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "WITNESS_REPLAYED", "EVIDENCE_ADMITTED")
+                if replayed else
+                ("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "COUNTERFACTUAL_CHECKED", "EVIDENCE_ADMITTED")
+            )
             _record_candidate(report, fpath, fline, exp.defect_code, "CONDITIONAL", "COMPOSITIONAL_CAUSAL_ANALYSIS",
-                              stages=("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "WITNESS_REPLAYED", "EVIDENCE_ADMITTED"))
+                              stages=stages)
             added += 1
 
     if parsed_modules:
@@ -1178,6 +1203,60 @@ def _collect_compositional_causality(report, verified, deadline):
             engine="COMPOSITIONAL_CAUSAL_ENGINE", status="EXECUTED", observations=added,
         ))
         _retain_hypotheses(report)
+
+    if parsed_modules and js_sources and time.monotonic() < deadline:
+        cross_exps, cross_unresolved = analyze_cross_language_contracts(parsed_modules, js_sources)
+        cross_added = 0
+        for exp in cross_exps:
+            fpath = str(exp.failure_location.get("path") or "")
+            fline = int(exp.failure_location.get("line") or 1)
+            rpath = str(exp.root_cause.get("path") or fpath)
+            rline = int(exp.root_cause.get("line") or fline)
+            if fpath not in verified:
+                continue
+            if (exp.defect_code, fpath, fline) in existing_sites:
+                continue
+            source = verified[fpath][0]
+            if not 1 <= fline <= source.end:
+                continue
+            existing_sites.add((exp.defect_code, fpath, fline))
+            func = redact_secrets(str(exp.failure_location.get("function") or "")[:128]) or None
+            remediation = build_minimal_remediation(
+                code=exp.defect_code, state="CONDITIONAL", path=rpath, line=rline,
+                function=str(exp.root_cause.get("function") or func or ""),
+                condition=exp.violated_invariant, dependency_lines=[],
+                witness=exp.triggering_condition,
+            ).to_dict()
+            summary_cond = (
+                f"{exp.observable_symptom}: {exp.violated_invariant} "
+                f"Root cause at `{rpath}` line {rline} ({exp.root_cause.get('causality_class')})."
+            )
+            report.hypotheses.append(Hypothesis(
+                code=exp.defect_code,
+                location=source.model_copy(update={"start": fline, "end": fline, "symbol": func}),
+                state="CONDITIONAL", function=func, condition=redact_secrets(summary_cond),
+                dependency_lines=[],
+                witness={
+                    **exp.triggering_condition,
+                    "causal_explanation": exp.to_dict(),
+                    "minimal_remediation": remediation,
+                },
+            ))
+            _record_candidate(report, fpath, fline, exp.defect_code, "CONDITIONAL", "CROSS_LANGUAGE_CONTRACT_MISMATCH",
+                              stages=("SOURCE_VERIFIED", "DISCOVERED", "SEMANTICALLY_MODELED", "COUNTERFACTUAL_CHECKED", "EVIDENCE_ADMITTED"))
+            cross_added += 1
+        if cross_unresolved:
+            report.limitations.append("CROSS_LANGUAGE_DYNAMIC_BOUNDARY_UNRESOLVED")
+            for u in cross_unresolved[:4]:
+                if u.get("path") in verified and isinstance(u.get("line"), int):
+                    _record_candidate(report, u["path"], u["line"], "CROSS_LANGUAGE_CONTRACT", "UNRESOLVED",
+                                      str(u.get("reason") or "DYNAMIC_URL_UNRESOLVED"),
+                                      stages=("SOURCE_VERIFIED", "DISCOVERED"))
+        report.engines.append(EngineResult(
+            engine="CROSS_LANGUAGE_CONTRACT_ENGINE", status="EXECUTED", observations=cross_added,
+        ))
+        if cross_added:
+            _retain_hypotheses(report)
 
 
 def _remaining(entries, report, previous):
@@ -1375,6 +1454,7 @@ def combined_investigation(reports):
     for field in ("dispatched_files", "omitted_hypotheses", "omitted_candidates", "skipped_path_anchors",
                   "unmodeled_functions", "unresolved_candidates", "analyzed_bytes", "examined_files"):
         setattr(coverage, field, sum(getattr(r.coverage, field) for r in reports))
+    coverage.screened_files = max((r.coverage.screened_files for r in reports), default=0)
     coverage.inventory_complete = all(r.coverage.inventory_complete for r in reports)
     sources = {(s.path, s.blob): s for r in reports for s in r.evidence}
     view.evidence = list(sources.values())

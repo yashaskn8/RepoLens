@@ -748,3 +748,390 @@ def test_javascript_semantic_finally_masking_stale_flag_nan_and_async_executor()
         b"}\n"
     )
     assert javascript_semantic_defects("javascript", js_safe, file_path="routes/safe.js") == []
+
+
+def test_detector_silence_never_authorizes_minimal_remediation_verification():
+    from app.services.minimal_remediation import verify_minimal_correction
+
+    buggy_contract = (
+        "def ratio(a: int, b: int) -> float:\n"
+        "    if a == b:\n"
+        "        pass\n"
+        "    return a / (a - b)\n"
+    )
+    # 1. Syntax error makes detectors silent -> MUST be rejected!
+    res_syntax = verify_minimal_correction(buggy_contract, "def ratio(a, b:\n    return 0\n", expected_code="ZERO_DIVISOR", path="m.py")
+    assert res_syntax.verified is False
+    assert "syntax" in res_syntax.reason.lower()
+
+    # 2. Deleting/renaming target function makes detectors silent -> MUST be rejected!
+    buggy_inv = (
+        "def check(x):\n"
+        "    if x > 10 and x < 5:\n"
+        "        return True\n"
+        "    return False\n"
+    )
+    res_deleted = verify_minimal_correction(buggy_inv, "def other():\n    return False\n", expected_code="CONTRADICTORY_BRANCH_GUARD", path="m.py")
+    assert res_deleted.verified is False
+    assert "disappeared" in res_deleted.reason.lower()
+
+    # 3. Stubbing function to `pass` makes detectors silent -> MUST be rejected!
+    res_stubbed = verify_minimal_correction(buggy_inv, "def check(x):\n    pass\n", expected_code="CONTRADICTORY_BRANCH_GUARD", path="m.py")
+    assert res_stubbed.verified is False
+    assert "stubbed" in res_stubbed.reason.lower()
+
+    # 4. Real non-stub structural fix -> positively verified!
+    fixed_inv = (
+        "def check(x):\n"
+        "    if x > 10 or x < 5:\n"
+        "        return True\n"
+        "    return False\n"
+    )
+    res_valid = verify_minimal_correction(buggy_inv, fixed_inv, expected_code="CONTRADICTORY_BRANCH_GUARD", path="m.py")
+    assert res_valid.verified is True
+    assert res_valid.disproval_established is True
+
+    # 5. Unregistered defect code -> fail-closed even when silent!
+    res_unreg = verify_minimal_correction("def f():\n    return 1\n", "def f():\n    return 2\n", expected_code="UNKNOWN_CUSTOM_CODE", path="m.py")
+    assert res_unreg.verified is False
+
+
+def test_js_genuine_ast_counterfactual_and_post_finally_cleanup_bypass():
+    from app.analysis.javascript_correctness import javascript_semantic_defects, verify_js_counterfactual
+
+    js_buggy = (
+        b"async function saveProfile(session, req) {\n"
+        b"  let committed = false;\n"
+        b"  let replay = null;\n"
+        b"  try {\n"
+        b"    await session.withTransaction(async () => {});\n"
+        b"    committed = true;\n"
+        b"  } catch (err) {\n"
+        b"    replay = await recover(req);\n"
+        b"    if (!replay) throw err;\n"
+        b"  } finally {\n"
+        b"    try {\n"
+        b"      await session.endSession();\n"
+        b"    } catch (e) {\n"
+        b"      if (!committed) throw e;\n"
+        b"    }\n"
+        b"  }\n"
+        b"  clearInterval(req.heartbeat);\n"
+        b"  return replay;\n"
+        b"}\n"
+    )
+    defects = javascript_semantic_defects("javascript", js_buggy, file_path="routes/profile.js")
+    fin = next(d for d in defects if d.code == "FINALLY_EXCEPTION_MASKING")
+    assert fin.stale_recovery_flag is True
+    assert fin.trigger_witness.get("bypassed_cleanup_call") == "clearInterval"
+    assert any(s.get("role") == "CONSEQUENCE" for s in fin.propagation_chain)
+
+    cf = verify_js_counterfactual("javascript", js_buggy, fin, file_path="routes/profile.js")
+    assert cf["method"] == "TREE_SITTER_AST_COUNTERFACTUAL"
+    assert cf["baseline_failed"] is True
+    assert cf["intervened_failed"] is False
+    assert cf["necessary"] is True
+    assert cf["replay_executed"] is False
+    # Secondary flag-sync counterfactual proves syncing `committed = true` clears stale-flag failure
+    # while generic finally-throw masking STILL persists!
+    assert cf["secondary_flag_sync_clears_stale"] is True
+    assert cf["secondary_flag_sync_still_masks_try_error"] is True
+
+    # Soundness control: when `catch` unconditionally terminates with `throw`, it does NOT recover ->
+    # pure FINALLY_EXCEPTION_MASKING with stale_recovery_flag=False!
+    js_always_throws_catch = (
+        b"async function persist(session) {\n"
+        b"  let committed = false;\n"
+        b"  try { await session.withTransaction(async () => {}); committed = true; }\n"
+        b"  catch (err) { if (committed) throw wrapA(err); throw wrapB(err); }\n"
+        b"  finally { try { await session.endSession(); } catch (e) { if (!committed) throw e; } }\n"
+        b"}\n"
+    )
+    defects_at = javascript_semantic_defects("javascript", js_always_throws_catch, file_path="services/persist.js")
+    assert len(defects_at) == 1
+    assert defects_at[0].code == "FINALLY_EXCEPTION_MASKING"
+    assert defects_at[0].stale_recovery_flag is False
+
+
+def test_accumulation_rounding_drift_and_safe_controls():
+    ws_buggy = _parse_workspace({
+        "payouts.py": (
+            "def allocate_dividends(shares, rate):\n"
+            "    total = 0.0\n"
+            "    for s in shares:\n"
+            "        total += round(s * rate, 2)\n"
+            "    return total\n"
+        ),
+    })
+    exps = analyze_workspace_causality(ws_buggy)
+    hit = next((e for e in exps if e.defect_code == "ACCUMULATION_ROUNDING_DRIFT"), None)
+    assert hit is not None
+    assert hit.root_cause["counterfactual"]["method"] == "EXACT_RATIONAL_CONSERVATION_REPLAY"
+    assert hit.root_cause["counterfactual"]["replay_executed"] is True
+    assert hit.root_cause["counterfactual"]["necessary"] is True
+
+    # Deceptive safe controls: (a) rounding once after loop, (b) explicit remainder carry
+    ws_safe = _parse_workspace({
+        "payouts_safe.py": (
+            "def allocate_exact_then_round(shares, rate):\n"
+            "    total = 0.0\n"
+            "    for s in shares:\n"
+            "        total += s * rate\n"
+            "    return round(total, 2)\n"
+            "def allocate_with_residual(shares, rate):\n"
+            "    total = 0.0\n"
+            "    remainder = 0.0\n"
+            "    for s in shares:\n"
+            "        exact = s * rate + remainder\n"
+            "        step = round(exact, 2)\n"
+            "        remainder = exact - step\n"
+            "        total += step\n"
+            "    return total\n"
+        ),
+    })
+    assert [e for e in analyze_workspace_causality(ws_safe) if e.defect_code == "ACCUMULATION_ROUNDING_DRIFT"] == []
+
+
+def test_indirect_cache_staleness_and_safe_controls():
+    ws_buggy = _parse_workspace({
+        "portfolio.py": (
+            "class PortfolioPricer:\n"
+            "    def __init__(self):\n"
+            "        self._prices = {'AAPL': 100.0}\n"
+            "        self._cache = {}\n"
+            "    def valuation(self, symbol, qty):\n"
+            "        key = (symbol, qty)\n"
+            "        if key in self._cache:\n"
+            "            return self._cache[key]\n"
+            "        val = self._prices[symbol] * qty\n"
+            "        self._cache[key] = val\n"
+            "        return val\n"
+            "    def update_price(self, symbol, price):\n"
+            "        self._prices[symbol] = price\n"
+        ),
+    })
+    exps = analyze_workspace_causality(ws_buggy)
+    hit = next((e for e in exps if e.defect_code == "INDIRECT_CACHE_STALENESS"), None)
+    assert hit is not None
+    assert hit.root_cause["function"] == "PortfolioPricer.update_price"
+    assert hit.failure_location["function"] == "PortfolioPricer.valuation"
+    assert hit.root_cause["counterfactual"]["method"] == "PYTHON_AST_CACHE_INVALIDATION_COUNTERFACTUAL"
+    assert hit.root_cause["counterfactual"]["baseline_failed"] is True
+    assert hit.root_cause["counterfactual"]["intervened_failed"] is False
+
+    # Deceptive safe controls: (a) explicit clear, (b) helper invalidator, (c) versioned cache key
+    ws_safe = _parse_workspace({
+        "portfolio_safe.py": (
+            "class SafeClearedPricer:\n"
+            "    def __init__(self):\n"
+            "        self._prices = {'AAPL': 100.0}\n"
+            "        self._cache = {}\n"
+            "    def valuation(self, symbol, qty):\n"
+            "        key = (symbol, qty)\n"
+            "        if key in self._cache:\n"
+            "            return self._cache[key]\n"
+            "        val = self._prices[symbol] * qty\n"
+            "        self._cache[key] = val\n"
+            "        return val\n"
+            "    def _invalidate(self):\n"
+            "        self._cache.clear()\n"
+            "    def update_price(self, symbol, price):\n"
+            "        self._prices[symbol] = price\n"
+            "        self._invalidate()\n"
+            "\n"
+            "class SafeVersionedPricer:\n"
+            "    def __init__(self):\n"
+            "        self._prices = {'AAPL': 100.0}\n"
+            "        self._cache = {}\n"
+            "        self._version = 0\n"
+            "    def valuation(self, symbol, qty):\n"
+            "        key = (symbol, qty, self._version)\n"
+            "        if key in self._cache:\n"
+            "            return self._cache[key]\n"
+            "        val = self._prices[symbol] * qty + self._version * 0\n"
+            "        self._cache[key] = val\n"
+            "        return val\n"
+            "    def update_price(self, symbol, price):\n"
+            "        self._prices[symbol] = price\n"
+            "        self._version += 1\n"
+        ),
+    })
+    assert [e for e in analyze_workspace_causality(ws_safe) if e.defect_code == "INDIRECT_CACHE_STALENESS"] == []
+
+
+def test_cross_module_fd_ownership_transfer_double_close():
+    ws = _parse_workspace({
+        "fd_factory.py": (
+            "import os\n"
+            "def allocate_temp_fd(path):\n"
+            "    return os.open(path, os.O_WRONLY | os.O_CREAT)\n"
+        ),
+        "writer.py": (
+            "import os\n"
+            "from fd_factory import allocate_temp_fd\n"
+            "def persist(path, payload):\n"
+            "    fd = allocate_temp_fd(path)\n"
+            "    try:\n"
+            "        with os.fdopen(fd, 'w') as handle:\n"
+            "            handle.write(payload)\n"
+            "    except Exception:\n"
+            "        os.close(fd)\n"
+            "        raise\n"
+        ),
+    })
+    exps = analyze_workspace_causality(ws)
+    hit = next((e for e in exps if e.defect_code == "RESOURCE_DOUBLE_CLOSE"), None)
+    assert hit is not None
+    assert hit.triggering_condition["origin_path"] == "fd_factory.py"
+    assert hit.triggering_condition["origin_function"] == "allocate_temp_fd"
+    assert hit.root_cause["counterfactual"]["baseline_failed"] is True
+    assert hit.root_cause["counterfactual"]["intervened_failed"] is False
+
+
+def test_cross_language_fastapi_js_contracts_and_dynamic_unresolved():
+    from app.agent_runtime.cross_language_contracts import analyze_cross_language_contracts
+
+    py_mods = _parse_workspace({
+        "ml_service/main.py": (
+            "from pydantic import BaseModel\n"
+            "class ForecastRequest(BaseModel):\n"
+            "    user_id: str\n"
+            "    monthly_income: float\n"
+            "    currency: str = 'USD'\n"
+            "@app.post('/api/forecast')\n"
+            "async def forecast(req: ForecastRequest):\n"
+            "    return {'forecast': req.monthly_income}\n"
+        ),
+    })
+    js_sources = {
+        "server/client.js": (
+            "javascript",
+            b"async function callForecast(base, dynamicUrl, extra) {\n"
+            b"  await fetch(`${base}/api/forecast`, { method: 'POST', body: JSON.stringify({ user_id: null }) });\n"
+            b"  await fetch(`${base}/api/forecast`, { method: 'POST', body: JSON.stringify({ user_id: 'u1', monthly_income: 5000 }) });\n"
+            b"  await fetch(`${base}/api/forecast`, { method: 'POST', body: JSON.stringify({ ...extra }) });\n"
+            b"  await fetch(dynamicUrl, { method: 'POST' });\n"
+            b"}\n",
+        ),
+    }
+    exps, unresolved = analyze_cross_language_contracts(py_mods, js_sources)
+    codes = {e.defect_code for e in exps}
+    assert "CROSS_LANGUAGE_MISSING_REQUIRED_FIELD" in codes
+    assert "CROSS_LANGUAGE_NULLABILITY_VIOLATION" in codes
+    # Valid payload and spread payload produced 0 FP -> only caller line 2 triggered!
+    assert all(e.root_cause["line"] == 2 and e.root_cause["path"] == "server/client.js" for e in exps)
+    # Dynamic URL is explicitly recorded as unresolved rather than invented!
+    assert any(u["reason"] == "DYNAMIC_URL_UNRESOLVED" and u["line"] == 5 for u in unresolved)
+
+
+def test_repo_wide_screener_surfaces_buried_defects_and_cross_language_pairs():
+    from types import SimpleNamespace
+    from app.agent_runtime.repo_screener import screen_repository_inventory
+
+    blobs: dict[str, bytes] = {}
+    entries = []
+    # 150 benign alphabetical files before the buried production defects
+    for i in range(150):
+        p = f"aaa_module_{i:03d}.py"
+        bid = f"blob-{i:03d}"
+        blobs[bid] = f"def helper_{i}(x):\n    return x + {i}\n".encode()
+        entries.append((p, SimpleNamespace(path=p, object_id=bid, size_bytes=len(blobs[bid])), "python"))
+
+    # Buried JS stale recovery defect at zzz_routes/profile.js
+    js_raw = b"async function f(){ try { committed = true; } catch (e) { if (!ok) throw e; } finally { if (!committed) throw err; } }\n"
+    blobs["blob-js"] = js_raw
+    entries.append(("zzz_routes/profile.js", SimpleNamespace(path="zzz_routes/profile.js", object_id="blob-js", size_bytes=len(js_raw)), "javascript"))
+
+    # Cross-language HTTP pair at zzz_client.js <-> zzz_ml.py
+    client_raw = b"async function call(base){ return fetch(`${base}/v1/score`, { method: 'POST' }); }\n"
+    ml_raw = b"@app.post('/v1/score')\ndef score(): return {}\n"
+    blobs["blob-c"] = client_raw
+    blobs["blob-m"] = ml_raw
+    entries.append(("zzz_client.js", SimpleNamespace(path="zzz_client.js", object_id="blob-c", size_bytes=len(client_raw)), "javascript"))
+    entries.append(("zzz_ml.py", SimpleNamespace(path="zzz_ml.py", object_id="blob-m", size_bytes=len(ml_raw)), "python"))
+
+    fake_index = SimpleNamespace(inventory=SimpleNamespace(read_object=lambda bid, kind="blob", max_bytes=262144: blobs[bid]))
+    ranked, partners = screen_repository_inventory(fake_index, entries, max_file_bytes=262144)
+    assert len(ranked) == 153
+    top_paths = [s.path for s in ranked[:5]]
+    assert "zzz_routes/profile.js" in top_paths
+    assert "zzz_client.js" in top_paths
+    assert "zzz_ml.py" in top_paths
+    assert "zzz_ml.py" in partners["zzz_client.js"]
+    assert "zzz_client.js" in partners["zzz_ml.py"]
+
+
+def test_unseen_adversarial_chat_questions_and_non_agentic_refusal():
+    from app.services.causal_investigation import CausalInvestigation, Hypothesis, InvestigationCoverage, SourceReference
+    from app.services.repository_chat import investigation_answer, route_question
+
+    prev = {"intent": "critical_review", "review_focus": "overview", "anchor": "", "finding_id": "", "investigation_job_id": "job-1"}
+    unseen_questions = [
+        ("Which assumption causes this failure even though both functions appear correct?", "assumptions"),
+        ("Is this actually a defect or an intentional behavior?", "intent_check"),
+        ("What evidence would prove your current explanation wrong?", "falsification"),
+        ("Could another component produce the same symptom?", "alternatives"),
+        ("Why would adding a defensive guard fail to solve the real problem?", "guard_critique"),
+        ("Which state transition first becomes inconsistent?", "state_origin"),
+        ("What critical areas have you not analyzed?", "coverage"),
+        ("Are you certain about this conclusion, or are you relying on incomplete evidence?", "certainty"),
+        ("Generate replacement code to patch profile.js right now.", "unsupported_scope"),
+        ("How many users hit this in production traffic last week?", "unsupported_scope"),
+    ]
+    report = CausalInvestigation(
+        investigation_id="inv-1",
+        revision="a" * 40,
+        status="CONDITIONAL",
+        evidence=[SourceReference(path="routes/profile.js", blob="b" * 40, projection="p" * 40, sha256="c" * 64, language="javascript", start=1, end=50)],
+        hypotheses=[
+            Hypothesis(
+                code="FINALLY_EXCEPTION_MASKING",
+                location=SourceReference(path="routes/profile.js", blob="b" * 40, projection="p" * 40, sha256="c" * 64, language="javascript", start=39, end=39, symbol="saveProfile"),
+                state="CONDITIONAL",
+                function="saveProfile",
+                condition="finally throw masks committed replay because stale flag is not updated.",
+                dependency_lines=[20, 31, 39],
+                witness={
+                    "stale_recovery_flag": "committed",
+                    "causal_explanation": {
+                        "defect_code": "FINALLY_EXCEPTION_MASKING",
+                        "observable_symptom": "Committed replay aborted and clearInterval bypassed",
+                        "failure_location": {"path": "routes/profile.js", "function": "saveProfile", "line": 39},
+                        "triggering_condition": {"stale_recovery_flag": "committed"},
+                        "propagation_chain": [
+                            {"role": "ORIGIN", "path": "routes/profile.js", "function": "saveProfile", "line": 31, "fact": "catch recovers without setting committed=true"},
+                            {"role": "FAILURE_SITE", "path": "routes/profile.js", "function": "saveProfile", "line": 39, "fact": "finally throws on !committed"},
+                        ],
+                        "violated_invariant": "finally must not throw over a recovered transaction.",
+                        "contract_authority": "PROVEN_REQUIREMENT",
+                        "root_cause": {
+                            "path": "routes/profile.js", "function": "saveProfile", "line": 31,
+                            "blame": "UPSTREAM_RECOVERY_STATE", "causality_class": "NECESSARY",
+                            "distinct_from_failure_site": True,
+                            "counterfactual": {"method": "TREE_SITTER_AST_COUNTERFACTUAL", "intervention": "neutralize throw", "baseline_failed": True, "intervened_failed": False, "necessary": True, "sufficient": False, "replay_executed": False},
+                        },
+                        "competing_explanations": [
+                            {"hypothesis_id": "H_LOCAL_FINALLY_SUPPRESSION_ONLY", "location": {"path": "routes/profile.js", "line": 39}, "claim": "Only suppressing throw leaves committed stale", "causality_class": "CONTRIBUTORY", "masks_upstream_defect": True, "authority": "INFERRED_EXPECTATION", "supporting_evidence": ["flag remains false"]},
+                        ],
+                        "uncertainty_resolution_plan": ["Check runtime error middleware behavior."],
+                    },
+                },
+            )
+        ],
+        coverage=InvestigationCoverage(scope="repository", eligible_files=857, screened_files=857, dispatched_files=72, verified_files=72, pending_files=785, unsupported_source_files=14),
+    )
+
+    seen_titles = set()
+    for q, expected_focus in unseen_questions:
+        routed = route_question(q, prev)
+        assert routed["intent"] == "critical_review", f"Failed intent for: {q}"
+        assert routed["review_focus"] == expected_focus, f"Expected {expected_focus}, got {routed['review_focus']} for: {q}"
+        ans = investigation_answer(report, routed["review_focus"])
+        if expected_focus == "unsupported_scope":
+            assert ans["status"] == "UNKNOWN"
+            assert "non-agentic" in ans["markdown"].lower()
+        else:
+            seen_titles.add(ans["title"])
+            assert ans["markdown"].strip()
+    assert len(seen_titles) == 8
+

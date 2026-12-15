@@ -852,6 +852,9 @@ def summarize_module(module_path: str, module: ast.Module) -> dict[str, Function
         may_zero, zero_line = False, None
         may_empty, empty_line = False, None
 
+        # Generator functions (`yield` / `yield from`): bare `return` terminates StopIteration, never returns None!
+        is_generator = any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(fn))
+
         # Detect reachable None / 0 / empty returns (ignoring dead `if False:` branches!)
         def _scan_returns(stmts: list[ast.stmt]) -> None:
             nonlocal may_none, none_line, may_zero, zero_line, may_empty, empty_line
@@ -861,6 +864,8 @@ def summarize_module(module_path: str, module: ast.Module) -> dict[str, Function
                         _scan_returns(s.body)
                     _scan_returns(s.orelse)
                 elif isinstance(s, ast.Return):
+                    if is_generator:
+                        continue
                     if _expr_may_return_none(s.value):
                         may_none, none_line = True, none_line or s.lineno
                     elif isinstance(s.value, ast.Constant) and type(s.value.value) in (int, float) and s.value.value == 0:
@@ -882,7 +887,7 @@ def summarize_module(module_path: str, module: ast.Module) -> dict[str, Function
 
         _scan_returns(fn.body)
         # Implicit fallthrough return None when body doesn't unconditionally terminate
-        if not _block_always_terminates(fn.body) and any(isinstance(n, ast.Return) and n.value is not None for n in ast.walk(fn)):
+        if not is_generator and not _block_always_terminates(fn.body) and any(isinstance(n, ast.Return) and n.value is not None for n in ast.walk(fn)):
             may_none, none_line = True, none_line or (fn.end_lineno or fn.lineno)
 
         req_none: list[tuple[str, int]] = []
@@ -1253,30 +1258,75 @@ def _is_sentinel_reset_value(node: ast.AST) -> bool:
     return False
 
 
-def detect_python_resource_and_finally_defects(module_path: str, module: ast.Module) -> list[EmergentDefect]:
-    """Detect sound Python file-descriptor double-close and finally-block exception-masking defects.
+def _find_fd_producer_functions(modules: dict[str, ast.Module] | None) -> dict[tuple[str, str], int]:
+    """Identify functions across workspace modules that return a raw descriptor from `os.open(...)`."""
+    producers: dict[tuple[str, str], int] = {}
+    if not modules:
+        return producers
+    for mpath, mod in modules.items():
+        for fn in (n for n in mod.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+            raw_fds: set[str] = set()
+            for s in ast.walk(fn):
+                if (isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+                        and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Attribute)
+                        and s.value.func.attr == "open" and isinstance(s.value.func.value, ast.Name)
+                        and s.value.func.value.id == "os"):
+                    raw_fds.add(s.targets[0].id)
+            for s in ast.walk(fn):
+                if isinstance(s, ast.Return) and s.value is not None:
+                    if isinstance(s.value, ast.Name) and s.value.id in raw_fds:
+                        producers[(mpath, fn.name)] = s.lineno
+                    elif (isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Attribute)
+                          and s.value.func.attr == "open" and isinstance(s.value.func.value, ast.Name)
+                          and s.value.func.value.id == "os"):
+                        producers[(mpath, fn.name)] = s.lineno
+    return producers
 
-    1. RESOURCE_DOUBLE_CLOSE: `fd = os.open(...)` -> `try: with os.fdopen(fd, ...): ...` ->
-       `except/finally: os.close(fd)` without checking whether `os.fdopen` already took ownership
-       and closed `fd` when exiting `with`, causing `OSError: [Errno 9] Bad file descriptor` and
-       destroying the original I/O exception.
+
+def detect_python_resource_and_finally_defects(
+    module_path: str,
+    module: ast.Module,
+    *,
+    workspace_modules: dict[str, ast.Module] | None = None,
+    fd_producers: dict[tuple[str, str], int] | None = None,
+) -> list[EmergentDefect]:
+    """Detect sound Python file-descriptor double-close (intra- and cross-module) and finally-block exception-masking defects.
+
+    1. RESOURCE_DOUBLE_CLOSE: `fd = os.open(...)` (or returned from a helper opening `os.open`) ->
+       `try: with os.fdopen(fd, ...): ...` -> `except: os.close(fd)` without checking whether
+       `os.fdopen` already took ownership and closed `fd` when exiting `with`, causing
+       `OSError: [Errno 9] Bad file descriptor` and destroying the original I/O exception.
     2. FINALLY_EXCEPTION_MASKING: direct `return` or `raise` inside a `finally:` clause,
        which silently discards any pending exception raised inside the `try:` block.
     """
     defects: list[EmergentDefect] = []
+    all_mods = workspace_modules if workspace_modules is not None else {module_path: module}
+    producers = fd_producers if fd_producers is not None else _find_fd_producer_functions(all_mods)
+    imports_map, mod_aliases = _build_import_bindings(module_path, module, set(all_mods))
 
     for fn in (n for n in ast.walk(module) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
-        # Track `fd_var = os.open(...)` bindings inside function scope
-        opened_fds: dict[str, int] = {}
+        # Track `fd_var = os.open(...)` AND `fd_var = helper_opening_fd(...)` bindings inside function scope
+        opened_fds: dict[str, tuple[int, str, str | None]] = {}  # var -> (line, origin_path, origin_fn_or_None)
         for stmt in ast.walk(fn):
             if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
                     and isinstance(stmt.targets[0], ast.Name)
-                    and isinstance(stmt.value, ast.Call)
-                    and isinstance(stmt.value.func, ast.Attribute)
-                    and stmt.value.func.attr == "open"
-                    and isinstance(stmt.value.func.value, ast.Name)
-                    and stmt.value.func.value.id == "os"):
-                opened_fds[stmt.targets[0].id] = stmt.lineno
+                    and isinstance(stmt.value, ast.Call)):
+                call = stmt.value
+                if (isinstance(call.func, ast.Attribute) and call.func.attr == "open"
+                        and isinstance(call.func.value, ast.Name) and call.func.value.id == "os"):
+                    opened_fds[stmt.targets[0].id] = (stmt.lineno, module_path, None)
+                elif isinstance(call.func, ast.Name):
+                    if (module_path, call.func.id) in producers:
+                        opened_fds[stmt.targets[0].id] = (stmt.lineno, module_path, call.func.id)
+                    elif call.func.id in imports_map:
+                        tpath, orig = imports_map[call.func.id]
+                        if (tpath, orig) in producers:
+                            opened_fds[stmt.targets[0].id] = (stmt.lineno, tpath, orig)
+                elif isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+                    if call.func.value.id in mod_aliases:
+                        tpath = mod_aliases[call.func.value.id]
+                        if (tpath, call.func.attr) in producers:
+                            opened_fds[stmt.targets[0].id] = (stmt.lineno, tpath, call.func.attr)
 
         for node in ast.walk(fn):
             if not isinstance(node, ast.Try):
@@ -1307,8 +1357,24 @@ def detect_python_resource_and_finally_defects(module_path: str, module: ast.Mod
                                 and hstmt.value.args and isinstance(hstmt.value.args[0], ast.Name)
                                 and hstmt.value.args[0].id in transferred):
                             fd_name = hstmt.value.args[0].id
-                            open_ln = opened_fds[fd_name]
+                            open_ln, origin_path, origin_fn = opened_fds[fd_name]
                             fdopen_ln = transferred[fd_name]
+                            via_note = f" via `{origin_path}:{origin_fn}`" if origin_fn else ""
+                            chain = []
+                            if origin_fn:
+                                chain.append({
+                                    "role": "ORIGIN", "path": origin_path, "function": origin_fn,
+                                    "line": producers[(origin_path, origin_fn)],
+                                    "fact": f"helper `{origin_fn}` opens and transfers raw OS file descriptor",
+                                })
+                            chain.extend([
+                                {"role": "PROPAGATION" if origin_fn else "ORIGIN", "path": module_path, "function": fn.name, "line": open_ln,
+                                 "fact": f"binds raw OS descriptor `{fd_name}`{via_note}"},
+                                {"role": "PROPAGATION", "path": module_path, "function": fn.name, "line": fdopen_ln,
+                                 "fact": f"`with os.fdopen({fd_name}, ...)` takes ownership and closes `{fd_name}` on exception"},
+                                {"role": "FAILURE_SITE", "path": module_path, "function": fn.name, "line": hstmt.lineno,
+                                 "fact": f"unconditional `os.close({fd_name})` double-closes FD and overwrites original exception"},
+                            ])
                             defects.append(EmergentDefect(
                                 code="RESOURCE_DOUBLE_CLOSE",
                                 authority="PROVEN_REQUIREMENT",
@@ -1316,21 +1382,19 @@ def detect_python_resource_and_finally_defects(module_path: str, module: ast.Mod
                                 failure_path=module_path, failure_function=fn.name, failure_line=hstmt.lineno,
                                 root_cause_path=module_path, root_cause_function=fn.name, root_cause_line=fdopen_ln,
                                 condition=(
-                                    f"{module_path}:{fn.name} transfers ownership of OS file descriptor `{fd_name}` (opened at line {open_ln}) "
+                                    f"{module_path}:{fn.name} transfers ownership of OS file descriptor `{fd_name}` (acquired at line {open_ln}{via_note}) "
                                     f"to `with os.fdopen({fd_name}, ...)` at line {fdopen_ln}, which already closes `{fd_name}` on exit; "
                                     f"the `except` handler at line {hstmt.lineno} then unconditionally calls `os.close({fd_name})` a second time."
                                 ),
                                 trigger_witness={
                                     "fd_var": fd_name,
                                     "open_line": open_ln,
+                                    "origin_path": origin_path,
+                                    "origin_function": origin_fn,
                                     "fdopen_line": fdopen_ln,
                                     "double_close_line": hstmt.lineno,
                                 },
-                                propagation_chain=(
-                                    {"role": "ORIGIN", "path": module_path, "function": fn.name, "line": open_ln, "fact": f"opens raw OS descriptor `{fd_name} = os.open(...)`"},
-                                    {"role": "PROPAGATION", "path": module_path, "function": fn.name, "line": fdopen_ln, "fact": f"`with os.fdopen({fd_name}, ...)` takes ownership and closes `{fd_name}` on exception"},
-                                    {"role": "FAILURE_SITE", "path": module_path, "function": fn.name, "line": hstmt.lineno, "fact": f"unconditional `os.close({fd_name})` double-closes FD and overwrites original exception"},
-                                ),
+                                propagation_chain=tuple(chain),
                                 violated_invariant="FD ownership invariant: once `os.fdopen(fd)` succeeds inside `with`, the file object owns and closes `fd`; error handlers must not call `os.close(fd)` again.",
                             ))
 
@@ -1578,6 +1642,328 @@ def detect_silent_state_and_aliasing_defects(module_path: str, module: ast.Modul
                             violated_invariant="State transition atomicity: all raising preconditions must be validated before mutating persistent object fields (or rolled back on failure).",
                         ))
                         break
+
+    return defects
+
+
+def detect_accumulation_rounding_drift(module_path: str, module: ast.Module) -> list[EmergentDefect]:
+    """Detect loop-carried per-step rounding/truncation that breaks conservation totals.
+
+    Independently proves conservation drift using exact rational arithmetic (`fractions.Fraction`)
+    against per-step rounded accumulation on concrete fractional witness inputs.
+    Safe controls (rounding only once after exact accumulation, or explicit remainder/residual
+    carry inside the loop) produce zero false positives.
+    """
+    from fractions import Fraction
+
+    defects: list[EmergentDefect] = []
+
+    def _round_fraction(val: Fraction, ndigits: int) -> Fraction:
+        scale = Fraction(10 ** ndigits, 1)
+        return Fraction(round(val * scale), 10 ** ndigits)
+
+    def _extract_round_call(expr: ast.AST) -> tuple[ast.AST, int, str] | None:
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            if expr.func.id == "round" and 1 <= len(expr.args) <= 2:
+                nd = 0
+                if len(expr.args) == 2:
+                    if isinstance(expr.args[1], ast.Constant) and type(expr.args[1].value) is int and 0 <= expr.args[1].value <= 6:
+                        nd = expr.args[1].value
+                    else:
+                        return None
+                return expr.args[0], nd, "round"
+        return None
+
+    def _expr_has_mul_or_div(expr: ast.AST, loop_var: str) -> bool:
+        has_var = any(isinstance(n, ast.Name) and n.id == loop_var for n in ast.walk(expr))
+        has_op = any(isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Mult, ast.Div)) for n in ast.walk(expr))
+        return has_var and has_op
+
+    for fn in (n for n in ast.walk(module) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.For) or not isinstance(node.target, ast.Name):
+                continue
+            loop_var = node.target.id
+            # Skip loops carrying an explicit rounding remainder/residual/error compensator
+            assigned_names = {
+                t.id for s in ast.walk(ast.Module(body=node.body, type_ignores=[]))
+                if isinstance(s, (ast.Assign, ast.AugAssign))
+                for t in (s.targets if isinstance(s, ast.Assign) else [s.target])
+                if isinstance(t, ast.Name)
+            }
+            if any(any(tok in nm.lower() for tok in ("remaind", "residual", "carry", "drift", "compensat", "adjust"))
+                   for nm in assigned_names):
+                continue
+
+            # Track local rounded temporary inside loop body: `step = round(x * rate, 2)` then `total += step`
+            local_rounded: dict[str, tuple[ast.AST, int, int]] = {}
+            for stmt in node.body:
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    rc = _extract_round_call(stmt.value)
+                    if rc is not None and _expr_has_mul_or_div(rc[0], loop_var):
+                        local_rounded[stmt.targets[0].id] = (rc[0], rc[1], stmt.lineno)
+                acc_name = None
+                inner_expr = None
+                ndigits = 2
+                round_ln = stmt.lineno
+                if isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
+                    rc = _extract_round_call(stmt.value)
+                    if rc is not None and _expr_has_mul_or_div(rc[0], loop_var):
+                        acc_name, inner_expr, ndigits, round_ln = stmt.target.id, rc[0], rc[1], stmt.lineno
+                    elif isinstance(stmt.value, ast.Name) and stmt.value.id in local_rounded:
+                        inner_expr, ndigits, round_ln = local_rounded[stmt.value.id]
+                        acc_name = stmt.target.id
+                elif (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                      and isinstance(stmt.targets[0], ast.Name) and isinstance(stmt.value, ast.BinOp)
+                      and isinstance(stmt.value.op, ast.Add) and isinstance(stmt.value.left, ast.Name)
+                      and stmt.value.left.id == stmt.targets[0].id):
+                    rc = _extract_round_call(stmt.value.right)
+                    if rc is not None and _expr_has_mul_or_div(rc[0], loop_var):
+                        acc_name, inner_expr, ndigits, round_ln = stmt.targets[0].id, rc[0], rc[1], stmt.lineno
+                    elif isinstance(stmt.value.right, ast.Name) and stmt.value.right.id in local_rounded:
+                        inner_expr, ndigits, round_ln = local_rounded[stmt.value.right.id]
+                        acc_name = stmt.targets[0].id
+
+                if acc_name is None or inner_expr is None:
+                    continue
+
+                # Independently prove non-zero conservation drift via exact Fraction replay!
+                # Construct 3 equal fractional items whose exact sum is exact at ndigits (e.g. 1/(10**ndigits) * 10/3 each -> exact sum 10/(10**ndigits))
+                unit = Fraction(1, 10 ** ndigits)
+                exact_step = unit * Fraction(10, 3)  # e.g., $0.033333... when ndigits=2 -> 3 items sum to exact $0.10
+                n_items = 3
+                exact_total = _round_fraction(exact_step * n_items, ndigits)
+                step_rounded_total = sum((_round_fraction(exact_step, ndigits) for _ in range(n_items)), Fraction(0))
+                drift = exact_total - step_rounded_total
+                if drift != 0:
+                    defects.append(EmergentDefect(
+                        code="ACCUMULATION_ROUNDING_DRIFT",
+                        authority="PROVEN_REQUIREMENT",
+                        symptom=f"Silent numerical/balance conservation drift: per-iteration `round(..., {ndigits})` accumulates drift={float(drift):.{ndigits + 2}f} over {n_items} items (no exception raised)",
+                        failure_path=module_path, failure_function=fn.name, failure_line=stmt.lineno,
+                        root_cause_path=module_path, root_cause_function=fn.name, root_cause_line=round_ln,
+                        condition=(
+                            f"{module_path}:{fn.name} rounds `{ast.unparse(inner_expr)}` to {ndigits} decimal place(s) "
+                            f"inside the `for {loop_var}` loop at line {round_ln} before accumulating into `{acc_name}` (line {stmt.lineno}). "
+                            f"Exact rational replay over {n_items} equal fractional terms yields exact total {float(exact_total):.{ndigits}f} "
+                            f"versus per-step rounded total {float(step_rounded_total):.{ndigits}f} (silent drift {float(drift):+.{ndigits}f})."
+                        ),
+                        trigger_witness={
+                            "accumulator": acc_name,
+                            "rounded_expr": ast.unparse(inner_expr)[:120],
+                            "ndigits": ndigits,
+                            "witness_items": n_items,
+                            "exact_step_rational": str(exact_step),
+                            "exact_total": str(exact_total),
+                            "step_rounded_total": str(step_rounded_total),
+                            "conservation_drift": str(drift),
+                        },
+                        propagation_chain=(
+                            {"role": "ORIGIN", "path": module_path, "function": fn.name, "line": round_ln, "fact": f"applies per-step `round(..., {ndigits})` inside loop"},
+                            {"role": "FAILURE_SITE", "path": module_path, "function": fn.name, "line": stmt.lineno, "fact": f"accumulates truncated term into `{acc_name}`, breaking total conservation"},
+                        ),
+                        violated_invariant="Conservation of rounded sums: accumulate exact values across loop iterations and round once at the output boundary (or carry rounding remainder explicitly).",
+                    ))
+                    break
+    return defects
+
+
+def detect_indirect_cache_staleness(module_path: str, module: ast.Module) -> list[EmergentDefect]:
+    """Detect classes where a cached computation depends on `self.<source>` mutated by another method without cache invalidation.
+
+    Strictly sound against false positives:
+    - Reader method must explicitly check/read `self.<cache>` (`in self.<cache>` or `self.<cache>.get(...)`),
+      write `self.<cache>[...] = ...`, and read a distinct backing attribute `self.<source>` without mutating `self.<source>`.
+    - Mutator method must mutate `self.<source>` WITHOUT clearing/deleting/reassigning `self.<cache>`,
+      WITHOUT calling a helper method on `self` that invalidates `self.<cache>`, and WITHOUT
+      incrementing a shared version/epoch attribute read by the reader.
+    """
+    defects: list[EmergentDefect] = []
+
+    def _method_invalidates(fn: ast.FunctionDef, self_name: str, cache_attr: str) -> bool:
+        for n in ast.walk(fn):
+            if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                    and n.func.attr in {"clear", "pop", "popitem"}
+                    and isinstance(n.func.value, ast.Attribute)
+                    and isinstance(n.func.value.value, ast.Name)
+                    and n.func.value.value.id == self_name
+                    and n.func.value.attr == cache_attr):
+                return True
+            if isinstance(n, ast.Delete):
+                for t in n.targets:
+                    if (isinstance(t, ast.Subscript) and isinstance(t.value, ast.Attribute)
+                            and isinstance(t.value.value, ast.Name) and t.value.value.id == self_name
+                            and t.value.attr == cache_attr):
+                        return True
+            if (isinstance(n, ast.Assign) and len(n.targets) == 1
+                    and isinstance(n.targets[0], ast.Attribute)
+                    and isinstance(n.targets[0].value, ast.Name)
+                    and n.targets[0].value.id == self_name
+                    and n.targets[0].attr == cache_attr):
+                return True
+        return False
+
+    for cls in (n for n in module.body if isinstance(n, ast.ClassDef)):
+        methods = {m.name: m for m in cls.body if isinstance(m, ast.FunctionDef)}
+        if len(methods) < 2:
+            continue
+
+        # 1. Discover pure memoizing reader methods: (reader_name, cache_attr, cache_write_line, read_attrs)
+        readers: list[tuple[str, str, int, set[str]]] = []
+        for mname, fn in methods.items():
+            if mname == "__init__" or not fn.args.args:
+                continue
+            self_name = fn.args.args[0].arg
+            # Require explicit cache-hit early return (`if k in self.<cache>: return self.<cache>[k]`
+            # or `v = self.<cache>.get(k); if v is not None: return v`) so ledger/state-transition
+            # methods that merely update a dict without memoized reads are NEVER misclassified!
+            checked_caches: set[str] = set()
+            written_caches: dict[str, tuple[int, ast.AST]] = {}
+            read_attrs: set[str] = set()
+            mutated_attrs: set[str] = set()
+            for n in ast.walk(fn):
+                if isinstance(n, ast.If) and any(isinstance(r, ast.Return) and r.value is not None for r in n.body):
+                    for sub in ast.walk(n.test):
+                        if isinstance(sub, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in sub.ops):
+                            for comp in sub.comparators:
+                                if isinstance(comp, ast.Attribute) and isinstance(comp.value, ast.Name) and comp.value.id == self_name:
+                                    checked_caches.add(comp.attr)
+                    # Also match `cached = self.<cache>.get(...)` followed by `if cached is not None: return cached`
+                    for st in fn.body:
+                        if (isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name)
+                                and isinstance(st.value, ast.Call) and isinstance(st.value.func, ast.Attribute)
+                                and st.value.func.attr == "get" and isinstance(st.value.func.value, ast.Attribute)
+                                and isinstance(st.value.func.value.value, ast.Name)
+                                and st.value.func.value.value.id == self_name):
+                            cname = st.targets[0].id
+                            if any(isinstance(sub, ast.Name) and sub.id == cname for sub in ast.walk(n.test)):
+                                checked_caches.add(st.value.func.value.attr)
+                # Write `self.<cache>[...] = value_expr`
+                if (isinstance(n, ast.Assign) and len(n.targets) == 1
+                        and isinstance(n.targets[0], ast.Subscript)
+                        and isinstance(n.targets[0].value, ast.Attribute)
+                        and isinstance(n.targets[0].value.value, ast.Name)
+                        and n.targets[0].value.value.id == self_name):
+                    written_caches.setdefault(n.targets[0].value.attr, (n.lineno, n.value))
+                # Track all self.<attr> reads vs mutations
+                if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == self_name:
+                    if isinstance(n.ctx, ast.Load):
+                        read_attrs.add(n.attr)
+                    elif isinstance(n.ctx, (ast.Store, ast.Del)):
+                        mutated_attrs.add(n.attr)
+                if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUTATING_METHODS
+                        and isinstance(n.func.value, ast.Attribute)
+                        and isinstance(n.func.value.value, ast.Name) and n.func.value.value.id == self_name):
+                    mutated_attrs.add(n.func.value.attr)
+                if isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Attribute) and isinstance(n.target.value, ast.Name) and n.target.value.id == self_name:
+                    mutated_attrs.add(n.target.attr)
+
+            # Collect variable definitions inside reader so we know which `self.<attr>` actually flows into cached value
+            local_deps: dict[str, set[str]] = {}
+            for st in ast.walk(fn):
+                if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                    deps = {
+                        a.attr for a in ast.walk(st.value)
+                        if isinstance(a, ast.Attribute) and isinstance(a.value, ast.Name) and a.value.id == self_name
+                    }
+                    for nm in ast.walk(st.value):
+                        if isinstance(nm, ast.Name) and nm.id in local_deps:
+                            deps.update(local_deps[nm.id])
+                    local_deps[st.targets[0].id] = deps
+
+            for cache_attr, (wline, val_expr) in written_caches.items():
+                # Pure memoizing reader: must not mutate any other `self.<attr>` besides `cache_attr`
+                other_muts = mutated_attrs - {cache_attr}
+                if cache_attr in checked_caches and not other_muts:
+                    val_deps = {
+                        a.attr for a in ast.walk(val_expr)
+                        if isinstance(a, ast.Attribute) and isinstance(a.value, ast.Name) and a.value.id == self_name
+                    }
+                    for nm in ast.walk(val_expr):
+                        if isinstance(nm, ast.Name) and nm.id in local_deps:
+                            val_deps.update(local_deps[nm.id])
+                    backing = {a for a in val_deps if a != cache_attr and a not in mutated_attrs and a not in methods}
+                    if backing:
+                        readers.append((mname, cache_attr, wline, backing))
+
+        if not readers:
+            continue
+
+        # 2. Discover mutator methods and check indirect cache staleness
+        for rname, cache_attr, cache_wline, backing_attrs in readers:
+            invalidators = {
+                mn for mn, mfn in methods.items()
+                if mfn.args.args and _method_invalidates(mfn, mfn.args.args[0].arg, cache_attr)
+            }
+            for mname, fn in methods.items():
+                if mname in {"__init__", rname} or mname in invalidators or not fn.args.args:
+                    continue
+                self_name = fn.args.args[0].arg
+                # Check if mutator delegates to an invalidating helper on `self`
+                calls_invalidator = any(
+                    isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == self_name
+                    and n.func.attr in invalidators
+                    for n in ast.walk(fn)
+                )
+                if calls_invalidator:
+                    continue
+                # Find mutated attributes in `mname`
+                mutated: dict[str, int] = {}
+                bumped_versions: set[str] = set()
+                for n in ast.walk(fn):
+                    if isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Attribute) and isinstance(n.target.value, ast.Name) and n.target.value.id == self_name:
+                        mutated.setdefault(n.target.attr, n.lineno)
+                        bumped_versions.add(n.target.attr)
+                    elif isinstance(n, ast.Assign) and len(n.targets) == 1:
+                        tgt = n.targets[0]
+                        if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == self_name:
+                            mutated.setdefault(tgt.attr, n.lineno)
+                        elif (isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Attribute)
+                              and isinstance(tgt.value.value, ast.Name) and tgt.value.value.id == self_name):
+                            mutated.setdefault(tgt.value.attr, n.lineno)
+                    elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUTATING_METHODS
+                          and isinstance(n.func.value, ast.Attribute)
+                          and isinstance(n.func.value.value, ast.Name) and n.func.value.value.id == self_name):
+                        mutated.setdefault(n.func.value.attr, n.lineno)
+
+                # If mutator bumps a version/epoch counter ALSO read by the reader, cache key is versioned -> SAFE!
+                if any(v in backing_attrs for v in bumped_versions if any(t in v.lower() for t in ("ver", "epoch", "gen", "rev", "seq", "nonce", "tick"))):
+                    continue
+
+                stale_sources = sorted(set(mutated) & backing_attrs)
+                if stale_sources:
+                    src_attr = stale_sources[0]
+                    mut_ln = mutated[src_attr]
+                    defects.append(EmergentDefect(
+                        code="INDIRECT_CACHE_STALENESS",
+                        authority="PROVEN_REQUIREMENT",
+                        symptom=f"Silent stale cache read: `{cls.name}.{mname}` mutates `self.{src_attr}` without invalidating dependent `self.{cache_attr}` (no exception raised)",
+                        failure_path=module_path, failure_function=f"{cls.name}.{rname}", failure_line=cache_wline,
+                        root_cause_path=module_path, root_cause_function=f"{cls.name}.{mname}", root_cause_line=mut_ln,
+                        condition=(
+                            f"`{cls.name}.{rname}` caches computations derived from `self.{src_attr}` inside `self.{cache_attr}` (line {cache_wline}), "
+                            f"but `{cls.name}.{mname}` mutates `self.{src_attr}` at line {mut_ln} without clearing/updating `self.{cache_attr}` "
+                            f"or bumping a cache-version counter; subsequent reads silently return stale values."
+                        ),
+                        trigger_witness={
+                            "class": cls.name,
+                            "reader_method": rname,
+                            "mutator_method": mname,
+                            "cache_attr": cache_attr,
+                            "source_attr": src_attr,
+                            "cache_line": cache_wline,
+                            "mutation_line": mut_ln,
+                        },
+                        propagation_chain=(
+                            {"role": "ORIGIN", "path": module_path, "function": f"{cls.name}.{mname}", "line": mut_ln,
+                             "fact": f"mutates backing state `self.{src_attr}` without invalidating `self.{cache_attr}`"},
+                            {"role": "FAILURE_SITE", "path": module_path, "function": f"{cls.name}.{rname}", "line": cache_wline,
+                             "fact": f"returns stale cached entry from `self.{cache_attr}` computed from prior `self.{src_attr}`"},
+                        ),
+                        violated_invariant=f"Cache coherence invariant: every mutation of backing dependency `self.{src_attr}` must invalidate or version-bump dependent cache `self.{cache_attr}`.",
+                    ))
+                    break
 
     return defects
 

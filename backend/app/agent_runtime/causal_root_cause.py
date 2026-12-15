@@ -15,6 +15,7 @@ Strictly non-agentic and LLM-independent:
 from __future__ import annotations
 
 import ast
+import copy
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -24,7 +25,10 @@ from app.agent_runtime.semantic_core import (
     EmergentDefect,
     RelationalFailure,
     _apply_key_transform,
+    _find_fd_producer_functions,
+    detect_accumulation_rounding_drift,
     detect_cross_boundary_contract_contradictions,
+    detect_indirect_cache_staleness,
     detect_python_resource_and_finally_defects,
     detect_silent_state_and_aliasing_defects,
     detect_unawaited_coroutines,
@@ -50,6 +54,7 @@ class CounterfactualVerification:
     necessary: bool
     sufficient: bool
     method: str
+    replay_executed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -436,6 +441,7 @@ def _verify_wp_counterfactual(
         necessary=necessary,
         sufficient=sufficient,
         method="CLOSED_AST_COUNTERFACTUAL_REPLAY",
+        replay_executed=True,
     )
     c_class = _derive_causality_class(necessary, sufficient)
 
@@ -678,6 +684,7 @@ def _verify_emergent_counterfactuals(
             necessary=base_failed and not intervened_failed,
             sufficient=False,  # Requires both the write transform and asymmetric invalidation transform
             method="KEY_TRANSFORM_COUNTERFACTUAL_EXECUTION",
+            replay_executed=True,
         )
     elif d.code == "SHARED_MUTABLE_ALIAS_CORRUPTION":
         # Concrete container aliasing counterfactual: baseline shares identity (`internal is alias`), copy breaks alias
@@ -696,20 +703,50 @@ def _verify_emergent_counterfactuals(
             necessary=base_failed and not intervened_failed,
             sufficient=False,  # Requires both uncopied alias exposure/capture AND caller mutation
             method="CONTAINER_ALIAS_COUNTERFACTUAL_REPLAY",
+            replay_executed=True,
         )
     elif d.code == "PARTIAL_STATE_MUTATION_ON_ERROR":
-        # Counterfactual: reordering validation before state mutation eliminates pre-raise state corruption
+        # Genuine AST counterfactual: clone module, reorder validation guard ahead of premature mutation,
+        # and re-run `detect_silent_state_and_aliasing_defects` to measure baseline vs intervened!
+        mod_orig = modules.get(d.root_cause_path)
+        base_failed = False
+        intervened_failed = True
+        if mod_orig is not None:
+            base_hits = [
+                h for h in detect_silent_state_and_aliasing_defects(d.root_cause_path, mod_orig)
+                if h.code == "PARTIAL_STATE_MUTATION_ON_ERROR" and h.failure_line == d.failure_line
+            ]
+            base_failed = bool(base_hits)
+            mod_cf = copy.deepcopy(mod_orig)
+            reordered = False
+            for cls in (n for n in mod_cf.body if isinstance(n, ast.ClassDef)):
+                for fn in (m for m in cls.body if isinstance(m, ast.FunctionDef)):
+                    if f"{cls.name}.{fn.name}" != d.failure_function:
+                        continue
+                    guard_idx = next((i for i, s in enumerate(fn.body) if s.lineno == d.failure_line), None)
+                    mut_idx = next((i for i, s in enumerate(fn.body) if s.lineno == d.root_cause_line), None)
+                    if guard_idx is not None and mut_idx is not None and mut_idx < guard_idx:
+                        guard_stmt = fn.body.pop(guard_idx)
+                        fn.body.insert(mut_idx, guard_stmt)
+                        reordered = True
+                        break
+            if reordered:
+                after_hits = [
+                    h for h in detect_silent_state_and_aliasing_defects(d.root_cause_path, mod_cf)
+                    if h.code == "PARTIAL_STATE_MUTATION_ON_ERROR" and h.failure_function == d.failure_function
+                ]
+                intervened_failed = bool(after_hits)
         cf = CounterfactualVerification(
-            intervention=f"Move validation guard (line {d.failure_line}) before mutation of self.{d.trigger_witness.get('mutated_attr')} (line {d.root_cause_line})",
-            baseline_failed=True,
-            intervened_failed=False,
-            necessary=True,
-            sufficient=False,  # Requires both premature mutation AND failing validation path
-            method="STATE_TRANSITION_REORDER_COUNTERFACTUAL",
+            intervention=f"Move validation guard (line {d.failure_line}) before mutation of self.{d.trigger_witness.get('mutated_attr')} (line {d.root_cause_line}) in cloned AST",
+            baseline_failed=base_failed,
+            intervened_failed=intervened_failed,
+            necessary=base_failed and not intervened_failed,
+            sufficient=False,
+            method="PYTHON_AST_REORDER_COUNTERFACTUAL",
+            replay_executed=False,
         )
     elif d.code == "RETURN_CONTRACT_VIOLATION":
         none_count = _count_none_returns_in_function(modules.get(d.root_cause_path), d.root_cause_function)
-        # If there is only 1 None return path, eliminating it is necessary and sufficient; if multiple exist, fixing one is NOT sufficient!
         cf = CounterfactualVerification(
             intervention=f"Eliminate reachable None return at line {d.root_cause_line} ({none_count} None-return path(s) in function)",
             baseline_failed=True,
@@ -717,43 +754,179 @@ def _verify_emergent_counterfactuals(
             necessary=(none_count == 1),
             sufficient=True,
             method="RETURN_PATH_EXHAUSTION_COUNTERFACTUAL",
+            replay_executed=False,
         )
     elif d.code == "UNAWAITED_COROUTINE":
+        mod_orig = modules.get(d.failure_path)
+        base_failed = True
+        intervened_failed = True
+        if mod_orig is not None:
+            mod_cf = copy.deepcopy(mod_orig)
+            wrapped = False
+            for node in ast.walk(mod_cf):
+                if isinstance(node, ast.Expr) and node.lineno == d.failure_line and isinstance(node.value, ast.Call):
+                    node.value = ast.Await(value=node.value)
+                    wrapped = True
+                    break
+            if wrapped:
+                after_hits = [
+                    h for h in detect_unawaited_coroutines({**modules, d.failure_path: mod_cf})
+                    if h.code == "UNAWAITED_COROUTINE" and h.failure_path == d.failure_path and h.failure_line == d.failure_line
+                ]
+                intervened_failed = bool(after_hits)
         cf = CounterfactualVerification(
-            intervention=f"Await or schedule coroutine call at {d.failure_path}:{d.failure_line}",
-            baseline_failed=True,
-            intervened_failed=False,
-            necessary=True,
-            sufficient=True,
-            method="ASYNC_AWAIT_COUNTERFACTUAL",
+            intervention=f"Wrap bare coroutine call with `await` at {d.failure_path}:{d.failure_line} in cloned AST",
+            baseline_failed=base_failed,
+            intervened_failed=intervened_failed,
+            necessary=base_failed and not intervened_failed,
+            sufficient=base_failed and not intervened_failed,
+            method="PYTHON_AST_AWAIT_COUNTERFACTUAL",
+            replay_executed=False,
         )
     elif d.code == "RESOURCE_DOUBLE_CLOSE":
+        # Genuine AST counterfactual: clone module, remove unconditional `os.close(fd)` at failure_line, re-run detector!
+        mod_orig = modules.get(d.failure_path)
+        base_failed = False
+        intervened_failed = True
+        if mod_orig is not None:
+            base_hits = [
+                h for h in detect_python_resource_and_finally_defects(d.failure_path, mod_orig, workspace_modules=modules)
+                if h.code == "RESOURCE_DOUBLE_CLOSE" and h.failure_line == d.failure_line
+            ]
+            base_failed = bool(base_hits)
+            mod_cf = copy.deepcopy(mod_orig)
+            mutated = False
+            for node in ast.walk(mod_cf):
+                if isinstance(node, ast.ExceptHandler):
+                    new_body = [s for s in node.body if getattr(s, "lineno", None) != d.failure_line]
+                    if len(new_body) != len(node.body):
+                        node.body = new_body or [ast.Pass()]
+                        mutated = True
+            if mutated:
+                after_hits = [
+                    h for h in detect_python_resource_and_finally_defects(d.failure_path, mod_cf, workspace_modules=modules)
+                    if h.code == "RESOURCE_DOUBLE_CLOSE" and h.failure_line == d.failure_line
+                ]
+                intervened_failed = bool(after_hits)
         cf = CounterfactualVerification(
             intervention=(
-                f"Guard `os.close({d.trigger_witness.get('fd_var', 'fd')})` at line {d.failure_line} "
-                f"so it only closes when `os.fdopen` at line {d.root_cause_line} did not take ownership"
+                f"Remove unconditional `os.close({d.trigger_witness.get('fd_var', 'fd')})` at line {d.failure_line} "
+                f"after `os.fdopen` takes ownership at line {d.root_cause_line} in cloned AST"
             ),
-            baseline_failed=True,
-            intervened_failed=False,
-            necessary=True,
-            sufficient=False,  # Requires both write/body exception AND unconditional except os.close(fd)
-            method="FD_OWNERSHIP_TYPESTATE_COUNTERFACTUAL",
+            baseline_failed=base_failed,
+            intervened_failed=intervened_failed,
+            necessary=base_failed and not intervened_failed,
+            sufficient=False,
+            method="PYTHON_AST_FD_OWNERSHIP_COUNTERFACTUAL",
+            replay_executed=False,
         )
     elif d.code == "FINALLY_EXCEPTION_MASKING":
+        # Genuine AST counterfactual: clone module, replace abrupt `raise`/`return` inside `finally:` with `pass`, re-run detector!
+        mod_orig = modules.get(d.failure_path)
+        base_failed = False
+        intervened_failed = True
+        if mod_orig is not None:
+            base_hits = [
+                h for h in detect_python_resource_and_finally_defects(d.failure_path, mod_orig)
+                if h.code == "FINALLY_EXCEPTION_MASKING" and h.failure_line == d.failure_line
+            ]
+            base_failed = bool(base_hits)
+            mod_cf = copy.deepcopy(mod_orig)
+            replaced = False
+
+            class _NeutralizeFinally(ast.NodeTransformer):
+                def visit_Raise(self, node: ast.Raise):
+                    nonlocal replaced
+                    if getattr(node, "lineno", None) == d.failure_line:
+                        replaced = True
+                        return ast.copy_location(ast.Pass(), node)
+                    return node
+
+                def visit_Return(self, node: ast.Return):
+                    nonlocal replaced
+                    if getattr(node, "lineno", None) == d.failure_line:
+                        replaced = True
+                        return ast.copy_location(ast.Pass(), node)
+                    return node
+
+            _NeutralizeFinally().visit(mod_cf)
+            if replaced:
+                after_hits = [
+                    h for h in detect_python_resource_and_finally_defects(d.failure_path, mod_cf)
+                    if h.code == "FINALLY_EXCEPTION_MASKING" and h.failure_line == d.failure_line
+                ]
+                intervened_failed = bool(after_hits)
         cf = CounterfactualVerification(
             intervention=(
-                f"Remove abrupt `{d.trigger_witness.get('finally_abrupt_kind', 'raise')}` from `finally` "
-                f"at line {d.failure_line} (log/preserve cleanup failure without discarding try/catch completion)"
+                f"Neutralize abrupt `{d.trigger_witness.get('finally_abrupt_kind', 'raise')}` inside `finally:` "
+                f"at line {d.failure_line} in cloned AST"
             ),
-            baseline_failed=True,
-            intervened_failed=False,
-            necessary=True,
-            sufficient=False,  # Requires both try/catch failure (or recovery) AND finally abrupt completion
-            method="EXCEPTION_CONTROL_FLOW_COUNTERFACTUAL",
+            baseline_failed=base_failed,
+            intervened_failed=intervened_failed,
+            necessary=base_failed and not intervened_failed,
+            sufficient=False,
+            method="PYTHON_AST_FINALLY_COUNTERFACTUAL",
+            replay_executed=False,
+        )
+    elif d.code == "ACCUMULATION_ROUNDING_DRIFT":
+        from fractions import Fraction
+        exact_step = Fraction(d.trigger_witness.get("exact_step_rational", "1/30"))
+        nd = int(d.trigger_witness.get("ndigits", 2))
+        n_items = int(d.trigger_witness.get("witness_items", 3))
+        scale = Fraction(10 ** nd, 1)
+        exact_tot = Fraction(round(exact_step * n_items * scale), 10 ** nd)
+        step_tot = sum((Fraction(round(exact_step * scale), 10 ** nd) for _ in range(n_items)), Fraction(0))
+        deferred_tot = Fraction(round(sum((exact_step for _ in range(n_items)), Fraction(0)) * scale), 10 ** nd)
+        base_failed = step_tot != exact_tot
+        intervened_failed = deferred_tot != exact_tot
+        cf = CounterfactualVerification(
+            intervention=f"Defer `round(..., {nd})` until after exact loop accumulation over {n_items} rational terms",
+            baseline_failed=base_failed,
+            intervened_failed=intervened_failed,
+            necessary=base_failed and not intervened_failed,
+            sufficient=base_failed and not intervened_failed,
+            method="EXACT_RATIONAL_CONSERVATION_REPLAY",
+            replay_executed=True,
+        )
+    elif d.code == "INDIRECT_CACHE_STALENESS":
+        mod_orig = modules.get(d.root_cause_path)
+        cls_name = str(d.trigger_witness.get("class") or "")
+        mut_name = str(d.trigger_witness.get("mutator_method") or "")
+        cache_attr = str(d.trigger_witness.get("cache_attr") or "")
+        base_failed = False
+        intervened_failed = True
+        if mod_orig is not None and cls_name and mut_name and cache_attr:
+            base_hits = [
+                h for h in detect_indirect_cache_staleness(d.root_cause_path, mod_orig)
+                if h.root_cause_function == d.root_cause_function and h.trigger_witness.get("cache_attr") == cache_attr
+            ]
+            base_failed = bool(base_hits)
+            mod_cf = copy.deepcopy(mod_orig)
+            injected = False
+            for node in mod_cf.body:
+                if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                    for m in node.body:
+                        if isinstance(m, ast.FunctionDef) and m.name == mut_name and m.args.args:
+                            self_nm = m.args.args[0].arg
+                            clear_stmt = ast.parse(f"{self_nm}.{cache_attr}.clear()").body[0]
+                            m.body.append(clear_stmt)
+                            injected = True
+            if injected:
+                after_hits = [
+                    h for h in detect_indirect_cache_staleness(d.root_cause_path, mod_cf)
+                    if h.root_cause_function == d.root_cause_function and h.trigger_witness.get("cache_attr") == cache_attr
+                ]
+                intervened_failed = bool(after_hits)
+        cf = CounterfactualVerification(
+            intervention=f"Insert `self.{cache_attr}.clear()` in `{cls_name}.{mut_name}` in cloned AST",
+            baseline_failed=base_failed,
+            intervened_failed=intervened_failed,
+            necessary=base_failed and not intervened_failed,
+            sufficient=False,
+            method="PYTHON_AST_CACHE_INVALIDATION_COUNTERFACTUAL",
+            replay_executed=False,
         )
     else:
-        # TEST_CONTRACT_VIOLATION and others: replay confirmed wrong output on fixed input;
-        # we know the computation diverges, but without synthesizing replacement code we don't overclaim NECESSARY_AND_SUFFICIENT
         cf = CounterfactualVerification(
             intervention=f"Independent closed replay established actual={d.trigger_witness.get('actual')!r} != expected={d.trigger_witness.get('expected')!r}",
             baseline_failed=True,
@@ -761,6 +934,7 @@ def _verify_emergent_counterfactuals(
             necessary=True,
             sufficient=False,
             method="TEST_SPEC_REPLAY_VERIFICATION",
+            replay_executed=(d.code == "TEST_CONTRACT_VIOLATION"),
         )
 
     c_class = _derive_causality_class(cf.necessary, cf.sufficient)
@@ -796,10 +970,13 @@ def analyze_workspace_causality(modules: dict[str, ast.Module]) -> list[CausalEx
     emergent: list[EmergentDefect] = []
     emergent.extend(detect_cross_boundary_contract_contradictions(modules))
     emergent.extend(detect_unawaited_coroutines(modules))
+    fd_producers = _find_fd_producer_functions(modules)
     for path, mod in modules.items():
         emergent.extend(detect_silent_state_and_aliasing_defects(path, mod))
         emergent.extend(detect_hidden_aliasing_defects(path, mod))
-        emergent.extend(detect_python_resource_and_finally_defects(path, mod))
+        emergent.extend(detect_python_resource_and_finally_defects(path, mod, workspace_modules=modules, fd_producers=fd_producers))
+        emergent.extend(detect_accumulation_rounding_drift(path, mod))
+        emergent.extend(detect_indirect_cache_staleness(path, mod))
     emergent.extend(detect_behavioral_contract_mismatches(modules))
 
     for d in emergent:

@@ -15,6 +15,7 @@ explains what must be established rather than inventing a fix.
 
 from __future__ import annotations
 
+import ast
 import difflib
 import hashlib
 from dataclasses import asdict, dataclass, field
@@ -22,6 +23,7 @@ from typing import Any, Literal
 
 from app.agent_runtime.deepresolve_contracts import attested_contract_analysis
 from app.agent_runtime.deepresolve_invariants import discover_invariant_defects
+from app.agent_runtime.semantic_core import detect_python_resource_and_finally_defects
 from app.graph.schemas import EdgeKind
 from app.services.causal_investigation import SourceReference
 
@@ -264,6 +266,34 @@ _MINIMAL_OBLIGATIONS: dict[str, dict[str, Any]] = {
             "Trigger an exception inside the async body and assert the returned Promise rejects cleanly without hanging or emitting an unhandled rejection.",
         ],
     },
+    "CROSS_LANGUAGE_MISSING_REQUIRED_FIELD": {
+        "invariant": "Cross-service HTTP request payloads must supply every required field declared by the receiving service's Pydantic/API schema.",
+        "minimal_change": "Align the cross-language API contract: either include the missing required field(s) in the JS/TS caller payload or make the field optional with an explicit default in the backend schema.",
+        "verification": [
+            "Run an integration contract test sending the JS/TS client payload against the FastAPI/Pydantic endpoint and assert HTTP 200 instead of HTTP 422.",
+        ],
+    },
+    "CROSS_LANGUAGE_NULLABILITY_VIOLATION": {
+        "invariant": "Non-nullable fields declared by a receiving API schema must not receive explicit `null` or `undefined` values from cross-service callers.",
+        "minimal_change": "Either supply a valid non-null value in the JS/TS caller payload or widen the backend schema field to `Optional[...]` with safe null handling.",
+        "verification": [
+            "Send the boundary payload against the backend endpoint validator and assert schema validation succeeds without TypeError/422.",
+        ],
+    },
+    "ACCUMULATION_ROUNDING_DRIFT": {
+        "invariant": "Iterative financial/numeric accumulations must conserve totals without compounding per-iteration rounding truncation across elements.",
+        "minimal_change": "Accumulate exact/unrounded (or integer minor-unit / Decimal) values inside the loop and round only once at the final output boundary (or track and allocate the rounding remainder explicitly).",
+        "verification": [
+            "Test the recorded concrete witness inputs comparing iterative totals against exact rational arithmetic and assert zero conservation drift.",
+        ],
+    },
+    "INDIRECT_CACHE_STALENESS": {
+        "invariant": "Any method mutating backing state consumed by a cached computation must invalidate or version-bump the dependent cache.",
+        "minimal_change": "Invalidate the dependent cache (or increment a cache-version token checked on reads) inside the mutating method whenever the backing state changes.",
+        "verification": [
+            "Populate the cache via the reader, invoke the mutating method on the backing attribute, re-read the cached value, and assert the updated state is returned.",
+        ],
+    },
 }
 
 
@@ -356,6 +386,17 @@ def build_minimal_remediation(
     }
     when = _extract_trigger_when(witness)
     obligation = _MINIMAL_OBLIGATIONS.get(code)
+    # Specialize OUTPUT_CONTRACT_VIOLATION when certificate specifies range reduction
+    cert = witness.get("certificate") if isinstance(witness, dict) and isinstance(witness.get("certificate"), dict) else {}
+    contract_kind = (cert.get("contract") or {}).get("kind") if isinstance(cert.get("contract"), dict) else None
+    if code == "OUTPUT_CONTRACT_VIOLATION" and contract_kind == "DOCUMENTED_RANGE_REDUCTION":
+        obligation = {
+            "invariant": "Every point update must preserve the documented associative range reduction over all affected ancestor nodes.",
+            "minimal_change": "Update parent/aggregate cells strictly from both current children (rather than monotonic max/min with stale values) so value decreases propagate accurately.",
+            "verification": [
+                "Compare full and partial subrange queries against a plain reference array after every point update, including when a stored value decreases.",
+            ],
+        }
 
     if state != "VERIFIED_STATIC_DEFECT" or obligation is None:
         reasons = []
@@ -363,21 +404,33 @@ def build_minimal_remediation(
             reasons.append(f"Finding state is {state}, not VERIFIED_STATIC_DEFECT; external caller contracts or unmodeled runtime state remain unverified.")
         if obligation is None:
             reasons.append(f"No verified minimal correction obligation is registered for defect code {code!r}.")
+        what_payload: dict[str, Any] = {
+            "scope_kind": "INVESTIGATION_REQUIRED",
+            "target_lines": causal_slice,
+            "guidance": (
+                f"Unverified candidate scope (do not apply a speculative rewrite): {obligation['minimal_change']}"
+                if obligation is not None else
+                "Do not apply a speculative rewrite. First establish whether the reported condition is reachable under valid caller contracts."
+            ),
+        }
+        if obligation is not None:
+            what_payload["invariant_to_restore"] = obligation["invariant"]
+        verify_steps = (
+            list(obligation["verification"])
+            if obligation is not None else
+            [
+                f"Inspect lines {causal_slice} in {path} and check caller invariants across {len(affected)} recorded dependent edge(s).",
+                "Add a targeted unit test reproducing the recorded witness before editing production logic.",
+            ]
+        )
         return MinimalRemediationBrief(
             status="UNCERTAIN_REMEDIATION_SCOPE",
             defect_code=code,
             why=condition,
             where=where,
             when=when,
-            what={
-                "scope_kind": "INVESTIGATION_REQUIRED",
-                "target_lines": causal_slice,
-                "guidance": "Do not apply a speculative rewrite. First establish whether the reported condition is reachable under valid caller contracts.",
-            },
-            how_to_verify=[
-                f"Inspect lines {causal_slice} in {path} and check caller invariants across {len(affected)} recorded dependent edge(s).",
-                "Add a targeted unit test reproducing the recorded witness before editing production logic.",
-            ],
+            what=what_payload,
+            how_to_verify=verify_steps,
             affected_dependencies=affected,
             uncertainty_reasons=reasons,
         )
@@ -405,6 +458,35 @@ def build_minimal_remediation(
     )
 
 
+_CONTRACT_FAMILY_CODES = frozenset({
+    "ZERO_DIVISOR",
+    "NEGATIVE_FORMAT_PRECISION",
+    "LARGE_INTEGER_ROUNDING",
+    "NEGATIVE_TIMEDELTA_NORMALIZATION",
+    "DEPENDENT_STREAM_FINALIZATION_ORDER",
+    "EMPTY_PREFIX_SEPARATOR",
+    "RESOURCE_CLOSE_BEFORE_OPEN",
+    "OUTPUT_CONTRACT_VIOLATION",
+})
+
+_STRUCTURAL_INVARIANT_CODES = frozenset({
+    "CONTRADICTORY_BRANCH_GUARD",
+    "DUPLICATE_BRANCH_CONDITION",
+    "UNCONDITIONAL_SELF_RECURSION",
+    "MUTABLE_DEFAULT_STATE_LEAK",
+    "RESOURCE_DOUBLE_CLOSE",
+    "FINALLY_EXCEPTION_MASKING",
+})
+
+
+def _defined_symbols(tree: ast.Module) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.add(node.name)
+    return names
+
+
 def verify_minimal_correction(
     original_source: str,
     patched_source: str,
@@ -413,7 +495,14 @@ def verify_minimal_correction(
     expected_code: str,
     revision: str = "a" * 40,
 ) -> CorrectionVerification:
-    """Deterministically verify that a developer's minimal patch fixes the defect without regressions."""
+    """Deterministically verify that a developer's minimal patch fixes the defect without regressions.
+
+    Strictly fail-closed against detector silence:
+    - Patched source MUST parse cleanly and preserve the original target symbol(s).
+    - Contract-family defects MUST establish a positive attested disproval (`disproval_established=True`);
+      detector silence alone (`defect_eliminated=True, disproval_established=False`) returns `verified=False`.
+    - Structural invariant defects MUST pass positive AST invariant checks on preserved symbols.
+    """
     def _ref(text: str) -> tuple[SourceReference, bytes]:
         raw = text.encode("utf-8")
         return SourceReference(
@@ -421,21 +510,6 @@ def verify_minimal_correction(
             blob=hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest(),
             sha256=hashlib.sha256(raw).hexdigest(), projection="remediation-verify",
         ), raw
-
-    orig_ref, orig_raw = _ref(original_source)
-    patch_ref, patch_raw = _ref(patched_source)
-
-    orig_proofs, _ = attested_contract_analysis(orig_raw, orig_ref, revision)
-    orig_inv = discover_invariant_defects(orig_raw, orig_ref, revision)
-    orig_codes = {(p.code, p.function) for p in orig_proofs} | {(f.code, f.function) for f in orig_inv}
-
-    patch_proofs, patch_disprovals = attested_contract_analysis(patch_raw, patch_ref, revision)
-    patch_inv = discover_invariant_defects(patch_raw, patch_ref, revision)
-    patch_codes = {(p.code, p.function) for p in patch_proofs} | {(f.code, f.function) for f in patch_inv}
-
-    defect_eliminated = not any(c == expected_code for c, _ in patch_codes)
-    disproval_established = any(d.code == expected_code for d in patch_disprovals)
-    introduced = sorted({f"{c}@{fn}" for c, fn in (patch_codes - orig_codes)})
 
     diff_lines = [
         line for line in difflib.unified_diff(
@@ -446,11 +520,55 @@ def verify_minimal_correction(
     ]
     changed_lines = len(diff_lines)
 
+    try:
+        orig_tree = ast.parse(original_source)
+        patch_tree = ast.parse(patched_source)
+    except SyntaxError as exc:
+        return CorrectionVerification(
+            verified=False, defect_eliminated=False, disproval_established=False,
+            introduced_regressions=[], changed_lines=changed_lines,
+            reason=f"Patched source failed syntax verification ({exc.msg}); silence is not proof of correction.",
+        )
+
+    orig_ref, orig_raw = _ref(original_source)
+    patch_ref, patch_raw = _ref(patched_source)
+
+    orig_proofs, _ = attested_contract_analysis(orig_raw, orig_ref, revision)
+    orig_inv = discover_invariant_defects(orig_raw, orig_ref, revision)
+    orig_res = detect_python_resource_and_finally_defects(path, orig_tree)
+    orig_codes = (
+        {(p.code, p.function) for p in orig_proofs}
+        | {(f.code, f.function) for f in orig_inv}
+        | {(r.code, r.failure_function) for r in orig_res}
+    )
+    target_functions = {fn for c, fn in orig_codes if c == expected_code and fn}
+
+    patch_proofs, patch_disprovals = attested_contract_analysis(patch_raw, patch_ref, revision)
+    patch_inv = discover_invariant_defects(patch_raw, patch_ref, revision)
+    patch_res = detect_python_resource_and_finally_defects(path, patch_tree)
+    patch_codes = (
+        {(p.code, p.function) for p in patch_proofs}
+        | {(f.code, f.function) for f in patch_inv}
+        | {(r.code, r.failure_function) for r in patch_res}
+    )
+
+    defect_eliminated = not any(c == expected_code for c, _ in patch_codes)
+    disproval_established = any(d.code == expected_code for d in patch_disprovals)
+    introduced = sorted({f"{c}@{fn}" for c, fn in (patch_codes - orig_codes)})
+    preserved_symbols = _defined_symbols(patch_tree)
+    missing_targets = sorted(fn for fn in target_functions if fn not in preserved_symbols)
+
     if not defect_eliminated:
         return CorrectionVerification(
             verified=False, defect_eliminated=False, disproval_established=disproval_established,
             introduced_regressions=introduced, changed_lines=changed_lines,
             reason=f"Target defect {expected_code} is still provably present after the patch.",
+        )
+    if missing_targets:
+        return CorrectionVerification(
+            verified=False, defect_eliminated=True, disproval_established=False,
+            introduced_regressions=introduced, changed_lines=changed_lines,
+            reason=f"Target symbol(s) {missing_targets} disappeared from patched module; deleting or renaming code is not proof of correction.",
         )
     if introduced:
         return CorrectionVerification(
@@ -458,11 +576,52 @@ def verify_minimal_correction(
             introduced_regressions=introduced, changed_lines=changed_lines,
             reason=f"Patch introduced new verified defect(s): {', '.join(introduced)}.",
         )
+    if expected_code in _CONTRACT_FAMILY_CODES:
+        if not disproval_established:
+            return CorrectionVerification(
+                verified=False, defect_eliminated=True, disproval_established=False,
+                introduced_regressions=[], changed_lines=changed_lines,
+                reason=(
+                    f"Detector became silent on {expected_code} without establishing a positive attested disproval; "
+                    "detector silence is never accepted as proof of correction."
+                ),
+            )
+        return CorrectionVerification(
+            verified=True, defect_eliminated=True, disproval_established=True,
+            introduced_regressions=[], changed_lines=changed_lines,
+            reason=(
+                f"Target defect {expected_code} eliminated with {changed_lines} changed line(s), "
+                "zero regressions, and a positive attested disproval."
+            ),
+        )
+    if expected_code in _STRUCTURAL_INVARIANT_CODES:
+        # Positive structural verification: original target function(s) exist in parsed AST,
+        # carry non-empty body (not replaced by `pass` / `...` stub), and satisfy structural checks.
+        non_stub = all(
+            any(
+                isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == fn
+                and any(not isinstance(s, ast.Pass) and not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and s.value.value is Ellipsis)
+                        for s in n.body)
+                for n in ast.walk(patch_tree)
+            )
+            for fn in target_functions
+        )
+        if not non_stub or not target_functions:
+            return CorrectionVerification(
+                verified=False, defect_eliminated=True, disproval_established=False,
+                introduced_regressions=[], changed_lines=changed_lines,
+                reason=f"Cannot positively verify structural invariant {expected_code}: original target was absent or stubbed out.",
+            )
+        return CorrectionVerification(
+            verified=True, defect_eliminated=True, disproval_established=True,
+            introduced_regressions=[], changed_lines=changed_lines,
+            reason=(
+                f"Target structural defect {expected_code} eliminated with {changed_lines} changed line(s), "
+                "zero regressions, and positive parsed-symbol invariant verification."
+            ),
+        )
     return CorrectionVerification(
-        verified=True, defect_eliminated=True, disproval_established=disproval_established,
+        verified=False, defect_eliminated=True, disproval_established=False,
         introduced_regressions=[], changed_lines=changed_lines,
-        reason=(
-            f"Target defect {expected_code} eliminated with {changed_lines} changed line(s), "
-            f"zero regressions, and {'an attested disproval' if disproval_established else 'clean invariant verification'}."
-        ),
+        reason=f"No positive disproval verifier is registered for {expected_code}; detector silence cannot authorize verification.",
     )

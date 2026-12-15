@@ -35,15 +35,34 @@ UUID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
 CRITICAL_REVIEW = re.compile(r"\bcritical\s+(?:application\s+|runtime\s+)?(?:errors?|failures?|bugs?|defects?|incidents?)\b", re.I)
 CRITICAL_FOLLOWUPS = (
     ("continue", r"^\s*(?:continue|resume)(?: (?:the )?(?:investigation|analysis|remaining files))?[.!?]?\s*$"),
-    ("upstream", r"\b(upstream|hiding|mask\w*|apparent failure|symptom)\b"),
-    ("conditions", r"\b(under (?:exactly )?what conditions?|exact conditions?|trigger\w* conditions?|when does .* occur)\b"),
-    ("repair", r"\b(correction scope|fix\w*|repair\w*|correction|remediat\w*)\b"),
+    ("unsupported_scope", r"\b(generate|write|rewrite|edit|modify|apply)\s+(?:a\s+|the\s+|me\s+)?(?:replacement\s+|fixed\s+|patched\s+|complete\s+)?(?:code|implementation|patch|pr|pull request)\b|\b(production\s+(?:traffic|latency|uptime|revenue|users?)|how many users|sla\s+breach|live\s+server\s+logs?)\b"),
+    ("coverage", r"\b(not\s+(?:yet\s+)?analy[sz]ed|unanaly[sz]ed|not\s+(?:yet\s+)?(?:inspected|covered|checked|examined)|blind\s*spots?|what\s+(?:critical\s+)?areas?.*not|skipped\s+files?|remaining\s+files?|outside\s+(?:the\s+)?scope)\b"),
+    ("falsification", r"\b(prove\s+(?:your\s+)?(?:current\s+)?(?:explanation|conclusion|hypothesis|claim)\s+wrong|falsif\w+|refut\w+|disprov\w+|overturn|what\s+would\s+(?:change|invalidate)\s+your)\b"),
+    ("guard_critique", r"\b(defensive\s+guard|local\s+(?:guard|check)|null\s+check|why\s+would\s+adding\s+a\s+.*guard\s+fail|band[- ]?aid|only\s+(?:mask|suppress|hide))\b"),
+    ("state_origin", r"\b(state\s+transition|first\s+(?:becomes?|turns?|goes?)\s+(?:inconsistent|corrupt\w*|invalid|stale|diverg\w*)|where\s+does\s+(?:the\s+)?state\s+first)\b"),
+    ("intent_check", r"\b(actually\s+a\s+(?:defect|bug|error)|intentional\s+behavior|by\s+design|intended\s+behavior|false\s+positive|or\s+(?:an?\s+)?intentional)\b"),
+    ("assumptions", r"\b(which\s+assumption|hidden\s+assumption|implicit\s+(?:assumption|contract)|both\s+functions?\s+appear\s+correct|individually\s+correct|appear\s+correct)\b"),
+    ("certainty", r"\b(are\s+you\s+certain|how\s+certain|how\s+confident|relying\s+on\s+incomplete\s+evidence|incomplete\s+evidence|certain\s+about\s+this)\b"),
+    ("alternatives", r"\b(competing|alternative|other\s+explanations?|another\s+component\s+produce\s+the\s+same\s+symptom|same\s+symptom|what\s+else\s+could\s+(?:cause|produce|trigger))\b"),
+    ("upstream", r"\b(upstream|hiding|mask\w*|apparent\s+failure|symptom)\b"),
+    ("conditions", r"\b(under\s+(?:exactly\s+)?what\s+conditions?|exact\s+conditions?|trigger\w*\s+conditions?|when\s+does\s+.*\s+occur)\b"),
+    ("repair", r"\b(correction\s+scope|fix\w*|repair\w*|correction|remediat\w*)\b"),
     ("verification", r"\b(verif\w*|evidence|conclusion|uncertain\w*)\b"),
-    ("cause", r"\b(why|root cause|conditions?)\b"),
-    ("subject", r"\b(responsible|which function|which files?|contribute|dependencies)\b"),
-    ("impact", r"\b(affected|impact|blast radius|other modules)\b"),
-    ("alternatives", r"\b(competing|alternative|other explanations)\b"),
+    ("cause", r"\b(why|root\s+cause|conditions?)\b"),
+    ("subject", r"\b(responsible|which\s+function|which\s+files?|contribute|dependencies)\b"),
+    ("impact", r"\b(affected|impact|blast\s+radius|other\s+modules)\b"),
 )
+
+
+def interpret_critical_followup_facets(question: str) -> str | None:
+    """Multi-axis deterministic semantic interpreter for analytical follow-up questions.
+
+    Evaluates orthogonal semantic axes (coverage, falsification, guard critique, state origin,
+    intent vs defect, implicit assumptions, epistemic certainty, alternatives, upstream blame,
+    triggering conditions, minimal remediation scope, evidence verification, and non-agentic
+    scope refusals) without relying on brittle exact-string question matching.
+    """
+    return next((name for name, pattern in CRITICAL_FOLLOWUPS if re.search(pattern, question, re.I)), None)
 
 
 def route_question(question: str, previous: dict) -> dict:
@@ -60,9 +79,15 @@ def route_question(question: str, previous: dict) -> dict:
         # A CamelCase project name is ordinary prose in a repository-wide request.
         explicit_anchor = path.group() if path else anchor if quoted else ""
         return {"intent": "critical_review", "review_focus": "overview", "anchor": explicit_anchor, "finding_id": ""}
-    if previous.get("intent") == "critical_review" and not (anchor or explicit_finding):
-        focus = next((name for name, pattern in CRITICAL_FOLLOWUPS if re.search(pattern, question, re.I)), None)
-        if focus:
+    if previous.get("intent") == "critical_review":
+        focus = interpret_critical_followup_facets(question)
+        if focus == "unsupported_scope":
+            return {**previous, "review_focus": "unsupported_scope"}
+        if focus and not (anchor or explicit_finding):
+            return {**previous, "review_focus": focus}
+        # Preserve analytical follow-up context when an active investigation exists and the user
+        # probes a causal/epistemic facet while naming a specific file/symbol from the repo.
+        if focus in {"coverage", "falsification", "guard_critique", "state_origin", "intent_check", "assumptions", "certainty", "alternatives"} and previous.get("investigation_job_id"):
             return {**previous, "review_focus": focus}
     follow_up = bool(FOLLOW_UP.search(question))
     intent = next((name for name, pattern in ROUTES if re.search(pattern, question, re.I)), "unknown")
@@ -318,6 +343,14 @@ def critical_review_answer(db, scan, user, context):
         "verification": ("Scan record cross-check", verification_text + " There is no eligible finding for DeepResolve to replay for this question."),
         "repair": ("No verified correction for this question", "There is no established failure to repair and no verified patch can be attributed to it. An observed symptom or specific file would give the next review a concrete subject."),
         "alternatives": ("No competing cause supported by this scan", "Incomplete coverage leaves possible failures outside the observed scope. The saved evidence does not support a specific competing cause."),
+        "coverage": ("Unanalyzed scope and coverage limits", verification_text + " Bounded scan coverage leaves unindexed or unsupported files outside analytical verification."),
+        "falsification": ("Falsification criteria unavailable", "No causal hypothesis was established by this scan to falsify."),
+        "guard_critique": ("No failure site established for guard critique", "No upstream-vs-downstream defect chain was established by this scan."),
+        "state_origin": ("No inconsistent state transition established", "No state-transition defect was established in this bounded scan."),
+        "intent_check": ("Defect vs intentional behavior remains unknown", "No established finding exists to evaluate against contractual requirements."),
+        "assumptions": ("No broken interaction assumption established", "No cross-component contract mismatch was established in this scan."),
+        "certainty": ("Epistemic status: incomplete evidence", verification_text + " Coverage was bounded, so absence of a finding does not prove absence of defects."),
+        "unsupported_scope": ("Outside non-agentic static analytical scope", "RepoLens is strictly a non-agentic, LLM-independent analytical instrument: it does not generate replacement code, modify source files, or report live production runtime telemetry."),
     }
     title, summary = outcomes.get(focus, outcomes["overview"])
     return answer("UNKNOWN", title, summary, citations=citations, details=details)
@@ -358,7 +391,7 @@ def _format_causal_focus(item, focus: str, *, report=None) -> tuple[str, list[di
             op = f" (`{rc['operation']}`)" if rc.get("operation") else ""
             parts = [
                 f"**Primary defect (`{item.code}`)**: {causal.get('observable_symptom') or item.condition}",
-                f"**Root cause origin**: `{rc.get('path')}:{rc.get('function')}` line {rc.get('line')}{op}.",
+                f"**Root cause origin**: `{rc.get('path')}:{rc.get('function') or 'module'}` line {rc.get('line')}{op}.",
                 f"**Violated invariant**: {causal.get('violated_invariant')}",
                 f"**Causality classification**: `{rc.get('causality_class', 'UNVERIFIED')}` (blame attribution: `{rc.get('blame', 'UNKNOWN')}`, contract authority: `{causal.get('contract_authority', 'INFERRED_EXPECTATION')}`).",
             ]
@@ -484,6 +517,143 @@ def _format_causal_focus(item, focus: str, *, report=None) -> tuple[str, list[di
             parts.append("**What remains uncertain**: External caller contracts, runtime reachability, and any files outside the bounded inspection scope remain unverified.")
         return "\n\n".join(parts), extra_citations
 
+    if focus == "assumptions":
+        parts = [f"**Broken interaction assumption for `{item.code}`** (`{item.location.path}:{item.location.start}`):"]
+        if causal:
+            rc = mapping(causal.get("root_cause"))
+            fl = mapping(causal.get("failure_location"))
+            parts.append(f"- **Violated invariant**: {causal.get('violated_invariant')}")
+            parts.append(
+                f"- **Why locally valid pieces fail together**: `{rc.get('path')}:{rc.get('function') or 'module'}` (line {rc.get('line')}) "
+                f"establishes a state or postcondition that conflicts with the assumption required at `{fl.get('path')}:{fl.get('line')}`."
+            )
+            comps = [c for c in items(causal.get("competing_explanations"), 4) if isinstance(c, dict)]
+            if comps:
+                parts.append("**Competing contractual assumptions**:\n" + "\n".join(
+                    f"- `{c.get('hypothesis_id')}` (authority=`{c.get('authority')}`): {c.get('claim')}"
+                    for c in comps
+                ))
+        else:
+            parts.append(f"- **Invariant / assumption**: {remediation['why']}")
+            parts.append(f"- **Trigger condition**: {remediation['when']}")
+        return "\n\n".join(parts), extra_citations
+
+    if focus == "intent_check":
+        authority = causal.get("contract_authority") if causal else ("PROVEN_REQUIREMENT" if item.state == "VERIFIED_STATIC_DEFECT" else "INFERRED_EXPECTATION")
+        parts = [f"**Defect vs intentional behavior (`{item.code}` at `{item.location.path}:{item.location.start}`)**:"]
+        if authority == "PROVEN_REQUIREMENT":
+            parts.append(
+                f"- **Contract classification**: `PROVEN_REQUIREMENT` (state=`{item.state}`). The behavior directly violates a language/runtime, "
+                "resource-ownership, exception-preservation, schema, or explicit test/type invariant — it is **not** merely stylistic."
+            )
+        else:
+            parts.append(
+                f"- **Contract classification**: `INFERRED_EXPECTATION` (state=`{item.state}`). The static engine observed a semantic anomaly, "
+                "but could not independently prove from explicit contracts/tests alone whether callers rely on this behavior intentionally."
+            )
+        if causal:
+            unc = items(causal.get("uncertainty_resolution_plan"), 4)
+            if unc:
+                parts.append("**Evidence needed to distinguish intentional design from defect**:\n" + "\n".join(f"- {u}" for u in unc))
+        else:
+            parts.append("**Evidence needed**: Inspect explicit caller contracts, API documentation, and unit tests to confirm whether this edge-case behavior is intentionally specified.")
+        return "\n\n".join(parts), extra_citations
+
+    if focus == "falsification":
+        parts = [f"**Falsification criteria — what evidence would disprove `{item.code}` at `{item.location.path}:{item.location.start}`**:"]
+        if causal:
+            rc = mapping(causal.get("root_cause"))
+            cf = mapping(rc.get("counterfactual"))
+            parts.append(
+                f"1. **Unreachability proof**: Demonstrating that callers can never reach `{rc.get('path')}:{rc.get('line')}` with the triggering state `{causal.get('triggering_condition')}`."
+            )
+            if cf:
+                parts.append(
+                    f"2. **Refuting the modeled counterfactual (`{cf.get('method')}`)**: Showing that an unmodeled runtime wrapper, interceptor, or middleware prevents `{cf.get('intervention')}` from changing the outcome."
+                )
+            unc = items(causal.get("uncertainty_resolution_plan"), 4)
+            if unc:
+                parts.append("3. **Domain/contract refutation**:\n" + "\n".join(f"- {u}" for u in unc))
+        else:
+            parts.append(
+                f"1. Proving the triggering condition (`{remediation['when']}`) is unreachable under all valid runtime callers.\n"
+                "2. Showing an explicit upstream contract or runtime guard outside the bounded slice enforces the invariant."
+            )
+        return "\n\n".join(parts), extra_citations
+
+    if focus == "guard_critique":
+        parts = [f"**Why a local defensive guard can fail to solve `{item.code}` (`{item.location.path}:{item.location.start}`)**:"]
+        if causal:
+            rc = mapping(causal.get("root_cause"))
+            fl = mapping(causal.get("failure_location"))
+            masking = [c for c in items(causal.get("competing_explanations"), 6) if isinstance(c, dict) and c.get("masks_upstream_defect")]
+            if masking:
+                for m in masking:
+                    parts.append(f"- **Masking risk (`{m.get('hypothesis_id')}`)**: {m.get('claim')}")
+                    for ev in items(m.get("supporting_evidence"), 3):
+                        parts.append(f"  - Evidence: {ev}")
+            elif rc.get("distinct_from_failure_site"):
+                parts.append(
+                    f"- The apparent failure at `{fl.get('path')}:{fl.get('line')}` is downstream of origin `{rc.get('path')}:{rc.get('line')}`. "
+                    "A local guard at the failure site suppresses the immediate symptom while leaving the upstream contract violation or corrupted state intact for other consumers."
+                )
+            else:
+                parts.append(
+                    f"- Suppressing the immediate symptom at `{fl.get('path')}:{fl.get('line')}` without restoring `{causal.get('violated_invariant')}` "
+                    "can turn an observable error into silent state corruption, lost primary exceptions, or leaked resources."
+                )
+        else:
+            parts.append(
+                f"- Adding a local guard at `{item.location.path}:{item.location.start}` only blocks the local failure site without correcting the upstream condition: {remediation['why']}"
+            )
+        return "\n\n".join(parts), extra_citations
+
+    if focus == "state_origin":
+        parts = [f"**First inconsistent state transition for `{item.code}`**:"]
+        if causal:
+            chain = [s for s in items(causal.get("propagation_chain"), 8) if isinstance(s, dict)]
+            origin = next((s for s in chain if s.get("role") == "ORIGIN"), chain[0] if chain else None)
+            if origin:
+                parts.append(
+                    f"- **First divergence (`ORIGIN`)**: `{origin.get('path')}:{origin.get('line')}` in `{origin.get('function') or 'module'}` — {origin.get('fact')}."
+                )
+            if len(chain) > 1:
+                parts.append("**Subsequent state-propagation steps**:\n" + "\n".join(
+                    f"- [{s.get('role')}] `{s.get('path')}:{s.get('line')}` (`{s.get('function') or 'module'}`): {s.get('fact', '')}"
+                    for s in chain[1:]
+                ))
+        else:
+            rc_line = item.dependency_lines[0] if item.dependency_lines else item.location.start
+            parts.append(
+                f"- **Earliest recorded contributing line**: `{item.location.path}:{rc_line}` leading to `{item.location.path}:{item.location.start}` (`{item.condition}`)."
+            )
+        return "\n\n".join(parts), extra_citations
+
+    if focus == "certainty":
+        cf = mapping(mapping(causal.get("root_cause")).get("counterfactual")) if causal else {}
+        replay_flag = bool(cf.get("replay_executed")) if cf else (item.state == "VERIFIED_STATIC_DEFECT")
+        parts = [
+            f"**Epistemic assessment for `{item.code}` (`{item.location.path}:{item.location.start}`)**:",
+            f"- **Formal state**: `{item.state}` (concrete witness replay executed: `{replay_flag}`"
+            + (f", counterfactual method: `{cf.get('method')}`" if cf.get("method") else "")
+            + ").",
+        ]
+        if item.state == "VERIFIED_STATIC_DEFECT":
+            parts.append("- **What is established**: An independently attested static contract/witness proof holds for the exact pinned source bytes.")
+        else:
+            parts.append(
+                "- **Why this is NOT absolute certainty**: This finding is `CONDITIONAL` — static analysis established the local/cross-module defect mechanism "
+                "and counterfactual under modeled semantics, while runtime reachability, external caller invariants, and unanalyzed repository files remain incomplete evidence."
+            )
+        if report is not None:
+            cov = report.coverage
+            parts.append(
+                f"- **Evidence coverage bounds**: Screened {cov.screened_files} of {cov.eligible_files} eligible source files; "
+                f"dispatched {cov.dispatched_files} to deep verification; {cov.pending_files} pending; "
+                f"{cov.unsupported_source_files} unsupported source files."
+            )
+        return "\n\n".join(parts), extra_citations
+
     return f"`{item.function or item.location.path}` at line {item.location.start}. {item.condition}", extra_citations
 
 
@@ -596,7 +766,8 @@ def investigation_answer(report, focus, *, scan_findings=(), scan_id=None):
             details.append(f"This answer covers a new batch. Earlier turns dispatched {coverage.previously_dispatched} files.")
         if coverage.pending_files and coverage.scope == "repository":
             details.append(f"{coverage.pending_files} files remain in this inventory. Ask “Continue the investigation” for another bounded batch.")
-        details.append(f"Sent {coverage.dispatched_files} of {coverage.eligible_files} eligible files "
+        details.append(f"Screened {coverage.screened_files} of {coverage.eligible_files} eligible files; "
+                       f"sent {coverage.dispatched_files} of {coverage.eligible_files} eligible files "
                        f"in the inspected {coverage.scope} scope to bounded analysis. "
                        f"Unsupported source files: {coverage.unsupported_source_files}. "
                        f"Skipped Python path anchors: {coverage.skipped_path_anchors}. "
@@ -687,6 +858,37 @@ def investigation_answer(report, focus, *, scan_findings=(), scan_id=None):
         if fb_text:
             return answer(fb_status, fb_title, fb_text, citations=[*fb_cites, *citations], details=details)
 
+    if focus == "unsupported_scope":
+        return answer(
+            "UNKNOWN",
+            "Outside non-agentic analytical scope",
+            "RepoLens is strictly a non-agentic, LLM-independent analytical instrument pinned to static source revisions. "
+            "It cannot generate replacement code, edit source files, or verify live production traffic, user counts, or runtime telemetry. "
+            "Ask for the **minimal correction scope** to inspect the exact violated invariant, fault slice, and independent verification checklist while keeping implementation authority with the developer.",
+            citations=citations,
+            details=details,
+        )
+
+    if focus == "coverage":
+        cov = report.coverage
+        unscreened = max(0, cov.eligible_files - cov.screened_files)
+        cov_lines = [
+            f"**Explicit coverage and unanalyzed areas for revision `{report.revision[:12]}`**:",
+            f"- **Eligible supported source files (Python/JS/TS/TSX)**: `{cov.eligible_files}`",
+            f"- **Lightweight repo-wide semantic screening**: `{cov.screened_files}` screened (`{unscreened}` unscreened)",
+            f"- **Deep bounded verification**: `{cov.dispatched_files}` dispatched, `{cov.verified_files}` source-verified, **`{cov.pending_files}` still pending deep analysis**",
+            f"- **Unsupported source languages** (not parsed by deterministic correctness engines): `{cov.unsupported_source_files}` file(s)",
+            f"- **Skipped / truncated analysis points**: `{cov.skipped_path_anchors}` skipped Python path anchors, `{cov.unmodeled_functions}` unmodeled JS/TS functions, `{cov.unresolved_candidates}` unresolved candidates, `{cov.omitted_hypotheses}` omitted hypotheses",
+        ]
+        if "CROSS_LANGUAGE_DYNAMIC_BOUNDARY_UNRESOLVED" in report.limitations:
+            cov_lines.append("- **Unresolved cross-language boundaries**: Dynamic or ambiguous HTTP URLs/payloads were intentionally left `UNRESOLVED` rather than guessed.")
+        if not cov.inventory_complete:
+            cov_lines.append("- **Repository inventory incomplete**: The sealed snapshot inventory hit its entry bound before enumerating every file.")
+        cov_lines.append(
+            "**Not analyzed by static inspection**: live database contents/schemas, runtime environment variables, third-party external APIs, network topology, and dynamic runtime reflection."
+        )
+        return answer("RECORDED" if report.evidence else "UNKNOWN", "Unanalyzed areas and coverage boundaries", "\n\n".join(cov_lines), citations=citations, details=details)
+
     if focus == "impact":
         title = "Recorded dependencies"
         text = ("These recorded edges identify places to review for impact. Runtime impact remains unverified."
@@ -700,7 +902,8 @@ def investigation_answer(report, focus, *, scan_findings=(), scan_id=None):
                                  if site["file_path"] != item.path and site["file_path"] in sources)
             citations.extend(reference(path, line, ref=sources[path].blob, label="Static value dependency")
                              for path, line in list(sites)[:8])
-    elif focus in {"cause", "subject", "conditions", "upstream", "repair", "verification"} and supported:
+    elif focus in {"cause", "subject", "conditions", "upstream", "repair", "verification",
+                   "assumptions", "intent_check", "falsification", "guard_critique", "state_origin", "certainty"} and supported:
         titles = {
             "cause": "Root cause analysis",
             "subject": "Contributing files, functions and dependencies",
@@ -708,6 +911,12 @@ def investigation_answer(report, focus, *, scan_findings=(), scan_id=None):
             "upstream": "Upstream vs local attribution",
             "repair": "Minimal correction scope",
             "verification": "Supporting evidence and uncertainty",
+            "assumptions": "Broken interaction assumptions",
+            "intent_check": "Defect vs intentional behavior assessment",
+            "falsification": "Evidence that would disprove this explanation",
+            "guard_critique": "Why a local defensive guard is insufficient",
+            "state_origin": "First inconsistent state transition",
+            "certainty": "Certainty and evidence completeness",
         }
         title = titles[focus]
         focused_blocks = []
@@ -721,7 +930,7 @@ def investigation_answer(report, focus, *, scan_findings=(), scan_id=None):
             citations.extend(extra)
         text = "\n\n".join(focused_blocks)
         if focus == "repair":
-            text += "\n\nNo replacement implementation was generated; the developer retains implementation authority."
+            text += "\n\nNo correction has been independently verified. No replacement implementation was generated; the developer retains implementation authority."
         else:
             text += "\n\nApplication reachability, incident occurrence, and critical severity remain unverified."
         if report.disprovals:
@@ -739,12 +948,26 @@ def investigation_answer(report, focus, *, scan_findings=(), scan_id=None):
         title = "Correction and validation"
         text = "No correction can be attributed to the current investigation results."
     elif focus == "alternatives":
-        title = "Competing explanations"
+        title = "Competing explanations and alternative components"
         unresolved = [item for item in report.hypotheses if item.state == "UNRESOLVED"]
         count = max(len(unresolved), report.coverage.unresolved_candidates)
-        text = (f"{count} source candidates remain unresolved. The bounded analysis did not establish a failure for them." if count else
-                "The covered source yielded no unresolved competing hypothesis." if report.evidence else
-                "No authoritative source was available to evaluate competing explanations.")
+        comp_blocks = []
+        for item in supported[:3]:
+            ce = (item.witness or {}).get("causal_explanation") if isinstance(item.witness, dict) else None
+            if isinstance(ce, dict):
+                comps = [c for c in items(ce.get("competing_explanations"), 4) if isinstance(c, dict)]
+                if comps:
+                    comp_blocks.append(
+                        f"**Competing causal paths for `{item.code}` (`{item.location.path}:{item.location.start}`)**:\n"
+                        + "\n".join(f"- `{c.get('hypothesis_id')}` ({c.get('causality_class')}, masks_upstream={c.get('masks_upstream_defect')}): {c.get('claim')}" for c in comps)
+                    )
+        if len(supported) > 1:
+            others = [f"`{h.location.path}:{h.location.start}` (`{h.code}`)" for h in supported[1:5]]
+            comp_blocks.append("**Other independent components with supported failure mechanisms in this snapshot**: " + ", ".join(others) + ".")
+        base_text = (f"{count} source candidates remain unresolved. The bounded analysis did not establish a failure for them." if count else
+                     "The covered source yielded no unresolved competing hypothesis." if report.evidence else
+                     "No authoritative source was available to evaluate competing explanations.")
+        text = ("\n\n".join(comp_blocks) + "\n\n" + base_text) if comp_blocks else base_text
         details.extend(f"{item.location.path}:{item.location.start} · {item.condition}" for item in unresolved[:5])
     else:
         title = {"cause": "Failure conditions", "subject": "Responsible source locations",
