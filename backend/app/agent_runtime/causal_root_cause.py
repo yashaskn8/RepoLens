@@ -306,9 +306,12 @@ def detect_behavioral_contract_mismatches(modules: dict[str, ast.Module]) -> lis
                 continue
             ann_clean = ann.replace(" ", "")
             allows_none = (
-                ann_clean in {"None", "Any", "object"}
+                ann_clean in {"None", "Any", "object", "NoReturn"}
+                or ann_clean.endswith((".Any", ".NoReturn"))
                 or "None" in ann_clean.split("|")
-                or ann_clean.startswith(("Optional[", "typing.Optional["))
+                or ".Optional[" in ann_clean
+                or ann_clean.startswith("Optional[")
+                or (ann_clean.startswith(("Union[", "typing.Union[", "t.Union[")) and "None" in ann_clean)
             )
             if not allows_none:
                 defects.append(EmergentDefect(
@@ -1146,6 +1149,7 @@ def analyze_workspace_causality(
                 "path": mv.path,
                 "function": mv.origin_method,
                 "line": mv.origin_line,
+                "operation": _extract_operation_at_line(modules.get(mv.path), mv.origin_line) or mv.origin_method,
                 "blame": "MULTI_STEP_STATE_TRANSITION",
                 "causality_class": "NECESSARY" if mv.attribution_ambiguity == "UNIQUE_ORIGIN" else "CONTRIBUTORY",
                 "distinct_from_failure_site": mv.origin_line != mv.failure_line,
@@ -1208,6 +1212,7 @@ def analyze_workspace_causality(
                 "path": sc.impl_path,
                 "function": sc.impl_function,
                 "line": sc.impl_line,
+                "operation": _extract_operation_at_line(modules.get(sc.impl_path), sc.impl_line) or sc.impl_function,
                 "blame": "AMBIGUOUS_SPEC_VS_TEST",
                 "causality_class": "CONTRIBUTORY",
                 "distinct_from_failure_site": False,

@@ -226,6 +226,57 @@ def synthesize_and_check_witness(
         )
         return (candidate, None) if res.verified else (None, res.reason)
 
+    # Structured external-contract witnesses (JS/TS AND Python) verified independently against source bytes
+    norm_code = code.upper()
+    if norm_code == "UNVALIDATED_PROXY_PROTOCOL_HEADER":
+        cand = {
+            **base_bind,
+            "witness_kind": "EXTERNAL_PROTOCOL_HEADER",
+            "header": str(trig_d.get("header") or "X-Forwarded-Proto"),
+            "witness_empty_leading": str(trig_d.get("witness_empty_leading") or ", https"),
+            "witness_invalid_scheme": str(trig_d.get("witness_invalid_scheme") or "https;"),
+        }
+        ok_w, err = _try_verify(cand)
+        if ok_w is not None:
+            return ok_w, None
+        return None, classify_confirmation_gap(code=code, path=norm_p, symbol=symbol, source_bytes=source_bytes, last_reason=err)
+
+    if norm_code == "UNGUARDED_PROTOTYPE_CYCLE_WALK":
+        cand = {
+            **base_bind,
+            "witness_kind": "EXTERNAL_PROTOTYPE_CYCLE",
+            "function": symbol,
+        }
+        ok_w, err = _try_verify(cand)
+        if ok_w is not None:
+            return ok_w, None
+        return None, classify_confirmation_gap(code=code, path=norm_p, symbol=symbol, source_bytes=source_bytes, last_reason=err)
+
+    if norm_code == "BACKTRACKING_SERIALIZER_SHARED_SUBGRAPH_BLOWUP":
+        cand = {
+            **base_bind,
+            "witness_kind": "EXTERNAL_DAG_BACKTRACKING",
+            "function": symbol,
+            "backtrack_mechanism": str(trig_d.get("backtrack_mechanism") or ""),
+        }
+        ok_w, err = _try_verify(cand)
+        if ok_w is not None:
+            return ok_w, None
+        return None, classify_confirmation_gap(code=code, path=norm_p, symbol=symbol, source_bytes=source_bytes, last_reason=err)
+
+    if norm_code == "RUNTIME_PROTOCOL_ISINSTANCE_REJECTS_GETATTR_PROXY":
+        cand = {
+            **base_bind,
+            "witness_kind": "EXTERNAL_RUNTIME_PROTOCOL_PROXY",
+            "target_var": str(trig_d.get("target_var") or ""),
+            "required_method": str(trig_d.get("required_method") or ""),
+            "protocol_alias": str(trig_d.get("protocol_alias") or ""),
+        }
+        ok_w, err = _try_verify(cand)
+        if ok_w is not None:
+            return ok_w, None
+        return None, classify_confirmation_gap(code=code, path=norm_p, symbol=symbol, source_bytes=source_bytes, last_reason=err)
+
     # JS / TS witnesses handled by SafeJSExecutor when candidate witness already supplied
     if norm_p.lower().endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")):
         if isinstance(cf.get("js_replay_witness"), dict):

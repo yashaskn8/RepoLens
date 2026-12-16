@@ -131,3 +131,20 @@ Per the superseding **`MANDATORY LOCAL TESTING — NO BROWSER AUTOMATION`** dire
   2. `axios/axios` PR #11362 requires Node.js `http.Agent` circular-socket runtime serialization modeling inside `JSON.stringify(err.toJSON())`.
   3. `psf/requests` PR #7502 requires duck-typed file-like object protocol modeling for `_encode_files` `getattr(fp, "name", None)`.
 - Meanwhile, on the large real-world Python/JS codebases (`Wealthgenie`, `Pydantic`, `Celery`, `FastAPI`, `Express`), Campaign 3's architectural fixes eliminated the live `TypeError` crash (`W25`), the nested-recursion FP (`W24`), all 5 FastAPI test-harness `BROAD_EXCEPTION_SWALLOW` FPs (`W31`), the `38.86s` state-machine starvation bottleneck (`W34`), and the Express embedded-path chat routing bug (`W34`), while expanding FastAPI/Express/Axios deep semantic coverage up to `3x` via adaptive multi-wave refinement (`W32`) and activating standalone JS/TS compositional analysis (`W29`).
+
+---
+
+## 6. Campaign 4 — Generalization Measurement (local pipeline, no browser)
+
+**Regression cases (developed against; NOT blind)**: Koa #2105, Axios #11362, Requests #7502 — defective revisions now yield proof-verified confirmations (1, 3, 3 respectively; `EXISTENTIAL_WITNESS`). Corrected revisions: Koa 0, Axios 0, Requests 2 (utils.py:154/401, see W38).
+
+**Unseen, out-of-distribution transfer (not tuned against)**
+| Target | Pinned | Wall (s) | Deep/Eligible | Admitted / proof-verified | Note |
+|---|---|---:|---|---|---|
+| tornadoweb/tornado HEAD | `e8e2eaef5234` | 21.5 | 124/128 | 5 / 0 | RETURN_CONTRACT x3, ASYNC_CANCELLATION x2 — all conditional, unadjudicated |
+| honojs/hono HEAD | `aa9467bcdbb4` | 13.1 | 288/391 | 0 / 0 | no findings |
+| pallets/werkzeug, starlette, urllib3, httpx, fastify, express (HEAD) | see JSON | 4–19 | 57–288 | conditional only, 0 proof-verified | |
+| **Tornado PR #2162** (`1b464c48`->`5fcfb427`) | historical | 16.8 | 115/125 | **missed** | needs trusted-hop-order contract |
+| **Werkzeug PR #1312** (`a9355638`->`30eb7777`) | historical | 20.0 | 94/135 | **missed** | needs chained-header contract |
+
+**Blind historical recall on unseen PRs: 0/2.** The three "fixed" PRs are now regression cases, so the 3/3 figure is not evidence of generalization. Transfer to structurally different defects is **not demonstrated**.

@@ -117,6 +117,9 @@ def test_valid_scoped_mathematical_proof_admitted_with_sound_remediation():
         "blob": _VALID_BLOB,
         "universal_scope": True,
         "verified_domain": "All integer amounts > 100 passed to Ledger.withdraw on fresh Ledger(balance=100)",
+        # Real domain-wide UNSAT proof that balance - amount >= 0 cannot hold when balance == 100 and amount >= 101
+        "solver_status": "UNSAT",
+        "constraints": ["balance - amount >= 0", "balance == 100", "amount >= 101"],
     }
     dec = admit_causal_conclusion(
         **_valid_kwargs(

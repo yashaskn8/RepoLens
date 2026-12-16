@@ -973,6 +973,7 @@ def build_scan_causal_intelligence(
         detect_silent_invalid_input_drops,
         detect_unit_representation_mismatches,
     )
+    from app.agent_runtime.external_contract_intelligence import analyze_external_contracts
     from app.agent_runtime.evidence_authority import admit_causal_conclusion
     from app.agent_runtime.repo_screener import FileScreenSummary, link_screen_partners, screen_source_bytes
     from app.security.redaction import redact_secrets
@@ -993,6 +994,7 @@ def build_scan_causal_intelligence(
         "JS_TS_COMPOSITIONAL_ENGINE",
         "CROSS_LANGUAGE_CONTRACT_ENGINE",
         "DOMAIN_CONTRACT_ENGINE",
+        "EXTERNAL_CONTRACT_ENGINE",
         "SEMANTIC_SECURITY_FLOW_ENGINE",
     )
     active_engine_set = set(_ALL_ENGINES) if enabled_engines is None else set(enabled_engines)
@@ -1564,6 +1566,40 @@ def build_scan_causal_intelligence(
             err_msg = type(exc).__name__
         _record_engine(eng_name, status=status, observations=obs, files_attempted=total_dom_files, files_completed=total_dom_files if status == "COMPLETED" else 0, duration_ms=(time.monotonic() - t0) * 1000, error=err_msg)
 
+    # 6b. EXTERNAL_CONTRACT_ENGINE (RFC protocol headers, prototype/DAG serialization, PEP-544 Protocol proxies)
+    eng_name = "EXTERNAL_CONTRACT_ENGINE"
+    if eng_name not in active_engine_set:
+        _record_engine(eng_name, status="NOT_SCHEDULED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif not (py_modules or js_sources):
+        _record_engine(eng_name, status="NOT_APPLICABLE", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif time.monotonic() >= deadline:
+        _record_engine(eng_name, status="BUDGET_EXHAUSTED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    else:
+        t0 = time.monotonic()
+        ext_dl = _engine_deadline(2)
+        obs = 0
+        status = "COMPLETED"
+        err_msg = None
+        total_ext_files = len(py_modules) + len(js_sources)
+        try:
+            check_stop_requested()
+            py_raw_map = {p: r for p, (_, r) in py_sources_meta.items()}
+            ext_exps = analyze_external_contracts(
+                py_modules, js_sources, py_raw_sources=py_raw_map, deadline=ext_dl,
+            )
+            obs = _admit_explanations(ext_exps, eng_name)
+            deeply_analyzed_files_set.update(py_modules.keys())
+            deeply_analyzed_files_set.update(js_sources.keys())
+            if time.monotonic() >= ext_dl:
+                status = "PARTIAL"
+        except Exception as exc:
+            if type(exc).__name__ in {"CancelledError", "ExecutionStopRequested"}:
+                _record_engine(eng_name, status="CANCELLED", observations=obs, files_attempted=total_ext_files, files_completed=0, duration_ms=(time.monotonic() - t0) * 1000)
+                raise
+            status = "FAILED"
+            err_msg = type(exc).__name__
+        _record_engine(eng_name, status=status, observations=obs, files_attempted=total_ext_files, files_completed=total_ext_files if status in {"COMPLETED", "PARTIAL"} else 0, duration_ms=(time.monotonic() - t0) * 1000, error=err_msg)
+
     # 7. SEMANTIC_SECURITY_FLOW_ENGINE (app.semantics) — real CodeChunk projection + fail-closed admission!
     eng_name = "SEMANTIC_SECURITY_FLOW_ENGINE"
     if eng_name not in active_engine_set:
@@ -1812,6 +1848,23 @@ def build_scan_causal_intelligence(
                     es["files_attempted"] += len(w_js_sources)
                     es["files_completed"] += len(w_js_sources)
                     engines_executed["JS_TS_COMPOSITIONAL_ENGINE"] = es["observations"]
+            except Exception:
+                pass
+        if (w_py_mods or w_js_sources) and "EXTERNAL_CONTRACT_ENGINE" in active_engine_set and time.monotonic() < wave_dl:
+            try:
+                w_py_raw = {p: r for p, (_, r) in w_py_meta.items()}
+                w_eexps = analyze_external_contracts(
+                    w_py_mods, w_js_sources, py_raw_sources=w_py_raw, deadline=wave_dl,
+                )
+                w_eobs = _admit_explanations(w_eexps, "EXTERNAL_CONTRACT_ENGINE")
+                deeply_analyzed_files_set.update(w_py_mods.keys())
+                deeply_analyzed_files_set.update(w_js_sources.keys())
+                es = engine_statuses.get("EXTERNAL_CONTRACT_ENGINE")
+                if es:
+                    es["observations"] += w_eobs
+                    es["files_attempted"] += len(w_py_mods) + len(w_js_sources)
+                    es["files_completed"] += len(w_py_mods) + len(w_js_sources)
+                    engines_executed["EXTERNAL_CONTRACT_ENGINE"] = es["observations"]
             except Exception:
                 pass
 

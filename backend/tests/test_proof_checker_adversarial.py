@@ -410,3 +410,282 @@ def test_loophole_15_fabricated_triggering_state_not_promoted_to_replay_witness(
     )
     assert not dec.admitted
     assert "FABRICATED_REPLAY_WITHOUT_WITNESS_ARTIFACT" in dec.reasons
+
+
+def test_soundness_16_vacuous_math_certificate_and_unknown_solver_status_rejected():
+    src = b"def div_by(x):\n    return 100 / x\n"
+    blob, sha = compute_content_digests(src)
+    # Vacuous certificate with valid bindings + kind, ZERO checked obligations -> MUST REJECT!
+    d_vac = _admit_base(
+        src,
+        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+        replay_executed=False,
+        has_scoped_proof=True,
+        claimed_state="VERIFIED_STATIC_DEFECT",
+        proof_certificate={
+            "kind": "ARITHMETIC_CONTRADICTION",
+            "revision": REV,
+            "path": "calc.py",
+            "sha256": sha,
+            "blob": blob,
+        },
+    )
+    assert not d_vac.admitted
+    assert "INCOMPLETE_OR_VACUOUS_PROOF_CERTIFICATE" in d_vac.reasons
+
+    # UNKNOWN solver status MUST NEVER acquire proof authority!
+    d_unk = _admit_base(
+        src,
+        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+        replay_executed=False,
+        has_scoped_proof=True,
+        claimed_state="VERIFIED_STATIC_DEFECT",
+        proof_certificate={
+            "kind": "ARITHMETIC_CONTRADICTION",
+            "revision": REV,
+            "path": "calc.py",
+            "sha256": sha,
+            "blob": blob,
+            "solver_status": "UNKNOWN",
+            "constraints": ["x == 0"],
+        },
+    )
+    assert not d_unk.admitted
+    assert "SOLVER_STATUS_UNKNOWN_NOT_A_PROOF" in d_unk.reasons
+
+
+def test_soundness_17_unsat_requires_verified_unsatisfiability_evidence():
+    src = b"def ratio(x, y):\n    return x / y\n"
+    blob, sha = compute_content_digests(src)
+
+    # 1. Empty constraints with UNSAT -> REJECT
+    d_empty = _admit_base(
+        src,
+        symbol="ratio",
+        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+        replay_executed=False,
+        has_scoped_proof=True,
+        claimed_state="VERIFIED_STATIC_DEFECT",
+        proof_certificate={
+            "kind": "RELATIONAL_CONSTRAINT",
+            "revision": REV,
+            "path": "calc.py",
+            "sha256": sha,
+            "blob": blob,
+            "solver_status": "UNSAT",
+        },
+    )
+    assert not d_empty.admitted
+    assert "UNSAT_CLAIM_MISSING_CONSTRAINTS" in d_empty.reasons
+
+    # 2. Satisfiable constraints falsely labeled UNSAT -> REJECT!
+    d_fake_unsat = _admit_base(
+        src,
+        symbol="ratio",
+        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+        replay_executed=False,
+        has_scoped_proof=True,
+        claimed_state="VERIFIED_STATIC_DEFECT",
+        proof_certificate={
+            "kind": "RELATIONAL_CONSTRAINT",
+            "revision": REV,
+            "path": "calc.py",
+            "sha256": sha,
+            "blob": blob,
+            "solver_status": "UNSAT",
+            "constraints": ["x >= 1", "y >= 1", "x + y <= 10"],
+        },
+    )
+    assert not d_fake_unsat.admitted
+    assert "FABRICATED_UNSAT_CONSTRAINTS_ARE_SATISFIABLE" in d_fake_unsat.reasons
+
+    # 3. Invalid Farkas weights (negative multiplier on inequality) -> REJECT!
+    d_bad_farkas = _admit_base(
+        src,
+        symbol="ratio",
+        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+        replay_executed=False,
+        has_scoped_proof=True,
+        claimed_state="VERIFIED_STATIC_DEFECT",
+        proof_certificate={
+            "kind": "RELATIONAL_CONSTRAINT",
+            "revision": REV,
+            "path": "calc.py",
+            "sha256": sha,
+            "blob": blob,
+            "solver_status": "UNSAT",
+            "constraints": ["x - y <= 0", "y - x <= -1"],
+            "unsat_weights": [-1, 1],
+        },
+    )
+    assert not d_bad_farkas.admitted
+    assert "INVALID_FARKAS_UNSAT_CERTIFICATE" in d_bad_farkas.reasons
+
+    # 4. Genuine Farkas UNSAT certificate -> ACCEPTED!
+    d_good_farkas = _admit_base(
+        src,
+        symbol="ratio",
+        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+        replay_executed=False,
+        has_scoped_proof=True,
+        claimed_state="VERIFIED_STATIC_DEFECT",
+        proof_certificate={
+            "kind": "RELATIONAL_CONSTRAINT",
+            "revision": REV,
+            "path": "calc.py",
+            "sha256": sha,
+            "blob": blob,
+            "solver_status": "UNSAT",
+            "constraints": ["x - y <= 0", "y - x <= -1"],
+            "unsat_weights": [1, 1],
+        },
+    )
+    assert d_good_farkas.admitted
+    assert d_good_farkas.proof_verified is True
+
+    # 5. Genuine Fourier-Motzkin UNSAT over Q (x + y <= 4, x >= 3, y >= 2) -> ACCEPTED!
+    d_good_fm = _admit_base(
+        src,
+        symbol="ratio",
+        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+        replay_executed=False,
+        has_scoped_proof=True,
+        claimed_state="VERIFIED_STATIC_DEFECT",
+        proof_certificate={
+            "kind": "RELATIONAL_CONSTRAINT",
+            "revision": REV,
+            "path": "calc.py",
+            "sha256": sha,
+            "blob": blob,
+            "solver_status": "UNSAT",
+            "constraints": ["x + y <= 4", "x >= 3", "y >= 2"],
+        },
+    )
+    assert d_good_fm.admitted
+    assert d_good_fm.proof_verified is True
+
+
+def test_soundness_18_universal_claim_requires_domain_wide_verification_not_just_text():
+    src = b"def ratio(x, y):\n    return x / y\n"
+    blob, sha = compute_content_digests(src)
+
+    # Textual verified_domain + single SAT point is NOT a domain-wide universal proof -> REJECT!
+    d_text_only = _admit_base(
+        src,
+        symbol="ratio",
+        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+        replay_executed=False,
+        has_scoped_proof=True,
+        universal_proof_claimed=True,
+        claimed_state="VERIFIED_STATIC_DEFECT",
+        proof_certificate={
+            "kind": "ARITHMETIC_CONTRADICTION",
+            "revision": REV,
+            "path": "calc.py",
+            "sha256": sha,
+            "blob": blob,
+            "universal_scope": True,
+            "verified_domain": "all finite integers x, y where y == 0",
+            "solver_status": "SAT",
+            "constraints": ["y == 0"],
+            "assignment": {"y": 0},
+        },
+    )
+    assert not d_text_only.admitted
+    assert "UNIVERSAL_CLAIM_LACKS_DOMAIN_WIDE_VERIFICATION" in d_text_only.reasons
+
+    # Genuine domain-wide UNSAT proof (e.g. negation of guard is UNSAT) -> ACCEPTED!
+    d_univ_unsat = _admit_base(
+        src,
+        symbol="ratio",
+        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+        replay_executed=False,
+        has_scoped_proof=True,
+        universal_proof_claimed=True,
+        claimed_state="VERIFIED_STATIC_DEFECT",
+        proof_certificate={
+            "kind": "ARITHMETIC_CONTRADICTION",
+            "revision": REV,
+            "path": "calc.py",
+            "sha256": sha,
+            "blob": blob,
+            "universal_scope": True,
+            "verified_domain": "all real pairs (x, y) with y == 0 and y != 0",
+            "solver_status": "UNSAT",
+            "constraints": ["y == 0", "y != 0"],
+        },
+    )
+    assert d_univ_unsat.admitted
+    assert d_univ_unsat.confirmation_scope == "SCOPED_PROOF"
+
+    # Genuine finite-domain exhaustive check -> ACCEPTED!
+    d_univ_finite = _admit_base(
+        src,
+        symbol="ratio",
+        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+        replay_executed=False,
+        has_scoped_proof=True,
+        universal_proof_claimed=True,
+        claimed_state="VERIFIED_STATIC_DEFECT",
+        proof_certificate={
+            "kind": "ARITHMETIC_CONTRADICTION",
+            "revision": REV,
+            "path": "calc.py",
+            "sha256": sha,
+            "blob": blob,
+            "universal_scope": True,
+            "verified_domain": "finite enum y in {0}",
+            "domain_complete": True,
+            "domain_values": [{"y": 0}],
+            "universal_property": "y == 0",
+        },
+    )
+    assert d_univ_finite.admitted
+
+
+def test_soundness_19_math_constraints_must_bind_to_actual_source_semantics():
+    src = b"def ratio(x, y):\n    return x / y\n"
+    blob, sha = compute_content_digests(src)
+
+    # Disconnected fake variables (`fake_a == 0` has zero overlap with `{ratio, x, y}`) -> REJECT!
+    d_fake_vars = _admit_base(
+        src,
+        symbol="ratio",
+        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+        replay_executed=False,
+        has_scoped_proof=True,
+        claimed_state="VERIFIED_STATIC_DEFECT",
+        proof_certificate={
+            "kind": "ARITHMETIC_CONTRADICTION",
+            "revision": REV,
+            "path": "calc.py",
+            "sha256": sha,
+            "blob": blob,
+            "solver_status": "SAT",
+            "constraints": ["fake_a == 0"],
+            "assignment": {"fake_a": 0},
+        },
+    )
+    assert not d_fake_vars.admitted
+    assert "MATH_CONSTRAINTS_DISCONNECTED_FROM_SOURCE_SEMANTICS" in d_fake_vars.reasons
+
+    # Numerator `x == 0` disguised as denominator_expr when division AST is `x / y` -> REJECT!
+    d_wrong_denom = _admit_base(
+        src,
+        symbol="ratio",
+        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+        replay_executed=False,
+        has_scoped_proof=True,
+        claimed_state="VERIFIED_STATIC_DEFECT",
+        proof_certificate={
+            "kind": "ARITHMETIC_CONTRADICTION",
+            "revision": REV,
+            "path": "calc.py",
+            "sha256": sha,
+            "blob": blob,
+            "denominator_expr": "x",
+            "assignment": {"x": 0},
+        },
+    )
+    assert not d_wrong_denom.admitted
+    assert "DENOMINATOR_PROOF_DISCONNECTED_FROM_DIVISION_AST" in d_wrong_denom.reasons

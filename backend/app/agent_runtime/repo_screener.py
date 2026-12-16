@@ -370,6 +370,21 @@ def screen_source_bytes(path: str, language: str, blob_id: str, raw: bytes) -> F
             score += 18
             signals.append("JS_HTTP_BOUNDARY_CONSUMER")
 
+    # Principled external-contract & object-model screening signals (Py + JS/TS)
+    if re.search(r"""['"](?:x-forwarded-proto|x-forwarded-scheme|x-scheme)['"]""", text, re.I):
+        score += 14
+        signals.append("PROXY_PROTOCOL_HEADER_PARSE")
+    if language == "python" and ("runtime_checkable" in text or "SupportsRead" in text or "SupportsWrite" in text):
+        score += 14
+        signals.append("RUNTIME_CHECKABLE_PROTOCOL")
+    if language != "python":
+        if "getPrototypeOf" in text and "while" in text:
+            score += 12
+            signals.append("PROTOTYPE_CHAIN_WALK")
+        if ("visited.delete" in text or "seen.pop" in text) and re.search(r"(?:toJSON|serializ|redact)", text, re.I):
+            score += 12
+            signals.append("BACKTRACKING_OBJECT_SERIALIZER")
+
     if is_non_prod and score > 0:
         # Deprioritize tests/fixtures below production code without excluding them from coverage.
         score = max(1, score // 4)

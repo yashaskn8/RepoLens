@@ -28,20 +28,21 @@
 | 10a. Real Deep-Analysis File Coverage (analyzed / eligible) | `1.0 (9/9)` | `1.0 (21/21)` | `1.0 (15/15)` |
 | 10b. Real Verified-Witness File Coverage (verified / eligible) | `0.3333 (3/9)` | `0.2857 (6/21)` | `0.4 (6/15)` |
 | 11. Cross-Family Generalization | `6/6` | `10/10` | `8/8` |
-| 12a. Wall-Clock Latency (ms) | `616.78` | `972.46` | `699.42` |
-| 12b. Peak Traced Memory (KiB) | `8564.0` | `2232.5` | `1746.4` |
+| 12a. Wall-Clock Latency (ms) | `576.1` | `874.75` | `638.47` |
+| 12b. Peak Traced Memory (KiB) | `8738.1` | `2234.8` | `1746.0` |
 
 ## Controlled Per-Engine Enable/Disable Ablation (`validation` + `synthetic_adversarial`, 29 cases)
 
 | Deterministic Engine | Full-Run Statuses | Solo Matched | Unique Lost When Disabled | Overlap | Proofs/Disprovals Delta | Solo FPs | Solo ms | Marginal Overhead ms |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| `ATTESTED_CONTRACT_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 177.64 | 35.8 |
-| `INVARIANT_DISCOVERY_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 216.88 | -31.12 |
-| `COMPOSITIONAL_CAUSAL_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 15 | 15 | 0 | 0p / 0d | 0 | 319.07 | 179.45 |
-| `JS_TS_COMPOSITIONAL_ENGINE` | `COMPLETED:3, NOT_APPLICABLE:26` | 0 | 0 | 0 | 0p / 0d | 0 | 163.42 | -4.45 |
-| `CROSS_LANGUAGE_CONTRACT_ENGINE` | `COMPLETED:2, NOT_APPLICABLE:27` | 2 | 2 | 0 | 0p / 0d | 0 | 171.56 | 23.83 |
-| `DOMAIN_CONTRACT_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 175.72 | 31.52 |
-| `SEMANTIC_SECURITY_FLOW_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 249.71 | -45.19 |
+| `ATTESTED_CONTRACT_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 174.93 | 4.97 |
+| `INVARIANT_DISCOVERY_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 183.07 | -63.2 |
+| `COMPOSITIONAL_CAUSAL_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 15 | 15 | 0 | 0p / 0d | 0 | 338.91 | 158.38 |
+| `JS_TS_COMPOSITIONAL_ENGINE` | `COMPLETED:3, NOT_APPLICABLE:26` | 0 | 0 | 0 | 0p / 0d | 0 | 172.04 | -32.47 |
+| `CROSS_LANGUAGE_CONTRACT_ENGINE` | `COMPLETED:2, NOT_APPLICABLE:27` | 2 | 2 | 0 | 0p / 0d | 0 | 172.3 | 0.34 |
+| `DOMAIN_CONTRACT_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 177.52 | -2.62 |
+| `EXTERNAL_CONTRACT_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 182.03 | 5.68 |
+| `SEMANTIC_SECURITY_FLOW_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 189.82 | 17.23 |
 
 ## Synthetic Adversarial Suite Per-Case Breakdown (Strict Mechanism & Source Matching)
 
