@@ -1147,6 +1147,14 @@ def build_scan_causal_intelligence(
     for jp, (_jtxt, jraw) in js_sources.items():
         workspace_sources[jp] = jraw
 
+    def _is_non_prod_finding_path(fpath: str) -> bool:
+        if _NON_PROD_CONFIG_RE.search(fpath):
+            return True
+        if re.search(r"(?:^|/)dummyserver(?:/|$)", fpath, re.I):
+            return True
+        leaf = fpath.rsplit("/", 1)[-1].lower()
+        return leaf.startswith("test_") or leaf.endswith("_test.py")
+
     def _admit_explanations(exps: list[Any], engine_name: str) -> int:
         from app.agent_runtime.hypothesis_eliminator import evaluate_general_competing_hypotheses
         from app.agent_runtime.witness_synthesizer import synthesize_and_check_witness
@@ -1154,6 +1162,8 @@ def build_scan_causal_intelligence(
         count = 0
         for exp in exps:
             fpath = str(exp.failure_location.get("path") or "")
+            if exp.defect_code != "TEST_SPEC_IMPLEMENTATION_CONTRADICTION" and _is_non_prod_finding_path(fpath):
+                continue
             fline = int(exp.failure_location.get("line") or 1)
             rpath = str(exp.root_cause.get("path") or fpath)
             rline = int(exp.root_cause.get("line") or fline)
@@ -1345,17 +1355,70 @@ def build_scan_causal_intelligence(
                         continue
                     contract_obs += 1
                     verified_files_set.add(path)
+                    from app.agent_runtime.causal_root_cause import _extract_operation_at_line
+                    from app.agent_runtime.hypothesis_eliminator import evaluate_general_competing_hypotheses
+
+                    p_op = _extract_operation_at_line(py_modules.get(path), p.line) or p.function
+                    p_rc = {"path": path, "function": p.function, "line": p.line, "operation": p_op}
+                    p_fl = {"path": path, "function": p.function, "line": p.line, "operation": p_op}
+                    p_elim = evaluate_general_competing_hypotheses(
+                        defect_code=p.code,
+                        root_cause=p_rc,
+                        failure_location=p_fl,
+                        triggering_condition=cert_payload,
+                        violated_invariant=p.condition,
+                        contract_authority="PROVEN_REQUIREMENT",
+                        modules=py_modules,
+                    ).to_dict()
+                    p_chain = [
+                        {"role": "ORIGIN", "path": path, "function": p.function, "line": p.line, "fact": f"`{p_op}` evaluates invalid domain/contract argument"},
+                        {"role": "FAILURE_SITE", "path": path, "function": p.function, "line": p.line, "fact": redact_secrets(p.condition)[:200]},
+                    ]
                     verified_contract_proofs.append({
                         "code": p.code,
                         "path": path,
                         "line": p.line,
                         "function": p.function,
+                        "root_cause_operation": p_op,
                         "condition": redact_secrets(p.condition),
                         "evidence_class": dec.evidence_class.value,
                         "content_verified": dec.content_verified,
                         "symbol_verified": dec.symbol_verified,
                         "certificate": cert_payload,
+                        "propagation_chain": p_chain,
+                        "hypothesis_elimination": p_elim,
                     })
+                    key_c = (p.code, path, p.line)
+                    if key_c not in seen_conclusions:
+                        seen_conclusions.add(key_c)
+                        admitted_conclusions.append({
+                            "code": p.code,
+                            "path": path,
+                            "line": p.line,
+                            "root_cause_path": path,
+                            "root_cause_line": p.line,
+                            "function": p.function,
+                            "root_cause_function": p.function,
+                            "state": "VERIFIED_STATIC_DEFECT",
+                            "evidence_class": dec.evidence_class.value,
+                            "proof_verified": dec.proof_verified,
+                            "confirmation_scope": dec.confirmation_scope,
+                            "confirmation_gap": None,
+                            "symptom": redact_secrets(p.condition),
+                            "violated_invariant": redact_secrets(p.condition),
+                            "causal_explanation": {
+                                "defect_code": p.code,
+                                "observable_symptom": redact_secrets(p.condition),
+                                "failure_location": p_fl,
+                                "triggering_condition": cert_payload,
+                                "propagation_chain": p_chain,
+                                "root_cause": p_rc,
+                                "hypothesis_elimination": p_elim,
+                            },
+                            "engine": eng_name,
+                            "content_verified": dec.content_verified,
+                            "symbol_verified": dec.symbol_verified,
+                        })
         except Exception as exc:
             if type(exc).__name__ in {"CancelledError", "ExecutionStopRequested"}:
                 _record_engine(eng_name, status="CANCELLED", observations=contract_obs, files_attempted=attempted, files_completed=completed, duration_ms=(time.monotonic() - t0) * 1000)
@@ -1392,46 +1455,210 @@ def build_scan_causal_intelligence(
                     key = (inv.code, path, inv.line)
                     if key in seen_conclusions or key in disproved_sites:
                         continue
-                    dec = admit_causal_conclusion(
-                        code=inv.code,
-                        revision=revision,
-                        expected_revision=revision,
-                        path=path,
-                        start_line=inv.line,
-                        end_line=inv.line,
-                        symbol=inv.function or path,
-                        blob=sref.blob,
-                        sha256=sref.sha256,
-                        source_bytes=raw,
-                        repository_url=repo_url,
-                        expected_repository_url=repo_url,
-                        tenant_id=tenant_id,
-                        expected_tenant_id=tenant_id,
-                        semantic_outcome="STATIC_OBSERVED",
-                        behavioral_obligation=inv.condition,
-                        triggering_state=inv.certificate,
-                        baseline_failed=True,
-                        verification_tier="STATIC_STRUCTURAL_OBSERVATION",
-                        replay_executed=False,
-                        claimed_state="CONDITIONAL",
-                        disproved_sites=disproved_sites,
-                        remaining_assumptions=("Bounded structural invariant analysis over pinned scan source.",),
+                    from types import SimpleNamespace
+                    from app.agent_runtime.causal_root_cause import _extract_operation_at_line
+                    from app.agent_runtime.hypothesis_eliminator import evaluate_general_competing_hypotheses
+                    from app.agent_runtime.witness_synthesizer import synthesize_and_check_witness
+
+                    inv_mod = py_modules.get(path)
+                    inv_op = _extract_operation_at_line(inv_mod, inv.line) or inv.function
+                    inv_rc_line = int((inv.certificate or {}).get("default_line") or inv.line) if isinstance(inv.certificate, dict) else inv.line
+                    inv_rc_op = _extract_operation_at_line(inv_mod, inv_rc_line) or inv_op
+                    chain_steps = (
+                        [
+                            {"role": "ORIGIN", "path": path, "function": inv.function, "line": inv_rc_line, "fact": f"binds mutable default or guard (`{inv_rc_op}`)"},
+                            {"role": "FAILURE_SITE", "path": path, "function": inv.function, "line": inv.line, "fact": redact_secrets(inv.condition)[:200]},
+                        ]
+                        if inv_rc_line != inv.line
+                        else [
+                            {"role": "ORIGIN", "path": path, "function": inv.function, "line": inv.line, "fact": f"`{inv_op}` establishes contradiction / invariant violation"},
+                            {"role": "FAILURE_SITE", "path": path, "function": inv.function, "line": inv.line + 1 if inv.line + 1 <= sref.end else inv.line, "fact": redact_secrets(inv.condition)[:200]},
+                        ]
                     )
+
+                    # Attempt genuine mathematical UNSAT verification (for CONTRADICTORY_BRANCH_GUARD)
+                    # OR 2-call concrete replay verification (for MUTABLE_DEFAULT_STATE_LEAK).
+                    # NEVER weakens proof gates: if unprovable, fails closed to CONDITIONAL.
+                    inv_cert: dict[str, Any] | None = None
+                    inv_witness: dict[str, Any] | None = None
+                    inv_gap: str | None = None
+                    dec = None
+
+                    if inv.code == "CONTRADICTORY_BRANCH_GUARD" and inv_mod is not None:
+                        conj_exprs: list[str] = []
+                        for n in ast.walk(inv_mod):
+                            if getattr(n, "lineno", None) == inv.line and isinstance(n, ast.If):
+                                items = n.test.values if isinstance(n.test, ast.BoolOp) and isinstance(n.test.op, ast.And) else [n.test]
+                                for it in items:
+                                    conj_exprs.append(ast.unparse(it))
+                                break
+                        if len(conj_exprs) >= 2:
+                            cand_cert = {
+                                **(inv.certificate if isinstance(inv.certificate, dict) else {}),
+                                "kind": "ARITHMETIC_CONTRADICTION",
+                                "revision": revision,
+                                "path": path,
+                                "sha256": sref.sha256,
+                                "blob": sref.blob,
+                                "solver_status": "UNSAT",
+                                "domain": "Q",
+                                "constraints": conj_exprs,
+                                "universal_scope": True,
+                                "verified_domain": f"all inputs to `{inv.function}` evaluating `{inv_rc_op}`",
+                            }
+                            probe_dec = admit_causal_conclusion(
+                                code=inv.code,
+                                revision=revision,
+                                expected_revision=revision,
+                                path=path,
+                                start_line=inv.line,
+                                end_line=inv.line,
+                                symbol=inv.function or path,
+                                blob=sref.blob,
+                                sha256=sref.sha256,
+                                source_bytes=raw,
+                                repository_url=repo_url,
+                                expected_repository_url=repo_url,
+                                tenant_id=tenant_id,
+                                expected_tenant_id=tenant_id,
+                                semantic_outcome="CONTRACT_VIOLATED",
+                                behavioral_obligation=inv.condition,
+                                triggering_state=cand_cert,
+                                baseline_failed=True,
+                                verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+                                replay_executed=False,
+                                proof_certificate=cand_cert,
+                                claimed_evidence_class="SCOPED_MATHEMATICAL_PROOF",
+                                claimed_state="VERIFIED_STATIC_DEFECT",
+                                has_scoped_proof=True,
+                                universal_proof_claimed=True,
+                                disproved_sites=disproved_sites,
+                                remaining_assumptions=("Affine unsatisfiability verified independently over Q for the branch guard.",),
+                            )
+                            if probe_dec.admitted and probe_dec.proof_verified:
+                                dec = probe_dec
+                                inv_cert = cand_cert
+
+                    if dec is None and inv.code == "MUTABLE_DEFAULT_STATE_LEAK":
+                        exp_proxy = SimpleNamespace(
+                            defect_code=inv.code,
+                            propagation_chain=chain_steps,
+                            triggering_condition=inv.certificate,
+                            root_cause={"path": path, "function": inv.function, "line": inv_rc_line, "operation": inv_rc_op},
+                            failure_location={"path": path, "function": inv.function, "line": inv.line, "operation": inv_op},
+                            violated_invariant=inv.condition,
+                            observable_symptom=inv.condition,
+                        )
+                        w_ok, inv_gap = synthesize_and_check_witness(
+                            exp=exp_proxy,
+                            path=path,
+                            start_line=inv.line,
+                            symbol=inv.function or path,
+                            revision=revision,
+                            sha256=sref.sha256,
+                            source_bytes=raw,
+                            workspace_sources=workspace_sources,
+                        )
+                        if w_ok is not None:
+                            probe_dec = admit_causal_conclusion(
+                                code=inv.code,
+                                revision=revision,
+                                expected_revision=revision,
+                                path=path,
+                                start_line=inv.line,
+                                end_line=inv.line,
+                                symbol=inv.function or path,
+                                blob=sref.blob,
+                                sha256=sref.sha256,
+                                source_bytes=raw,
+                                workspace_sources=workspace_sources,
+                                repository_url=repo_url,
+                                expected_repository_url=repo_url,
+                                tenant_id=tenant_id,
+                                expected_tenant_id=tenant_id,
+                                semantic_outcome="INVARIANT_VIOLATED",
+                                behavioral_obligation=inv.condition,
+                                triggering_state=w_ok,
+                                baseline_failed=True,
+                                verification_tier="SOURCE_BOUND_REPLAY",
+                                replay_executed=True,
+                                replay_witness=w_ok,
+                                claimed_state="CONDITIONAL",
+                                disproved_sites=disproved_sites,
+                                remaining_assumptions=("Repeated invocation aliasing of mutable parameter default verified in isolated SafeASTExecutor.",),
+                            )
+                            if probe_dec.admitted and probe_dec.proof_verified:
+                                dec = probe_dec
+                                inv_witness = w_ok
+                                inv_gap = None
+
+                    if dec is None:
+                        dec = admit_causal_conclusion(
+                            code=inv.code,
+                            revision=revision,
+                            expected_revision=revision,
+                            path=path,
+                            start_line=inv.line,
+                            end_line=inv.line,
+                            symbol=inv.function or path,
+                            blob=sref.blob,
+                            sha256=sref.sha256,
+                            source_bytes=raw,
+                            repository_url=repo_url,
+                            expected_repository_url=repo_url,
+                            tenant_id=tenant_id,
+                            expected_tenant_id=tenant_id,
+                            semantic_outcome="STATIC_OBSERVED",
+                            behavioral_obligation=inv.condition,
+                            triggering_state=inv.certificate,
+                            baseline_failed=True,
+                            verification_tier="STATIC_STRUCTURAL_OBSERVATION",
+                            replay_executed=False,
+                            claimed_state="CONDITIONAL",
+                            disproved_sites=disproved_sites,
+                            remaining_assumptions=("Bounded structural invariant analysis over pinned scan source.",),
+                        )
                     if not dec.admitted:
                         continue
                     seen_conclusions.add(key)
                     inv_obs += 1
+                    if dec.proof_verified:
+                        verified_files_set.add(path)
+                    inv_rc = {"path": path, "function": inv.function, "line": inv_rc_line, "operation": inv_rc_op}
+                    inv_fl = {"path": path, "function": inv.function, "line": inv.line, "operation": inv_op}
+                    inv_elim = evaluate_general_competing_hypotheses(
+                        defect_code=inv.code,
+                        root_cause=inv_rc,
+                        failure_location=inv_fl,
+                        triggering_condition=inv_cert or inv_witness or inv.certificate,
+                        violated_invariant=inv.condition,
+                        contract_authority="PROVEN_REQUIREMENT" if dec.proof_verified else "INFERRED_EXPECTATION",
+                        modules=py_modules,
+                    ).to_dict()
                     admitted_conclusions.append({
                         "code": inv.code,
                         "path": path,
                         "line": inv.line,
                         "root_cause_path": path,
-                        "root_cause_line": inv.line,
+                        "root_cause_line": inv_rc_line,
                         "function": inv.function,
-                        "state": "CONDITIONAL",
+                        "root_cause_function": inv.function,
+                        "state": "VERIFIED_STATIC_DEFECT" if (dec.proof_verified and inv_cert is not None) else "CONDITIONAL",
                         "evidence_class": dec.evidence_class.value,
+                        "proof_verified": dec.proof_verified,
+                        "confirmation_scope": dec.confirmation_scope,
+                        "confirmation_gap": inv_gap,
                         "symptom": redact_secrets(inv.condition),
                         "violated_invariant": redact_secrets(inv.condition),
+                        "causal_explanation": {
+                            "defect_code": inv.code,
+                            "observable_symptom": redact_secrets(inv.condition),
+                            "failure_location": inv_fl,
+                            "triggering_condition": inv_cert or inv_witness or inv.certificate,
+                            "propagation_chain": chain_steps,
+                            "root_cause": inv_rc,
+                            "hypothesis_elimination": inv_elim,
+                        },
                         "engine": eng_name,
                         "content_verified": dec.content_verified,
                         "symbol_verified": dec.symbol_verified,
@@ -1445,6 +1672,11 @@ def build_scan_causal_intelligence(
         _record_engine(eng_name, status=status, observations=inv_obs, files_attempted=attempted, files_completed=completed, duration_ms=(time.monotonic() - t0) * 1000, error=err_msg)
 
     # 4. COMPOSITIONAL_CAUSAL_ENGINE (causal_root_cause + state-machine + WP/nonlinear)
+    from app.agent_runtime.semantic_core import summarize_module
+
+    accumulated_py_summaries: dict[str, Any] = {
+        p: summarize_module(p, mod) for p, mod in py_modules.items()
+    }
     eng_name = "COMPOSITIONAL_CAUSAL_ENGINE"
     if eng_name not in active_engine_set:
         _record_engine(eng_name, status="NOT_SCHEDULED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
@@ -1824,7 +2056,9 @@ def build_scan_causal_intelligence(
         wave_dl = min(deadline - 0.5, time.monotonic() + max(1.0, (deadline - time.monotonic()) * 0.6))
         if w_py_mods and "COMPOSITIONAL_CAUSAL_ENGINE" in active_engine_set and time.monotonic() < wave_dl:
             try:
-                w_exps = analyze_workspace_causality(w_py_mods, deadline=wave_dl)
+                w_exps = analyze_workspace_causality(w_py_mods, deadline=wave_dl, imported_summaries=accumulated_py_summaries)
+                for wp_p, wp_mod in w_py_mods.items():
+                    accumulated_py_summaries[wp_p] = summarize_module(wp_p, wp_mod)
                 w_obs = _admit_explanations(w_exps, "COMPOSITIONAL_CAUSAL_ENGINE")
                 deeply_analyzed_files_set.update(w_py_mods.keys())
                 es = engine_statuses.get("COMPOSITIONAL_CAUSAL_ENGINE")
@@ -1902,6 +2136,7 @@ def build_scan_causal_intelligence(
         "semantic_completeness_status": completeness_status,
         "cross_partner_links": sum(len(v) for v in cross_partners.values()),
         "waves_executed": waves_executed,
+        "shared_module_summaries": len(accumulated_py_summaries),
     }
 
     total_ms = round((time.monotonic() - started_all) * 1000, 2)

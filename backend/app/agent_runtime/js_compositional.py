@@ -451,7 +451,7 @@ class SafeJSExecutor:
             if name in sc:
                 sc[name] = val
                 return
-        scopes[-1][name] = val
+        scopes[0][name] = val
 
     def _extract_params(self, raw: bytes, params_node: Any) -> list[tuple[str, Any]]:
         if params_node is None:
@@ -504,7 +504,7 @@ class SafeJSExecutor:
         if self.depth > _MAX_DEPTH:
             raise _JSBudgetExceeded("JS call depth exceeded")
         try:
-            local: dict[str, Any] = {"this": receiver}
+            local: dict[str, Any] = {"this": receiver, "__fn_scope__": True}
             if active_cls is not None:
                 local["__super_cls__"] = active_cls.super_cls
             call_scopes = [*fn.closure_env, local]
@@ -620,6 +620,14 @@ class SafeJSExecutor:
                                         scopes[-1][local_nm] = mod_exp.get(orig, JS_UNDEFINED)
             return
         if t in {"lexical_declaration", "variable_declaration"}:
+            target_scope = scopes[-1]
+            if t == "variable_declaration":
+                for sc in reversed(scopes):
+                    if "__fn_scope__" in sc:
+                        target_scope = sc
+                        break
+                else:
+                    target_scope = scopes[0]
             for decl in node.named_children:
                 if decl.type != "variable_declarator":
                     continue
@@ -629,20 +637,30 @@ class SafeJSExecutor:
                 if name_n is None:
                     continue
                 if name_n.type == "identifier":
-                    scopes[-1][_txt(raw, name_n)] = val
+                    target_scope[_txt(raw, name_n)] = val
                 elif name_n.type == "object_pattern":
                     if val is None or val is JS_UNDEFINED:
                         raise _JSThrown("TypeError", "Cannot destructure property of null/undefined", node.start_point[0] + 1)
                     for p in name_n.named_children:
                         if p.type == "shorthand_property_identifier_pattern":
                             k = _txt(raw, p)
-                            scopes[-1][k] = val.get(k) if isinstance(val, _JSObject) else JS_UNDEFINED
+                            target_scope[k] = val.get(k) if isinstance(val, _JSObject) else JS_UNDEFINED
                         elif p.type == "pair_pattern":
                             kn = p.child_by_field_name("key")
                             vn = p.child_by_field_name("value")
                             if kn is not None and vn is not None and vn.type == "identifier":
                                 k = _txt(raw, kn)
-                                scopes[-1][_txt(raw, vn)] = val.get(k) if isinstance(val, _JSObject) else JS_UNDEFINED
+                                target_scope[_txt(raw, vn)] = val.get(k) if isinstance(val, _JSObject) else JS_UNDEFINED
+                elif name_n.type == "array_pattern":
+                    if not isinstance(val, _JSArray):
+                        raise _JSThrown("TypeError", "Cannot iterate non-array in array destructuring", node.start_point[0] + 1)
+                    idx_a = 0
+                    for p in name_n.named_children:
+                        if p.type == "identifier":
+                            target_scope[_txt(raw, p)] = val.items[idx_a] if idx_a < len(val.items) else JS_UNDEFINED
+                            idx_a += 1
+                        else:
+                            raise _JSUnsupported(f"unsupported array pattern element {p.type}")
                 else:
                     raise _JSUnsupported(f"unsupported declarator pattern {name_n.type}")
             return
@@ -720,28 +738,40 @@ class SafeJSExecutor:
                     continue
             return
         if t == "for_statement":
-            loop_scope: dict[str, Any] = {}
-            lscopes = [*scopes, loop_scope]
             init = node.child_by_field_name("initializer")
             cond = node.child_by_field_name("condition")
             inc = node.child_by_field_name("increment")
             body = node.child_by_field_name("body")
+            is_lexical_init = init is not None and init.type == "lexical_declaration"
+            loop_scope: dict[str, Any] = {}
+            lscopes = [*scopes, loop_scope] if is_lexical_init else scopes
             if init is not None:
                 self._exec_stmt(mod, raw, init, lscopes)
             while True:
                 self._tick()
+                # For ES6 `for (let ...)`, bind a fresh per-iteration scope snapshot so closures
+                # capture the iteration's distinct value rather than sharing one mutated slot!
+                iter_scopes = ([*scopes, dict(lscopes[-1])] if is_lexical_init else lscopes)
                 if cond is not None and cond.type != "empty_statement":
                     c_expr = cond.named_children[0] if cond.type == "expression_statement" and cond.named_children else cond
-                    if not _js_truthy(self._eval_expr(mod, raw, c_expr, lscopes)):
+                    if not _js_truthy(self._eval_expr(mod, raw, c_expr, iter_scopes)):
                         break
                 try:
-                    self._exec_stmt(mod, raw, body, lscopes)
+                    self._exec_stmt(mod, raw, body, iter_scopes)
                 except _JSBreakSignal:
                     break
                 except _JSContinueSignal:
                     pass
-                if inc is not None:
-                    self._eval_expr(mod, raw, inc, lscopes)
+                if is_lexical_init:
+                    # Copy updated lexical bindings into the next iteration template before `inc`
+                    next_scope = dict(iter_scopes[-1])
+                    nxt_scopes = [*scopes, next_scope]
+                    if inc is not None:
+                        self._eval_expr(mod, raw, inc, nxt_scopes)
+                    lscopes = nxt_scopes
+                else:
+                    if inc is not None:
+                        self._eval_expr(mod, raw, inc, lscopes)
             return
         if t == "for_in_statement":
             left = node.child_by_field_name("left")
@@ -870,7 +900,16 @@ class SafeJSExecutor:
             return val
         if t == "unary_expression":
             op = _txt(raw, node.children[0])
-            arg = self._eval_expr(mod, raw, node.child_by_field_name("argument"), scopes)
+            arg_n = node.child_by_field_name("argument")
+            if op == "typeof" and arg_n is not None and arg_n.type == "identifier":
+                try:
+                    arg = self._lookup(_txt(raw, arg_n), scopes)
+                except _JSThrown as exc:
+                    if exc.exc_type == "ReferenceError":
+                        return "undefined"
+                    raise
+                return _js_typeof(arg)
+            arg = self._eval_expr(mod, raw, arg_n, scopes)
             if op == "!":
                 return not _js_truthy(arg)
             if op == "-":
@@ -1038,6 +1077,8 @@ class SafeJSExecutor:
                 return JS_UNDEFINED
             if isinstance(obj, tuple) and obj[0] == "__builtin__":
                 return ("__builtin_member__", obj[1], prop)
+            if isinstance(obj, _JSPromise) and prop in {"then", "catch"}:
+                return ("__promise_method__", obj, prop)
             return JS_UNDEFINED
         # subscript_expression
         idx = self._eval_expr(mod, raw, node.child_by_field_name("index"), scopes)
@@ -1094,10 +1135,48 @@ class SafeJSExecutor:
                         return _JSPromise("fulfilled", args[0] if args else JS_UNDEFINED)
                     if prop == "reject":
                         return _JSPromise("rejected", args[0] if args else JS_UNDEFINED)
+                    if prop == "all" and args and isinstance(args[0], _JSArray):
+                        out_items: list[Any] = []
+                        for item in args[0].items:
+                            if isinstance(item, _JSPromise):
+                                if item.state == "rejected":
+                                    return _JSPromise("rejected", item.value)
+                                out_items.append(item.value)
+                            else:
+                                out_items.append(item)
+                        return _JSPromise("fulfilled", _JSArray(out_items))
                 if owner == "Array" and prop == "isArray":
                     return bool(args and isinstance(args[0], _JSArray))
-                if owner == "Object" and prop == "keys" and args and isinstance(args[0], _JSObject):
-                    return _JSArray(list(args[0].props.keys()))
+                if owner == "Object":
+                    if prop == "keys" and args and isinstance(args[0], _JSObject):
+                        return _JSArray(list(args[0].props.keys()))
+                    if prop == "values" and args and isinstance(args[0], _JSObject):
+                        return _JSArray(list(args[0].props.values()))
+                    if prop == "entries" and args and isinstance(args[0], _JSObject):
+                        return _JSArray([_JSArray([k, v]) for k, v in args[0].props.items()])
+                    if prop == "is" and len(args) >= 2:
+                        a, b = args[0], args[1]
+                        if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
+                            return True
+                        return _js_strict_eq(a, b)
+                    if prop == "getPrototypeOf" and args:
+                        if isinstance(args[0], _JSObject) and args[0].proto is not None:
+                            return args[0].proto
+                        return None
+                if owner == "JSON":
+                    import json as _json
+                    if prop == "stringify" and args:
+                        return _json.dumps(_js_to_python_json(args[0]))
+                    if prop == "parse" and args and isinstance(args[0], str):
+                        try:
+                            return _py_to_js_value(_json.loads(args[0]))
+                        except Exception as exc:
+                            raise _JSThrown("SyntaxError", str(exc), node.start_point[0] + 1)
+                if owner == "Number":
+                    if prop == "isNaN":
+                        return bool(args and isinstance(args[0], (int, float)) and not isinstance(args[0], bool) and math.isnan(float(args[0])))
+                    if prop == "isFinite":
+                        return bool(args and isinstance(args[0], (int, float)) and not isinstance(args[0], bool) and math.isfinite(float(args[0])))
                 if owner == "Math":
                     if prop == "round" and args:
                         return float(math.floor(_js_to_number(args[0]) + 0.5))
@@ -1109,9 +1188,35 @@ class SafeJSExecutor:
                         return max(_js_to_number(a) for a in args)
                     if prop == "min" and args:
                         return min(_js_to_number(a) for a in args)
-                if owner == "Number" and prop == "isFinite":
-                    return bool(args and isinstance(args[0], (int, float)) and not isinstance(args[0], bool) and math.isfinite(float(args[0])))
                 raise _JSUnsupported(f"unsupported builtin member {owner}.{prop}")
+            if tag == "__promise_method__":
+                prm, m = callee[1], callee[2]
+                if m == "then":
+                    if prm.state == "fulfilled":
+                        if args and isinstance(args[0], _JSFunction):
+                            try:
+                                r = self._invoke_fn(args[0], [prm.value])
+                                return r if isinstance(r, _JSPromise) else _JSPromise("fulfilled", r)
+                            except _JSThrown as exc:
+                                return _JSPromise("rejected", exc)
+                        return prm
+                    if len(args) >= 2 and isinstance(args[1], _JSFunction):
+                        err_val = prm.value.raw_value if isinstance(prm.value, _JSThrown) and prm.value.raw_value is not None else prm.value
+                        try:
+                            r = self._invoke_fn(args[1], [err_val])
+                            return r if isinstance(r, _JSPromise) else _JSPromise("fulfilled", r)
+                        except _JSThrown as exc:
+                            return _JSPromise("rejected", exc)
+                    return prm
+                if m == "catch":
+                    if prm.state == "rejected" and args and isinstance(args[0], _JSFunction):
+                        err_val = prm.value.raw_value if isinstance(prm.value, _JSThrown) and prm.value.raw_value is not None else prm.value
+                        try:
+                            r = self._invoke_fn(args[0], [err_val])
+                            return r if isinstance(r, _JSPromise) else _JSPromise("fulfilled", r)
+                        except _JSThrown as exc:
+                            return _JSPromise("rejected", exc)
+                    return prm
             if tag == "__arr_method__":
                 arr, m = callee[1], callee[2]
                 if m == "push":
@@ -1231,6 +1336,18 @@ def _walk_ts(node: Any):
             stack.append(ch)
 
 
+def _walk_ts_same_fn(node: Any):
+    """Walk statements/expressions inside a JS/TS body WITHOUT descending into nested function definitions."""
+    stack = list(reversed(node.named_children))
+    while stack:
+        cur = stack.pop()
+        if cur.type in {"function_declaration", "function_expression", "arrow_function", "method_definition"}:
+            continue
+        yield cur
+        for ch in reversed(cur.named_children):
+            stack.append(ch)
+
+
 def analyze_js_workspace_causality(
     js_sources: dict[str, tuple[str, bytes]],
     *,
@@ -1275,7 +1392,7 @@ def analyze_js_workspace_causality(
                 if nm is None or body is None:
                     continue
                 fname = _txt(raw, nm)
-                for sub in _walk_ts(body):
+                for sub in _walk_ts_same_fn(body):
                     if sub.type == "return_statement":
                         expr = next((c for c in sub.named_children if c.type != "comment"), None)
                         if expr is None:
@@ -1691,7 +1808,244 @@ def analyze_js_workspace_causality(
                                 evidence_class="SOURCE_BOUND_CONCRETE_WITNESS" if ok_a else "ABSTRACT_OPERATIONAL_MODEL",
                             ))
 
+    # 5. General AST/tree-sitter try/catch/finally stale recovery & exception masking across JS/TS
+    explanations.extend(_analyze_js_try_catch_finally(raw_map))
+
     return explanations
+
+
+def _js_fn_uses_external_receiver(path: str, raw: bytes, fn_name: str | None) -> bool:
+    """True when the target JS/TS function invokes methods on an unmodeled parameter/receiver."""
+    root = parse_syntax_tree(_lang_for_path(path), raw)
+    if root is None:
+        return False
+    target = None
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        if n.type in {"function_declaration", "method_definition"}:
+            nm = n.child_by_field_name("name")
+            if nm is not None and (not fn_name or _txt(raw, nm) == fn_name):
+                target = n
+                break
+        elif n.type == "variable_declarator":
+            nm = n.child_by_field_name("name")
+            val = n.child_by_field_name("value")
+            if nm is not None and val is not None and val.type in {"arrow_function", "function_expression"}:
+                if not fn_name or _txt(raw, nm) == fn_name:
+                    target = val
+                    break
+        stack.extend(n.named_children)
+    if target is None:
+        return False
+    ex_tmp = SafeJSExecutor({path: raw})
+    try:
+        param_names = {p for p, _ in ex_tmp._extract_params(raw, target.child_by_field_name("parameters") or target.child_by_field_name("parameter"))}
+    except Exception:
+        param_names = set()
+    _SAFE_M = {"push", "pop", "slice", "includes", "indexOf", "join", "map", "filter", "trim", "toLowerCase", "toUpperCase", "split", "startsWith", "endsWith"}
+    w = [target]
+    while w:
+        c = w.pop()
+        if c.type == "call_expression":
+            fn_c = c.child_by_field_name("function")
+            if fn_c is not None and fn_c.type == "member_expression":
+                obj = fn_c.child_by_field_name("object")
+                prop = fn_c.child_by_field_name("property")
+                if obj is not None and prop is not None and obj.type == "identifier":
+                    onm = _txt(raw, obj)
+                    pnm = _txt(raw, prop)
+                    if onm in param_names and pnm not in _SAFE_M:
+                        return True
+        w.extend(c.named_children)
+    return False
+
+
+def _analyze_js_try_catch_finally(norm_sources: dict[str, bytes]) -> list[CausalExplanation]:
+    """Analyze JS/TS `try/catch/finally` blocks via tree-sitter for stale recovery flags and abrupt `finally` masking."""
+    out: list[CausalExplanation] = []
+    seen: set[tuple[str, int]] = set()
+    for p, raw in sorted(norm_sources.items()):
+        root = parse_syntax_tree(_lang_for_path(p), raw)
+        if root is None or root.has_error:
+            continue
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        fn_nodes: list[tuple[str, Any]] = []
+        st = [root]
+        while st:
+            n = st.pop()
+            if n.type in {"function_declaration", "method_definition"}:
+                nm_n = n.child_by_field_name("name")
+                fn_nm = _txt(raw, nm_n) if nm_n is not None else "<anon>"
+                fn_nodes.append((fn_nm, n))
+            elif n.type == "variable_declarator":
+                nm_n = n.child_by_field_name("name")
+                v_n = n.child_by_field_name("value")
+                if nm_n is not None and v_n is not None and v_n.type in {"arrow_function", "function_expression"}:
+                    fn_nodes.append((_txt(raw, nm_n), v_n))
+            st.extend(n.named_children)
+
+        for fn_nm, fnode in fn_nodes:
+            body_n = fnode.child_by_field_name("body")
+            if body_n is None or body_n.type != "statement_block":
+                continue
+            # Track false-initialized local flags before a try statement
+            init_false_flags: dict[str, int] = {}
+            for stmt in body_n.named_children:
+                if stmt.type in {"lexical_declaration", "variable_declaration"}:
+                    for dec in stmt.named_children:
+                        if dec.type == "variable_declarator":
+                            vn = dec.child_by_field_name("name")
+                            vv = dec.child_by_field_name("value")
+                            if vn is not None and vv is not None and vv.type == "false":
+                                init_false_flags[_txt(raw, vn)] = dec.start_point[0] + 1
+                elif stmt.type == "try_statement":
+                    t_body = stmt.child_by_field_name("body")
+                    h_clause = stmt.child_by_field_name("handler")
+                    f_clause = stmt.child_by_field_name("finalizer")
+                    if f_clause is None:
+                        continue
+                    f_ln = f_clause.start_point[0] + 1
+                    f_text = _txt(raw, f_clause)
+
+                    # Pattern 1: Stale recovery flag (try sets flag=true; catch runs recovery WITHOUT setting flag=true and doesn't rethrow; finally checks !flag -> throw/return)
+                    if t_body is not None and h_clause is not None and init_false_flags:
+                        h_ln = h_clause.start_point[0] + 1
+                        h_body = h_clause.child_by_field_name("body")
+                        h_text = _txt(raw, h_clause)
+                        t_text = _txt(raw, t_body)
+                        # Find flags set truthy inside try body
+                        try_set_flags = {
+                            flg for flg in init_false_flags
+                            if re.search(rf"\b{re.escape(flg)}\s*=\s*true\b", t_text)
+                        }
+                        if try_set_flags and h_body is not None:
+                            h_throws = any(c.type == "throw_statement" for c in _walk_ts(h_body))
+                            for flg in sorted(try_set_flags):
+                                catch_sets_flg = bool(re.search(rf"\b{re.escape(flg)}\s*=\s*true\b", h_text))
+                                if not catch_sets_flg and not h_throws:
+                                    # Inspect `if` statements inside finally checking `!flg` / `flg === false` with throw or return
+                                    for fn_stmt in _walk_ts(f_clause):
+                                        if fn_stmt.type == "if_statement":
+                                            cond_t = _txt(raw, fn_stmt.child_by_field_name("condition") or fn_stmt)
+                                            cons_n = fn_stmt.child_by_field_name("consequence")
+                                            if cons_n is None:
+                                                continue
+                                            abrupt_n = next((c for c in _walk_ts(cons_n) if c.type in {"throw_statement", "return_statement"}), None)
+                                            if abrupt_n is not None and (
+                                                re.search(rf"!\s*{re.escape(flg)}\b|\b{re.escape(flg)}\s*===?\s*false\b", cond_t)
+                                            ):
+                                                abrupt_ln = abrupt_n.start_point[0] + 1
+                                                if (p, abrupt_ln) in seen:
+                                                    continue
+                                                seen.add((p, abrupt_ln))
+                                                flag_ln = init_false_flags[flg]
+                                                # Extract concrete catch operation (first non-empty statement inside catch or header)
+                                                catch_op = _txt(raw, h_clause).splitlines()[0].strip()
+                                                if h_body.named_children:
+                                                    first_c = _txt(raw, h_body.named_children[0]).splitlines()[0].strip()
+                                                    catch_op = f"{catch_op} {first_c}"[:180]
+                                                abrupt_op = _txt(raw, abrupt_n).splitlines()[0].strip()[:140]
+                                                is_ext = _js_fn_uses_external_receiver(p, raw, fn_nm)
+                                                elim = HypothesisEliminationResult(
+                                                    surviving=(
+                                                        StructuredHypothesis(
+                                                            hypothesis_id="H_PRIMARY_ORIGIN_VIOLATION",
+                                                            role="PRIMARY_ORIGIN",
+                                                            claim=f"`{fn_nm}` catch handler (line {h_ln}) recovers without updating `{flg}`, triggering stale `{abrupt_op}` in `finally` (line {abrupt_ln}).",
+                                                            location={"path": p, "function": fn_nm, "line": h_ln},
+                                                            supporting_evidence=(f"AST confirmed `{flg}` set true inside `try`, omitted in `catch`, and checked negatively in `finally` before `{abrupt_op}`.",),
+                                                            contradictory_evidence=(),
+                                                            required_assumptions=("Try block may reject/throw into catch before flag assignment.",),
+                                                            predicted_outcomes=("`finally` aborts or overwrites recovered result despite successful catch recovery.",),
+                                                            missing_semantic_facts=(),
+                                                            discriminating_evidence=(),
+                                                            verification_cost="LOW",
+                                                            status="SURVIVING",
+                                                        ),
+                                                    ),
+                                                    rejected=(
+                                                        StructuredHypothesis(
+                                                            hypothesis_id="H_RECOVERY_UPDATES_FLAG_OR_AVOIDS_ROLLBACK",
+                                                            role="COMPETING_SAFE_EXPLANATION",
+                                                            claim=f"Catch handler updates `{flg} = true` after recovery so `finally` does not abort.",
+                                                            location={"path": p, "function": fn_nm, "line": h_ln},
+                                                            supporting_evidence=(),
+                                                            contradictory_evidence=(f"Tree-sitter AST inspection confirmed zero writes `{flg} = true` inside catch block at lines {h_ln}..{f_ln}.",),
+                                                            required_assumptions=(f"`{flg}` is updated by catch recovery before reaching `finally`.",),
+                                                            predicted_outcomes=(f"`finally` observes `{flg} === true` and skips `{abrupt_op}`.",),
+                                                            missing_semantic_facts=(),
+                                                            discriminating_evidence=(),
+                                                            verification_cost="LOW",
+                                                            status="REJECTED",
+                                                            rejection_basis=f"REJECTED by AST_JS_CATCH_MISSING_FLAG_UPDATE: catch block at line {h_ln} never updates `{flg}` read in `finally` at line {abrupt_ln}.",
+                                                            discriminating_check={
+                                                                "kind": "AST_JS_CATCH_MISSING_FLAG_UPDATE",
+                                                                "verified": True,
+                                                                "source_path": p,
+                                                                "source_line": h_ln,
+                                                                "observed_fact": f"flag={flg!r} omitted in catch before finally abrupt `{abrupt_op}` at line {abrupt_ln}",
+                                                            },
+                                                        ),
+                                                    ),
+                                                    ambiguous=False,
+                                                    preferred_hypothesis_id="H_PRIMARY_ORIGIN_VIOLATION",
+                                                    elimination_summary=f"Eliminated safe catch-update hypothesis via tree-sitter AST inspection of `{fn_nm}`.",
+                                                ).to_dict()
+                                                cf = CounterfactualVerification(
+                                                    intervention=f"Update `{flg} = true` on successful recovery inside `catch` at line {h_ln} of `{fn_nm}`",
+                                                    baseline_failed=True,
+                                                    intervened_failed=False,
+                                                    necessary=True,
+                                                    sufficient=True,
+                                                    method="JS_TRY_CATCH_FINALLY_STALE_FLAG",
+                                                    replay_executed=False,
+                                                    verification_tier="OPERATIONAL_MODEL_ORACLE",
+                                                    verifier_independent=True,
+                                                ).to_dict()
+                                                if not is_ext:
+                                                    # Attempt concrete replay verification in SafeJSExecutor when self-contained!
+                                                    ex_js = SafeJSExecutor(norm_sources)
+                                                    r_probe = ex_js.call_function(p, fn_nm, [])
+                                                    if r_probe.outcome == "RAISED":
+                                                        jw = {
+                                                            "function": fn_nm,
+                                                            "args": [],
+                                                            "expected_exception": r_probe.exception_type,
+                                                        }
+                                                        ok_j, _, _ = verify_js_replay_witness(jw, path=p, source_bytes=raw, workspace_sources=norm_sources)
+                                                        if ok_j:
+                                                            cf["js_replay_witness"] = jw
+                                                            cf["replay_executed"] = True
+                                                            cf["verification_tier"] = "SOURCE_BOUND_REPLAY"
+                                                out.append(CausalExplanation(
+                                                    defect_code="FINALLY_EXCEPTION_MASKING",
+                                                    observable_symptom=f"Stale completion flag `{flg}` after catch recovery triggers `{abrupt_op}` in `finally` of `{fn_nm}` (line {abrupt_ln})",
+                                                    failure_location={"path": p, "function": fn_nm, "line": abrupt_ln, "operation": abrupt_op},
+                                                    triggering_condition={"flag": flg, "catch_line": h_ln, "finally_abrupt_line": abrupt_ln, "external_runtime": is_ext},
+                                                    propagation_chain=(
+                                                        {"role": "ORIGIN", "path": p, "function": fn_nm, "line": h_ln, "fact": f"catch recovery omits setting `{flg} = true`"},
+                                                        {"role": "PROPAGATION", "path": p, "function": fn_nm, "line": flag_ln, "fact": f"`{flg}` remains false on recovery path into `finally`"},
+                                                        {"role": "FAILURE_SITE", "path": p, "function": fn_nm, "line": abrupt_ln, "fact": f"`finally` executes `{abrupt_op}` when `!{flg}`, masking recovered path"},
+                                                    ),
+                                                    contributing_factors=(f"Control-flow state flag `{flg}` updated only on try-success path, not on catch-recovery path.",),
+                                                    violated_invariant="Exception/recovery finality invariant: `finally` must not raise or mask completion using a flag omitted on catch recovery paths.",
+                                                    contract_authority="PROVEN_REQUIREMENT",
+                                                    root_cause={
+                                                        "path": p, "function": fn_nm, "line": h_ln,
+                                                        "operation": catch_op,
+                                                        "blame": "CATCH_RECOVERY_FLAG_OMISSION",
+                                                        "causality_class": "NECESSARY_AND_SUFFICIENT",
+                                                        "distinct_from_failure_site": True,
+                                                        "counterfactual": cf,
+                                                    },
+                                                    competing_explanations=(),
+                                                    uncertainty_resolution_plan=("Requires try-body failure entering catch handler before completing try assignment.",),
+                                                    evidence_class="SOURCE_BOUND_CONCRETE_WITNESS" if cf.get("replay_executed") else "ABSTRACT_OPERATIONAL_MODEL",
+                                                    hypothesis_elimination=elim,
+                                                ))
+                                                break
+    return out
 
 
 __all__ = [

@@ -728,6 +728,30 @@ def evaluate_general_competing_hypotheses(
             "AST_DISCARDED_COROUTINE_CALL_CHECK",
             f"Coroutine call at line {fline} is evaluated as a bare expression statement and discarded.",
         ),
+        "STALE_RECOVERY_FLAG_IN_FINALLY": (
+            "H_RECOVERY_UPDATES_FLAG_OR_AVOIDS_ROLLBACK",
+            "The catch/recovery handler updates the tracking flag or clears rollback state on successful replay.",
+            "AST_CATCH_MISSING_FLAG_RESET_CHECK",
+            f"Catch handler at line {rline} does not update the completion flag read inside `finally:` at line {fline}.",
+        ),
+        "CONTRADICTORY_BRANCH_GUARD": (
+            "H_GUARD_BRANCH_SATISFIABLE",
+            "There exists at least one input satisfying all conjuncts of the branch guard simultaneously.",
+            "AFFINE_UNSAT_SOLVER_CHECK",
+            f"Exact affine feasibility check proved the conjuncts of `{violated_invariant[:90]}` at line {rline} are mutually unsatisfiable.",
+        ),
+        "MUTABLE_DEFAULT_STATE_LEAK": (
+            "H_FRESH_DEFAULT_PER_INVOCATION",
+            "Each call allocates a fresh default collection rather than aliasing a function-definition container.",
+            "AST_AND_TWO_CALL_DEFAULT_ALIAS_CHECK",
+            f"Function `{rfn}` binds a mutable literal default mutated at line {fline}, persisting state across calls.",
+        ),
+        "NEGATIVE_FORMAT_PRECISION": (
+            "H_NONNEGATIVE_PRECISION_CLAMP",
+            "Format precision expression is clamped non-negative (`max(0, ...)`) or guarded before calling `format()`.",
+            "AST_FORMAT_PRECISION_CLAMP_CHECK",
+            f"Format specifier precision argument at line {fline} lacks non-negative clamping (`max(0, ...)`).",
+        ),
         "MULTI_STEP_STATE_INVARIANT_VIOLATION": (
             "H_EXPOSING_ASSERTION_IS_ORIGIN",
             "The final assertion/check method itself corrupts state rather than exposing an earlier violation.",

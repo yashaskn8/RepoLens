@@ -735,13 +735,13 @@ def _synthesize_probe_inputs(
         for v in per_param[0]:
             _add((v,))
     elif arity == 2:
-        # Cover all boundary values for param 0 across representative non-zero param 1 values
+        # Cover distinct boundary values for BOTH param 1 and param 0 before hitting max_cases
+        for v1 in per_param[1][:6]:
+            _add((per_param[0][0], v1))
         p1_reps = [v for v in per_param[1] if v != 0][:2] or per_param[1][:2]
         for v0 in per_param[0][:10]:
             for v1 in p1_reps:
                 _add((v0, v1))
-        for v1 in per_param[1][:6]:
-            _add((per_param[0][0], v1))
     else:
         for v0 in per_param[0][:6]:
             for v1 in per_param[1][:2]:
@@ -1173,10 +1173,12 @@ def verify_minimal_correction(
         preservation_targets = target_functions | {
             d.function for d in patch_disprovals if d.code == expected_code and d.function
         }
-        if not safe_inputs and preservation_targets and expected_code in {"ZERO_DIVISOR", "NEGATIVE_FORMAT_PRECISION"}:
+        if not safe_inputs and preservation_targets:
             from app.agent_runtime.source_bound_semantics import SafeASTExecutor
             orig_map = {n.name: n for n in ast.walk(orig_tree) if isinstance(n, ast.FunctionDef)}
             patch_map = {n.name: n for n in ast.walk(patch_tree) if isinstance(n, ast.FunctionDef)}
+            contract_safe_checked = 0
+            contract_exec_tested = 0
             for fn_name in sorted(preservation_targets):
                 o_fn, p_fn = orig_map.get(fn_name), patch_map.get(fn_name)
                 if o_fn is None or p_fn is None:
@@ -1185,6 +1187,7 @@ def verify_minimal_correction(
                     o_res = SafeASTExecutor({path: orig_tree}, max_steps=400).call_function(path, fn_name, args=copy.deepcopy(s_args), kwargs=s_kwargs)
                     p_res = SafeASTExecutor({path: patch_tree}, max_steps=400).call_function(path, fn_name, args=copy.deepcopy(s_args), kwargs=s_kwargs)
                     if o_res.is_semantically_valid and o_res.ok:
+                        contract_exec_tested += 1
                         if not p_res.is_semantically_valid or not p_res.ok or p_res.return_value != o_res.return_value:
                             return CorrectionVerification(
                                 verified=False, defect_eliminated=True, disproval_established=False,
@@ -1194,6 +1197,20 @@ def verify_minimal_correction(
                                     f"original={o_res.return_value!r}, patched={p_res.return_value!r}."
                                 ),
                             )
+                        contract_safe_checked += 1
+            if expected_code in {"ZERO_DIVISOR", "NEGATIVE_FORMAT_PRECISION"} and contract_safe_checked == 0 and any(
+                orig_map.get(fn) and len(orig_map[fn].args.args) <= 2 for fn in preservation_targets
+            ):
+                # Require positive safe-input behavioral preservation when executable safe probes were attempted or missing
+                if contract_exec_tested == 0 and any(
+                    not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) for n in ast.walk(orig_map[fn]))
+                    for fn in preservation_targets if fn in orig_map
+                ):
+                    return CorrectionVerification(
+                        verified=False, defect_eliminated=True, disproval_established=False,
+                        introduced_regressions=[], changed_lines=changed_lines,
+                        reason=f"Insufficient evidence: could not positively confirm safe-input behavior preservation for `{expected_code}`.",
+                    )
         return CorrectionVerification(
             verified=True, defect_eliminated=True, disproval_established=True,
             introduced_regressions=[], changed_lines=changed_lines,

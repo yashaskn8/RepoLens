@@ -148,3 +148,44 @@ Per the superseding **`MANDATORY LOCAL TESTING — NO BROWSER AUTOMATION`** dire
 | **Werkzeug PR #1312** (`a9355638`->`30eb7777`) | historical | 20.0 | 94/135 | **missed** | needs chained-header contract |
 
 **Blind historical recall on unseen PRs: 0/2.** The three "fixed" PRs are now regression cases, so the 3/3 figure is not evidence of generalization. Transfer to structurally different defects is **not demonstrated**.
+
+---
+
+## 7. Campaign 5 — Zero-Tolerance Red-Team Adjudication & Frozen Untouched OOD Pairs (Local Pipeline, No Browser)
+
+All 25 scans below ran locally through the real `RepositoryIntelligenceService.analyze_repository(...)` -> Alembic SQLite persistence -> `route_question`/`compose_answer` pipeline (`AI_EXECUTION_MODE=DETERMINISTIC`, `LOCAL_LLM_ENABLED=false`, `LOCAL_EMBEDDING_ENABLED=false`, external scanners offline).
+
+### 7.1 Regression Target & Regression PR Pairs (Developed Against — NOT Blind)
+
+| ID | Repo & Role | Pinned SHA | Wall (s) | Deep/Eligible (w, shared) | Admitted / Verified | Outcome |
+|---|---|---|---:|---|---|---|
+| `wealthgenie_reg` | `yashaskn8/Wealthgenie` | `69a2470727f2` | 63.22 | 96/1,408 (w=1, s=66) | 6 / 0 | Retained 3 Python regressions + `JS_CROSS_MODULE_NULLISH_DEREFERENCE` + 2 `FALLBACK_CONTRACT_ENUM_DIVERGENCE`; `SEMANTIC_SECURITY_FLOW_ENGINE: BUDGET_EXHAUSTED` honestly disclosed. |
+| `koa_2105` | `koajs/koa` PR #2105 | `d3a6848d` / `0fdc58f6` | 3.21 / 2.10 | 91/91 (w=1, s=0) | **1 / 0** (def) -> **0 / 0** (fix) | Discriminated honestly as `ABSTRACT_OPERATIONAL_MODEL` (no fake replay confirmation). |
+| `axios_11362` | `axios/axios` PR #11362 | `7a148cf6` / `d0b4227c` | 13.00 / 8.90 | 280/281 (w=3, s=0) | **3 / 0** (def) -> **0 / 0** (fix) | Discriminated honestly as `ABSTRACT_OPERATIONAL_MODEL`. |
+| `requests_7502` | `psf/requests` PR #7502 | `661970d1` / `6f205ff4` | 6.01 / 5.60 | 36/37 (w=1, s=36) | **3 / 0** (def) -> **2 / 0** (fix) | `models.py:239` cleared; residual `utils.py:154/401` adjudicated (`W38`): genuine PEP-544 limitation on `__getattr__` mapping proxies, downgraded to `INFERRED_EXPECTATION`, stopped citing `NamedTemporaryFile()`. |
+| `tornado_2162` | `tornadoweb/tornado` PR #2162 | `1b464c48` / `5fcfb427` | 20.59 / 18.12 | 115/125 (w=2, s=113) | **4 / 0** (def) -> **3 / 0** (fix) | `tornado/httpserver.py:287->290` (`INCONSISTENT_MULTI_HOP_HEADER_NORMALIZATION`) discriminated; remaining 3 are `demos/s3server/s3server.py:90` + `tornado/stack_context.py:158,206`. |
+| `werkzeug_1312` | `pallets/werkzeug` PR #1312 | `a9355638` / `30eb7777` | 22.18 / 20.58 | 94/135 (w=1, s=93) | 1 / 0 (def) -> 1 / 0 (fix) | **Pipeline miss disclosed**: standalone engine catches `werkzeug/contrib/fixers.py:136->164`, **but** full pipeline ran 1 wave (`COMPOSITIONAL=9.78s`), leaving `fixers.py` in `39` unreached pending files. Regression full-pipeline discrimination: **`4/5`**. |
+
+### 7.2 Real-World HEAD Audits (`W39` Adjudication — 0 Admitted False Positives)
+
+| Target | Pinned SHA | Wall (s) | Deep/Eligible (w, shared) | Admitted / Verified | Canonical Findings |
+|---|---|---:|---|---|---|
+| `werkzeug_head` | `0f43c6ebd426` | 20.23 | 137/143 (w=2, s=136) | **0 / 0** | 2 `BROAD_EXCEPTION_SWALLOW` |
+| `starlette_head` | `3b1f01ec1e19` | 18.19 | 82/84 (w=1, s=82) | **0 / 0** | 0 |
+| `fastify_head` | `87b14fe8c232` | 14.29 | 288/303 (w=3, s=0) | **0 / 0** | 0 |
+| `urllib3_head` | `2cb4be9effbd` | 18.30 | 81/85 (w=1, s=79) | **0 / 0** | 2 `BROAD_EXCEPTION_SWALLOW` |
+| `httpx_head` | `e347fb5e93b9` | 10.18 | 57/60 (w=1, s=57) | **0 / 0** | 4 GHA mutable action |
+| `tornado_head` | `e8e2eaef5234` | 23.92 | 124/128 (w=2, s=122) | **0 / 0** | 2 `BROAD_EXCEPTION_SWALLOW` + 38 GHA |
+
+### 7.3 Frozen Untouched Out-of-Distribution Historical PR Pairs (NOT Tuned Against)
+
+Ground truth committed in `backend/evaluation_data/historical_real_world/ood_campaign5_manifest.json` before scanning:
+
+| Target | Repo & PR | Pinned SHA | Deep/Eligible (w, shared) | Admitted / Verified | Outcome |
+|---|---|---|---:|---|---|
+| `ood_flask_6096` | `pallets/flask` PR #6096 (IPv6 `.partition(':')`) | `514fc6b3` / `05e9c6bd` | 80/83 (w=1, s=80) | 0 / 0 | **Missed** (0 FPs) |
+| `ood_fastapi_16739` | `fastapi/fastapi` PR #16739 (async yield cancel cleanup) | `70301919` / `5f4f9c19` | **288/1,225** (def) / **288/1,226** (fix), w=3, s=288 (post-`W41` fix) | 0 / 0 | **Missed** (0 FPs; pre-fix exposed `W41` `_ExecUnsupported` on `Ellipsis` + `W42` `KeyError: 'review_focus'`) |
+| `ood_fastify_7343` | `fastify/fastify` PR #7343 (HTTP/2 closed stream payload release) | `7cd35164` / `99ebcf0b` | 288/301 (w=3, s=0) | 0 / 0 | **Missed** (0 FPs) |
+| `ood_hono_5750` | `honojs/hono` PR #5750 (cancel response body on dest error) | `499d7950` / `60b63c79` | 288/391 (w=3, s=0) | 0 / 0 | **Missed** (0 FPs; 1 scanner `iac.security.hardcoded-@inquirer/password`) |
+
+**Untouched real-world OOD historical recall: `0/4` (`0` causal FPs).** Real-world generalization beyond developed regression families remains **unsolved**; `W14` remains `NO-GO` and frontier comparison (`W12`) remains `UNMEASURED`.

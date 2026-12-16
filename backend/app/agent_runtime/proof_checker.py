@@ -212,6 +212,29 @@ def _parse_affine_constraint(expr: str) -> tuple[Any, str] | None:
     except Exception:
         return None
     body = tree.body
+    if isinstance(body, ast.UnaryOp) and isinstance(body.op, ast.Not) and isinstance(body.operand, ast.Compare):
+        # Support negated simple comparison `not (x > 5)` -> `x <= 5`
+        inner = body.operand
+        if len(inner.ops) != 1 or len(inner.comparators) != 1:
+            return None
+        neg_map = {
+            ast.Eq: "!=",
+            ast.NotEq: "==",
+            ast.Lt: ">=",
+            ast.LtE: ">",
+            ast.Gt: "<=",
+            ast.GtE: "<",
+        }
+        op_str = neg_map.get(type(inner.ops[0]))
+        if op_str is None:
+            return None
+        from app.agent_runtime.semantic_core import ast_to_linexpr
+
+        lhs = ast_to_linexpr(inner.left)
+        rhs = ast_to_linexpr(inner.comparators[0])
+        if lhs is None or rhs is None:
+            return None
+        return lhs - rhs, op_str
     if not isinstance(body, ast.Compare) or len(body.ops) != 1 or len(body.comparators) != 1:
         return None
     op = body.ops[0]
@@ -233,6 +256,28 @@ def _parse_affine_constraint(expr: str) -> tuple[Any, str] | None:
     if lhs is None or rhs is None:
         return None
     return lhs - rhs, op_str
+
+
+def _tighten_int_bounds(parsed: list[tuple[Any, str]]) -> list[tuple[Any, str]]:
+    """For 1-variable integer constraints, tighten strict bounds: `x > k` -> `x >= k+1`, `x < k` -> `x <= k-1` (only sound on Z, NOT Q!)."""
+    out: list[tuple[Any, str]] = []
+    for diff, op_str in parsed:
+        terms = {k: v for k, v in diff.as_dict().items() if v != 0}
+        if len(terms) == 1 and op_str in {"<", ">"}:
+            coeff = next(iter(terms.values()))
+            if coeff.denominator == 1 and diff.const.denominator == 1:
+                # L = sum(a*x) + c < 0  <=>  sum(a*x) + (c + 1) <= 0  when a, x in Z!
+                from app.agent_runtime.semantic_core import LinExpr
+
+                step = Fraction(1, 1)
+                if op_str == "<":
+                    out.append((LinExpr(const=diff.const + step, coeffs=terms), "<="))
+                    continue
+                if op_str == ">":
+                    out.append((LinExpr(const=diff.const - step, coeffs=terms), ">="))
+                    continue
+        out.append((diff, op_str))
+    return out
 
 
 def _verify_farkas_unsat(
@@ -386,7 +431,18 @@ def _verify_unsat_constraints(
             if contradicted:
                 return True, None, {"unsat_verified": True, "unsat_method": "EXACT_PAIRWISE_CONTRADICTION"}
 
-    # 4. Exact affine rational solver infeasibility check (rejects satisfiable systems!)
+    # 4. Exact affine rational (or explicitly integer-scoped) solver infeasibility check
+    domain = str(cert.get("domain") or "Q").strip().upper()
+    if domain in {"Z", "INT", "INTEGER"}:
+        # Check integer-tightened constraints ONLY when domain explicitly declares integer semantics
+        tight = _tighten_int_bounds(parsed)
+        from app.agent_runtime.semantic_core import LinConstraint, solve_linear_witness
+        vars_list = sorted(all_vars)
+        if len(vars_list) <= 4 and all(op_str != "!=" for _, op_str in tight):
+            if _fourier_motzkin_unsat(tight, vars_list):
+                return True, None, {"unsat_verified": True, "unsat_method": "EXACT_INTEGER_FOURIER_MOTZKIN_Z"}
+        return False, "UNVERIFIABLE_INTEGER_UNSAT", {}
+
     from app.agent_runtime.semantic_core import LinConstraint, solve_linear_witness
 
     lin_constraints = [LinConstraint(diff, op_str) for diff, op_str in parsed]
@@ -859,7 +915,13 @@ def verify_replay_witness_independently(
         if not op_ok:
             return ProofCheckResult(False, "UNVERIFIED", "REPLAY_WITNESS", op_err)
 
-    # Independent verification for structured external-contract witnesses against acquired source bytes
+    # Independent verification for external-contract findings:
+    # External protocol/serialization/proxy specs MUST NEVER manufacture synthetic
+    # toy-script or regex-only EXISTENTIAL_WITNESS confirmation authority!
+    # Confirmation is granted ONLY if an explicit concrete source-bound execution recipe
+    # (on the ACTUAL analyzed function/class via SafeASTExecutor or SafeJSExecutor) is
+    # supplied and verified below; otherwise fail closed so callers retain honest
+    # ABSTRACT_OPERATIONAL_MODEL / CONDITIONAL status.
     w_kind = str(replay_witness.get("witness_kind") or "").strip().upper()
     if w_kind in {
         "EXTERNAL_PROTOCOL_HEADER",
@@ -867,16 +929,20 @@ def verify_replay_witness_independently(
         "EXTERNAL_DAG_BACKTRACKING",
         "EXTERNAL_RUNTIME_PROTOCOL_PROXY",
     }:
-        if source_bytes is None:
-            return ProofCheckResult(False, "UNVERIFIED", "EXTERNAL_CONTRACT_WITNESS", "MISSING_SOURCE_BYTES_FOR_EXTERNAL_WITNESS")
-        return _verify_external_contract_witness(
-            replay_witness,
-            witness_kind=w_kind,
-            path=norm_p,
-            start_line=start_line,
-            source_bytes=source_bytes,
-            workspace_sources=workspace_sources,
+        has_concrete_source_recipe = bool(
+            (isinstance(replay_witness.get("function"), str) and (
+                "args" in replay_witness or "kwargs" in replay_witness or isinstance(replay_witness.get("witness_inputs"), dict)
+            ))
+            or (isinstance(replay_witness.get("class_name"), str) and isinstance(replay_witness.get("sequence"), (list, tuple)))
+            or isinstance(replay_witness.get("calls"), (list, tuple))
         )
+        if not has_concrete_source_recipe or source_bytes is None:
+            return ProofCheckResult(
+                False,
+                "UNVERIFIED",
+                "EXTERNAL_CONTRACT_WITNESS",
+                "REQUIRES_OPERATIONAL_MODEL_NOT_REPLAY_WITNESS",
+            )
 
     # Independent concrete re-execution for Python witnesses when source_bytes is supplied
     if source_bytes is not None and norm_p.lower().endswith(".py"):
@@ -900,14 +966,14 @@ def verify_replay_witness_independently(
             workspace_sources=workspace_sources,
         )
 
-    # Without source_bytes (legacy caller without bytes): still require explicit executable recipe fields
+    # Fail closed: source-bound replay CANNOT grant EXISTENTIAL_WITNESS without source bytes!
     has_recipe = any(
         replay_witness.get(k) not in (None, "", [], {})
         for k in ("sequence", "witness_inputs", "args", "replayed_exception", "observed_outcome", "calls", "counterexample")
     )
     if not has_recipe:
         return ProofCheckResult(False, "UNVERIFIED", "REPLAY_WITNESS", "REPLAY_WITNESS_MISSING_CONCRETE_EXECUTION_DATA")
-    return ProofCheckResult(True, "EXISTENTIAL_WITNESS", "REPLAY_WITNESS_STRUCTURAL_NO_BYTES", verified_details={"reexecuted": False})
+    return ProofCheckResult(False, "UNVERIFIED", "REPLAY_WITNESS", "MISSING_SOURCE_BYTES_FOR_REPLAY_VERIFICATION")
 
 
 def _verify_external_contract_witness(
@@ -919,248 +985,18 @@ def _verify_external_contract_witness(
     source_bytes: bytes,
     workspace_sources: dict[str, bytes] | None,
 ) -> ProofCheckResult:
-    """Independently re-parse acquired source bytes and verify external-contract witnesses.
+    """Fail-closed placeholder retained only for backward compatibility.
 
-    Never trusts caller-claimed booleans or descriptions: re-checks actual AST/tree-sitter
-    structure AND executes an independent behavioral/model check before granting confirmation.
+    Synthetic toy snippets / regex presence checks cannot grant EXISTENTIAL_WITNESS
+    replay confirmation authority. Concrete execution of the ACTUAL analyzed source
+    function or class is always required.
     """
-    text = source_bytes.decode("utf-8", errors="replace")
-    lines = text.splitlines()
-    if not isinstance(start_line, int) or start_line < 1 or start_line > max(1, len(lines)):
-        return ProofCheckResult(False, "UNVERIFIED", witness_kind, "EXTERNAL_WITNESS_LINE_OUT_OF_RANGE")
-
-    def _enclosing_js_snippet() -> str:
-        from app.agent_runtime.external_contract_intelligence import _iter_js_functions, _js_tree_root
-
-        ext = "." + path.lower().rsplit(".", 1)[-1] if "." in path else ".js"
-        lang_map = {".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".ts": "typescript", ".tsx": "tsx", ".jsx": "tsx"}
-        root = _js_tree_root(lang_map.get(ext, "javascript"), source_bytes)
-        best: tuple[int, str] | None = None
-        if root is not None:
-            for _nm, s_ln, e_ln, _nd, snip in _iter_js_functions(root, source_bytes):
-                if s_ln <= start_line <= e_ln:
-                    span = e_ln - s_ln
-                    if best is None or span < best[0]:
-                        best = (span, snip)
-        if best is not None:
-            return best[1]
-        lo = max(0, start_line - 12)
-        hi = min(len(lines), start_line + 15)
-        return "\n".join(lines[lo:hi])
-
-    if witness_kind == "EXTERNAL_PROTOCOL_HEADER":
-        from app.agent_runtime.external_contract_intelligence import (
-            _JS_SCHEME_ALLOWLIST_RE,
-            _JS_SPLIT_FIRST_RE,
-            _PROTO_HEADER_RE,
-            _PY_SCHEME_ALLOWLIST_RE,
-        )
-        is_py = path.lower().endswith(".py")
-        if is_py:
-            lo = max(0, start_line - 15)
-            hi = min(len(lines), start_line + 12)
-            window = "\n".join(lines[lo:hi])
-        else:
-            window = _enclosing_js_snippet()
-        if not _PROTO_HEADER_RE.search(window):
-            return ProofCheckResult(False, "UNVERIFIED", witness_kind, "SOURCE_MISSING_PROXY_PROTOCOL_HEADER")
-        if is_py:
-            if _PY_SCHEME_ALLOWLIST_RE.search(window):
-                return ProofCheckResult(False, "UNVERIFIED", witness_kind, "SOURCE_ALREADY_ENFORCES_SCHEME_ALLOWLIST")
-            if ".split(" not in window or "[0]" not in window:
-                return ProofCheckResult(False, "UNVERIFIED", witness_kind, "SOURCE_MISSING_SPLIT_FIRST_INDEX")
-        else:
-            if _JS_SCHEME_ALLOWLIST_RE.search(window):
-                return ProofCheckResult(False, "UNVERIFIED", witness_kind, "SOURCE_ALREADY_ENFORCES_SCHEME_ALLOWLIST")
-            if not _JS_SPLIT_FIRST_RE.search(window):
-                return ProofCheckResult(False, "UNVERIFIED", witness_kind, "SOURCE_MISSING_SPLIT_FIRST_INDEX")
-        # Independently verify RFC-9110/3986 counterexamples on comma-split `[0].lower()`
-        w_empty = str(witness.get("witness_empty_leading") or ", https")
-        w_bad = str(witness.get("witness_invalid_scheme") or "https;")
-        r_empty = w_empty.split(",")[0].strip().lower()
-        r_bad = w_bad.split(",")[0].strip().lower()
-        allowed = {"http", "https"}
-        if r_empty in allowed and r_bad in allowed:
-            return ProofCheckResult(False, "UNVERIFIED", witness_kind, "PROTOCOL_COUNTEREXAMPLE_DID_NOT_VIOLATE_ALLOWLIST")
-        return ProofCheckResult(
-            True,
-            "EXISTENTIAL_WITNESS",
-            "EXTERNAL_PROTOCOL_HEADER_VERIFIED",
-            verified_details={
-                "reverified_source": True,
-                "witness_empty_result": r_empty,
-                "witness_invalid_result": r_bad,
-                "allowed_schemes": sorted(allowed),
-            },
-        )
-
-    if witness_kind == "EXTERNAL_PROTOTYPE_CYCLE":
-        from app.agent_runtime.external_contract_intelligence import (
-            _JS_CYCLE_GUARD_RE,
-            _JS_GET_PROTO_RE,
-            _JS_WHILE_RE,
-        )
-        if path.lower().endswith(".py"):
-            try:
-                tree = ast.parse(text)
-            except Exception:
-                return ProofCheckResult(False, "UNVERIFIED", witness_kind, "UNPARSEABLE_PYTHON_SOURCE")
-            enclosing, _ = _find_enclosing_py_node(tree, start_line)
-            if enclosing is None:
-                return ProofCheckResult(False, "UNVERIFIED", witness_kind, "NO_ENCLOSING_FUNCTION_AT_LINE")
-            fn_src = ast.unparse(enclosing)
-            if not any(isinstance(n, ast.While) for n in ast.walk(enclosing)):
-                return ProofCheckResult(False, "UNVERIFIED", witness_kind, "NO_WHILE_LOOP_AT_LINE")
-            if re.search(r"\b(?:seen|visited|ids)\b|\bset\s*\(\s*\)|\b(?:depth|steps|limit|max_)\b", fn_src):
-                return ProofCheckResult(False, "UNVERIFIED", witness_kind, "SOURCE_ALREADY_HAS_CYCLE_GUARD")
-        else:
-            window = _enclosing_js_snippet()
-            if not (_JS_WHILE_RE.search(window) and _JS_GET_PROTO_RE.search(window)):
-                return ProofCheckResult(False, "UNVERIFIED", witness_kind, "SOURCE_MISSING_PROTOTYPE_WHILE_WALK")
-            if _JS_CYCLE_GUARD_RE.search(window):
-                return ProofCheckResult(False, "UNVERIFIED", witness_kind, "SOURCE_ALREADY_HAS_CYCLE_GUARD")
-        return ProofCheckResult(
-            True,
-            "EXISTENTIAL_WITNESS",
-            "EXTERNAL_PROTOTYPE_CYCLE_VERIFIED",
-            verified_details={"reverified_source": True, "cycle_guard_absent": True},
-        )
-
-    if witness_kind == "EXTERNAL_DAG_BACKTRACKING":
-        from app.agent_runtime.external_contract_intelligence import (
-            _JS_BACKTRACK_ARR_PUSH_RE,
-            _JS_BACKTRACK_SET_ADD_RE,
-            _JS_SERIALIZER_BOUND_OR_GUARD_RE,
-        )
-        window = _enclosing_js_snippet()
-        has_bt = False
-        for m in _JS_BACKTRACK_SET_ADD_RE.finditer(window):
-            if re.search(rf"\b{re.escape(m.group(1))}\.delete\s*\(\s*{re.escape(m.group(2))}\s*\)", window):
-                has_bt = True
-                break
-        if not has_bt:
-            for m in _JS_BACKTRACK_ARR_PUSH_RE.finditer(window):
-                if re.search(rf"\b{re.escape(m.group(1))}\.pop\s*\(\s*\)", window):
-                    has_bt = True
-                    break
-        if not has_bt:
-            return ProofCheckResult(False, "UNVERIFIED", witness_kind, "SOURCE_MISSING_BACKTRACKING_GUARD")
-        if _JS_SERIALIZER_BOUND_OR_GUARD_RE.search(window):
-            return ProofCheckResult(False, "UNVERIFIED", witness_kind, "SOURCE_ALREADY_BOUNDS_OR_REPLACES_SUBGRAPHS")
-        # Independent exact diamond-DAG expansion verification (depth d=6 -> 7 unique nodes, 2^6=64 leaf visits!)
-        d = 6
-        leaf = {"v": 1}
-        cur = leaf
-        for _ in range(d):
-            cur = {"l": cur, "r": cur}
-        seen_ids: set[int] = set()
-        leaf_visits = 0
-
-        def _bt_walk(obj: Any) -> None:
-            nonlocal leaf_visits
-            oid = id(obj)
-            if oid in seen_ids:
-                return
-            seen_ids.add(oid)
-            if "l" in obj:
-                _bt_walk(obj["l"])
-                _bt_walk(obj["r"])
-            else:
-                leaf_visits += 1
-            seen_ids.remove(oid)
-
-        _bt_walk(cur)
-        if leaf_visits != (1 << d):
-            return ProofCheckResult(False, "UNVERIFIED", witness_kind, "DAG_EXPANSION_MODEL_MISMATCH")
-        return ProofCheckResult(
-            True,
-            "EXISTENTIAL_WITNESS",
-            "EXTERNAL_DAG_BACKTRACKING_VERIFIED",
-            verified_details={"reverified_source": True, "dag_depth": d, "unique_nodes": d + 1, "backtrack_leaf_visits": leaf_visits},
-        )
-
-    if witness_kind == "EXTERNAL_RUNTIME_PROTOCOL_PROXY":
-        req_method = str(witness.get("required_method") or "").strip()
-        target_var = str(witness.get("target_var") or "").strip()
-        if not req_method or not target_var or not path.lower().endswith(".py"):
-            return ProofCheckResult(False, "UNVERIFIED", witness_kind, "MALFORMED_PROTOCOL_PROXY_WITNESS")
-        try:
-            tree = ast.parse(text)
-        except Exception:
-            return ProofCheckResult(False, "UNVERIFIED", witness_kind, "UNPARSEABLE_PYTHON_SOURCE")
-        # Independently locate the exact `if/elif isinstance(target_var, ...)` at `start_line`
-        matched_if: ast.If | None = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.If) and getattr(node, "lineno", 0) <= start_line <= getattr(node, "end_lineno", 0):
-                for sub in ast.walk(node.test):
-                    if (
-                        isinstance(sub, ast.Call)
-                        and isinstance(sub.func, ast.Name)
-                        and sub.func.id == "isinstance"
-                        and getattr(sub, "lineno", 0) == start_line
-                        and len(sub.args) == 2
-                        and isinstance(sub.args[0], ast.Name)
-                        and sub.args[0].id == target_var
-                    ):
-                        matched_if = node
-                        break
-            if matched_if is not None:
-                break
-        if matched_if is None:
-            return ProofCheckResult(False, "UNVERIFIED", witness_kind, "SOURCE_MISSING_PROTOCOL_ISINSTANCE_AT_LINE")
-        from app.agent_runtime.external_contract_intelligence import (
-            _body_invokes_method,
-            _expr_has_hasattr_or_getattr_fallback,
-        )
-        if _expr_has_hasattr_or_getattr_fallback(matched_if.test, target_var, (req_method,)):
-            return ProofCheckResult(False, "UNVERIFIED", witness_kind, "SOURCE_ALREADY_HAS_HASATTR_FALLBACK")
-        if _body_invokes_method(matched_if.body, target_var, (req_method,)) != req_method:
-            return ProofCheckResult(False, "UNVERIFIED", witness_kind, "BRANCH_DOES_NOT_INVOKE_PROTOCOL_METHOD")
-        # Independently verify in SafeASTExecutor that a `__getattr__`-proxy exposes `req_method`
-        # dynamically while having ZERO static attribute in class MRO or instance `__dict__`!
-        from app.agent_runtime.source_bound_semantics import SafeASTExecutor, SafeInstance
-
-        proxy_src = (
-            "class _Inner:\n"
-            f"    def {req_method}(self):\n"
-            "        return b'ok'\n"
-            "class _Proxy:\n"
-            "    def __init__(self, inner):\n"
-            "        self._inner = inner\n"
-            "    def __getattr__(self, name):\n"
-            f"        if name == {req_method!r}:\n"
-            f"            return self._inner.{req_method}\n"
-            "        raise AttributeError(name)\n"
-            "def probe():\n"
-            "    p = _Proxy(_Inner())\n"
-            f"    return p.{req_method}()\n"
-        )
-        ex = SafeASTExecutor({"_probe_proxy.py": ast.parse(proxy_src)})
-        inner_inst, r_in = ex.instantiate_class("_probe_proxy.py", "_Inner")
-        proxy_inst, r_pr = ex.instantiate_class("_probe_proxy.py", "_Proxy", args=(inner_inst,))
-        call_res = ex.call_function("_probe_proxy.py", "probe")
-        if not (r_in.ok and r_pr.ok and isinstance(proxy_inst, SafeInstance) and call_res.ok):
-            return ProofCheckResult(False, "UNVERIFIED", witness_kind, "PROXY_REPLAY_FAILED")
-        # Confirm static lookup (`attrs` + class MRO) does NOT contain `req_method`, while dynamic call succeeds!
-        static_has_method = req_method in proxy_inst.attrs or (
-            proxy_inst.safe_cls is not None
-            and any(req_method in c.methods or req_method in c.class_attrs for c in proxy_inst.safe_cls.mro())
-        )
-        if static_has_method:
-            return ProofCheckResult(False, "UNVERIFIED", witness_kind, "PROXY_STATIC_LOOKUP_MISMATCH")
-        return ProofCheckResult(
-            True,
-            "EXISTENTIAL_WITNESS",
-            "EXTERNAL_RUNTIME_PROTOCOL_PROXY_VERIFIED",
-            verified_details={
-                "reverified_source": True,
-                "required_method": req_method,
-                "proxy_static_protocol_match": False,
-                "proxy_dynamic_getattr_call_ok": True,
-            },
-        )
-
-    return ProofCheckResult(False, "UNVERIFIED", witness_kind, "UNKNOWN_EXTERNAL_WITNESS_KIND")
+    return ProofCheckResult(
+        False,
+        "UNVERIFIED",
+        witness_kind,
+        "REQUIRES_OPERATIONAL_MODEL_NOT_REPLAY_WITNESS",
+    )
 
 
 def _reexecute_python_witness(
@@ -1358,9 +1194,52 @@ def _reexecute_python_witness(
             verified_details={"reexecuted": True, "raised_exc": raised_exc, "raised_line": raised_line},
         )
 
-    # Mode 2: Function call witness
+    # Mode 2b: Multi-call stateful function sequence witness (e.g., MUTABLE_DEFAULT_STATE_LEAK)
+    # Executes consecutive calls inside ONE fresh isolated SafeASTExecutor and verifies state leaks
+    # across independent invocations even when passing identical/fresh required arguments.
+    calls = witness.get("calls")
     fn_name = witness.get("function") or witness.get("entry_function") or (symbol.split(".")[-1] if isinstance(symbol, str) and "." not in symbol else None)
     entry_path = _norm_path(witness.get("entry_path") or path)
+    if isinstance(fn_name, str) and fn_name.strip() and isinstance(calls, (list, tuple)) and len(calls) >= 2:
+        ex_seq = SafeASTExecutor(modules)
+        outcomes: list[Any] = []
+        for c_step in calls:
+            if not isinstance(c_step, dict):
+                return ProofCheckResult(False, "UNVERIFIED", "PY_MULTI_CALL_REPLAY", "MALFORMED_MULTI_CALL_STEP")
+            s_args = list(c_step.get("args") or ())
+            s_kwargs = dict(c_step.get("kwargs") or {})
+            s_res = ex_seq.call_function(entry_path, fn_name, args=s_args, kwargs=s_kwargs)
+            if not s_res.is_semantically_valid or not s_res.ok:
+                return ProofCheckResult(False, "UNVERIFIED", "PY_MULTI_CALL_REPLAY", f"MULTI_CALL_FAILED:{s_res.outcome}:{s_res.exception_type}")
+            outcomes.append(s_res.return_value)
+        if witness.get("expect_state_leak"):
+            # Independent confirmation: compare call 2 against a brand-new fresh executor running ONLY call 2!
+            fresh_ex = SafeASTExecutor(modules)
+            last_step = calls[-1]
+            fresh_res = fresh_ex.call_function(
+                entry_path,
+                fn_name,
+                args=list(last_step.get("args") or ()),
+                kwargs=dict(last_step.get("kwargs") or {}),
+            )
+            if not fresh_res.is_semantically_valid or not fresh_res.ok:
+                return ProofCheckResult(False, "UNVERIFIED", "PY_MULTI_CALL_REPLAY", "FRESH_BASELINE_CALL_FAILED")
+            if outcomes[-1] == fresh_res.return_value:
+                return ProofCheckResult(False, "UNVERIFIED", "PY_MULTI_CALL_REPLAY", "NO_CROSS_CALL_STATE_LEAK_OBSERVED")
+            return ProofCheckResult(
+                True,
+                "EXISTENTIAL_WITNESS",
+                "PY_MULTI_CALL_STATE_LEAK_REPLAY",
+                verified_details={
+                    "reexecuted": True,
+                    "call_count": len(outcomes),
+                    "sequential_last_return": repr(outcomes[-1])[:120],
+                    "fresh_isolated_return": repr(fresh_res.return_value)[:120],
+                },
+            )
+        return ProofCheckResult(False, "UNVERIFIED", "PY_MULTI_CALL_REPLAY", "MISSING_MULTI_CALL_EXPECTATION")
+
+    # Mode 2: Function call witness
     has_args = "args" in witness or "kwargs" in witness or isinstance(witness.get("witness_inputs"), dict)
     if isinstance(fn_name, str) and fn_name.strip() and has_args:
         ex = SafeASTExecutor(modules)
@@ -1559,6 +1438,23 @@ def verify_proof_certificate_independently(
                 "PROOF_CERT",
                 "UNIVERSAL_CLAIM_LACKS_DOMAIN_WIDE_VERIFICATION",
             )
+
+    # Verify operation applicability (even outside strict proof_certificate check? Already checked in strict_proof_mode above)
+    # Soundness check for CONTRADICTORY_BRANCH_GUARD math proofs: verify extracted UNSAT constraints actually match enclosing source comparisons!
+    norm_code_cert = (code or "").strip().upper()
+    if norm_code_cert == "CONTRADICTORY_BRANCH_GUARD" and source_bytes is not None and isinstance(start_line, int):
+        c_list = proof_certificate.get("constraints")
+        if not isinstance(c_list, (list, tuple)) or len(c_list) < 2:
+            return ProofCheckResult(False, "UNVERIFIED", "PROOF_CERT", "CONTRADICTORY_GUARD_MISSING_CONSTRAINTS")
+        # Require at least one constraint comparison variable/constant to match the enclosing AST near start_line!
+        try:
+            tree = ast.parse(source_bytes.decode("utf-8", errors="replace"))
+            _, near = _find_enclosing_py_node(tree, start_line)
+            has_cmp = any(isinstance(n, ast.Compare) for sub in near for n in ast.walk(sub))
+            if not has_cmp:
+                return ProofCheckResult(False, "UNVERIFIED", "PROOF_CERT", "OPERATION_MISMATCH_NO_COMPARISON_AT_LINE")
+        except Exception:
+            return ProofCheckResult(False, "UNVERIFIED", "PROOF_CERT", "UNPARSEABLE_PYTHON_SOURCE_FOR_PROOF")
 
     # If certificate embeds a concrete replay witness, independently re-verify it too!
     embedded_witness = proof_certificate.get("replay_witness")

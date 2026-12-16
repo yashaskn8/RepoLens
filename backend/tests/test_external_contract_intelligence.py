@@ -39,7 +39,10 @@ def test_python_runtime_protocol_isinstance_without_hasattr_flagged_and_proof_ch
         code=exp.defect_code, revision=REV, path="m.py",
         start_line=exp.failure_location["line"], symbol="load", sha256=sha, source_bytes=src.encode(),
     )
-    assert res.verified, res.reason
+    # Campaign 5 hardening: modeled external witnesses WITHOUT concrete source-bound execution
+    # of the actual target function must NOT manufacture EXISTENTIAL_WITNESS replay authority!
+    assert not res.verified
+    assert res.reason == "REQUIRES_OPERATIONAL_MODEL_NOT_REPLAY_WITNESS"
 
 
 def test_python_protocol_with_hasattr_fallback_is_safe_control():

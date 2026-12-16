@@ -114,8 +114,18 @@ def route_question(question: str, previous: dict) -> dict:
         intent = previous.get("intent", intent)
     if intent == "unknown" and anchor:
         intent = "source"
-    return {"intent": intent, "anchor": anchor or (previous.get("anchor", "") if follow_up else ""),
-            "finding_id": explicit_finding.group().lower() if explicit_finding else previous.get("finding_id", "") if follow_up and not anchor else ""}
+    out = {
+        "intent": intent,
+        "anchor": anchor or (previous.get("anchor", "") if follow_up else ""),
+        "finding_id": explicit_finding.group().lower() if explicit_finding else previous.get("finding_id", "") if follow_up and not anchor else "",
+    }
+    if intent == "critical_review":
+        out["review_focus"] = (
+            previous.get("review_focus", "overview")
+            if follow_up and previous.get("intent") == "critical_review"
+            else "overview"
+        )
+    return out
 
 
 def mapping(value):
@@ -311,7 +321,7 @@ def change_answer(db, scan, user, context):
 def critical_review_answer(db, scan, user, context):
     """Review recorded correctness outcomes before attributing a critical failure."""
     metadata = mapping(scan.model_metadata)
-    focus = context["review_focus"]
+    focus = context.get("review_focus", "overview")
     confirmed = db.query(FindingModel).filter_by(scan_id=scan.id, verification_verdict="CONFIRMED")
     confirmed_total = confirmed.count()
     candidates = (confirmed.filter(FindingModel.severity.in_(("CRITICAL", "HIGH")),

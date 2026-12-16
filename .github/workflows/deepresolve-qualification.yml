@@ -3,11 +3,20 @@ on:
   push:
     branches: [main]
     paths:
-      - 'backend/app/agent_runtime/deepresolve_*.py'
+      - 'backend/app/agent_runtime/*.py'
+      - 'backend/app/analysis/core.py'
+      - 'backend/app/analysis/service.py'
+      - 'backend/app/services/minimal_remediation.py'
+      - 'backend/app/services/chat_reasoner.py'
       - 'backend/app/benchmarks/deepresolve_public_symbols.py'
       - 'backend/app/services/deepresolve_service.py'
       - 'backend/app/api/routes/deepresolve.py'
       - 'backend/tests/test_deepresolve_*.py'
+      - 'backend/tests/test_evidence_authority.py'
+      - 'backend/tests/test_proof_checker_adversarial.py'
+      - 'backend/tests/test_external_contract_intelligence.py'
+      - 'backend/tests/test_metamorphic_and_composed_semantics.py'
+      - 'backend/tests/test_js_compositional_and_temporal.py'
       - 'backend/app/services/causal_investigation.py'
       - 'backend/app/services/repository_chat.py'
       - 'backend/app/services/source_review.py'

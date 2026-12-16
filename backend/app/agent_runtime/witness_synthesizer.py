@@ -50,6 +50,7 @@ def _dependency_digests_for(paths: set[str], workspace_sources: dict[str, bytes]
 
 def _uses_external_runtime(tree: ast.Module, fn_name: str | None = None) -> bool:
     imported_ext: set[str] = set()
+    defined_classes = {n.name for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
     for node in tree.body:
         if isinstance(node, ast.Import):
             for al in node.names:
@@ -61,17 +62,30 @@ def _uses_external_runtime(tree: ast.Module, fn_name: str | None = None) -> bool
             if root in _EXTERNAL_IO_MODULES:
                 for al in node.names:
                     imported_ext.add(al.asname or al.name)
-    if not imported_ext:
-        return False
     target_node: ast.AST = tree
+    param_names: set[str] = set()
     if fn_name:
         short = fn_name.rsplit(".", 1)[-1]
         for n in ast.walk(tree):
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == short:
                 target_node = n
+                param_names = {
+                    a.arg for a in (*n.args.posonlyargs, *n.args.args, *n.args.kwonlyargs)
+                    if a.arg not in {"self", "cls"}
+                }
                 break
     for n in ast.walk(target_node):
         if isinstance(n, ast.Name) and n.id in imported_ext:
+            return True
+        # Unmodeled external parameter objects invoked via method calls (`conn.write()`, `tx.post()`, `session.commit()`)
+        if (
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and isinstance(n.func.value, ast.Name)
+            and n.func.value.id in param_names
+            and n.func.attr not in {"append", "extend", "pop", "get", "items", "keys", "values", "strip", "lower", "upper", "split"}
+            and not defined_classes
+        ):
             return True
     return False
 
@@ -164,6 +178,19 @@ def classify_confirmation_gap(
                 return "MISSING_EXTERNAL_RUNTIME_MODEL"
         except Exception:
             return "UNSUPPORTED_LANGUAGE_BEHAVIOR"
+    if source_bytes is not None and norm_p.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")):
+        # Detect calls on unmodeled parameter/external objects in JS/TS (e.g. `await session.commit()`)
+        try:
+            src_txt = source_bytes.decode("utf-8", errors="replace")
+            if last_reason and "not defined" in last_reason:
+                return "MISSING_EXTERNAL_RUNTIME_MODEL"
+            if last_reason and "UNSUPPORTED" in last_reason:
+                return "UNSUPPORTED_LANGUAGE_BEHAVIOR"
+            from app.agent_runtime.js_compositional import _js_fn_uses_external_receiver
+            if _js_fn_uses_external_receiver(norm_p, source_bytes, symbol):
+                return "MISSING_EXTERNAL_RUNTIME_MODEL"
+        except Exception:
+            pass
     if norm_code in {"SPEC_TEST_CONTRADICTION", "FALLBACK_CONTRACT_ENUM_DIVERGENCE"}:
         return "MISSING_BEHAVIORAL_CONTRACT"
     return "MISSING_REACHABLE_WITNESS"
@@ -378,6 +405,34 @@ def synthesize_and_check_witness(
         ok_w, last_err = _try_verify(cand)
         if ok_w is not None:
             return ok_w, None
+
+    # 1d. Mutable default aliasing leak (2-call sequential replay in one fresh executor!)
+    if code.upper() == "MUTABLE_DEFAULT_STATE_LEAK":
+        cls_node_md, fn_node_md = _find_py_fn_and_class(tree, symbol)
+        if fn_node_md is not None and cls_node_md is None:
+            pos_args = [*fn_node_md.args.posonlyargs, *fn_node_md.args.args]
+            defaults = fn_node_md.args.defaults
+            n_req = max(0, len(pos_args) - len(defaults))
+            if defaults and n_req <= 2:
+                call_args_list = [["a"], ["b"]] if n_req == 1 else ([[]] if n_req == 0 else [[1, 1], [2, 2]])
+                c1 = call_args_list[0]
+                c2 = call_args_list[-1]
+                cand = {
+                    **base_bind,
+                    "entry_path": norm_p,
+                    "function": fn_node_md.name,
+                    "calls": [{"args": c1}, {"args": c2}],
+                    "expect_state_leak": True,
+                }
+                ok_w, last_err = _try_verify(cand)
+                if ok_w is not None:
+                    return ok_w, None
+                # Retry numeric required args if string failed (e.g., `item + 1` in body)
+                if n_req == 1:
+                    cand["calls"] = [{"args": [1]}, {"args": [2]}]
+                    ok_w, last_err = _try_verify(cand)
+                    if ok_w is not None:
+                        return ok_w, None
 
     # 2. WP / Nonlinear / Function witness with explicit `inputs` or `witness_inputs`
     w_inputs = trig_d.get("inputs") if isinstance(trig_d.get("inputs"), dict) else (

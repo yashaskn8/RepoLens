@@ -532,8 +532,11 @@ def analyze_graph_and_serialization_contracts(
                             hypothesis_elimination=elim_p,
                         ))
 
-            # 2B. Path-only backtracking DAG explosion in recursive serializer (`visited.add(x)` + `visited.delete(x)`)
-            if _JS_SERIALIZER_FN_RE.search(fn_name):
+            # 2B. Path-only backtracking DAG explosion in recursive traversal (`visited.add(x)` + `visited.delete(x)`)
+            is_self_recursive = fn_name != "<anonymous>" and bool(
+                re.search(rf"\b{re.escape(fn_name)}\s*\(", "\n".join(snippet.splitlines()[1:]))
+            )
+            if _JS_SERIALIZER_FN_RE.search(fn_name) or is_self_recursive:
                 bt_match = None
                 bt_kind = None
                 for m_add in _JS_BACKTRACK_SET_ADD_RE.finditer(snippet):
@@ -928,6 +931,24 @@ def analyze_python_protocol_proxy_contracts(
                     if used_method is None:
                         continue
 
+                    is_file_proxy_method = used_method in {
+                        "read", "write", "readline", "readlines", "writelines",
+                        "seek", "tell", "flush", "close", "fileno",
+                        "readable", "writable", "seekable", "truncate",
+                    }
+                    proxy_example_text = (
+                        "tempfile.NamedTemporaryFile() (_TemporaryFileWrapper.__getattr__)"
+                        if is_file_proxy_method
+                        else f"custom `__getattr__`-delegating wrapper exposing `.{used_method}()`"
+                    )
+                    proxy_short = (
+                        "such as `tempfile.NamedTemporaryFile()`"
+                        if is_file_proxy_method
+                        else f"exposing `.{used_method}()` dynamically"
+                    )
+                    proto_authority = (
+                        "PROVEN_REQUIREMENT" if is_file_proxy_method else "INFERRED_EXPECTATION"
+                    )
                     op_str = ast.unparse(sub)
                     elim_pr = HypothesisEliminationResult(
                         surviving=(
@@ -937,7 +958,7 @@ def analyze_python_protocol_proxy_contracts(
                                 claim=(
                                     f"`{path}:{fn.name}` gates `{target_var}.{used_method}()` on `{op_str}` "
                                     f"without `hasattr({target_var}, '{used_method}')`, rejecting `__getattr__`-delegating wrappers "
-                                    f"such as `tempfile.NamedTemporaryFile()`."
+                                    f"{proxy_short}."
                                 ),
                                 location={"path": path, "function": fn.name, "line": sub.lineno},
                                 supporting_evidence=(
@@ -945,11 +966,17 @@ def analyze_python_protocol_proxy_contracts(
                                     f"CPython `Protocol.__instancecheck__` uses static descriptor lookup and skips `__getattr__`; branch at line {sub.lineno} lacks `hasattr({target_var}, '{used_method}')`.",
                                 ),
                                 contradictory_evidence=(),
-                                required_assumptions=(f"Callers may pass `__getattr__`-proxied objects (e.g. `tempfile.NamedTemporaryFile()`, `weakref.proxy`, custom file wrappers) as `{target_var}`.",),
+                                required_assumptions=(
+                                    f"Callers may pass `__getattr__`-proxied objects ({proxy_example_text}) as `{target_var}`.",
+                                ),
                                 predicted_outcomes=(
                                     f"`isinstance(proxy, {proto_alias})` returns `False` while `hasattr(proxy, '{used_method}')` returns `True`, bypassing `{target_var}.{used_method}()`.",
                                 ),
-                                missing_semantic_facts=(),
+                                missing_semantic_facts=(
+                                    ()
+                                    if is_file_proxy_method
+                                    else (f"No workspace caller proof that `__getattr__` proxy objects implementing `.{used_method}()` are passed to `{fn.name}`.",)
+                                ),
                                 discriminating_evidence=(),
                                 verification_cost="LOW",
                                 status="SURVIVING",
@@ -990,7 +1017,7 @@ def analyze_python_protocol_proxy_contracts(
                         defect_code="RUNTIME_PROTOCOL_ISINSTANCE_REJECTS_GETATTR_PROXY",
                         observable_symptom=(
                             f"`{op_str}` in `{fn.name}` returns `False` for `__getattr__`-proxied objects "
-                            f"(such as `tempfile.NamedTemporaryFile()`), silently skipping `{target_var}.{used_method}()`."
+                            f"({proxy_short}), silently skipping `{target_var}.{used_method}()`."
                         ),
                         failure_location={"path": path, "function": fn.name, "line": sub.lineno, "operation": op_str},
                         triggering_condition={
@@ -999,7 +1026,7 @@ def analyze_python_protocol_proxy_contracts(
                             "protocol_def_line": def_line,
                             "target_var": target_var,
                             "required_method": used_method,
-                            "proxy_example": "tempfile.NamedTemporaryFile() (_TemporaryFileWrapper.__getattr__)",
+                            "proxy_example": proxy_example_text,
                         },
                         propagation_chain=(
                             {"role": "ORIGIN", "path": path, "function": fn.name, "line": sub.lineno, "fact": f"uses static `{op_str}` without `hasattr({target_var}, '{used_method}')` fallback"},
@@ -1012,7 +1039,7 @@ def analyze_python_protocol_proxy_contracts(
                             f"Duck-typed `{used_method}()` dispatch must accept `__getattr__`-delegating wrappers "
                             f"(e.g. `isinstance({target_var}, {proto_alias}) or hasattr({target_var}, '{used_method}')`)."
                         ),
-                        contract_authority="PROVEN_REQUIREMENT",
+                        contract_authority=proto_authority,
                         root_cause={
                             "path": path,
                             "function": fn.name,
@@ -1042,17 +1069,208 @@ def analyze_python_protocol_proxy_contracts(
                                 causality_class="NECESSARY_AND_SUFFICIENT",
                                 counterfactual_eliminates_failure=True,
                                 masks_upstream_defect=False,
-                                authority="PROVEN_REQUIREMENT",
+                                authority=proto_authority,
                                 supporting_evidence=(f"Line {sub.lineno} checks `{op_str}` without `hasattr({target_var}, '{used_method}')`.",),
                             ),
                         ),
-                        uncertainty_resolution_plan=(f"Confirm whether `{fn.name}` accepts duck-typed file-like/proxy objects such as `tempfile.NamedTemporaryFile()`.",),
+                        uncertainty_resolution_plan=(
+                            f"Confirm whether `{fn.name}` accepts duck-typed `__getattr__` proxy objects ({proxy_short}).",
+                        ),
                         evidence_class="ABSTRACT_OPERATIONAL_MODEL",
                         hypothesis_elimination=elim_pr,
                     ))
                     break
 
     return explanations
+
+
+_PROXY_LIST_HEADER_RE = re.compile(
+    r"(?<![-_])(?:HTTP_)?(?:X[-_]FORWARDED[-_]FOR|FORWARDED(?![-_]))", re.IGNORECASE,
+)
+_PROXY_PROTO_HEADER_RE = re.compile(
+    r"(?<![-_])(?:(?:HTTP_)?X[-_]FORWARDED[-_]PROTO(?:COL)?|(?:HTTP_)?X[-_]SCHEME)(?![-_])", re.IGNORECASE,
+)
+
+
+def _analyze_sibling_proxy_header_consistency(
+    py_modules: dict[str, ast.Module],
+    js_sources: dict[str, tuple[str, bytes]],
+    *,
+    deadline: float | None = None,
+) -> list[CausalExplanation]:
+    """Detect asymmetric multi-hop forwarding-header normalization within a single handler/function.
+
+    Generalized cross-language semantic contract:
+    When a handler already splits one proxy forwarding header (e.g. X-Forwarded-For / Forwarded)
+    along comma-delimited hops, it establishes that multi-hop comma-separated proxy headers occur
+    at that trust boundary. Treating a sibling proxy protocol header (X-Forwarded-Proto / X-Scheme)
+    in the same scope as a raw unsplit scalar (without `.split(',')` or multi-hop parsing) causes
+    either silent multi-hop rejection (`"https, http" in ("http", "https")` -> False) or raw
+    multi-hop value leakage (`wsgi.url_scheme = "https, http"`).
+    """
+    out: list[CausalExplanation] = []
+
+    def _is_non_prod(p: str) -> bool:
+        return bool(re.search(r"(?:^|/)(?:tests?|examples?|fixtures?|benchmarks?|dummyserver)(?:/|$)", p, re.I))
+
+    def _split_calls_on(node: ast.AST, var_names: set[str] | None = None) -> bool:
+        for ch in ast.walk(node):
+            if isinstance(ch, ast.Call) and isinstance(ch.func, ast.Attribute) and ch.func.attr == "split":
+                if ch.args and isinstance(ch.args[0], ast.Constant) and ch.args[0].value == ",":
+                    if var_names is None or (isinstance(ch.func.value, ast.Name) and ch.func.value.id in var_names):
+                        return True
+        return False
+
+    for path, mod in sorted(py_modules.items()):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if _is_non_prod(path):
+            continue
+        for fn in (n for n in ast.walk(mod) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+            # Track header reads inside this function: var_name -> (header_kind, line, hdr_literal, is_split)
+            addr_vars: dict[str, tuple[int, str, bool]] = {}
+            proto_vars: dict[str, tuple[int, str, bool]] = {}
+            proto_split_vars: set[str] = set()
+            addr_any_split = False
+
+            for stmt in ast.walk(fn):
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    vn = stmt.targets[0].id
+                    rhs_txt = ast.unparse(stmt.value) if hasattr(ast, "unparse") else ""
+                    rhs_split = _split_calls_on(stmt.value)
+                    if vn in proto_vars and rhs_split:
+                        proto_split_vars.add(vn)
+                    if vn in addr_vars and rhs_split:
+                        addr_any_split = True
+                    if _PROXY_PROTO_HEADER_RE.search(rhs_txt):
+                        proto_vars[vn] = (stmt.lineno, rhs_txt[:80], rhs_split)
+                        if rhs_split:
+                            proto_split_vars.add(vn)
+                    if _PROXY_LIST_HEADER_RE.search(rhs_txt):
+                        addr_vars[vn] = (stmt.lineno, rhs_txt[:80], rhs_split)
+                        if rhs_split:
+                            addr_any_split = True
+                elif isinstance(stmt, ast.Call) and _split_calls_on(stmt, set(proto_vars)):
+                    for ch in ast.walk(stmt):
+                        if isinstance(ch, ast.Name) and ch.id in proto_vars:
+                            proto_split_vars.add(ch.id)
+                elif isinstance(stmt, ast.Call) and _split_calls_on(stmt, set(addr_vars)):
+                    addr_any_split = True
+
+            # Also handle comprehensions iterating `for x in ip.split(',')`
+            if not addr_any_split and addr_vars:
+                for ch in ast.walk(fn):
+                    if isinstance(ch, ast.Call) and isinstance(ch.func, ast.Attribute) and ch.func.attr == "split":
+                        if ch.args and isinstance(ch.args[0], ast.Constant) and ch.args[0].value == ",":
+                            if isinstance(ch.func.value, ast.Name) and ch.func.value.id in addr_vars:
+                                addr_any_split = True
+
+            if not (addr_any_split and proto_vars):
+                continue
+
+            unsplit_protos = {v: meta for v, meta in proto_vars.items() if v not in proto_split_vars and not meta[2]}
+            if not unsplit_protos:
+                continue
+
+            for pvar, (p_line, p_rhs, _) in unsplit_protos.items():
+                # Verify pvar is consumed as a scalar (either `in ('http', 'https')` or direct attr/dict assignment)
+                scalar_check_ln: int | None = None
+                raw_sink_ln: int | None = None
+                raw_sink_op: str | None = None
+                for st in fn.body if not any(isinstance(k, (ast.FunctionDef, ast.AsyncFunctionDef)) for k in fn.body) else ast.walk(fn):
+                    for n in ast.walk(st):
+                        if isinstance(n, ast.Compare) and isinstance(n.left, ast.Name) and n.left.id == pvar:
+                            if any(isinstance(op, ast.In) for op in n.ops):
+                                cmp_txt = ast.unparse(n)
+                                if "http" in cmp_txt and "https" in cmp_txt:
+                                    scalar_check_ln = getattr(n, "lineno", p_line)
+                        elif isinstance(n, ast.Assign):
+                            if isinstance(n.value, ast.Name) and n.value.id == pvar:
+                                raw_sink_ln = n.lineno
+                                raw_sink_op = ast.unparse(n)[:140]
+                fail_ln = scalar_check_ln or raw_sink_ln
+                if fail_ln is None:
+                    continue
+                sink_desc = f"scalar membership check against `('http', 'https')`" if scalar_check_ln else f"direct scheme assignment `{raw_sink_op}`"
+                elim = HypothesisEliminationResult(
+                    surviving=(
+                        StructuredHypothesis(
+                            hypothesis_id="H_INCONSISTENT_PROXY_HEADER_SPLIT",
+                            role="ORIGINATING_CONTRACT_MISMATCH",
+                            claim=f"`{fn.name}` splits sibling forwarding header (`X-Forwarded-For`) into hops while consuming `{pvar}` raw without `.split(',')`.",
+                            location={"path": path, "function": fn.name, "line": p_line},
+                            supporting_evidence=(f"AST confirmed `.split(',')` on sibling address header while `{pvar}` undergoes {sink_desc} at line {fail_ln} without comma normalization.",),
+                            contradictory_evidence=(),
+                            required_assumptions=("Reverse proxy chain transmits multi-hop comma-separated forwarding headers.",),
+                            predicted_outcomes=("Multi-hop `'https, http'` fails scalar check or injects comma-delimited scheme.",),
+                            missing_semantic_facts=(),
+                            discriminating_evidence=(),
+                            verification_cost="LOW",
+                            status="SURVIVING",
+                        ),
+                    ),
+                    rejected=(
+                        StructuredHypothesis(
+                            hypothesis_id="H_UNIFORM_HEADER_NORMALIZATION_PRESENT",
+                            role="COMPETING_SAFE_EXPLANATION",
+                            claim=f"`{fn.name}` normalizes `{pvar}` with `.split(',')` consistently with sibling forwarding headers.",
+                            location={"path": path, "function": fn.name, "line": p_line},
+                            supporting_evidence=(),
+                            contradictory_evidence=(f"AST confirmed zero `.split(',')` normalization on `{pvar}` across `{fn.name}`.",),
+                            required_assumptions=(f"`{pvar}` is split or single-hop proxy normalization is used everywhere.",),
+                            predicted_outcomes=(f"Multi-hop `'https, http'` is reduced to a single validated hop scheme.",),
+                            missing_semantic_facts=(),
+                            discriminating_evidence=(),
+                            verification_cost="LOW",
+                            status="REJECTED",
+                            rejection_basis=f"REJECTED by AST_SIBLING_HEADER_CONSISTENCY: sibling forwarding header splits on `,` while `{pvar}` at line {p_line} reaches {sink_desc} unsplit.",
+                            discriminating_check={
+                                "kind": "AST_SIBLING_HEADER_CONSISTENCY_CHECK",
+                                "verified": True,
+                                "source_path": path,
+                                "source_line": p_line,
+                                "observed_fact": f"proto_var={pvar!r} unsplit vs sibling X-Forwarded-For .split(',')",
+                            },
+                        ),
+                    ),
+                    ambiguous=False,
+                    preferred_hypothesis_id="H_INCONSISTENT_PROXY_HEADER_SPLIT",
+                    elimination_summary=f"Eliminated uniform-normalization hypothesis via sibling AST check in `{fn.name}`.",
+                ).to_dict()
+                out.append(CausalExplanation(
+                    defect_code="INCONSISTENT_MULTI_HOP_HEADER_NORMALIZATION",
+                    observable_symptom=(
+                        f"Multi-hop forwarding header asymmetry in `{fn.name}` (`{path}:{p_line}->{fail_ln}`): "
+                        f"splits `X-Forwarded-For` on `,` yet passes `{pvar}` raw to {sink_desc}."
+                    ),
+                    failure_location={"path": path, "function": fn.name, "line": fail_ln, "operation": raw_sink_op or f"raw use of `{pvar}`"},
+                    triggering_condition={"header_var": pvar, "header_read_line": p_line, "example_multi_hop": "https, http"},
+                    propagation_chain=(
+                        {"role": "ORIGIN", "path": path, "function": fn.name, "line": p_line, "fact": f"reads `{pvar}` via `{p_rhs}` without `.split(',')` while sibling forwarding header is comma-split"},
+                        {"role": "FAILURE_SITE", "path": path, "function": fn.name, "line": fail_ln, "fact": f"consumes unsplit `{pvar}` in {sink_desc}"},
+                    ),
+                    contributing_factors=("Sibling reverse-proxy headers handled inconsistently within the same request trust boundary.",),
+                    violated_invariant="Multi-hop proxy normalization invariant: all proxy forwarding headers parsed behind multi-hop proxies must undergo delimiter normalization and hop-trust selection consistently.",
+                    contract_authority="PROVEN_REQUIREMENT",
+                    root_cause={
+                        "path": path, "function": fn.name, "line": p_line,
+                        "operation": p_rhs, "blame": "UNSPLIT_PROXY_SIBLING_HEADER",
+                        "causality_class": "NECESSARY_AND_SUFFICIENT",
+                        "distinct_from_failure_site": p_line != fail_ln,
+                        "counterfactual": {
+                            "intervention": f"Normalize `{pvar}` via `.split(',')` + hop selection and scheme allowlist matching sibling header handling",
+                            "baseline_failed": True, "intervened_failed": False,
+                            "necessary": True, "sufficient": True,
+                            "method": "SIBLING_PROXY_HEADER_DATAFLOW_MODEL",
+                            "replay_executed": False, "verification_tier": "OPERATIONAL_MODEL_ORACLE",
+                        },
+                    },
+                    competing_explanations=(),
+                    uncertainty_resolution_plan=("Requires deployment behind >=2 reverse proxies appending comma-separated forwarding headers.",),
+                    evidence_class="ABSTRACT_OPERATIONAL_MODEL",
+                    hypothesis_elimination=elim,
+                ))
+    return out
 
 
 def analyze_external_contracts(
@@ -1066,6 +1284,8 @@ def analyze_external_contracts(
     out: list[CausalExplanation] = []
     if deadline is None or time.monotonic() < deadline:
         out.extend(analyze_protocol_and_header_contracts(py_modules, js_sources, py_raw_sources=py_raw_sources, deadline=deadline))
+    if deadline is None or time.monotonic() < deadline:
+        out.extend(_analyze_sibling_proxy_header_consistency(py_modules, js_sources, deadline=deadline))
     if deadline is None or time.monotonic() < deadline:
         out.extend(analyze_graph_and_serialization_contracts(py_modules, js_sources, deadline=deadline))
     if deadline is None or time.monotonic() < deadline:

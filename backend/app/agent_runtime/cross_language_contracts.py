@@ -88,9 +88,9 @@ def _normalize_route(raw_route: str) -> str:
 def _py_allows_none(ann: str) -> bool:
     clean = ann.replace(" ", "")
     return (
-        clean in {"None", "Any", "object"}
+        clean in {"None", "Any", "typing.Any", "t.Any", "object"}
         or "None" in clean.split("|")
-        or clean.startswith(("Optional[", "typing.Optional["))
+        or clean.startswith(("Optional[", "typing.Optional[", "t.Optional["))
     )
 
 
@@ -398,7 +398,7 @@ def extract_js_boundary_calls(
                                     payload_keys, null_keys = local_payload_vars[_js_str(raw, p_arg)]
 
                             calls.append(BoundaryCall(
-                                language=lang, path=path, line=ln, function=None,
+                                language=lang, path=path, line=ln, function=_enclosing_js_function(node, raw),
                                 method=method, route=_normalize_route(route_match),
                                 payload_keys=payload_keys, payload_null_keys=null_keys,
                                 is_literal_route=is_literal_route,
@@ -406,6 +406,40 @@ def extract_js_boundary_calls(
             stack.extend(node.named_children)
 
     return calls, unresolved
+
+
+def _enclosing_js_function(node: Any, raw: bytes) -> str | None:
+    cur = getattr(node, "parent", None)
+    while cur is not None:
+        t = cur.type
+        if t in {"function_declaration", "method_definition", "function_expression"}:
+            name_n = cur.child_by_field_name("name")
+            if name_n is not None:
+                return raw[name_n.start_byte:name_n.end_byte].decode("utf-8", errors="replace").strip()
+        elif t == "arrow_function":
+            p = getattr(cur, "parent", None)
+            if p is not None and p.type == "variable_declarator":
+                name_n = p.child_by_field_name("name")
+                if name_n is not None:
+                    return raw[name_n.start_byte:name_n.end_byte].decode("utf-8", errors="replace").strip()
+            if p is not None and p.type == "pair":
+                key_n = p.child_by_field_name("key")
+                if key_n is not None:
+                    return raw[key_n.start_byte:key_n.end_byte].decode("utf-8", errors="replace").strip("\"'")
+        cur = getattr(cur, "parent", None)
+    return None
+
+
+def _call_line_op(js_sources: dict[str, tuple[str, bytes]], path: str, line: int, fallback: str) -> str:
+    pair = js_sources.get(path)
+    if pair is None:
+        return fallback
+    lines = pair[1].decode("utf-8", errors="replace").splitlines()
+    if 1 <= line <= len(lines):
+        txt = lines[line - 1].strip()
+        if txt:
+            return txt[:180]
+    return fallback
 
 
 def analyze_cross_language_contracts(
@@ -496,7 +530,7 @@ def analyze_cross_language_contracts(
                     contract_authority="PROVEN_REQUIREMENT",
                     root_cause={
                         "path": call.path, "function": call.function, "line": call.line,
-                        "operation": f"{call.method} {call.route}",
+                        "operation": _call_line_op(js_sources, call.path, call.line, f"{call.method} {call.route}"),
                         "blame": "CROSS_LANGUAGE_CALLER_SCHEMA_DRIFT",
                         "causality_class": c_class,
                         "distinct_from_failure_site": True,
@@ -537,7 +571,7 @@ def analyze_cross_language_contracts(
                     contract_authority="PROVEN_REQUIREMENT",
                     root_cause={
                         "path": call.path, "function": call.function, "line": call.line,
-                        "operation": f"{call.method} {call.route}",
+                        "operation": _call_line_op(js_sources, call.path, call.line, f"{call.method} {call.route}"),
                         "blame": "CROSS_LANGUAGE_CALLER_SCHEMA_DRIFT",
                         "causality_class": "NECESSARY_AND_SUFFICIENT",
                         "distinct_from_failure_site": True,

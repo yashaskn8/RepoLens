@@ -33,6 +33,7 @@ import ast
 import copy
 import itertools
 import math
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from fractions import Fraction
@@ -712,7 +713,7 @@ def _clone_heap_value(
     if _counter[0] > _MAX_CLONE_NODES:
         raise _ExecBudgetExceeded("heap clone node budget exceeded")
 
-    if val is None or isinstance(val, (bool, int, float, str, bytes, complex, Fraction, range, slice)):
+    if val is None or val is Ellipsis or val is NotImplemented or isinstance(val, (bool, int, float, str, bytes, complex, Fraction, range, slice)):
         return val
     if isinstance(val, (ast.AST, _UnsupportedValue, _SafeModule)):
         return val
@@ -3281,10 +3282,26 @@ class SafeASTExecutor:
         raise _ExecUnsupported(f"uncallable target of type {type(callee).__name__}")
 
 
+def _safe_format(value: Any, spec: Any = "") -> str:
+    if isinstance(value, (SafeInstance, SafeClass, SafeFunction)):
+        raise _ExecUnsupported("format() on sandbox object without __format__")
+    spec_s = str(spec)
+    if len(spec_s) > 32:
+        raise _ExecBudgetExceeded("format specifier exceeds 32 chars")
+    m = re.search(r"(\d+)", spec_s)
+    if m and int(m.group(1)) > 64:
+        raise _ExecBudgetExceeded("format width/precision exceeds 64")
+    return builtins_format(value, spec_s)
+
+
+builtins_format = format
+
+
 _SAFE_BUILTINS: dict[str, Any] = {
     "len": len,
     "abs": abs,
     "round": round,
+    "format": _safe_format,
     "int": int,
     "float": float,
     "str": str,
@@ -3473,7 +3490,10 @@ def _detect_implicit_conservation_relation(
     """Detect an exact additive conservation law established at __init__ and preserved by at least one mutator."""
     if deadline is not None and time.monotonic() >= deadline:
         return None
-    ex = base_executor.clone_world(())[0] if base_executor is not None else SafeASTExecutor(modules, max_steps=400)
+    try:
+        ex = base_executor.clone_world(())[0] if base_executor is not None else SafeASTExecutor(modules, max_steps=400)
+    except (_ExecUnsupported, _ExecBudgetExceeded):
+        return None
     inst0, res0 = ex.instantiate_class(path, cls.name, args=copy.deepcopy(init_args))
     if inst0 is None or not res0.ok:
         return None
@@ -3897,7 +3917,10 @@ def _explore_cross_instance_aliasing(
     """Detect silent cross-instance corruption via shared mutable class attributes or shared constructor state."""
     if deadline is not None and time.monotonic() >= deadline:
         return None
-    ex = base_executor.clone_world(())[0] if base_executor is not None else SafeASTExecutor(modules, max_steps=400)
+    try:
+        ex = base_executor.clone_world(())[0] if base_executor is not None else SafeASTExecutor(modules, max_steps=400)
+    except (_ExecUnsupported, _ExecBudgetExceeded):
+        return None
     scls = ex._module_globals.get(path, {}).get(cls.name)
     if not isinstance(scls, SafeClass) or scls.has_unresolved_base:
         return None
@@ -4112,7 +4135,10 @@ def explore_state_machine_violations(
 
             if deadline is not None and time.monotonic() >= deadline:
                 break
-            init_exec, _ = base_executor.clone_world(())
+            try:
+                init_exec, _ = base_executor.clone_world(())
+            except (_ExecUnsupported, _ExecBudgetExceeded):
+                continue
             inst0, init_res = init_exec.instantiate_class(path, cls.name, args=copy.deepcopy(init_args))
             if inst0 is None or not init_res.ok:
                 continue
@@ -4132,6 +4158,9 @@ def explore_state_machine_violations(
                     roots.append(cls_obj.class_attrs)
                 return _heap_state_fingerprint(tuple(roots))
 
+            from app.agent_runtime.temporal_explorer import compute_method_rw_sets, prune_commuting_sequences
+
+            rw_map = {m.name: compute_method_rw_sets(m) for m in pub_methods}
             frontier: list[tuple[SafeASTExecutor, SafeInstance, list[dict[str, Any]]]] = [(init_exec, inst0, [])]
             visited_states: set[str] = {_world_sig(init_exec, inst0)}
             found_violation = False
@@ -4143,9 +4172,12 @@ def explore_state_machine_violations(
                 cur_exec, cur_inst, trace = frontier.pop(0)
                 if len(trace) >= max_seq_len:
                     continue
+                trace_prefix = tuple(str(s.get("method") or "") for s in trace)
                 for m, cargs in call_templates:
                     if deadline is not None and time.monotonic() >= deadline:
                         break
+                    if prune_commuting_sequences(rw_map, trace_prefix, m.name):
+                        continue
                     explored += 1
                     if explored > max_explored_nodes:
                         break

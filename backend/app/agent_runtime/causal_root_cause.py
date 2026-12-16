@@ -408,12 +408,23 @@ def _extract_operation_at_line(module: ast.Module | None, line: int) -> str | No
         return None
     best: ast.AST | None = None
     for node in ast.walk(module):
-        if getattr(node, "lineno", None) == line and isinstance(node, (ast.stmt, ast.BinOp, ast.Call, ast.Attribute, ast.Subscript)):
-            if best is None or isinstance(node, ast.stmt):
+        if getattr(node, "lineno", None) == line and isinstance(
+            node,
+            (ast.stmt, ast.excepthandler, ast.BinOp, ast.Call, ast.Attribute, ast.Subscript),
+        ):
+            if best is None or isinstance(node, (ast.stmt, ast.excepthandler)):
                 best = node
     if best is None:
         return None
     try:
+        if isinstance(best, ast.ExceptHandler):
+            hdr = f"except {ast.unparse(best.type)}:" if best.type is not None else "except:"
+            if best.body:
+                first_body = ast.unparse(best.body[0]).splitlines()[0]
+                return f"{hdr} {first_body}"[:180]
+            return hdr[:180]
+        if isinstance(best, ast.If):
+            return f"if {ast.unparse(best.test)}:"[:180]
         text = ast.unparse(best).splitlines()[0]
         return text[:180]
     except Exception:
@@ -1034,8 +1045,9 @@ def analyze_workspace_causality(
     modules: dict[str, ast.Module],
     *,
     deadline: float | None = None,
+    imported_summaries: dict[str, Any] | None = None,
 ) -> list[CausalExplanation]:
-    """Run full compositional analysis across pinned modules and construct verified counterfactual causal explanations."""
+    """Run full compositional analysis across pinned modules (including cross-wave summaries) and construct verified counterfactual causal explanations."""
     def _expired() -> bool:
         return deadline is not None and time.monotonic() >= deadline
 
@@ -1044,7 +1056,7 @@ def analyze_workspace_causality(
     # Collect emergent cross-boundary, silent state, aliasing, async, and behavioral contract defects
     emergent: list[EmergentDefect] = []
     if not _expired():
-        emergent.extend(detect_cross_boundary_contract_contradictions(modules))
+        emergent.extend(detect_cross_boundary_contract_contradictions(modules, imported_summaries=imported_summaries))
     if not _expired():
         emergent.extend(detect_unawaited_coroutines(modules))
     fd_producers = _find_fd_producer_functions(modules) if not _expired() else {}
@@ -1133,14 +1145,40 @@ def analyze_workspace_causality(
                 "dropped_irrelevant_steps": mv.dropped_irrelevant_steps,
             },
             propagation_chain=tuple(
-                {
-                    "role": mv.step_roles[i]["role"] if i < len(mv.step_roles) else "TRANSITION",
-                    "path": mv.path,
-                    "function": f"{mv.class_name}.{step['method']}",
-                    "line": step["line"],
-                    "fact": f"call `{step['method']}({', '.join(repr(a) for a in step['args'])})` (mutated={step.get('changed_attrs', [])}) -> state={step['state_after']}",
-                }
-                for i, step in enumerate(mv.sequence)
+                [
+                    {
+                        "role": (
+                            "ORIGIN"
+                            if (
+                                mv.step_roles[i]["role"] in {"ORIGINATING_VIOLATION", "ORIGINATING_VIOLATION_AND_TRIGGER"}
+                            )
+                            else ("FAILURE_SITE" if mv.step_roles[i]["role"] == "EXPOSING_TRIGGER" else "PROPAGATION")
+                        )
+                        if i < len(mv.step_roles)
+                        else "PROPAGATION",
+                        "detail_role": mv.step_roles[i]["role"] if i < len(mv.step_roles) else "TRANSITION",
+                        "path": mv.path,
+                        "function": f"{mv.class_name}.{step['method']}",
+                        "line": step["line"],
+                        "fact": f"call `{step['method']}({', '.join(repr(a) for a in step['args'])})` (mutated={step.get('changed_attrs', [])}) -> state={step['state_after']}",
+                    }
+                    for i, step in enumerate(mv.sequence)
+                ]
+                + (
+                    [{
+                        "role": "FAILURE_SITE",
+                        "detail_role": "OBSERVABLE_CONSEQUENCE",
+                        "path": mv.path,
+                        "function": mv.failure_method,
+                        "line": mv.failure_line,
+                        "fact": mv.observable_consequence if hasattr(mv, "observable_consequence") else mv.violated_invariant,
+                    }]
+                    if not any(
+                        i < len(mv.step_roles) and mv.step_roles[i]["role"] == "EXPOSING_TRIGGER"
+                        for i in range(len(mv.sequence))
+                    )
+                    else []
+                )
             ),
             contributing_factors=(f"Requires {len(mv.sequence)} composed state transitions starting from valid initial state (attribution: {mv.causal_attribution_method}, ambiguity={mv.attribution_ambiguity}).",),
             violated_invariant=mv.violated_invariant,

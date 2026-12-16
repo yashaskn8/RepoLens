@@ -1,0 +1,103 @@
+{
+  "corpus_version": "1.0.0",
+  "frozen_before_scan": true,
+  "epistemic_disclosure": "Four real-world historical bugfix PR pairs selected solely from public GitHub PR titles and changed filenames BEFORE running RepoLens or reading fix diffs. Not tuned against after selection. Keep strictly separated from regression pairs (Koa #2105, Axios #11362, Requests #7502, Tornado #2162, Werkzeug #1312).",
+  "regression_pairs": [
+    {
+      "id": "reg_koa_pr2105_protocol_validation",
+      "role": "REGRESSION_HISTORICAL_PAIR",
+      "repository_url": "https://github.com/koajs/koa",
+      "defective_sha": "d3a6848dfc1a304c350c8cc82b5d9800f98c52c0",
+      "corrected_sha": "0fdc58f62c9d060d62bcc965741811ca018cf12a",
+      "primary_language": "javascript",
+      "documented_reference": "koajs/koa PR #2105: only return http or https from request.protocol",
+      "expected_file": "lib/request.js"
+    },
+    {
+      "id": "reg_axios_pr11362_tojson_agent_serialization",
+      "role": "REGRESSION_HISTORICAL_PAIR",
+      "repository_url": "https://github.com/axios/axios",
+      "defective_sha": "7a148cf691d39093bcc64e1203e067fa04c89f59",
+      "corrected_sha": "d0b4227ce75fd93ff069aecda4b45361db4371cb",
+      "primary_language": "javascript",
+      "documented_reference": "axios/axios PR #11362: bound AxiosError.toJSON by labeling agents instead of serializing them",
+      "expected_file": "lib/core/AxiosError.js"
+    },
+    {
+      "id": "reg_requests_pr7502_encode_files_getattr",
+      "role": "REGRESSION_HISTORICAL_PAIR",
+      "repository_url": "https://github.com/psf/requests",
+      "defective_sha": "661970d171d9c3e12e4c789c4768db647d8c4da0",
+      "corrected_sha": "6f205ff422bccd5e4c4fc0b64c5f3e7df5181db6",
+      "primary_language": "python",
+      "documented_reference": "psf/requests PR #7502: fix _encode_files detection for __getattr__-based file wrappers",
+      "expected_file": "src/requests/models.py"
+    },
+    {
+      "id": "reg_tornado_pr2162_proxy_header_order",
+      "role": "REGRESSION_HISTORICAL_PAIR",
+      "repository_url": "https://github.com/tornadoweb/tornado",
+      "defective_sha": "1b464c48904576b3c26969c21265796bfb1a3a33",
+      "corrected_sha": "5fcfb4277514ff82e2d3b17a24a26ed505b8d453",
+      "primary_language": "python",
+      "documented_reference": "tornadoweb/tornado PR #2162: asymmetric multi-hop proxy header splitting",
+      "expected_file": "tornado/httpserver.py"
+    },
+    {
+      "id": "reg_werkzeug_pr1312_proxy_header_split",
+      "role": "REGRESSION_HISTORICAL_PAIR",
+      "repository_url": "https://github.com/pallets/werkzeug",
+      "defective_sha": "a93556383746bc43e8fe45c44fdb1386508882d2",
+      "corrected_sha": "30eb77772e90ce9d7a488ca92c154b1d0f437e11",
+      "primary_language": "python",
+      "documented_reference": "pallets/werkzeug PR #1312: chained forwarding header not split consistently",
+      "expected_file": "werkzeug/contrib/fixers.py"
+    }
+  ],
+  "untouched_ood_pairs": [
+    {
+      "id": "ood_flask_pr6096_ipv6_partition",
+      "role": "UNTOUCHED_OOD_HISTORICAL_PAIR",
+      "repository_url": "https://github.com/pallets/flask",
+      "defective_sha": "514fc6b3e8402e4c646d5284e97a4f0ab50a7c4b",
+      "corrected_sha": "05e9c6bd630ecf4ec0ec884b1fc7901663737bc7",
+      "primary_language": "python",
+      "documented_reference": "pallets/flask PR #6096: Fix .partition(':') usage on potential IPv6 addresses",
+      "expected_files": ["src/flask/app.py", "src/flask/testing.py"],
+      "expected_mechanism": "String .partition(':') mis-splits IPv6 host literals containing multiple colons"
+    },
+    {
+      "id": "ood_fastapi_pr16739_async_yield_cancel_cleanup",
+      "role": "UNTOUCHED_OOD_HISTORICAL_PAIR",
+      "repository_url": "https://github.com/fastapi/fastapi",
+      "defective_sha": "7030191986461b9e5192d29489a05f15f7f79707",
+      "corrected_sha": "5f4f9c197654e22c39456bd9c3928069d54c0c41",
+      "primary_language": "python",
+      "documented_reference": "fastapi/fastapi PR #16739: Fix async yield dependency cleanup on cancellation",
+      "expected_files": ["fastapi/concurrency.py", "fastapi/dependencies/utils.py"],
+      "expected_mechanism": "Async generator/yield dependency fails to run cleanup properly on task cancellation"
+    },
+    {
+      "id": "ood_fastify_pr7343_http2_closed_stream_release",
+      "role": "UNTOUCHED_OOD_HISTORICAL_PAIR",
+      "repository_url": "https://github.com/fastify/fastify",
+      "defective_sha": "7cd35164c1fc71eac0f42178a6ef017dde8383f7",
+      "corrected_sha": "99ebcf0b14aa159a65ba5a47f653d4bca22dad87",
+      "primary_language": "javascript",
+      "documented_reference": "fastify/fastify PR #7343: fix(reply): release stream payloads sent after the http2 stream closed",
+      "expected_files": ["lib/reply.js"],
+      "expected_mechanism": "Stream payload is leaked / not released when sent after HTTP/2 stream has closed"
+    },
+    {
+      "id": "ood_hono_pr5750_lambda_cancel_response_body",
+      "role": "UNTOUCHED_OOD_HISTORICAL_PAIR",
+      "repository_url": "https://github.com/honojs/hono",
+      "defective_sha": "499d795013ff1c10fdd033d1a1c09a0b13796686",
+      "corrected_sha": "60b63c794efef0f87824e4d8d00480df3010b01d",
+      "primary_language": "typescript",
+      "documented_reference": "honojs/hono PR #5750: fix(aws-lambda): cancel the response body when the destination fails",
+      "expected_files": ["adapters/aws-lambda/src/handler.ts"],
+      "expected_mechanism": "Response body stream is not cancelled on destination write/stream error"
+    }
+  ]
+}

@@ -273,11 +273,25 @@ def explore_temporal_and_async_violations(
                                 ))
                                 break
 
-                # 2. Async cancellation resource/lock leak: acquires lock/flag before `await` without `try...finally` release!
+                # 2. Async cancellation resource/lock leak: acquires lock/flag before `await` without `try...finally` OR cancelling `except` release!
+                def _try_releases_on_cancel(try_node: ast.Try, res_name: str | None) -> bool:
+                    if try_node.finalbody:
+                        return True
+                    for h in try_node.handlers:
+                        htxt = ast.unparse(h.type) if h.type is not None else ""
+                        if not htxt or any(k in htxt for k in ("CancelledError", "BaseException", "Exception")):
+                            has_rel = any(
+                                isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "release"
+                                for c in ast.walk(h)
+                            )
+                            if has_rel:
+                                return True
+                    return False
+
                 acq_line: int | None = None
                 acq_name: str | None = None
                 for stmt in fn.body:
-                    if isinstance(stmt, ast.Try) and stmt.finalbody:
+                    if isinstance(stmt, ast.Try) and _try_releases_on_cancel(stmt, acq_name):
                         break
                     if acq_line is None:
                         for n in ast.walk(stmt):

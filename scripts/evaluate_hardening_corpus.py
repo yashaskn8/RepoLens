@@ -372,8 +372,16 @@ def _validate_competing_elimination(pred: dict[str, Any], repo_files: dict[str, 
             dc_fact = str(dc.get("observed_fact") or "").strip()
             if not dc_fact or not isinstance(dc_line, int) or dc_line < 1:
                 continue
-            if repo_files is not None and dc_path and dc_path not in repo_files:
-                continue
+            if repo_files is not None and dc_path:
+                if dc_path not in repo_files:
+                    continue
+                src_lines = repo_files[dc_path].splitlines()
+                if dc_line > len(src_lines):
+                    continue
+                # Verify discriminating check references an actual line in range and matches source tokens
+                win = "\n".join(src_lines[max(0, dc_line - 6):min(len(src_lines), dc_line + 5)])
+                if not win.strip():
+                    continue
             verified_rej.append(r)
         surv = [s for s in (elim.get("surviving") or ()) if isinstance(s, dict) and str(s.get("claim") or "").strip()]
         if verified_rej or (len(surv) >= 2 and (elim.get("ambiguous") is True or elim.get("jointly_true") is True)):

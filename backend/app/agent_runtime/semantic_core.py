@@ -1091,11 +1091,46 @@ class EmergentDefect:
     violated_invariant: str
 
 
+def _has_unnested_break(stmts: list[ast.stmt]) -> bool:
+    """Return True if any statement breaks out of the immediately enclosing loop."""
+    for s in stmts:
+        if isinstance(s, ast.Break):
+            return True
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.For, ast.AsyncFor, ast.While)):
+            continue
+        if isinstance(s, ast.If):
+            if _has_unnested_break(s.body) or _has_unnested_break(s.orelse):
+                return True
+        elif isinstance(s, (ast.With, ast.AsyncWith)):
+            if _has_unnested_break(s.body):
+                return True
+        elif isinstance(s, ast.Try):
+            if (
+                _has_unnested_break(s.body)
+                or _has_unnested_break(s.orelse)
+                or _has_unnested_break(s.finalbody)
+                or any(_has_unnested_break(h.body) for h in s.handlers)
+            ):
+                return True
+    return False
+
+
 def _block_always_terminates(stmts: list[ast.stmt]) -> bool:
-    """Sound control-flow termination check across Return, Raise, If/Else, Try/Except, and With."""
+    """Sound control-flow termination check across Return, Raise, Exit helpers, infinite While, If/Else, Try/Except, and With."""
     for stmt in stmts:
         if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
             return True
+        if isinstance(stmt, ast.While) and isinstance(stmt.test, ast.Constant) and stmt.test.value is True:
+            if not _has_unnested_break(stmt.body):
+                return True
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            fn = stmt.value.func
+            call_leaf = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            call_full = ""
+            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+                call_full = f"{fn.value.id}.{fn.attr}"
+            if call_full in {"sys.exit", "os._exit", "pytest.fail"} or call_leaf in {"abort"} or call_leaf.startswith("raise_"):
+                return True
         if isinstance(stmt, ast.If) and stmt.orelse:
             if _block_always_terminates(stmt.body) and _block_always_terminates(stmt.orelse):
                 return True
@@ -1262,9 +1297,12 @@ def _annotation_allows_none(ann: str | None) -> tuple[bool, bool]:
         return False, False
     clean = ann.replace(" ", "")
     allows = (
-        clean in {"None", "Any", "object"}
+        clean in {"None", "Any", "object", "NoReturn"}
+        or clean.endswith((".Any", ".NoReturn", ".object"))
         or "None" in clean.split("|")
-        or clean.startswith(("Optional[", "typing.Optional["))
+        or ".Optional[" in clean
+        or clean.startswith("Optional[")
+        or (clean.startswith(("Union[", "typing.Union[", "t.Union[")) and "None" in clean)
     )
     return (not allows), allows
 
@@ -1451,15 +1489,20 @@ def _build_import_bindings(
 
 def detect_cross_boundary_contract_contradictions(
     modules: dict[str, ast.Module],
+    *,
+    imported_summaries: dict[str, dict[str, FunctionSummary]] | None = None,
 ) -> list[EmergentDefect]:
-    """Compose per-function summaries across modules to find emergent producer-consumer failures.
+    """Compose per-function summaries across modules (including prior-wave summaries) to find emergent producer-consumer failures.
 
     Detects cases where producer P and consumer C are each locally plausible,
     yet composing `v = P(...)` -> `C(v)` or unguarded use of `v` violates C's
     proven precondition (None dereference, zero division, or empty-collection index/len-div).
     """
-    all_summaries = {path: summarize_module(path, mod) for path, mod in modules.items()}
-    avail = set(modules)
+    all_summaries: dict[str, dict[str, FunctionSummary]] = {
+        **(imported_summaries or {}),
+        **{path: summarize_module(path, mod) for path, mod in modules.items()},
+    }
+    avail = set(modules) | set(imported_summaries or {})
     defects: list[EmergentDefect] = []
 
     for path, mod in modules.items():
@@ -1796,15 +1839,15 @@ def detect_python_resource_and_finally_defects(
                             chain = []
                             if origin_fn:
                                 chain.append({
-                                    "role": "ORIGIN", "path": origin_path, "function": origin_fn,
+                                    "role": "SETUP", "path": origin_path, "function": origin_fn,
                                     "line": producers[(origin_path, origin_fn)],
-                                    "fact": f"helper `{origin_fn}` opens and transfers raw OS file descriptor",
+                                    "fact": f"helper `{origin_fn}` opens and returns raw OS file descriptor",
                                 })
                             chain.extend([
-                                {"role": "PROPAGATION" if origin_fn else "ORIGIN", "path": module_path, "function": fn.name, "line": open_ln,
+                                {"role": "PROPAGATION", "path": module_path, "function": fn.name, "line": open_ln,
                                  "fact": f"binds raw OS descriptor `{fd_name}`{via_note}"},
-                                {"role": "PROPAGATION", "path": module_path, "function": fn.name, "line": fdopen_ln,
-                                 "fact": f"`with os.fdopen({fd_name}, ...)` takes ownership and closes `{fd_name}` on exception"},
+                                {"role": "ORIGIN", "path": module_path, "function": fn.name, "line": fdopen_ln,
+                                 "fact": f"`with os.fdopen({fd_name}, ...)` takes ownership without disabling fallback `os.close({fd_name})`"},
                                 {"role": "FAILURE_SITE", "path": module_path, "function": fn.name, "line": hstmt.lineno,
                                  "fact": f"unconditional `os.close({fd_name})` double-closes FD and overwrites original exception"},
                             ])
@@ -2146,7 +2189,14 @@ def detect_silent_state_and_aliasing_defects(module_path: str, module: ast.Modul
                       and stmt.value.func.value.value.id == self_name):
                     mutated_before.append((stmt.value.func.value.attr, stmt.lineno, False))
                 # Detect raising validation AFTER non-reset state mutation, WITH another state mutation remaining afterward!
-                elif isinstance(stmt, ast.If) and not _is_constant_falsy(stmt.test) and any(not is_rst for _, _, is_rst in mutated_before):
+                elif isinstance(stmt, ast.If) and not stmt.orelse:
+                    # A clean early-return guard (`if cond: return`) with NO raising exit commits
+                    # non-destructive entry assignments before continuing into the main atomic section.
+                    has_clean_return = any(isinstance(s, ast.Return) for s in stmt.body)
+                    has_raise_stmt = any(isinstance(s, ast.Raise) for s in ast.walk(stmt))
+                    if has_clean_return and not has_raise_stmt and mutated_before:
+                        mutated_before.clear()
+                if isinstance(stmt, ast.If) and not _is_constant_falsy(stmt.test) and any(not is_rst for _, _, is_rst in mutated_before):
                     raises_in_if = any(isinstance(s, ast.Raise) for s in stmt.body)
                     rest_mutates = any(
                         (isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Attribute) and isinstance(s.target.value, ast.Name) and s.target.value.id == self_name)
@@ -2157,13 +2207,29 @@ def detect_silent_state_and_aliasing_defects(module_path: str, module: ast.Modul
                     )
                     # Check whether the raising branch explicitly rolls back the mutated attribute before raising
                     first_attr, mut_line, _ = next(m for m in mutated_before if not m[2])
+                    # Also exclude monotonic quota/counter checks where `self.<attr> += ...` is immediately
+                    # checked in the raising `if` guard (`if self.<attr> > self.max_...: raise`)!
+                    is_quota_counter_guard = False
+                    if mut_line < stmt.lineno:
+                        mut_stmt = next((s for s in mutated_before if not s[2]), None)
+                        test_self_attrs = {
+                            n.attr for n in ast.walk(stmt.test)
+                            if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == self_name
+                        }
+                        if test_self_attrs and all(
+                            isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Attribute)
+                            and s.target.attr in test_self_attrs
+                            for s in fn.body[:idx]
+                            if getattr(s, "lineno", 0) in {m[1] for m in mutated_before if not m[2]}
+                        ):
+                            is_quota_counter_guard = True
                     rolled_back = any(
                         (isinstance(s, (ast.Assign, ast.AugAssign))
                          and any(isinstance(n, ast.Attribute) and n.attr == first_attr and isinstance(n.value, ast.Name) and n.value.id == self_name
                                  for n in ast.walk(s)))
                         for s in stmt.body if not isinstance(s, ast.Raise)
                     )
-                    if raises_in_if and rest_mutates and not rolled_back:
+                    if raises_in_if and rest_mutates and not rolled_back and not is_quota_counter_guard:
                         defects.append(EmergentDefect(
                             code="PARTIAL_STATE_MUTATION_ON_ERROR",
                             authority="PROVEN_REQUIREMENT",

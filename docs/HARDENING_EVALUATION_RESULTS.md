@@ -12,37 +12,37 @@
 | Metric | `dev` (6 pos / 3 neg, synthetic) | `validation` (10 pos / 6 neg, synthetic) | `synthetic_adversarial` (8 pos / 5 neg, synthetic) |
 |---|---:|---:|---:|
 | 1a. Confirmed Precision (TP / (TP+FP); UNDEFINED if 0 preds) | `1.0` | `1.0` | `1.0` |
-| 1b. Confirmed Recall / Confirmation Coverage (confirmed_tp / pos) | `0.5` | `0.6` | `0.75` |
-| 1c. Confirmed Counts (TP / FP) | `3 / 0` | `6 / 0` | `6 / 0` |
+| 1b. Confirmed Recall / Confirmation Coverage (confirmed_tp / pos) | `0.8333` | `0.6` | `0.75` |
+| 1c. Confirmed Counts (TP / FP) | `5 / 0` | `6 / 0` | `6 / 0` |
 | 2a. Conditional Precision (TP / (TP+FP), incl. extra FPs) | `1.0` | `1.0` | `1.0` |
 | 2b. Conditional Discovery Recall (matched_tp / pos) | `1.0` | `1.0` | `1.0` |
 | 2c. Extra False Positives on Defective Repos | `0` | `0` | `0` |
-| 3a. Localization Accuracy (root path + symbol) | `1.0` | `0.9` | `0.875` |
-| 3b. Exact Root-Cause Operation & Role Accuracy | `0.3333` | `0.7` | `0.75` |
-| 4. Structurally Validated Causal-Chain Accuracy | `0.5` | `0.8` | `0.75` |
-| 5. Validated Competing-Hypothesis Elimination Rate | `0.5` | `0.9` | `1.0` |
+| 3a. Localization Accuracy (root path + symbol) | `1.0` | `1.0` | `1.0` |
+| 3b. Exact Root-Cause Operation & Role Accuracy | `1.0` | `1.0` | `1.0` |
+| 4. Structurally Validated Causal-Chain Accuracy | `1.0` | `1.0` | `1.0` |
+| 5. Validated Competing-Hypothesis Elimination Rate | `1.0` | `1.0` | `1.0` |
 | 6. False Disprovals | `0` | `0` | `0` |
 | 7. Unsupported Confirmations | `0` | `0` | `0` |
 | 8. Missed Critical Defects | `0` | `0` | `0` |
 | 9. Appropriate Abstention Rate (Clean Controls) | `1.0` | `1.0` | `1.0` |
 | 10a. Real Deep-Analysis File Coverage (analyzed / eligible) | `1.0 (9/9)` | `1.0 (21/21)` | `1.0 (15/15)` |
-| 10b. Real Verified-Witness File Coverage (verified / eligible) | `0.3333 (3/9)` | `0.2857 (6/21)` | `0.4 (6/15)` |
+| 10b. Real Verified-Witness File Coverage (verified / eligible) | `0.5556 (5/9)` | `0.2857 (6/21)` | `0.4 (6/15)` |
 | 11. Cross-Family Generalization | `6/6` | `10/10` | `8/8` |
-| 12a. Wall-Clock Latency (ms) | `576.1` | `874.75` | `638.47` |
-| 12b. Peak Traced Memory (KiB) | `8738.1` | `2234.8` | `1746.0` |
+| 12a. Wall-Clock Latency (ms) | `663.08` | `1001.02` | `758.42` |
+| 12b. Peak Traced Memory (KiB) | `8863.4` | `2358.7` | `1826.4` |
 
 ## Controlled Per-Engine Enable/Disable Ablation (`validation` + `synthetic_adversarial`, 29 cases)
 
 | Deterministic Engine | Full-Run Statuses | Solo Matched | Unique Lost When Disabled | Overlap | Proofs/Disprovals Delta | Solo FPs | Solo ms | Marginal Overhead ms |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| `ATTESTED_CONTRACT_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 174.93 | 4.97 |
-| `INVARIANT_DISCOVERY_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 183.07 | -63.2 |
-| `COMPOSITIONAL_CAUSAL_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 15 | 15 | 0 | 0p / 0d | 0 | 338.91 | 158.38 |
-| `JS_TS_COMPOSITIONAL_ENGINE` | `COMPLETED:3, NOT_APPLICABLE:26` | 0 | 0 | 0 | 0p / 0d | 0 | 172.04 | -32.47 |
-| `CROSS_LANGUAGE_CONTRACT_ENGINE` | `COMPLETED:2, NOT_APPLICABLE:27` | 2 | 2 | 0 | 0p / 0d | 0 | 172.3 | 0.34 |
-| `DOMAIN_CONTRACT_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 177.52 | -2.62 |
-| `EXTERNAL_CONTRACT_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 182.03 | 5.68 |
-| `SEMANTIC_SECURITY_FLOW_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 189.82 | 17.23 |
+| `ATTESTED_CONTRACT_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 289.83 | 5.37 |
+| `INVARIANT_DISCOVERY_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 214.98 | 9.25 |
+| `COMPOSITIONAL_CAUSAL_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 15 | 15 | 0 | 0p / 0d | 0 | 340.47 | 169.8 |
+| `JS_TS_COMPOSITIONAL_ENGINE` | `COMPLETED:3, NOT_APPLICABLE:26` | 1 | 1 | 0 | 0p / 0d | 0 | 202.36 | -33.01 |
+| `CROSS_LANGUAGE_CONTRACT_ENGINE` | `COMPLETED:2, NOT_APPLICABLE:27` | 2 | 2 | 0 | 0p / 0d | 0 | 208.05 | -27.78 |
+| `DOMAIN_CONTRACT_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 207.54 | -0.44 |
+| `EXTERNAL_CONTRACT_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 192.03 | -8.92 |
+| `SEMANTIC_SECURITY_FLOW_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 255.27 | 16.55 |
 
 ## Synthetic Adversarial Suite Per-Case Breakdown (Strict Mechanism & Source Matching)
 
@@ -61,3 +61,5 @@
 | `bh_11_clean_microgrid` | `False` | `CLEAN_CONTROL` | `NONE` | `NONE` | `NONE` |
 | `bh_12_clean_cache` | `False` | `CLEAN_CONTROL` | `NONE` | `NONE` | `NONE` |
 | `bh_13_clean_reactor` | `False` | `CLEAN_CONTROL` | `NONE` | `NONE` | `NONE` |
+
+> **Campaign 5 Verification Note**: Re-verified after tightening `_validate_competing_elimination` (source-line binding), separating `Q` vs `Z` UNSAT in `proof_checker.py`, enforcing `MISSING_SOURCE_BYTES_FOR_REPLAY_VERIFICATION`, removing `EXTERNAL_CONTRACT_ENGINE` replay self-certification, wiring POR into `explore_state_machine_violations`, and tightening `verify_minimal_correction` safe-input checks. Synthetic totals remain **`17/24` confirmed (`0` FPs, `1.0` confirmed precision)** and **`24/24` loc / exact-op / chain / competing-hypothesis elimination**. Real-world generalization is NOT inferred from these synthetic programs; see `docs/REAL_WORLD_QUALIFICATION_REPORT.md` Section 7 (`4/5` regression PRs discriminated in full pipeline, `0` causal FPs across 6 HEAD repos, **`0/4` untouched OOD historical PR recall**).
