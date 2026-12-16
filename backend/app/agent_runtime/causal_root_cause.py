@@ -35,6 +35,7 @@ from app.agent_runtime.evidence_authority import (
 from app.agent_runtime.hypothesis_eliminator import (
     detect_test_vs_spec_contradictions,
     eliminate_producer_vs_consumer_hypotheses,
+    evaluate_general_competing_hypotheses,
 )
 from app.agent_runtime.source_bound_semantics import (
     explore_state_machine_violations,
@@ -1091,8 +1092,13 @@ def analyze_workspace_causality(
             hypothesis_elimination=elim_dict,
         ))
 
+    # Temporal & async concurrency exploration (await TOCTOU races & async cancellation leaks)
+    if not _expired():
+        from app.agent_runtime.temporal_explorer import explore_temporal_and_async_violations
+        explanations.extend(explore_temporal_and_async_violations(modules, deadline=deadline))
+
     # Source-bound multi-step (2..4 call) state-machine model checking over real class ASTs!
-    for mv in (explore_state_machine_violations(modules) if not _expired() else ()):
+    for mv in (explore_state_machine_violations(modules, deadline=deadline) if not _expired() else ()):
         cf_mv = CounterfactualVerification(
             intervention=f"Enforce `{mv.class_name}.{mv.invariant_method}()` invariant across the minimal {len(mv.sequence)}-step transition sequence",
             baseline_failed=True,
@@ -1225,7 +1231,7 @@ def analyze_workspace_causality(
     for path, mod in modules.items():
         if _expired():
             break
-        for rf in discover_wp_relational_failures(mod):
+        for rf in discover_wp_relational_failures(mod, deadline=deadline):
             cf, competing_raw = _verify_wp_counterfactual(mod, rf)
             competing_wp = tuple(
                 CompetingExplanation(
@@ -1274,4 +1280,37 @@ def analyze_workspace_causality(
                 ),
             ))
 
-    return explanations
+    # Ensure every causal explanation undergoes structured competing-hypothesis evaluation
+    # (verifiable discriminating AST/counterfactual checks; preserves ambiguity/joint causes honestly)
+    enriched: list[CausalExplanation] = []
+    for exp in explanations:
+        if exp.hypothesis_elimination is None:
+            elim = evaluate_general_competing_hypotheses(
+                defect_code=exp.defect_code,
+                root_cause=exp.root_cause,
+                failure_location=exp.failure_location,
+                triggering_condition=exp.triggering_condition,
+                violated_invariant=exp.violated_invariant,
+                contract_authority=exp.contract_authority,
+                modules=modules,
+            ).to_dict()
+            enriched.append(CausalExplanation(
+                defect_code=exp.defect_code,
+                observable_symptom=exp.observable_symptom,
+                failure_location=exp.failure_location,
+                triggering_condition=exp.triggering_condition,
+                propagation_chain=exp.propagation_chain,
+                contributing_factors=exp.contributing_factors,
+                violated_invariant=exp.violated_invariant,
+                contract_authority=exp.contract_authority,
+                root_cause=exp.root_cause,
+                competing_explanations=exp.competing_explanations,
+                uncertainty_resolution_plan=exp.uncertainty_resolution_plan,
+                evidence_class=exp.evidence_class,
+                causal_stages=exp.causal_stages,
+                hypothesis_elimination=elim,
+                llm_used=exp.llm_used,
+            ))
+        else:
+            enriched.append(exp)
+    return enriched

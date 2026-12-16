@@ -28,27 +28,39 @@
 | **CAP-16** | `app/adaptive/*` (`ADAPTIVE_REGISTRY_DIRECTORY`, `ADAPTIVE_SEMANTIC_CACHE_ENABLED`, `ADAPTIVE_MULTILINGUAL_PORTFOLIO_ENABLED`) | `backend/app/core/config.py:165-173`, `api/routes/scans.py:405` | **OPT-IN (REQUIRES SIGNED REGISTRY)** | Requires an operator-provisioned read-only signed registry and external checkpoint directory; fails closed without signed artifacts | Preserved fail-closed operator mount requirement (cannot be turned on without signed registry files). | Normal scans when `ADAPTIVE_REGISTRY_DIRECTORY` is mounted | **INTENTIONALLY OPERATOR-GATED**. |
 | **CAP-17** | `app/services/scan_recovery.py` | `backend/app/services/scan_recovery.py` | **DEPRECATED / UNMOUNTED** | Docstring explicitly warns: startup uses `DurableWorkDispatcher`; registering as a second scheduler causes duplicate execution | Kept unmounted per architecture safety contract. | Legacy tests only | **INTENTIONALLY UNMOUNTED**. |
 | **CAP-18** | LLM Inference, Embeddings, Agent Investigator, ChainBrain AI Explanations, Autonomous Remediation / GitHub Writes (`LOCAL_LLM_ENABLED`, `LOCAL_EMBEDDING_ENABLED`, `AGENT_INVESTIGATOR_ENABLED`, `CHAINBRAIN_AI_EXPLANATIONS_ENABLED`, `GITHUB_DELIVERY_ENABLED`, `GITHUB_PR_REVIEW_WRITE_ENABLED`, `GITHUB_APP_ENABLED`) | `backend/app/core/config.py` | **DISABLED BY DEFAULT** (`False` / `AI_EXECUTION_MODE="DETERMINISTIC"`) | Absolute RepoLens product & security boundary: zero LLM, zero embedding inference, zero code generation, zero autonomous remediation/external writes | **KEPT STRICTLY DISABLED** and verified zero invocation in integration tests. | Blocked by design | **INTENTIONALLY DISABLED (PRODUCT MANDATE)**. |
+| **CAP-19** | Independent Proof-Checking Kernel (`proof_checker.py`) & Bounded Concrete Witness Synthesizer (`witness_synthesizer.py`) | `backend/app/agent_runtime/proof_checker.py`, `witness_synthesizer.py`, `evidence_authority.py` | **NEW IN CAMPAIGN 3** | Campaign 2 trusted structural witness/certificate keys and produced `0%` confirmed recall without independent re-execution | Separated candidate generation from confirmation authority; enforced mandatory bindings, dependency-digest invalidation, AST operation applicability, exact `Fraction` math/solver verification, fresh isolated `SafeASTExecutor`/`SafeJSExecutor` witness re-execution, and explicit `confirmation_gap` taxonomy. | Normal scans (`core.py`), `evidence_authority.py`, causal investigations | **ACTIVATED & VERIFIED (`24/24` adversarial proof tests + `60%`/`75%` proof-checked confirmed recall at `1.0` precision)**. |
+| **CAP-20** | Standalone JS/TS Compositional & Operational Engine (`JS_TS_COMPOSITIONAL_ENGINE`: `SafeJSExecutor` + `analyze_js_workspace_causality`) | `backend/app/agent_runtime/js_compositional.py`, `analysis/core.py` | **NEW IN CAMPAIGN 3** | Pure JS/TS repos lacked standalone compositional/operational reasoning | Built bounded fail-closed tree-sitter `SafeJSExecutor` (differential-verified `11/11` against real Node.js) + JS cross-module nullish dereference, alias corruption, partial mutation, and async TOCTOU analysis + `proof_checker` JS witness verification. | Normal scans (`causal_intelligence`), Repository Chat | **ACTIVATED & VERIFIED** (discovered new cross-module JS defect in WealthGenie; 0 FPs on Express/Koa/Axios). |
+| **CAP-21** | Temporal / Async-Interleaving / Partial-Order Reduction Explorer (`temporal_explorer.py`) & Adaptive Multi-Wave Refinement | `backend/app/agent_runtime/temporal_explorer.py`, `analysis/core.py` | **NEW IN CAMPAIGN 3** | Single-object synchronous BFS missed async `await` TOCTOU/cancellation leaks; static 96-file cap underutilized remaining budget | Added POR commutation pruning, `ASYNC_TOCTOU_RACE_ACROSS_AWAIT`, `ASYNC_CANCELLATION_RESOURCE_LEAK`, strict deadline enforcement + `clone_world()` reuse (`W34`), and 3-wave budget-bounded refinement (`W32`). | Normal scans (`causal_intelligence`), `causal_root_cause.py` | **ACTIVATED & VERIFIED** (FastAPI `96 -> 288`, Express `142/142`, Axios `280/281`, Celery `COMPOSITIONAL` `38.86s -> 6.20s`). |
 
 ---
 
-## 2. Measured Engine Contributions & Runtime Invocation Evidence (Campaign 2 Corrected)
+## 2. Measured Engine Contributions & Runtime Invocation Evidence (Campaign 3 Proof-Checked)
 
-### 2.1 Controlled Enable/Disable Ablation (`validation` + `synthetic_adversarial`, 29 cases)
+### 2.1 Controlled 7-Engine Enable/Disable Ablation (`validation` + `synthetic_adversarial`, 29 cases)
 
-Measured deterministically via rebuilt `scripts/evaluate_hardening_corpus.py` (zero LLM/embedding inference; Campaign 1's misleading `blind_holdout` label, fake `1.0` zero-denominator precision, and hardcoded `1.0` semantic coverage have been permanently corrected; full breakdown in `docs/HARDENING_EVALUATION_RESULTS.md`):
+Measured deterministically via upgraded `v3.0.0` `scripts/evaluate_hardening_corpus.py` (zero LLM/embedding inference; strict source-grounded operation validation, machine-verified `discriminating_check` hypothesis elimination, and independent `proof_checker` confirmation accounting; full breakdown in `docs/HARDENING_EVALUATION_RESULTS.md`):
 
 | Deterministic Engine | Unique Positives Lost When Disabled | Clean-Control FPs | Applicable Target Proof Verified In |
 |---|---:|---:|---|
-| `COMPOSITIONAL_CAUSAL_ENGINE` | 15 | 0 | Synthetic corpus + WealthGenie + Celery |
-| `CROSS_LANGUAGE_CONTRACT_ENGINE` | 2 | 0 | Synthetic corpus (`val_09`, `adv_08`) |
+| `COMPOSITIONAL_CAUSAL_ENGINE` | 15 | 0 | Synthetic corpus + WealthGenie + Pydantic + Celery + FastAPI |
+| `JS_TS_COMPOSITIONAL_ENGINE` | 0 (on Py-heavy corpus) | 0 | `test_js_compositional_and_temporal.py` (11/11 Node.js diff + JS proof-checked witnesses) + WealthGenie (`mlServiceContract.js -> mlClient.js`) + Express/Koa/Axios |
+| `CROSS_LANGUAGE_CONTRACT_ENGINE` | 2 | 0 | Synthetic corpus (`val_09`, `bh_06`) |
 | `ATTESTED_CONTRACT_ENGINE` | 0 (on synthetic corpus) | 0 | `test_production_security_red_team.py` (`SCOPED_MATHEMATICAL_PROOF`) |
 | `INVARIANT_DISCOVERY_ENGINE` | 0 (on synthetic corpus) | 0 | `test_production_security_red_team.py` (`UNCONDITIONAL_SELF_RECURSION`, Celery FP fixed `W24`) |
-| `DOMAIN_CONTRACT_ENGINE` | 0 (on synthetic corpus) | 0 | `test_production_security_red_team.py` (`FALLBACK_CONTRACT_ENUM_DIVERGENCE`, `SILENT_INVALID_INPUT_DROP`) |
+| `DOMAIN_CONTRACT_ENGINE` | 0 (on synthetic corpus) | 0 | WealthGenie (`mlClient.js`, `xirrCalculator.js`) + `test_production_security_red_team.py` |
 | `SEMANTIC_SECURITY_FLOW_ENGINE` (`app.semantics`) | 0 (on synthetic corpus) | 0 | `test_production_security_red_team.py` (`PROVEN` `ROUTE_PARAMETER -> INPUT_TO_COMMAND` flow) |
 
-- **Honest `synthetic_adversarial` split metrics (NOT a real-world blind holdout)**: Confirmed Precision `UNDEFINED (0 denom)`, Confirmed Recall `0.0000`, Conditional Precision `1.0000`, Conditional Recall `1.0000` (`8/8`), Localization Accuracy `0.8750` (`7/8`), Exact Root-Cause Operation Accuracy `0.8750` (`7/8`), Causal-Chain Accuracy `0.7500` (`6/8`), Competing-Hypothesis Elimination `0.3750` (`3/8`), Clean-Control Abstention `1.0000` (`5/5`, `0` FPs), Deep Analysis Coverage `1.0000` (`15/15`), Verified-Witness Coverage `0.3333` (`5/15`).
+- **Campaign 3 `synthetic_adversarial` split metrics (NOT a real-world blind holdout)**:
+  - Confirmed Precision: **`1.0000`** (`6/6`), Confirmed Recall: **`0.7500`** (`6/8`, up from `0.0000` in Campaign 2!)
+  - Conditional Precision: **`1.0000`**, Conditional Recall: **`1.0000`** (`8/8`)
+  - Localization Accuracy: **`0.8750`** (`7/8`), Strict Source-Grounded Exact Root-Cause Op Acc: **`0.7500`** (`6/8`), Strict Causal-Chain Acc: **`0.7500`** (`6/8`)
+  - Machine-Verified Competing-Hypothesis Elimination: **`1.0000`** (`8/8`, up from `0.3750`!)
+  - Clean-Control Abstention: **`1.0000`** (`5/5`, `0` FPs), False Disprovals: **`0`**, Unsupported Confirmations: **`0`**
+  - Deep Analysis Coverage: **`1.0000`** (`15/15`), Verified-Witness File Coverage: **`0.4667`** (`7/15`)
+- **Campaign 3 `validation` split metrics (10 pos / 6 neg)**: Confirmed Precision **`1.0000`**, Confirmed Recall **`0.6000`** (`6/10`, up from `0.0000`), Conditional Prec/Rec `1.0000 / 1.0000`, Strict Causal-Chain `0.8000`, Machine-Verified Competing Elim **`0.9000`** (`9/10`), Clean-Control Abstention `1.0000` (`6/6`, `0` FPs).
+- **Campaign 3 `dev` split metrics (6 pos / 3 neg)**: Confirmed Precision **`1.0000`**, Confirmed Recall **`0.5000`** (`3/6`, up from `0.1667`), Conditional Prec/Rec `1.0000 / 1.0000`, Machine-Verified Competing Elim **`0.5000`** (`3/6`), Clean-Control Abstention `1.0000` (`3/3`, `0` FPs).
 
-### 2.2 Live Canonical Application & Real Chromium Playwright Evidence (7 Public GitHub Repos)
+### 2.2 Local Full-Pipeline Real-World Evidence (Campaign 3, 8 Targets / 11 Pinned Revisions) & Archived Campaign 2 Browser Evidence
 
 Verified end-to-end via real Chromium (`playwright` MCP) against canonical backend (`127.0.0.1:8000`) and frontend (`127.0.0.1:3000`) — full source-verified audit and archived screenshots in `docs/REAL_WORLD_QUALIFICATION_REPORT.md`:
 

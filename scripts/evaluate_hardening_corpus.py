@@ -23,6 +23,7 @@ Eliminates ALL synthetic metric inflation identified in Campaign 2 Section 3:
 from __future__ import annotations
 
 import json
+import re
 import sys
 import tempfile
 import time
@@ -57,6 +58,7 @@ _ABLATION_ENGINES = (
     "ATTESTED_CONTRACT_ENGINE",
     "INVARIANT_DISCOVERY_ENGINE",
     "COMPOSITIONAL_CAUSAL_ENGINE",
+    "JS_TS_COMPOSITIONAL_ENGINE",
     "CROSS_LANGUAGE_CONTRACT_ENGINE",
     "DOMAIN_CONTRACT_ENGINE",
     "SEMANTIC_SECURITY_FLOW_ENGINE",
@@ -204,6 +206,11 @@ def _extract_predictions(out: dict[str, Any]) -> list[dict[str, Any]]:
     for c in ci.get("admitted_conclusions") or []:
         ce = c.get("causal_explanation") or {}
         rc = ce.get("root_cause") if isinstance(ce.get("root_cause"), dict) else {}
+        is_proof_confirmed = bool(
+            c.get("proof_verified") is True
+            and c.get("confirmation_scope") in {"EXISTENTIAL_WITNESS", "SCOPED_PROOF"}
+            and c.get("evidence_class") in {"SOURCE_BOUND_CONCRETE_WITNESS", "SCOPED_MATHEMATICAL_PROOF"}
+        )
         preds.append({
             "code": c["code"],
             "path": c["path"],
@@ -216,7 +223,9 @@ def _extract_predictions(out: dict[str, Any]) -> list[dict[str, Any]]:
             "obligation": str(c.get("violated_invariant") or ce.get("violated_invariant") or ""),
             "trigger": ce.get("triggering_condition") or {},
             "symptom": str(c.get("symptom") or ce.get("observable_symptom") or ""),
-            "confirmed": False,
+            "confirmed": is_proof_confirmed,
+            "confirmation_scope": str(c.get("confirmation_scope") or "NONE"),
+            "confirmation_gap": c.get("confirmation_gap"),
             "evidence_class": c.get("evidence_class") or "CONDITIONAL_HYPOTHESIS",
             "engine": c.get("engine") or "COMPOSITIONAL_CAUSAL_ENGINE",
             "chain": list(ce.get("propagation_chain") or ()),
@@ -256,32 +265,71 @@ def _extract_predictions(out: dict[str, Any]) -> list[dict[str, Any]]:
     return list(dedup.values())
 
 
+def _validate_exact_root_operation(pred: dict[str, Any], repo_files: dict[str, str], exp_root_path: str, exp_root_sym: str) -> tuple[bool, bool]:
+    """Return `(localization_ok, exact_operation_ok)` validated against actual source lines."""
+    rpath = str(pred.get("root_cause_path") or "")
+    rline = int(pred.get("root_cause_line") or 0)
+    path_ok = (not exp_root_path) or (rpath == exp_root_path)
+    sym_ok = (
+        (not exp_root_sym)
+        or exp_root_sym in (pred.get("root_cause_function"), pred.get("function"))
+        or exp_root_sym.split(".")[-1] in (pred.get("root_cause_function"), pred.get("function"))
+        or (bool(pred.get("root_cause_function")) and exp_root_sym in str(pred.get("root_cause_function")))
+    )
+    if not (path_ok and sym_ok):
+        return False, False
+    # Exact operation verification: must resolve to a real non-comment executable line in repo_files!
+    if rpath not in repo_files or rline < 1:
+        return True, False
+    src_lines = repo_files[rpath].splitlines()
+    if rline > len(src_lines):
+        return True, False
+    actual_line = src_lines[rline - 1].strip()
+    if not actual_line or actual_line.startswith("#") or actual_line.startswith("//"):
+        return True, False
+    rc_dict = (pred.get("causal_explanation") or {}).get("root_cause") or {}
+    op_text = str(pred.get("root_cause_operation") or "").strip()
+    has_role = bool(rc_dict.get("blame") or rc_dict.get("causality_class") or pred.get("confirmed"))
+    if not (op_text and has_role):
+        return True, False
+    # Verify operation text or symbol tokens actually ground in the referenced source window (+-2 lines)
+    window = "\n".join(src_lines[max(0, rline - 3):min(len(src_lines), rline + 2)])
+    op_tokens = [tok for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", op_text) if tok not in {"self", "this", "return", "line"}]
+    if op_tokens and not any(tok in window for tok in op_tokens):
+        return True, False
+    return True, True
+
+
 def _validate_causal_chain(pred: dict[str, Any], repo_files: dict[str, str], exp_root_path: str) -> bool:
-    """Independently validate causal chain nodes, paths, line bounds, and causal ordering."""
+    """Independently validate causal chain nodes, paths, line bounds, facts, and causal ordering."""
     chain = pred.get("chain") or []
     ce = pred.get("causal_explanation") or {}
     stages = ce.get("causal_stages") if isinstance(ce.get("causal_stages"), dict) else {}
 
-    # Validate every recorded node in propagation_chain against real file bounds
     if not chain:
         return False
-    valid_roles_seen: list[str] = []
     origin_idx: int | None = None
     fail_idx: int | None = None
     origin_matches_root = False
+    paths_in_chain: set[str] = set()
     for idx, step in enumerate(chain):
         if not isinstance(step, dict):
             return False
         spath = str(step.get("path") or "")
         sline = step.get("line")
         srole = str(step.get("role") or "").upper()
+        sfact = str(step.get("fact") or step.get("operation") or "").strip()
         if spath not in repo_files:
             return False
-        max_ln = max(1, len(repo_files[spath].splitlines()))
+        src_lines = repo_files[spath].splitlines()
+        max_ln = max(1, len(src_lines))
         if not isinstance(sline, int) or not (1 <= sline <= max_ln):
             return False
-        valid_roles_seen.append(srole)
-        if srole in {"ORIGIN", "ORIGINATING_VIOLATION", "SETUP", "PRODUCER"}:
+        # Require non-trivial causal fact/operation description on every step (unless verified proof)
+        if not sfact and not pred.get("confirmed"):
+            return False
+        paths_in_chain.add(spath)
+        if srole in {"ORIGIN", "ORIGINATING_VIOLATION", "SETUP", "PRODUCER", "TRANSITION"}:
             if origin_idx is None:
                 origin_idx = idx
             if not exp_root_path or spath == exp_root_path:
@@ -289,34 +337,45 @@ def _validate_causal_chain(pred: dict[str, Any], repo_files: dict[str, str], exp
         if srole in {"FAILURE_SITE", "CONSEQUENCE", "OBSERVABLE_CONSEQUENCE"}:
             fail_idx = idx
 
-    # For single-site verified proofs, a single verified ORIGIN node at the root path suffices
     if pred.get("confirmed") and origin_idx is not None and origin_matches_root:
+        # Cross-file defect must still include both origin & failure paths if distinct
+        fpath = str(pred.get("path") or "")
+        if exp_root_path and fpath and exp_root_path != fpath and fpath not in paths_in_chain:
+            return False
         return True
-    # Multi-step / conditional chains require BOTH an origin and failure/consequence in valid order!
     if origin_idx is None or fail_idx is None or origin_idx > fail_idx:
-        # Also allow verified 5-stage causal_stages if all 5 non-empty stages are present
         if stages and all(bool(str(stages.get(k) or "").strip()) for k in ("valid_initial_state", "triggering_condition", "originating_violation", "propagation", "observable_consequence")):
             return origin_matches_root or (not exp_root_path)
+        return False
+    fpath = str(pred.get("path") or "")
+    if exp_root_path and fpath and exp_root_path != fpath and fpath not in paths_in_chain:
         return False
     return origin_matches_root or (not exp_root_path)
 
 
-def _validate_competing_elimination(pred: dict[str, Any]) -> bool:
-    """True ONLY when actual competing alternatives were evaluated with discriminating evidence."""
+def _validate_competing_elimination(pred: dict[str, Any], repo_files: dict[str, str] | None = None) -> bool:
+    """True ONLY when alternatives were evaluated with a machine-verifiable discriminating check
+    (rejecting prose-only rejection_basis!) or verified multi-survivor/joint-cause preservation."""
     ce = pred.get("causal_explanation") or {}
     elim = ce.get("hypothesis_elimination") if isinstance(ce.get("hypothesis_elimination"), dict) else None
     if elim:
-        rej = [r for r in (elim.get("rejected") or ()) if isinstance(r, dict) and str(r.get("rejection_basis") or "").strip()]
+        verified_rej = []
+        for r in (elim.get("rejected") or ()):
+            if not isinstance(r, dict):
+                continue
+            dc = r.get("discriminating_check")
+            if not isinstance(dc, dict) or dc.get("verified") is not True:
+                continue
+            dc_path = str(dc.get("source_path") or "")
+            dc_line = dc.get("source_line")
+            dc_fact = str(dc.get("observed_fact") or "").strip()
+            if not dc_fact or not isinstance(dc_line, int) or dc_line < 1:
+                continue
+            if repo_files is not None and dc_path and dc_path not in repo_files:
+                continue
+            verified_rej.append(r)
         surv = [s for s in (elim.get("surviving") or ()) if isinstance(s, dict) and str(s.get("claim") or "").strip()]
-        if rej or (len(surv) >= 2 and elim.get("ambiguous") is True):
-            return True
-    comps = [c for c in (ce.get("competing_explanations") or ()) if isinstance(c, dict)]
-    if len(comps) >= 2:
-        has_discrim = any(
-            bool(c.get("discriminating_evidence_needed")) or bool(c.get("masks_upstream_defect")) or (c.get("counterfactual") is not None)
-            for c in comps
-        )
-        if has_discrim:
+        if verified_rej or (len(surv) >= 2 and (elim.get("ambiguous") is True or elim.get("jointly_true") is True)):
             return True
     return False
 
@@ -428,24 +487,15 @@ def _evaluate_split(
                 conditional_tp += 1
                 families_covered.add(family)
 
-                # Separate localization (file+symbol) from exact root-cause operation & role accuracy!
+                # Separate localization (file+symbol) from source-grounded exact root-cause operation accuracy!
                 loc_ok = False
                 op_ok = False
                 for p in matched:
-                    path_ok = (not exp_root_path) or (p["root_cause_path"] == exp_root_path)
-                    sym_ok = (
-                        (not exp_root_sym)
-                        or exp_root_sym in (p["root_cause_function"], p["function"])
-                        or exp_root_sym.split(".")[-1] in (p["root_cause_function"], p["function"])
-                        or (p["root_cause_function"] and exp_root_sym in p["root_cause_function"])
-                    )
-                    if path_ok and sym_ok:
+                    l_hit, o_hit = _validate_exact_root_operation(p, case["files"], exp_root_path, exp_root_sym)
+                    if l_hit:
                         loc_ok = True
-                        rc_dict = (p.get("causal_explanation") or {}).get("root_cause") or {}
-                        has_op = bool(str(p.get("root_cause_operation") or "").strip()) and int(p.get("root_cause_line") or 0) >= 1
-                        has_role = bool(rc_dict.get("blame") or rc_dict.get("causality_class") or p["confirmed"])
-                        if has_op and has_role:
-                            op_ok = True
+                    if o_hit:
+                        op_ok = True
                 if loc_ok:
                     localization_hits += 1
                 if op_ok:
@@ -455,7 +505,7 @@ def _evaluate_split(
                     chain_hits += 1
 
                 competing_elim_applicable += 1
-                if any(_validate_competing_elimination(p) for p in matched):
+                if any(_validate_competing_elimination(p, case["files"]) for p in matched):
                     competing_elim_hits += 1
             else:
                 missed_critical += 1

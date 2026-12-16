@@ -80,8 +80,9 @@ def _valid_kwargs(**overrides):
             "revision": _VALID_REV,
             "path": "app/ledger.py",
             "sha256": _VALID_SHA,
-            "sequence": ["withdraw(150)"],
-            "exception_type": "AssertionError",
+            "class_name": "Ledger",
+            "sequence": [{"method": "withdraw", "args": [150]}],
+            "expected_exception": "AssertionError",
         },
         claimed_evidence_class=EvidenceClass.SOURCE_BOUND_CONCRETE_WITNESS,
         claimed_state="CONDITIONAL",
@@ -115,6 +116,7 @@ def test_valid_scoped_mathematical_proof_admitted_with_sound_remediation():
         "sha256": _VALID_SHA,
         "blob": _VALID_BLOB,
         "universal_scope": True,
+        "verified_domain": "All integer amounts > 100 passed to Ledger.withdraw on fresh Ledger(balance=100)",
     }
     dec = admit_causal_conclusion(
         **_valid_kwargs(
@@ -210,7 +212,14 @@ def test_attack_11_12_13_14_fabricated_booleans_without_artifacts_rejected():
             triggering_state="some valid condition text here",
         )
     )
-    assert not d_fake_rep.admitted and "REPLAY_WITNESS_MISSING_CONCRETE_EXECUTION_DATA" in d_fake_rep.reasons
+    assert not d_fake_rep.admitted and any(
+        code in d_fake_rep.reasons
+        for code in (
+            "REPLAY_WITNESS_MISSING_CONCRETE_EXECUTION_DATA",
+            "REPLAY_WITNESS_MISSING_REVISION_BINDING",
+            "UNVERIFIABLE_REPLAY_WITNESS_MISSING_EXECUTABLE_RECIPE",
+        )
+    )
 
     # Witness pointing to different revision rejected
     d_stale_w = admit_causal_conclusion(
@@ -247,7 +256,14 @@ def test_attack_11_12_13_14_fabricated_booleans_without_artifacts_rejected():
             claimed_state="VERIFIED_STATIC_DEFECT",
             claimed_evidence_class=EvidenceClass.SCOPED_MATHEMATICAL_PROOF,
             has_scoped_proof=True,
-            proof_certificate={"kind": "WITNESS", "single_witness_only": True},
+            proof_certificate={
+                "kind": "ATTESTED_CONTRACT_PROOF",
+                "revision": _VALID_REV,
+                "path": "app/ledger.py",
+                "sha256": _VALID_SHA,
+                "blob": _VALID_BLOB,
+                "single_witness_only": True,
+            },
             universal_proof_claimed=True,
         )
     )

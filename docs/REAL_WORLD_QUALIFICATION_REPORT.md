@@ -104,3 +104,30 @@ All 13 screenshots were captured directly from live Chromium (`1440x900`) and ar
 - `pw_05_celery_detail.png`, `pw_05_celery_chat.png`
 - `pw_06_django_result.png`
 - `pw_07_pydantic_detail.png`, `pw_07_pydantic_chat.png`
+
+---
+
+## 5. Campaign 3 — Local Full-Pipeline Post-Fix Qualification & Paired Historical Corpus (No Browser Automation)
+
+Per the superseding **`MANDATORY LOCAL TESTING — NO BROWSER AUTOMATION`** directive, Campaign 3 verified the complete production backend pipeline (`RepositoryIntelligenceService.analyze_repository(...)` -> Alembic-migrated SQLite persistence & reload -> `route_question` + `compose_answer` Repository Chat interrogation) locally across **8 real-world targets (11 pinned 40-hex commits)** via `scripts/run_local_real_world_qualification.py` and `backend/evaluation_data/historical_real_world/manifest.json` (`AI_EXECUTION_MODE=DETERMINISTIC`, `LOCAL_LLM_ENABLED=false`, `LOCAL_EMBEDDING_ENABLED=false`, `SCANNER_OFFLINE=true`).
+
+### 5.1 Measured Post-Fix Local Pipeline Results (All 8 Targets / 11 Pinned Revisions)
+
+| Target ID | Repo & Role | Pinned SHA | Wall (s) | CPU (s) | RSS (MB) | Total Files | Deep / Eligible (Waves) | Canonical Findings | Admitted Conclusions | Starved (`BUDGET_EXHAUSTED`) Engines | Post-Fix Verification Outcome |
+|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---|
+| `rw_regression_wealthgenie` | `yashaskn8/Wealthgenie` (Pinned Regression) | `69a2470727f2` | 67.86 | 34.12 | 151.3 -> 417.1 | 1,685 | 96 / 1,408 (w=1) | 2 | **7** (all 7 engines ran!) | **0** | Retained all 3 Python regressions + 3 Domain Contract conclusions + **new `JS_CROSS_MODULE_NULLISH_DEREFERENCE`** (`server/services/mlServiceContract.js:64 -> server/services/mlClient.js:96`). |
+| `rw_retest_pydantic_w25` | `pydantic/pydantic` (`W25` Post-Fix Retest) | `42b926def1c5` | 69.43 | 49.16 | 408.4 -> 435.1 | 3,557 | 96 / 3,167 (w=1) | 190 (188 GHA + 2 broad) | **2** (`PARTIAL_STATE_MUTATION_ON_ERROR`, `ASSERTION_FAILED`) | **0** (was 4!) | **`W25` + `W34` VERIFIED FIXED**: `TypeError` crash gone; `COMPOSITIONAL` cut `16.4s -> 7.89s`; **all 7 engines executed** with 0 `BUDGET_EXHAUSTED`. |
+| `rw_retest_celery_w24` | `celery/celery` (`W24` + `W34` Retest) | `0e500e09c40a` | 41.82 | 36.77 | 427.0 -> 432.2 | 849 | 96 / 463 (w=1) | 42 (29 GHA + 13 broad) | **1** (`celery/worker/worker.py:461->479`) | **0** (was 2!) | **`W24` + `W34` VERIFIED FIXED**: `filter_hidden_settings` recursion FP **GONE**; `COMPOSITIONAL` cut **`38.86s -> 6.20s` (6.3x faster)**; 0 `BUDGET_EXHAUSTED`. |
+| `rw_retest_fastapi_w31_w32` | `fastapi/fastapi` (`W31` + `W32` Retest) | `fa942656050b` | 43.70 | 22.67 | — | 3,265 | **288 / 1,247 (w=3)** | 86 (86 GHA, **0 broad**) | **1** (`FINALLY_EXCEPTION_MASKING` `tests/test_dependency_concurrency.py:377`) | **0** | **`W31` + `W32` VERIFIED FIXED**: `BROAD_EXCEPTION_SWALLOW` test noise dropped **5 -> 0**; multi-wave tripled deep coverage **`96 -> 288` (`waves=3`)** under same 15s budget! |
+| `rw_js_express` | `expressjs/express` (`W29` JS Standalone) | `43fca52d28a4` | 4.61 | 2.09 | 432.2 -> 431.0 | 210 | **142 / 142 (w=2, 100%)** | 0 | 0 | **0** | **`W29` + `W32` + `W34` VERIFIED**: `JS_TS_COMPOSITIONAL_ENGINE: COMPLETED(0, 245ms)`, **100% file coverage**, 0 FPs, and Express contract false-premise chat routed cleanly to `scan_reasoned`. |
+| `hist_koa_pr2105` | `koajs/koa` PR #2105 (Defective vs Corrected) | `d3a6848d` / `0fdc58f6` | 2.76 / 1.73 | 1.27 / 1.17 | — | 122 | **91 / 91 (w=1, 100%)** | 1 / 1 (GHA) | 0 / 0 | **0 / 0** | 0 FPs on both revisions; historical protocol-validation domain bug NOT detected (honestly disclosed: 0/1 recall on protocol-string regex validation). |
+| `hist_axios_pr11362` | `axios/axios` PR #11362 (Defective vs Corrected) | `7a148cf6` / `d0b4227c` | 13.20 / 5.96 | 4.66 / 3.80 | — | 502 | **280 / 281 (w=3, 99.6%)** | 0 / 0 | 0 / 0 | **0 / 0** | 0 FPs on both revisions; 99.6% coverage via `waves=3`; historical `AxiosError.toJSON` circular-agent serialization bug NOT detected (honestly disclosed: 0/1 recall). |
+| `hist_requests_pr7502` | `psf/requests` PR #7502 (Defective vs Corrected) | `661970d1` / `6f205ff4` | 5.85 / 5.01 | 4.73 / 4.52 | — | 111 | **36 / 37 (w=1, 97.3%)** | 0 / 0 | 0 / 0 | **0 / 0** | 0 FPs on both revisions; historical `_encode_files` `getattr` duck-typing bug NOT detected (honestly disclosed: 0/1 recall). |
+
+### 5.2 Honest Historical Defect Recall Disclosure
+- Across the **3 paired real-world historical PR defect revisions** (`koajs/koa` PR #2105, `axios/axios` PR #11362, `psf/requests` PR #7502), RepoLens achieved **`0/3` historical PR recall** and **`0` false positives across all 6 defective/corrected revisions** (`100%` clean-control precision).
+- Why those 3 historical bugs were missed (real architectural gaps, NOT hidden):
+  1. `koajs/koa` PR #2105 requires RFC-3986 protocol-prefix URL specification semantics (`protocol://` validation bypass on `ctx.redirect`).
+  2. `axios/axios` PR #11362 requires Node.js `http.Agent` circular-socket runtime serialization modeling inside `JSON.stringify(err.toJSON())`.
+  3. `psf/requests` PR #7502 requires duck-typed file-like object protocol modeling for `_encode_files` `getattr(fp, "name", None)`.
+- Meanwhile, on the large real-world Python/JS codebases (`Wealthgenie`, `Pydantic`, `Celery`, `FastAPI`, `Express`), Campaign 3's architectural fixes eliminated the live `TypeError` crash (`W25`), the nested-recursion FP (`W24`), all 5 FastAPI test-harness `BROAD_EXCEPTION_SWALLOW` FPs (`W31`), the `38.86s` state-machine starvation bottleneck (`W34`), and the Express embedded-path chat routing bug (`W34`), while expanding FastAPI/Express/Axios deep semantic coverage up to `3x` via adaptive multi-wave refinement (`W32`) and activating standalone JS/TS compositional analysis (`W29`).

@@ -44,7 +44,9 @@ _COMPETING_ALT_RE = re.compile(
     re.I,
 )
 _ORIGIN_VS_SYMPTOM_RE = re.compile(
-    r"\b(exact\s+operation\s+first\s+violates|only\s+a\s+symptom|correcting\s+the\s+downstream\s+failure|leave\s+the\s+underlying\s+state\s+corruption|independently\s+cause\s+the\s+same\s+failure|must\s+they\s+interact|producer\s+behavior\s+genuinely\s+violate\s+its\s+contract)\b",
+    r"\b(exact\s+operation\s+first\s+violates|only\s+a\s+symptom|correcting\s+the\s+downstream\s+failure|leave\s+the\s+underlying\s+state\s+corruption|independently\s+cause\s+the\s+same\s+failure|must\s+they\s+interact)\b"
+    r"|\b(?:producer|consumer|caller|callee|component|behavior)\b.*\b(?:violat\w*|contradict\w*)\s+(?:its|the|an?)\s+(?:contract|invariant|obligation)\b"
+    r"|\b(?:violat\w*|contradict\w*)\s+(?:its|the|an?)\s+(?:behavioral\s+)?(?:contract|invariant|obligation)\b",
     re.I,
 )
 _PREMISE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (

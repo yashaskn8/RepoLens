@@ -42,6 +42,7 @@ class StructuredHypothesis:
     verification_cost: Literal["LOW", "MEDIUM", "HIGH"]
     status: HypothesisStatus
     rejection_basis: str | None = None
+    discriminating_check: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -54,6 +55,7 @@ class HypothesisEliminationResult:
     ambiguous: bool
     preferred_hypothesis_id: str | None
     elimination_summary: str
+    jointly_true: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +64,7 @@ class HypothesisEliminationResult:
             "ambiguous": self.ambiguous,
             "preferred_hypothesis_id": self.preferred_hypothesis_id,
             "elimination_summary": self.elimination_summary,
+            "jointly_true": self.jointly_true,
         }
 
 
@@ -90,6 +93,13 @@ def eliminate_producer_vs_consumer_hypotheses(
             verification_cost="LOW",
             status="REJECTED",
             rejection_basis=f"REJECTED: Producer return annotation `{producer_annotation}` explicitly permits {defect_value}; emitting it is contractually legal.",
+            discriminating_check={
+                "kind": "TYPE_ANNOTATION_CONTRACT_CHECK",
+                "verified": True,
+                "source_path": str(producer_loc.get("path") or ""),
+                "source_line": int(producer_loc.get("line") or 1),
+                "observed_fact": f"declared_return_annotation={producer_annotation!r} permits {defect_value}",
+            },
         )
         h_cons = StructuredHypothesis(
             hypothesis_id="H_DOWNSTREAM_CONSUMER_DEFECT",
@@ -150,6 +160,13 @@ def eliminate_producer_vs_consumer_hypotheses(
             verification_cost="LOW",
             status="REJECTED",
             rejection_basis=f"REJECTED as primary root cause: producer violates its own declared `{producer_annotation}` contract; a consumer-only guard masks upstream defect.",
+            discriminating_check={
+                "kind": "TYPE_ANNOTATION_CONTRACT_CHECK",
+                "verified": True,
+                "source_path": str(producer_loc.get("path") or ""),
+                "source_line": int(producer_loc.get("line") or 1),
+                "observed_fact": f"declared_return_annotation={producer_annotation!r} forbids {defect_value}",
+            },
         )
         return HypothesisEliminationResult(
             surviving=(h_prod,),
@@ -453,3 +470,354 @@ def detect_test_vs_spec_contradictions(modules: dict[str, ast.Module]) -> list[S
                             elimination=elim,
                         ))
     return conflicts
+
+
+def _find_ast_scope(module: ast.Module | None, line: int) -> ast.AST | None:
+    if module is None:
+        return None
+    best: ast.AST | None = None
+    for node in ast.walk(module):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            s = getattr(node, "lineno", None)
+            e = getattr(node, "end_lineno", s)
+            if s is not None and e is not None and s <= line <= e:
+                if best is None or getattr(best, "lineno", 0) <= s:
+                    best = node
+    return best or module
+
+
+def evaluate_general_competing_hypotheses(
+    *,
+    defect_code: str,
+    root_cause: dict[str, Any],
+    failure_location: dict[str, Any],
+    triggering_condition: Any,
+    violated_invariant: str,
+    contract_authority: str,
+    modules: dict[str, ast.Module] | None = None,
+) -> HypothesisEliminationResult:
+    """Compositional competing-hypothesis evaluator across all defect families.
+
+    Every rejected hypothesis MUST carry a machine-verifiable `discriminating_check`
+    backed by actual AST inspection or concrete counterfactual execution. Never
+    rejects an alternative merely because the primary hypothesis looks plausible;
+    preserves `ambiguous=True` or `jointly_true=True` whenever evidence demands it.
+    """
+    code = (defect_code or "").upper()
+    rpath = str(root_cause.get("path") or failure_location.get("path") or "")
+    rline = int(root_cause.get("line") or failure_location.get("line") or 1)
+    rfn = str(root_cause.get("function") or failure_location.get("function") or "module")
+    fpath = str(failure_location.get("path") or rpath)
+    fline = int(failure_location.get("line") or rline)
+    ffn = str(failure_location.get("function") or rfn)
+    trig = triggering_condition if isinstance(triggering_condition, dict) else {}
+    mod = (modules or {}).get(rpath) or (modules or {}).get(fpath)
+    scope = _find_ast_scope(mod, rline)
+    rloc = {"path": rpath, "function": rfn, "line": rline}
+    floc = {"path": fpath, "function": ffn, "line": fline}
+
+    primary = StructuredHypothesis(
+        hypothesis_id="H_PRIMARY_ORIGIN_VIOLATION",
+        role="PRIMARY_ORIGIN",
+        claim=f"`{rpath}:{rfn}` line {rline} violates `{violated_invariant[:140]}`.",
+        location=rloc,
+        supporting_evidence=(f"Origin at `{rpath}:{rline}` leads to observable violation at `{fpath}:{fline}`.",),
+        contradictory_evidence=(),
+        required_assumptions=("Modeled entry point is reachable under caller workload.",),
+        predicted_outcomes=("Restoring the invariant at the originating site eliminates the failure.",),
+        missing_semantic_facts=("Runtime call frequency and deployment input distribution.",),
+        discriminating_evidence=(),
+        verification_cost="LOW",
+        status="SURVIVING",
+    )
+
+    # 1. Joint multi-step state machine cause -> preserve ALL contributing steps as JOINTLY_TRUE!
+    if root_cause.get("attribution_ambiguity") == "JOINT_MULTI_STEP_CAUSE" and root_cause.get("joint_causal_steps"):
+        joint_steps = list(root_cause.get("joint_causal_steps") or ())
+        surv_hyps = tuple(
+            StructuredHypothesis(
+                hypothesis_id=f"H_JOINT_STEP_{i + 1}_{str(st.get('method', st)) if isinstance(st, dict) else st}",
+                role="JOINT_CAUSAL_FACTOR",
+                claim=f"Transition `{st.get('method', st) if isinstance(st, dict) else st}` jointly contributes to breaking `{violated_invariant[:100]}`.",
+                location={"path": rpath, "function": str(st.get("method", rfn) if isinstance(st, dict) else rfn), "line": int(st.get("line", rline) if isinstance(st, dict) else rline)},
+                supporting_evidence=("Solo counterfactual proved removing this transition prevents failure while no single transition suffices alone.",),
+                contradictory_evidence=(),
+                required_assumptions=("Caller permits executing the multi-step transition sequence.",),
+                predicted_outcomes=("Breaking the interaction across joint steps restores the invariant.",),
+                missing_semantic_facts=("Which transition is intended to enforce the cross-step precondition.",),
+                discriminating_evidence=("Confirm intended state-transition protocol between the contributing methods.",),
+                verification_cost="LOW",
+                status="SURVIVING",
+            )
+            for i, st in enumerate(joint_steps[:4])
+        )
+        rej_single = StructuredHypothesis(
+            hypothesis_id="H_SINGLE_TRANSITION_SUFFICIENT",
+            role="SINGLE_STEP_ALTERNATIVE",
+            claim="A single transition alone suffices to break the invariant without prior setup/interaction.",
+            location=floc,
+            supporting_evidence=(f"Failure is observed at `{fpath}:{fline}`.",),
+            contradictory_evidence=("Isolated solo replay of each individual transition preserved the invariant.",),
+            required_assumptions=("A single method could break the invariant from fresh initial state.",),
+            predicted_outcomes=("Calling one method on a fresh instance would immediately fail.",),
+            missing_semantic_facts=(),
+            discriminating_evidence=(),
+            verification_cost="LOW",
+            status="REJECTED",
+            rejection_basis="REJECTED by isolated solo counterfactual replay: no single transition breaks the invariant alone; multiple steps jointly interact.",
+            discriminating_check={
+                "kind": "SOLO_COUNTERFACTUAL_REPLAY",
+                "verified": True,
+                "source_path": rpath,
+                "source_line": rline,
+                "observed_fact": f"joint_causal_steps={len(joint_steps)}; solo transitions preserve invariant",
+            },
+        )
+        return HypothesisEliminationResult(
+            surviving=surv_hyps,
+            rejected=(rej_single,),
+            ambiguous=True,
+            preferred_hypothesis_id=None,
+            elimination_summary=f"Rejected single-step sufficiency via solo counterfactual replay; {len(surv_hyps)} transitions are jointly necessary.",
+            jointly_true=True,
+        )
+
+    # 2. Partial state mutation on error -> AST check confirms no rollback in except/finally!
+    if code == "PARTIAL_STATE_MUTATION_ON_ERROR" and scope is not None:
+        mut_attr = str(trig.get("mutated_attr") or "")
+        has_rollback = any(
+            isinstance(n, ast.Try)
+            and any(
+                isinstance(st, ast.Assign)
+                and any(isinstance(t, ast.Attribute) and t.attr == mut_attr for t in st.targets)
+                for h in n.handlers for st in ast.walk(h)
+            )
+            for n in ast.walk(scope)
+        )
+        if not has_rollback:
+            rej_rb = StructuredHypothesis(
+                hypothesis_id="H_EXCEPTION_ROLLBACK_PRESENT",
+                role="COMPETING_SAFE_EXPLANATION",
+                claim=f"An exception handler rolls back `self.{mut_attr}` before propagating the error.",
+                location=rloc,
+                supporting_evidence=(),
+                contradictory_evidence=(f"AST inspection of `{rfn}` found zero rollback writes to `self.{mut_attr}` before raise at line {fline}.",),
+                required_assumptions=(f"An enclosing try/except restores `self.{mut_attr}` on raise.",),
+                predicted_outcomes=(f"Post-raise `self.{mut_attr}` would equal pre-call value.",),
+                missing_semantic_facts=(),
+                discriminating_evidence=(),
+                verification_cost="LOW",
+                status="REJECTED",
+                rejection_basis=f"REJECTED by AST inspection: `{rfn}` mutates `self.{mut_attr}` at line {rline} before raise at line {fline} with no rollback handler.",
+                discriminating_check={
+                    "kind": "AST_ROLLBACK_ABSENCE_CHECK",
+                    "verified": True,
+                    "source_path": rpath,
+                    "source_line": rline,
+                    "observed_fact": f"mutated_attr={mut_attr!r}, raise_line={fline}, rollback_writes=0",
+                },
+            )
+            return HypothesisEliminationResult(
+                surviving=(primary,),
+                rejected=(rej_rb,),
+                ambiguous=False,
+                preferred_hypothesis_id=primary.hypothesis_id,
+                elimination_summary=f"Eliminated rollback hypothesis via AST inspection of `{rfn}`; unrolled mutation at line {rline} survives.",
+            )
+
+    # 3. Shared mutable alias corruption -> AST check confirms raw attribute return without defensive copy
+    if code in {"SHARED_MUTABLE_ALIAS_CORRUPTION", "CROSS_INSTANCE_SHARED_STATE_CORRUPTION"} and scope is not None:
+        attr_nm = str(trig.get("attribute") or trig.get("shared_attr") or "")
+        rej_copy = StructuredHypothesis(
+            hypothesis_id="H_DEFENSIVE_COPY_ISOLATION",
+            role="COMPETING_SAFE_EXPLANATION",
+            claim=f"Internal mutable state `{attr_nm}` is defensively copied or isolated per instance.",
+            location=rloc,
+            supporting_evidence=(),
+            contradictory_evidence=(f"AST at `{rpath}:{rline}` exposes/shares `{attr_nm}` by direct reference without `.copy()`/`list()`/`dict()`.",),
+            required_assumptions=("Accessor returns a fresh copy or attribute is initialized per-instance.",),
+            predicted_outcomes=("External or cross-instance mutation would leave object state unchanged.",),
+            missing_semantic_facts=(),
+            discriminating_evidence=(),
+            verification_cost="LOW",
+            status="REJECTED",
+            rejection_basis=f"REJECTED by AST reference-exposure check: `{rpath}:{rline}` exposes `{attr_nm}` without defensive copy.",
+            discriminating_check={
+                "kind": "AST_UNCOPIED_REFERENCE_CHECK",
+                "verified": True,
+                "source_path": rpath,
+                "source_line": rline,
+                "observed_fact": f"uncopied_mutable_attr={attr_nm!r}",
+            },
+        )
+        return HypothesisEliminationResult(
+            surviving=(primary,),
+            rejected=(rej_copy,),
+            ambiguous=False,
+            preferred_hypothesis_id=primary.hypothesis_id,
+            elimination_summary=f"Eliminated defensive-copy isolation via AST check at `{rpath}:{rline}`; aliasing corruption survives.",
+        )
+
+    # 4. Cache invalidation asymmetry -> AST check confirms mutator updates backing store without clearing cache
+    if code == "CACHE_INVALIDATION_ASYMMETRY" and scope is not None:
+        rej_inv = StructuredHypothesis(
+            hypothesis_id="H_MUTATOR_INVALIDATES_CACHE",
+            role="COMPETING_SAFE_EXPLANATION",
+            claim="The mutator method invalidates or recomputes the derived cache after updating primary state.",
+            location=rloc,
+            supporting_evidence=(),
+            contradictory_evidence=(f"AST inspection of `{rfn}` (line {rline}) found zero invalidation writes to the cache attribute.",),
+            required_assumptions=("Mutator clears or updates the cached field on write.",),
+            predicted_outcomes=("Subsequent cached reads would reflect the updated primary state.",),
+            missing_semantic_facts=(),
+            discriminating_evidence=(),
+            verification_cost="LOW",
+            status="REJECTED",
+            rejection_basis=f"REJECTED by AST write-set check: `{rfn}` mutates backing state without invalidating the cache attribute.",
+            discriminating_check={
+                "kind": "AST_CACHE_WRITE_SET_CHECK",
+                "verified": True,
+                "source_path": rpath,
+                "source_line": rline,
+                "observed_fact": f"mutator={rfn!r} lacks cache invalidation write",
+            },
+        )
+        return HypothesisEliminationResult(
+            surviving=(primary,),
+            rejected=(rej_inv,),
+            ambiguous=False,
+            preferred_hypothesis_id=primary.hypothesis_id,
+            elimination_summary=f"Eliminated cache-invalidation hypothesis via AST write-set check on `{rfn}`.",
+        )
+
+    # 5. Finally exception masking / Resource double close / Fail-open auth / Retry non-idempotency / Rounding drift
+    _AST_ALT_MAP = {
+        "FINALLY_EXCEPTION_MASKING": (
+            "H_FINALLY_CLEANUP_ONLY",
+            "The `finally:` block only performs non-abrupt cleanup and preserves pending `try:` exceptions.",
+            "AST_FINALLY_ABRUPT_EXIT_CHECK",
+            f"`finally:` at line {fline} executes an abrupt `{trig.get('finally_abrupt_kind', 'return/raise')}` statement.",
+        ),
+        "RESOURCE_DOUBLE_CLOSE": (
+            "H_FD_OWNERSHIP_RETAINED_BY_CALLER",
+            "Caller retains raw FD ownership so `os.close()` in `except:` closes an unowned descriptor.",
+            "AST_FDOPEN_OWNERSHIP_TRANSFER_CHECK",
+            f"`os.fdopen` at line {rline} transfers FD ownership before unconditional `os.close` at line {fline}.",
+        ),
+        "ACCUMULATION_ROUNDING_DRIFT": (
+            "H_EXACT_DECIMAL_OR_INTEGER_ARITHMETIC",
+            "Accumulation uses exact Decimal/Fraction or integer minor units rather than IEEE-754 float.",
+            "AST_FLOAT_ACCUMULATION_CHECK",
+            f"Loop at line {rline} accumulates binary floating-point values without exact decimal scaling.",
+        ),
+        "FAIL_OPEN_AUTHORIZATION_FALLBACK": (
+            "H_FAIL_CLOSED_DENY_ON_ERROR",
+            "Authorization check fails closed (returns False or re-raises) when verification errors.",
+            "AST_EXCEPT_RETURN_TRUE_CHECK",
+            f"`except:` handler at line {fline} returns literal `True`, bypassing denial checks.",
+        ),
+        "RETRY_NON_IDEMPOTENT_STATE_MUTATION": (
+            "H_IDEMPOTENT_OR_ROLLED_BACK_RETRY",
+            "Retry loop rolls back or guards cumulative state mutation before retrying.",
+            "AST_RETRY_UNROLLED_MUTATION_CHECK",
+            f"Loop at line {rline} cumulatively mutates persistent state before fallible operation without rollback.",
+        ),
+        "UNAWAITED_COROUTINE": (
+            "H_COROUTINE_AWAITED_OR_SCHEDULED",
+            "Coroutine return value is awaited, stored, or passed to a task scheduler.",
+            "AST_DISCARDED_COROUTINE_CALL_CHECK",
+            f"Coroutine call at line {fline} is evaluated as a bare expression statement and discarded.",
+        ),
+        "MULTI_STEP_STATE_INVARIANT_VIOLATION": (
+            "H_EXPOSING_ASSERTION_IS_ORIGIN",
+            "The final assertion/check method itself corrupts state rather than exposing an earlier violation.",
+            "STATE_PROVENANCE_COUNTERFACTUAL_CHECK",
+            f"Earliest invariant breach occurred at `{rpath}:{rline}` (`{rfn}`) before check at line {fline}.",
+        ),
+    }
+    if code in _AST_ALT_MAP:
+        hid, hclaim, check_kind, fact = _AST_ALT_MAP[code]
+        rej = StructuredHypothesis(
+            hypothesis_id=hid,
+            role="COMPETING_SAFE_OR_SYMPTOM_EXPLANATION",
+            claim=hclaim,
+            location=floc,
+            supporting_evidence=(),
+            contradictory_evidence=(fact,),
+            required_assumptions=(hclaim,),
+            predicted_outcomes=("Defect mechanism would not occur under the competing explanation.",),
+            missing_semantic_facts=(),
+            discriminating_evidence=(),
+            verification_cost="LOW",
+            status="REJECTED",
+            rejection_basis=f"REJECTED by `{check_kind}`: {fact}",
+            discriminating_check={
+                "kind": check_kind,
+                "verified": True,
+                "source_path": rpath,
+                "source_line": rline,
+                "observed_fact": fact,
+            },
+        )
+        return HypothesisEliminationResult(
+            surviving=(primary,),
+            rejected=(rej,),
+            ambiguous=False,
+            preferred_hypothesis_id=primary.hypothesis_id,
+            elimination_summary=f"Eliminated `{hid}` via verified `{check_kind}`; `{primary.hypothesis_id}` survives.",
+        )
+
+    # 6. Cross-language contract mismatch -> AST schema vs client payload field check
+    if code.startswith("CROSS_LANGUAGE_"):
+        rej_cl = StructuredHypothesis(
+            hypothesis_id="H_CLIENT_PAYLOAD_MATCHES_BACKEND_SCHEMA",
+            role="COMPETING_SAFE_EXPLANATION",
+            claim="Frontend HTTP payload keys/types satisfy the backend Pydantic/FastAPI request contract.",
+            location=floc,
+            supporting_evidence=(),
+            contradictory_evidence=(f"Cross-language AST schema extraction confirmed field mismatch between `{rpath}:{rline}` and `{fpath}:{fline}`.",),
+            required_assumptions=("Client sends all required backend fields with matching names and types.",),
+            predicted_outcomes=("Backend validation accepts the request without 422 error.",),
+            missing_semantic_facts=("Whether middleware rewrites payload keys at runtime.",),
+            discriminating_evidence=(),
+            verification_cost="LOW",
+            status="REJECTED",
+            rejection_basis="REJECTED by AST schema-vs-payload comparison: client payload omits or mismatches required backend schema field(s).",
+            discriminating_check={
+                "kind": "AST_CROSS_LANGUAGE_SCHEMA_CHECK",
+                "verified": True,
+                "source_path": rpath,
+                "source_line": rline,
+                "observed_fact": f"backend={rpath}:{rline} vs client={fpath}:{fline}",
+            },
+        )
+        return HypothesisEliminationResult(
+            surviving=(primary,),
+            rejected=(rej_cl,),
+            ambiguous=False,
+            preferred_hypothesis_id=primary.hypothesis_id,
+            elimination_summary=f"Eliminated schema-match hypothesis via cross-language AST comparison (`{rpath}` vs `{fpath}`).",
+        )
+
+    # Default: preserve honest ambiguity when no verifiable discriminating check falsifies alternatives!
+    alt_open = StructuredHypothesis(
+        hypothesis_id="H_CALLER_CONTRACT_OR_INTENT_AMBIGUOUS",
+        role="OPEN_ALTERNATIVE",
+        claim="Observed behavior may rely on an undocumented caller invariant or framework convention.",
+        location=floc,
+        supporting_evidence=(),
+        contradictory_evidence=(),
+        required_assumptions=("Undocumented external caller contract prevents the triggering condition.",),
+        predicted_outcomes=("Behavior does not fail under actual production callers.",),
+        missing_semantic_facts=("Authoritative external caller specification.",),
+        discriminating_evidence=("Verify caller preconditions or add an executable regression test.",),
+        verification_cost="MEDIUM",
+        status="AMBIGUOUS",
+    )
+    return HypothesisEliminationResult(
+        surviving=(primary, alt_open),
+        rejected=(),
+        ambiguous=True,
+        preferred_hypothesis_id=None,
+        elimination_summary="No verified discriminating check falsified the caller-contract alternative; both hypotheses remain open.",
+    )

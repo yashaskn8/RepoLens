@@ -990,6 +990,7 @@ def build_scan_causal_intelligence(
         "ATTESTED_CONTRACT_ENGINE",
         "INVARIANT_DISCOVERY_ENGINE",
         "COMPOSITIONAL_CAUSAL_ENGINE",
+        "JS_TS_COMPOSITIONAL_ENGINE",
         "CROSS_LANGUAGE_CONTRACT_ENGINE",
         "DOMAIN_CONTRACT_ENGINE",
         "SEMANTIC_SECURITY_FLOW_ENGINE",
@@ -1139,22 +1140,15 @@ def build_scan_causal_intelligence(
         share = max(min_share, rem / max(1, remaining_engines))
         return min(deadline, now + share)
 
-    def _extract_replay_witness(exp: Any, cf: Any) -> dict[str, Any] | None:
-        if not isinstance(cf, dict) or cf.get("replay_executed") is not True:
-            return None
-        w: dict[str, Any] = {}
-        if isinstance(exp.triggering_condition, dict):
-            w.update(exp.triggering_condition)
-        for k in ("inputs", "witness_inputs", "trace", "steps", "sequence", "baseline_outcome",
-                  "exception_type", "violated_assertion", "concrete_values", "counterexample",
-                  "failing_sequence", "rounded_total", "exact_total", "stale_read", "mismatched_fields"):
-            if k in cf and cf[k] is not None:
-                w[k] = cf[k]
-        if not w and cf.get("baseline_failed") is True:
-            w["baseline_outcome"] = str(cf.get("summary") or exp.observable_symptom or "FAILED")
-        return w or None
+    # Build workspace_sources map for independent proof_checker re-execution & dependency digest checks
+    workspace_sources: dict[str, bytes] = {p: meta[1] for p, meta in py_sources_meta.items()}
+    for jp, (_jtxt, jraw) in js_sources.items():
+        workspace_sources[jp] = jraw
 
     def _admit_explanations(exps: list[Any], engine_name: str) -> int:
+        from app.agent_runtime.hypothesis_eliminator import evaluate_general_competing_hypotheses
+        from app.agent_runtime.witness_synthesizer import synthesize_and_check_witness
+
         count = 0
         for exp in exps:
             fpath = str(exp.failure_location.get("path") or "")
@@ -1172,12 +1166,31 @@ def build_scan_causal_intelligence(
             key = (exp.defect_code, fpath, fline)
             if key in seen_conclusions or key in disproved_sites:
                 continue
+            sym = str(exp.failure_location.get("function") or exp.root_cause.get("function") or fpath)
             cf = exp.root_cause.get("counterfactual") if isinstance(exp.root_cause, dict) else {}
-            cf_tier = str(cf.get("verification_tier") or "OPERATIONAL_MODEL_ORACLE") if isinstance(cf, dict) else "STATIC_STRUCTURAL_OBSERVATION"
-            cf_rep = bool(isinstance(cf, dict) and cf.get("replay_executed") is True)
             cf_base = cf.get("baseline_failed") if isinstance(cf, dict) and "baseline_failed" in cf else True
             assumptions = list(exp.uncertainty_resolution_plan or ()) or ["Bounded scan-time compositional scope."]
-            replay_witness = _extract_replay_witness(exp, cf)
+
+            # Attempt bounded synthesis + INDEPENDENT proof_checker verification of a concrete witness!
+            verified_witness, conf_gap = synthesize_and_check_witness(
+                exp=exp,
+                path=fpath,
+                start_line=fline,
+                symbol=sym,
+                revision=revision,
+                sha256=sref.sha256,
+                source_bytes=raw_src,
+                workspace_sources=workspace_sources,
+            )
+            if verified_witness is not None:
+                cf_tier = "SOURCE_BOUND_REPLAY"
+                cf_rep = True
+            else:
+                # Never allow un-reverified abstract models to claim SOURCE_BOUND_REPLAY!
+                orig_tier = str(cf.get("verification_tier") or "OPERATIONAL_MODEL_ORACLE") if isinstance(cf, dict) else "STATIC_STRUCTURAL_OBSERVATION"
+                cf_tier = "OPERATIONAL_MODEL_ORACLE" if orig_tier == "SOURCE_BOUND_REPLAY" else orig_tier
+                cf_rep = False
+
             dep_paths = sorted({
                 str(step.get("path"))
                 for step in (exp.propagation_chain or ())
@@ -1190,10 +1203,11 @@ def build_scan_causal_intelligence(
                 path=fpath,
                 start_line=fline,
                 end_line=fline,
-                symbol=str(exp.failure_location.get("function") or exp.root_cause.get("function") or fpath),
+                symbol=sym,
                 blob=sref.blob,
                 sha256=sref.sha256,
                 source_bytes=raw_src,
+                workspace_sources=workspace_sources,
                 repository_url=repo_url,
                 expected_repository_url=repo_url,
                 tenant_id=tenant_id,
@@ -1206,7 +1220,7 @@ def build_scan_causal_intelligence(
                 baseline_failed=bool(cf_base),
                 verification_tier=cf_tier,
                 replay_executed=cf_rep,
-                replay_witness=replay_witness,
+                replay_witness=verified_witness,
                 claimed_state="CONDITIONAL",
                 disproved_sites=disproved_sites,
                 remaining_assumptions=assumptions,
@@ -1215,8 +1229,19 @@ def build_scan_causal_intelligence(
                 continue
             seen_conclusions.add(key)
             count += 1
-            if cf_rep:
+            if dec.proof_verified:
                 verified_files_set.add(fpath)
+            exp_dict = exp.to_dict()
+            if not exp_dict.get("hypothesis_elimination"):
+                exp_dict["hypothesis_elimination"] = evaluate_general_competing_hypotheses(
+                    defect_code=exp.defect_code,
+                    root_cause=exp.root_cause if isinstance(exp.root_cause, dict) else {},
+                    failure_location=exp.failure_location if isinstance(exp.failure_location, dict) else {},
+                    triggering_condition=exp.triggering_condition,
+                    violated_invariant=exp.violated_invariant,
+                    contract_authority=exp.contract_authority,
+                    modules=py_modules,
+                ).to_dict()
             admitted_conclusions.append({
                 "code": exp.defect_code,
                 "path": fpath,
@@ -1227,10 +1252,13 @@ def build_scan_causal_intelligence(
                 "root_cause_function": str(exp.root_cause.get("function") or ""),
                 "state": "CONDITIONAL",
                 "evidence_class": dec.evidence_class.value,
+                "proof_verified": dec.proof_verified,
+                "confirmation_scope": dec.confirmation_scope,
+                "confirmation_gap": conf_gap,
                 "contract_authority": exp.contract_authority,
                 "symptom": redact_secrets(exp.observable_symptom)[:400],
                 "violated_invariant": redact_secrets(exp.violated_invariant)[:400],
-                "causal_explanation": exp.to_dict(),
+                "causal_explanation": exp_dict,
                 "engine": engine_name,
                 "content_verified": dec.content_verified,
                 "symbol_verified": dec.symbol_verified,
@@ -1446,6 +1474,37 @@ def build_scan_causal_intelligence(
             status = "FAILED"
             err_msg = type(exc).__name__
         _record_engine(eng_name, status=status, observations=obs, files_attempted=len(py_modules), files_completed=len(py_modules) if status in {"COMPLETED", "PARTIAL"} else 0, duration_ms=(time.monotonic() - t0) * 1000, error=err_msg)
+
+    # 4b. JS_TS_COMPOSITIONAL_ENGINE (standalone JS/TS operational & compositional analysis)
+    eng_name = "JS_TS_COMPOSITIONAL_ENGINE"
+    if eng_name not in active_engine_set:
+        _record_engine(eng_name, status="NOT_SCHEDULED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif not js_sources:
+        _record_engine(eng_name, status="NOT_APPLICABLE", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    elif time.monotonic() >= deadline:
+        _record_engine(eng_name, status="BUDGET_EXHAUSTED", observations=0, files_attempted=0, files_completed=0, duration_ms=0.0)
+    else:
+        t0 = time.monotonic()
+        js_dl = _engine_deadline(4)
+        obs = 0
+        status = "COMPLETED"
+        err_msg = None
+        try:
+            from app.agent_runtime.js_compositional import analyze_js_workspace_causality
+
+            check_stop_requested()
+            js_exps = analyze_js_workspace_causality(js_sources, deadline=js_dl)
+            obs = _admit_explanations(js_exps, eng_name)
+            deeply_analyzed_files_set.update(js_sources.keys())
+            if time.monotonic() >= js_dl:
+                status = "PARTIAL"
+        except Exception as exc:
+            if type(exc).__name__ in {"CancelledError", "ExecutionStopRequested"}:
+                _record_engine(eng_name, status="CANCELLED", observations=obs, files_attempted=len(js_sources), files_completed=0, duration_ms=(time.monotonic() - t0) * 1000)
+                raise
+            status = "FAILED"
+            err_msg = type(exc).__name__
+        _record_engine(eng_name, status=status, observations=obs, files_attempted=len(js_sources), files_completed=len(js_sources) if status in {"COMPLETED", "PARTIAL"} else 0, duration_ms=(time.monotonic() - t0) * 1000, error=err_msg)
 
     # 5. CROSS_LANGUAGE_CONTRACT_ENGINE (Python <-> JS/TS API contract analysis)
     eng_name = "CROSS_LANGUAGE_CONTRACT_ENGINE"
@@ -1670,6 +1729,92 @@ def build_scan_causal_intelligence(
             err_msg = type(exc).__name__
         _record_engine(eng_name, status=status, observations=len(semantic_flows), files_attempted=flow_files_attempted, files_completed=flow_files_completed, duration_ms=(time.monotonic() - t0) * 1000, error=err_msg)
 
+    # 8. Adaptive Multi-Wave Budget-Bounded Refinement (Section 13 / W32):
+    # When Wave 1 finishes cleanly (no FAILED/CANCELLED engines) well within the SAME
+    # wall-clock budget and pending eligible files remain under a realistic wave size,
+    # analyze up to 2 additional ranked waves (<= 3 * max_files total) without increasing
+    # max_seconds or memory bounds. Small explicit file caps (<24) stay strictly bounded.
+    waves_executed = 1
+    wave1_had_error = any(
+        es["status"] in {"FAILED", "CANCELLED"} for es in engine_statuses.values()
+    )
+    max_total_wave_files = max_files * 3 if (max_files >= 24 and not wave1_had_error) else max_files
+    while (
+        waves_executed < 3
+        and not wave1_had_error
+        and len(selected_paths) < min(len(raw_by_path), max_total_wave_files)
+        and (deadline - time.monotonic()) > max(1.5, max_seconds * 0.25)
+    ):
+        check_stop_requested()
+        wave_paths: list[str] = []
+        for summ in ranked_summaries:
+            if len(wave_paths) >= max_files or len(selected_paths) + len(wave_paths) >= max_total_wave_files:
+                break
+            if summ.path not in selected_set and summ.path in raw_by_path:
+                selected_set.add(summ.path)
+                wave_paths.append(summ.path)
+            for partner in sorted(cross_partners.get(summ.path, ())):
+                if len(wave_paths) >= max_files or len(selected_paths) + len(wave_paths) >= max_total_wave_files:
+                    break
+                if partner not in selected_set and partner in raw_by_path:
+                    selected_set.add(partner)
+                    wave_paths.append(partner)
+        if not wave_paths:
+            break
+        waves_executed += 1
+        selected_paths.extend(wave_paths)
+        w_py_mods: dict[str, ast.Module] = {}
+        w_py_meta: dict[str, tuple[SourceReference, bytes]] = {}
+        w_js_sources: dict[str, tuple[str, bytes]] = {}
+        for np in wave_paths:
+            lang, raw, sref = raw_by_path[np]
+            workspace_sources[np] = raw
+            known_paths.add(np)
+            if lang == "python":
+                try:
+                    mod_ast = ast.parse(raw.decode("utf-8"))
+                    w_py_mods[np] = mod_ast
+                    w_py_meta[np] = (sref, raw)
+                    py_modules[np] = mod_ast
+                    py_sources_meta[np] = (sref, raw)
+                    parsed_files += 1
+                except (SyntaxError, UnicodeDecodeError, RecursionError):
+                    failed_files += 1
+            else:
+                w_js_sources[np] = (lang, raw)
+                js_sources[np] = (lang, raw)
+                js_refs[np] = sref
+                parsed_files += 1
+        wave_dl = min(deadline - 0.5, time.monotonic() + max(1.0, (deadline - time.monotonic()) * 0.6))
+        if w_py_mods and "COMPOSITIONAL_CAUSAL_ENGINE" in active_engine_set and time.monotonic() < wave_dl:
+            try:
+                w_exps = analyze_workspace_causality(w_py_mods, deadline=wave_dl)
+                w_obs = _admit_explanations(w_exps, "COMPOSITIONAL_CAUSAL_ENGINE")
+                deeply_analyzed_files_set.update(w_py_mods.keys())
+                es = engine_statuses.get("COMPOSITIONAL_CAUSAL_ENGINE")
+                if es:
+                    es["observations"] += w_obs
+                    es["files_attempted"] += len(w_py_mods)
+                    es["files_completed"] += len(w_py_mods)
+                    engines_executed["COMPOSITIONAL_CAUSAL_ENGINE"] = es["observations"]
+            except Exception:
+                pass
+        if w_js_sources and "JS_TS_COMPOSITIONAL_ENGINE" in active_engine_set and time.monotonic() < wave_dl:
+            try:
+                from app.agent_runtime.js_compositional import analyze_js_workspace_causality
+
+                w_jexps = analyze_js_workspace_causality(w_js_sources, deadline=wave_dl)
+                w_jobs = _admit_explanations(w_jexps, "JS_TS_COMPOSITIONAL_ENGINE")
+                deeply_analyzed_files_set.update(w_js_sources.keys())
+                es = engine_statuses.get("JS_TS_COMPOSITIONAL_ENGINE")
+                if es:
+                    es["observations"] += w_jobs
+                    es["files_attempted"] += len(w_js_sources)
+                    es["files_completed"] += len(w_js_sources)
+                    engines_executed["JS_TS_COMPOSITIONAL_ENGINE"] = es["observations"]
+            except Exception:
+                pass
+
     # Real semantic completeness metrics (NEVER conflated with scan lifecycle COMPLETED!)
     deeply_analyzed_count = len(deeply_analyzed_files_set)
     pending_files = max(0, eligible_source_files - deeply_analyzed_count - failed_files)
@@ -1703,6 +1848,7 @@ def build_scan_causal_intelligence(
         "semantic_coverage_ratio": cov_ratio,
         "semantic_completeness_status": completeness_status,
         "cross_partner_links": sum(len(v) for v in cross_partners.values()),
+        "waves_executed": waves_executed,
     }
 
     total_ms = round((time.monotonic() - started_all) * 1000, 2)

@@ -47,7 +47,7 @@ Filename matching or vague prose does NOT earn credit. Each case is scored stric
 
 | System | Confirmed Prec / Recall | Conditional Prec / Recall | Exact Root-Cause Op Acc | Causal-Chain Acc | Clean Control Abstention | LLM Tokens | Wall-Clock (ms) | Status |
 |---|---|---|---|---|---|---|---|---|
-| **RepoLens (Deterministic)** | `UNDEFINED (0 preds)` / `0.0` | `1.0` / `1.0` | `0.875` | `0.75` | `1.0` | `0` | `577.97` | **MEASURED (Synthetic)** |
+| **RepoLens (Deterministic)** | `1.0` / `0.75` | `1.0` / `1.0` | `0.75` | `0.75` | `1.0` | `0` | `645.62` | **MEASURED (Synthetic)** |
 | OpenAI `GPT-6.3 Astra` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
 | OpenAI `GPT-6.1 Sol` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |
 | Google DeepMind `Gemini 4 Neon` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` | `UNMEASURED` |

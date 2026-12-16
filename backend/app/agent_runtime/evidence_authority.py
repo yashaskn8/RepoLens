@@ -41,6 +41,11 @@ import hashlib
 import re
 from typing import Any
 
+from app.agent_runtime.proof_checker import (
+    verify_proof_certificate_independently,
+    verify_replay_witness_independently,
+)
+
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{1,}")
@@ -127,6 +132,8 @@ class EvidenceAdmissionDecision:
     criteria_passed: dict[str, bool] = field(default_factory=dict)
     content_verified: bool = False
     symbol_verified: bool = False
+    proof_verified: bool = False
+    confirmation_scope: str = "NONE"  # "NONE" | "EXISTENTIAL_WITNESS" | "SCOPED_PROOF"
 
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
@@ -265,68 +272,61 @@ def _is_meaningful_triggering_state(triggering_state: Any) -> bool:
 def _validate_replay_witness_artifact(
     replay_witness: Any,
     *,
+    code: str = "",
     revision: str | None,
     path: str | None,
+    start_line: int | None = None,
+    symbol: str | None = None,
     sha256: str | None,
+    source_bytes: bytes | None = None,
+    obligation: str | None = None,
+    workspace_sources: dict[str, bytes] | None = None,
 ) -> tuple[bool, str | None]:
-    if not isinstance(replay_witness, dict) or not replay_witness:
-        return False, "FABRICATED_REPLAY_WITHOUT_WITNESS_ARTIFACT"
-    # Verify any embedded binding fields match the conclusion
-    w_rev = replay_witness.get("revision")
-    if w_rev is not None and revision is not None and str(w_rev).strip() != revision.strip():
-        return False, "REPLAY_WITNESS_REVISION_MISMATCH"
-    w_path = replay_witness.get("path")
-    if w_path is not None and path is not None and str(w_path).replace("\\", "/") != path.replace("\\", "/"):
-        return False, "REPLAY_WITNESS_PATH_MISMATCH"
-    w_sha = replay_witness.get("sha256")
-    if w_sha is not None and sha256 is not None and str(w_sha).strip().lower() != sha256.strip().lower():
-        return False, "REPLAY_WITNESS_CONTENT_MISMATCH"
-    # Require concrete execution data (not empty dict or meaningless flags)
-    has_evidence = any(
-        k in replay_witness and _has_nonempty_leaf(replay_witness[k])
-        for k in _REPLAY_WITNESS_EVIDENCE_KEYS
+    res = verify_replay_witness_independently(
+        replay_witness,
+        code=code,
+        revision=revision,
+        path=path,
+        start_line=start_line,
+        symbol=symbol,
+        sha256=sha256,
+        source_bytes=source_bytes,
+        obligation=obligation,
+        workspace_sources=workspace_sources,
     )
-    if not has_evidence:
-        return False, "REPLAY_WITNESS_MISSING_CONCRETE_EXECUTION_DATA"
-    return True, None
+    return res.verified, res.reason
 
 
 def _validate_proof_certificate_artifact(
     proof_certificate: Any,
     *,
+    code: str = "",
     revision: str | None,
     path: str | None,
+    start_line: int | None = None,
+    symbol: str | None = None,
     sha256: str | None,
     blob: str | None,
     universal_proof_claimed: bool,
+    source_bytes: bytes | None = None,
+    obligation: str | None = None,
+    workspace_sources: dict[str, bytes] | None = None,
 ) -> tuple[bool, str | None]:
-    if not isinstance(proof_certificate, dict) or not proof_certificate:
-        return False, "FABRICATED_SCOPED_PROOF_WITHOUT_CERTIFICATE"
-    c_rev = proof_certificate.get("revision")
-    if c_rev is not None and revision is not None and str(c_rev).strip() != revision.strip():
-        return False, "PROOF_CERTIFICATE_REVISION_MISMATCH"
-    c_path = proof_certificate.get("path")
-    if c_path is not None and path is not None and str(c_path).replace("\\", "/") != path.replace("\\", "/"):
-        return False, "PROOF_CERTIFICATE_PATH_MISMATCH"
-    c_sha = proof_certificate.get("sha256")
-    if c_sha is not None and sha256 is not None and str(c_sha).strip().lower() != sha256.strip().lower():
-        return False, "PROOF_CERTIFICATE_CONTENT_MISMATCH"
-    c_blob = proof_certificate.get("blob")
-    if c_blob is not None and blob is not None and str(c_blob).strip().lower() != blob.strip().lower():
-        return False, "PROOF_CERTIFICATE_BLOB_MISMATCH"
-    has_cert_substance = any(
-        k in proof_certificate and _has_nonempty_leaf(proof_certificate[k])
-        for k in _PROOF_CERTIFICATE_KEYS
+    res = verify_proof_certificate_independently(
+        proof_certificate,
+        code=code,
+        revision=revision,
+        path=path,
+        start_line=start_line,
+        symbol=symbol,
+        sha256=sha256,
+        blob=blob,
+        universal_proof_claimed=universal_proof_claimed,
+        source_bytes=source_bytes,
+        obligation=obligation,
+        workspace_sources=workspace_sources,
     )
-    if not has_cert_substance:
-        return False, "MALFORMED_PROOF_CERTIFICATE"
-    if universal_proof_claimed:
-        # Universal claim requires explicit certificate universal/domain proof declaration
-        if proof_certificate.get("universal_scope") is False:
-            return False, "UNIVERSAL_CLAIM_REJECTED_BY_CERTIFICATE_SCOPE"
-        if proof_certificate.get("single_witness_only") is True:
-            return False, "SINGLE_WITNESS_CANNOT_GRANT_UNIVERSAL_PROOF"
-    return True, None
+    return res.verified, res.reason
 
 
 def classify_evidence_tier(
@@ -366,6 +366,7 @@ def admit_causal_conclusion(
     sha256: str | None = None,
     expected_revision: str | None = None,
     source_bytes: bytes | None = None,
+    workspace_sources: dict[str, bytes] | None = None,
     evidence_snippet: str | None = None,
     repository_url: str | None = None,
     expected_repository_url: str | None = None,
@@ -570,23 +571,29 @@ def admit_causal_conclusion(
         tier_ok = False
         reasons.append("SOURCE_BOUND_TIER_WITHOUT_REPLAY")
 
-    # 7b-ii. SOURCE_BOUND_REPLAY / replay_executed=True MUST be backed by a concrete witness artifact!
-    effective_replay_witness = replay_witness
-    if effective_replay_witness is None and replay_executed and isinstance(triggering_state, dict):
-        # Allow callers passing concrete witness inside triggering_state ONLY if it passes full witness validation
-        effective_replay_witness = triggering_state
+    # 7b-ii. SOURCE_BOUND_REPLAY / replay_executed=True MUST be backed by an explicit,
+    # independently checked replay_witness artifact (NEVER auto-promote triggering_state!).
+    replay_witness_verified = False
     if replay_executed and norm_tier == "SOURCE_BOUND_REPLAY":
         w_ok, w_err = _validate_replay_witness_artifact(
-            effective_replay_witness,
+            replay_witness,
+            code=code,
             revision=revision,
             path=norm_path if path_ok else None,
+            start_line=start_line if line_ok else None,
+            symbol=symbol,
             sha256=sha256,
+            source_bytes=bytes(source_bytes) if isinstance(source_bytes, (bytes, bytearray)) else None,
+            obligation=behavioral_obligation,
+            workspace_sources=workspace_sources,
         )
         if not w_ok:
             tier_ok = False
             reasons.append(w_err or "FABRICATED_REPLAY_WITHOUT_WITNESS_ARTIFACT")
+        else:
+            replay_witness_verified = True
 
-    # 7c. Scoped mathematical proof & universal proof claims MUST be backed by a verified certificate!
+    # 7c. Scoped mathematical proof & universal proof claims MUST be backed by an independently verified certificate!
     claimed_cls_str = (
         claimed_evidence_class.value
         if isinstance(claimed_evidence_class, EvidenceClass)
@@ -608,11 +615,17 @@ def admit_causal_conclusion(
     if has_scoped_proof or norm_state == "VERIFIED_STATIC_DEFECT":
         c_ok, c_err = _validate_proof_certificate_artifact(
             proof_certificate,
+            code=code,
             revision=revision,
             path=norm_path if path_ok else None,
+            start_line=start_line if line_ok else None,
+            symbol=symbol,
             sha256=sha256,
             blob=blob,
             universal_proof_claimed=universal_proof_claimed,
+            source_bytes=bytes(source_bytes) if isinstance(source_bytes, (bytes, bytearray)) else None,
+            obligation=behavioral_obligation,
+            workspace_sources=workspace_sources,
         )
         if not c_ok:
             tier_ok = False
@@ -667,6 +680,12 @@ def admit_causal_conclusion(
         if norm_state == "VERIFIED_STATIC_DEFECT" and proof_cert_verified
         else "UNCERTAIN_REMEDIATION_SCOPE"
     )
+    is_proof_verified = bool(proof_cert_verified or replay_witness_verified)
+    conf_scope = (
+        "SCOPED_PROOF"
+        if (proof_cert_verified and has_scoped_proof)
+        else ("EXISTENTIAL_WITNESS" if replay_witness_verified else "NONE")
+    )
     return EvidenceAdmissionDecision(
         admitted=True,
         evidence_class=ev_class,
@@ -677,6 +696,8 @@ def admit_causal_conclusion(
         criteria_passed=criteria,
         content_verified=content_verified,
         symbol_verified=symbol_verified,
+        proof_verified=is_proof_verified,
+        confirmation_scope=conf_scope,
     )
 
 

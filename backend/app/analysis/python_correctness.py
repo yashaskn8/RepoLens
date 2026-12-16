@@ -793,6 +793,53 @@ def python_correctness_findings(path: str, tree: ast.Module, *, stdlib_asyncio=F
                             f"'{mutated_name} = {kind_name}() if {mutated_name} is None else {mutated_name}' inside the function body."
                         ),
                     )
+        # Build parent map & cleanup/test context for context-sensitive BROAD_EXCEPTION_SWALLOW
+        _CLEANUP_CALL_NAMES = frozenset({
+            "close", "unlink", "remove", "rmtree", "shutdown", "terminate", "kill",
+            "cancel", "join", "release", "flush", "dispose", "clear", "rmdir", "disconnect",
+        })
+        _finally_tries: set[int] = set()
+        for _n in _body_nodes(function.body):
+            if isinstance(_n, ast.Try) and _n.finalbody:
+                for _sub in _body_nodes(_n.finalbody):
+                    if isinstance(_sub, ast.Try):
+                        _finally_tries.add(id(_sub))
+        _is_cleanup_fn = function.name in {"__del__", "__exit__", "__aexit__", "close", "cleanup", "teardown", "tearDown"}
+        _is_test_fn = function.name.startswith("test_")
+        _fn_has_assert = any(
+            isinstance(_n, ast.Assert)
+            or (isinstance(_n, ast.Call) and isinstance(_n.func, ast.Attribute) and _n.func.attr.startswith("assert"))
+            for _n in _body_nodes(function.body)
+        )
+
+        def _is_intentional_suppression_context(try_node: ast.Try) -> bool:
+            # 1. Optional-import / capability probe: try body only performs import(s)
+            if try_node.body and all(isinstance(s, (ast.Import, ast.ImportFrom)) for s in try_node.body):
+                return True
+            # 2. Best-effort resource cleanup inside finally/teardown or pure cleanup calls
+            if id(try_node) in _finally_tries or _is_cleanup_fn:
+                return True
+            calls_in_try = [c for c in _body_nodes(try_node.body) if isinstance(c, ast.Call)]
+            if calls_in_try and all(
+                isinstance(c.func, ast.Attribute) and c.func.attr in _CLEANUP_CALL_NAMES
+                for c in calls_in_try
+            ) and not any(isinstance(s, ast.Raise) for s in _body_nodes(try_node.body)):
+                return True
+            # 3. Expected-exception test harness: test function that intentionally invokes a failing
+            #    operation inside try/except pass and asserts on captured state/side-effects afterward!
+            if _is_test_fn and _fn_has_assert:
+                # Only treat as expected-exception test harness if try is directly in test body
+                # and an assert statement follows it (not silently burying an unasserted error!)
+                for idx, stmt in enumerate(function.body):
+                    if stmt is try_node:
+                        if any(
+                            isinstance(after, ast.Assert)
+                            or any(isinstance(sub, ast.Assert) for sub in _body_nodes([after]))
+                            for after in function.body[idx + 1:]
+                        ):
+                            return True
+            return False
+
         for node in _body_nodes(function.body):
             if isinstance(node, ast.Try) and any(isinstance(child, (ast.Call, ast.Raise))
                                                 for child in _body_nodes(node.body)):
@@ -804,9 +851,10 @@ def python_correctness_findings(path: str, tree: ast.Module, *, stdlib_asyncio=F
                         and not local[handler.type.id]
                     )
                     if broad and not node.orelse and all(isinstance(statement, ast.Pass) for statement in handler.body):
-                        yield _finding(path, handler, "BROAD_EXCEPTION_SWALLOW", "Broad exception handler discards errors",
-                                       "The broad handler only executes pass when protected operations raise a caught exception.",
-                                       "Handle the expected exception explicitly, or propagate it to the caller.")
+                        if not _is_intentional_suppression_context(node):
+                            yield _finding(path, handler, "BROAD_EXCEPTION_SWALLOW", "Broad exception handler discards errors",
+                                           "The broad handler only executes pass when protected operations raise a caught exception.",
+                                           "Handle the expected exception explicitly, or propagate it to the caller.")
                     if broad:
                         break
 

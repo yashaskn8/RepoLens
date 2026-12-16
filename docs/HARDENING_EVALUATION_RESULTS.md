@@ -11,36 +11,37 @@
 
 | Metric | `dev` (6 pos / 3 neg, synthetic) | `validation` (10 pos / 6 neg, synthetic) | `synthetic_adversarial` (8 pos / 5 neg, synthetic) |
 |---|---:|---:|---:|
-| 1a. Confirmed Precision (TP / (TP+FP); UNDEFINED if 0 preds) | `1.0` | `UNDEFINED (0 denom)` | `UNDEFINED (0 denom)` |
-| 1b. Confirmed Recall / Confirmation Coverage (confirmed_tp / pos) | `0.1667` | `0.0` | `0.0` |
-| 1c. Confirmed Counts (TP / FP) | `1 / 0` | `0 / 0` | `0 / 0` |
+| 1a. Confirmed Precision (TP / (TP+FP); UNDEFINED if 0 preds) | `1.0` | `1.0` | `1.0` |
+| 1b. Confirmed Recall / Confirmation Coverage (confirmed_tp / pos) | `0.5` | `0.6` | `0.75` |
+| 1c. Confirmed Counts (TP / FP) | `3 / 0` | `6 / 0` | `6 / 0` |
 | 2a. Conditional Precision (TP / (TP+FP), incl. extra FPs) | `1.0` | `1.0` | `1.0` |
 | 2b. Conditional Discovery Recall (matched_tp / pos) | `1.0` | `1.0` | `1.0` |
 | 2c. Extra False Positives on Defective Repos | `0` | `0` | `0` |
 | 3a. Localization Accuracy (root path + symbol) | `1.0` | `0.9` | `0.875` |
-| 3b. Exact Root-Cause Operation & Role Accuracy | `0.6667` | `0.8` | `0.875` |
-| 4. Structurally Validated Causal-Chain Accuracy | `0.5` | `0.7` | `0.75` |
-| 5. Validated Competing-Hypothesis Elimination Rate | `0.1667` | `0.4` | `0.375` |
+| 3b. Exact Root-Cause Operation & Role Accuracy | `0.3333` | `0.7` | `0.75` |
+| 4. Structurally Validated Causal-Chain Accuracy | `0.5` | `0.8` | `0.75` |
+| 5. Validated Competing-Hypothesis Elimination Rate | `0.5` | `0.9` | `1.0` |
 | 6. False Disprovals | `0` | `0` | `0` |
 | 7. Unsupported Confirmations | `0` | `0` | `0` |
 | 8. Missed Critical Defects | `0` | `0` | `0` |
 | 9. Appropriate Abstention Rate (Clean Controls) | `1.0` | `1.0` | `1.0` |
 | 10a. Real Deep-Analysis File Coverage (analyzed / eligible) | `1.0 (9/9)` | `1.0 (21/21)` | `1.0 (15/15)` |
-| 10b. Real Verified-Witness File Coverage (verified / eligible) | `0.3333 (3/9)` | `0.2381 (5/21)` | `0.3333 (5/15)` |
+| 10b. Real Verified-Witness File Coverage (verified / eligible) | `0.3333 (3/9)` | `0.2857 (6/21)` | `0.4 (6/15)` |
 | 11. Cross-Family Generalization | `6/6` | `10/10` | `8/8` |
-| 12a. Wall-Clock Latency (ms) | `733.89` | `873.43` | `668.83` |
-| 12b. Peak Traced Memory (KiB) | `21283.2` | `1890.4` | `1696.9` |
+| 12a. Wall-Clock Latency (ms) | `616.78` | `972.46` | `699.42` |
+| 12b. Peak Traced Memory (KiB) | `8564.0` | `2232.5` | `1746.4` |
 
 ## Controlled Per-Engine Enable/Disable Ablation (`validation` + `synthetic_adversarial`, 29 cases)
 
 | Deterministic Engine | Full-Run Statuses | Solo Matched | Unique Lost When Disabled | Overlap | Proofs/Disprovals Delta | Solo FPs | Solo ms | Marginal Overhead ms |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| `ATTESTED_CONTRACT_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 195.89 | 54.31 |
-| `INVARIANT_DISCOVERY_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 183.93 | -1.26 |
-| `COMPOSITIONAL_CAUSAL_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 15 | 15 | 0 | 0p / 0d | 0 | 310.28 | 148.15 |
-| `CROSS_LANGUAGE_CONTRACT_ENGINE` | `COMPLETED:2, NOT_APPLICABLE:27` | 2 | 2 | 0 | 0p / 0d | 0 | 177.34 | 41.04 |
-| `DOMAIN_CONTRACT_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 185.36 | 6.32 |
-| `SEMANTIC_SECURITY_FLOW_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 193.06 | 31.73 |
+| `ATTESTED_CONTRACT_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 177.64 | 35.8 |
+| `INVARIANT_DISCOVERY_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 0 | 0 | 0 | 0p / 0d | 0 | 216.88 | -31.12 |
+| `COMPOSITIONAL_CAUSAL_ENGINE` | `COMPLETED:28, NOT_APPLICABLE:1` | 15 | 15 | 0 | 0p / 0d | 0 | 319.07 | 179.45 |
+| `JS_TS_COMPOSITIONAL_ENGINE` | `COMPLETED:3, NOT_APPLICABLE:26` | 0 | 0 | 0 | 0p / 0d | 0 | 163.42 | -4.45 |
+| `CROSS_LANGUAGE_CONTRACT_ENGINE` | `COMPLETED:2, NOT_APPLICABLE:27` | 2 | 2 | 0 | 0p / 0d | 0 | 171.56 | 23.83 |
+| `DOMAIN_CONTRACT_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 175.72 | 31.52 |
+| `SEMANTIC_SECURITY_FLOW_ENGINE` | `COMPLETED:29` | 0 | 0 | 0 | 0p / 0d | 0 | 249.71 | -45.19 |
 
 ## Synthetic Adversarial Suite Per-Case Breakdown (Strict Mechanism & Source Matching)
 

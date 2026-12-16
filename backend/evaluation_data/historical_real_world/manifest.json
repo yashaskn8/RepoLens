@@ -1,0 +1,106 @@
+{
+  "corpus_version": "1.0.0",
+  "purpose": "Real-world historical defective-vs-corrected and post-fix large-repository local backend qualification corpus.",
+  "epistemic_disclosure": "Publicly documented historical bug-fix commits selected by the engineering agent; NOT an independently administered blind holdout. Correcting commits, issue numbers, and expected defect descriptions are strictly excluded from RepoLens discovery inputs. Missed historical defects outside static scope are reported honestly without tuning.",
+  "targets": [
+    {
+      "id": "rw_regression_wealthgenie",
+      "role": "PINNED_REGRESSION_TARGET",
+      "repository_url": "https://github.com/yashaskn8/Wealthgenie",
+      "defective_sha": "69a2470727f265d4303e4f8507eb0735a2a1ad90",
+      "corrected_sha": null,
+      "primary_language": "python+typescript",
+      "documented_reference": "Pinned WealthGenie regression baseline (excluded from discovery recall)",
+      "expected_behaviors": [
+        "PARTIAL_STATE_MUTATION_ON_ERROR in ml-service/rag/vector_store/mongo_vector_store.py",
+        "FINALLY_EXCEPTION_MASKING in ml-service/agent_evolution/cli.py",
+        "RESOURCE_DOUBLE_CLOSE in ml-service/agent_evolution/cli.py"
+      ]
+    },
+    {
+      "id": "rw_retest_pydantic_w25",
+      "role": "LARGE_REPO_POST_FIX_RETEST",
+      "repository_url": "https://github.com/pydantic/pydantic",
+      "defective_sha": "42b926def1c5980216035d0144c5f365fbd8791b",
+      "corrected_sha": null,
+      "primary_language": "python",
+      "documented_reference": "Campaign 2 W25 retest: SafeASTExecutor._iter_value host TypeError leak & downstream engine starvation",
+      "expected_behaviors": [
+        "COMPOSITIONAL_CAUSAL_ENGINE must NOT fail with TypeError",
+        "CROSS_LANGUAGE, DOMAIN_CONTRACT, SEMANTIC_SECURITY_FLOW must NOT be starved to BUDGET_EXHAUSTED"
+      ]
+    },
+    {
+      "id": "rw_retest_celery_w24",
+      "role": "LARGE_REPO_POST_FIX_RETEST",
+      "repository_url": "https://github.com/celery/celery",
+      "defective_sha": "0e500e09c40ad4fde502b5f3c9c45914fcee4e5c",
+      "corrected_sha": null,
+      "primary_language": "python",
+      "documented_reference": "Campaign 2 W24 retest: filter_hidden_settings recursion FP eliminated while retaining real FINALLY_EXCEPTION_MASKING in celery/contrib/testing/worker.py",
+      "expected_behaviors": [
+        "NO UNCONDITIONAL_SELF_RECURSION FP on celery/app/utils.py",
+        "Retain verified FINALLY_EXCEPTION_MASKING at celery/contrib/testing/worker.py:187"
+      ]
+    },
+    {
+      "id": "rw_retest_fastapi_w31_w32",
+      "role": "LARGE_REPO_POST_FIX_RETEST",
+      "repository_url": "https://github.com/fastapi/fastapi",
+      "defective_sha": "fa942656050bc6f5db4b0191f8edb54cabc8a7af",
+      "corrected_sha": null,
+      "primary_language": "python",
+      "documented_reference": "Campaign 3 W31/W32 retest: context-sensitive BROAD_EXCEPTION_SWALLOW noise reduction and multi-wave semantic coverage expansion beyond 96/465",
+      "expected_behaviors": [
+        "Eliminate test-harness BROAD_EXCEPTION_SWALLOW noise in tests/test_validation_error_context.py",
+        "Expand deeply analyzed files beyond 96 under unchanged 15s budget"
+      ]
+    },
+    {
+      "id": "rw_js_express",
+      "role": "UNFAMILIAR_JS_STANDALONE",
+      "repository_url": "https://github.com/expressjs/express",
+      "defective_sha": "43fca52d28a422c8be48fd489cbd4f2d6152bab6",
+      "corrected_sha": null,
+      "primary_language": "javascript",
+      "documented_reference": "Campaign 3 W29: verify standalone JS_TS_COMPOSITIONAL_ENGINE executes cleanly on pure JS repo with 0 FPs",
+      "expected_behaviors": [
+        "JS_TS_COMPOSITIONAL_ENGINE status=COMPLETED",
+        "Zero false positives"
+      ]
+    },
+    {
+      "id": "hist_koa_pr2105_protocol_validation",
+      "role": "HISTORICAL_DEFECT_PAIR",
+      "repository_url": "https://github.com/koajs/koa",
+      "defective_sha": "d3a6848dfc1a304c350c8cc82b5d9800f98c52c0",
+      "corrected_sha": "0fdc58f62c9d060d62bcc965741811ca018cf12a",
+      "primary_language": "javascript",
+      "documented_reference": "koajs/koa PR #2105: fix: only return http or https from request.protocol (header-derived protocol injection)",
+      "defect_category": "HEADER_PROTOCOL_VALIDATION_CONTRACT",
+      "expected_file": "lib/request.js"
+    },
+    {
+      "id": "hist_axios_pr11362_tojson_agent_serialization",
+      "role": "HISTORICAL_DEFECT_PAIR",
+      "repository_url": "https://github.com/axios/axios",
+      "defective_sha": "7a148cf691d39093bcc64e1203e067fa04c89f59",
+      "corrected_sha": "d0b4227ce75fd93ff069aecda4b45361db4371cb",
+      "primary_language": "javascript",
+      "documented_reference": "axios/axios PR #11362: fix(core): bound AxiosError.toJSON by labeling agents instead of serializing them (unbounded/circular agent serialization)",
+      "defect_category": "UNBOUNDED_OBJECT_SERIALIZATION",
+      "expected_file": "lib/core/AxiosError.js"
+    },
+    {
+      "id": "hist_requests_pr7502_encode_files_getattr",
+      "role": "HISTORICAL_DEFECT_PAIR",
+      "repository_url": "https://github.com/psf/requests",
+      "defective_sha": "661970d171d9c3e12e4c789c4768db647d8c4da0",
+      "corrected_sha": "6f205ff422bccd5e4c4fc0b64c5f3e7df5181db6",
+      "primary_language": "python",
+      "documented_reference": "psf/requests PR #7502: Fix _encode_files detection for __getattr__-based file wrappers",
+      "defect_category": "DYNAMIC_PROTOCOL_DETECTION_WRAPPER",
+      "expected_file": "src/requests/models.py"
+    }
+  ]
+}

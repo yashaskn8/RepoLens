@@ -16,6 +16,7 @@ import ast
 from dataclasses import dataclass, field
 from fractions import Fraction
 import re
+import time
 from typing import Any, Literal
 
 from app.agent_runtime.deepresolve_contracts import (
@@ -904,6 +905,7 @@ def discover_wp_relational_failures(
     module: ast.Module,
     *,
     max_paths: int = 24,
+    deadline: float | None = None,
 ) -> list[RelationalFailure]:
     """Use backward weakest-precondition over affine expressions + closed replay to find multi-variable faults."""
     helpers = {
@@ -913,6 +915,8 @@ def discover_wp_relational_failures(
     failures: list[RelationalFailure] = []
 
     for fn in helpers.values():
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         params = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args)]
         if not 1 <= len(params) <= 4 or fn.args.vararg or fn.args.kwarg:
             continue
@@ -950,7 +954,7 @@ def discover_wp_relational_failures(
         found_lines: set[int] = set()
 
         def _explore(stmts: list[ast.stmt], env: dict[str, LinExpr], conds: list[LinConstraint], origins: list[int]) -> None:
-            if paths_seen[0] >= max_paths:
+            if paths_seen[0] >= max_paths or (deadline is not None and time.monotonic() >= deadline):
                 return
             for idx, stmt in enumerate(stmts):
                 if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):

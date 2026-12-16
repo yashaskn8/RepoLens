@@ -33,6 +33,7 @@ import ast
 import copy
 import itertools
 import math
+import time
 from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 from typing import Any, Callable, Literal
@@ -3465,9 +3466,14 @@ def _detect_implicit_conservation_relation(
     init_args: tuple[Any, ...],
     pub_methods: list[ast.FunctionDef],
     call_templates: list[tuple[ast.FunctionDef, tuple[Any, ...]]],
+    *,
+    base_executor: SafeASTExecutor | None = None,
+    deadline: float | None = None,
 ) -> tuple[tuple[str, ...], str] | None:
     """Detect an exact additive conservation law established at __init__ and preserved by at least one mutator."""
-    ex = SafeASTExecutor(modules, max_steps=400)
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
+    ex = base_executor.clone_world(())[0] if base_executor is not None else SafeASTExecutor(modules, max_steps=400)
     inst0, res0 = ex.instantiate_class(path, cls.name, args=copy.deepcopy(init_args))
     if inst0 is None or not res0.ok:
         return None
@@ -3479,6 +3485,8 @@ def _detect_implicit_conservation_relation(
         return None
     candidates: list[tuple[tuple[str, ...], str]] = []
     for total_attr in num_attrs:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         tot_val = inst0.attrs[total_attr]
         if tot_val <= 0:
             continue
@@ -3488,6 +3496,8 @@ def _detect_implicit_conservation_relation(
                 if abs(sum(inst0.attrs[p] for p in parts) - tot_val) <= 1e-9:
                     # Confirm at least one mutator changes at least two of the terms while conserving the sum
                     for m, cargs in call_templates:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            return candidates[0] if candidates else None
                         ex_t, (inst_t,) = ex.clone_world((inst0,))
                         before = {a: inst_t.attrs.get(a) for a in (*parts, total_attr)}
                         sr = ex_t.call_method(inst_t, m.name, args=copy.deepcopy(cargs))
@@ -3880,9 +3890,14 @@ def _explore_cross_instance_aliasing(
     cls: ast.ClassDef,
     init_args: tuple[Any, ...],
     call_templates: list[tuple[ast.FunctionDef, tuple[Any, ...]]],
+    *,
+    base_executor: SafeASTExecutor | None = None,
+    deadline: float | None = None,
 ) -> MultiStepStateViolation | None:
     """Detect silent cross-instance corruption via shared mutable class attributes or shared constructor state."""
-    ex = SafeASTExecutor(modules, max_steps=400)
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
+    ex = base_executor.clone_world(())[0] if base_executor is not None else SafeASTExecutor(modules, max_steps=400)
     scls = ex._module_globals.get(path, {}).get(cls.name)
     if not isinstance(scls, SafeClass) or scls.has_unresolved_base:
         return None
@@ -3986,6 +4001,7 @@ def explore_state_machine_violations(
     *,
     max_seq_len: int = 4,
     max_explored_nodes: int = 90,
+    deadline: float | None = None,
 ) -> list[MultiStepStateViolation]:
     """Bounded dependency-aware BFS model checker over actual Python class ASTs.
 
@@ -3998,12 +4014,18 @@ def explore_state_machine_violations(
     Every BFS branch and delta-minimization replay executes in a fully isolated world clone
     with topology-preserving heap fingerprinting and exact `ViolationSignature` equivalence.
     """
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
     violations: list[MultiStepStateViolation] = []
     base_executor = SafeASTExecutor(modules, max_steps=400)
 
     for path in sorted(modules):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         mod = modules[path]
         for cls in (n for n in mod.body if isinstance(n, ast.ClassDef)):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             scls = base_executor._module_globals.get(path, {}).get(cls.name)
             if not isinstance(scls, SafeClass) or scls.has_unresolved_base:
                 continue
@@ -4071,7 +4093,10 @@ def explore_state_machine_violations(
 
             # Check cross-instance shared mutable class-state corruption independently!
             if has_mutable_class_attr:
-                cross_v = _explore_cross_instance_aliasing(modules, path, cls, init_args, call_templates)
+                cross_v = _explore_cross_instance_aliasing(
+                    modules, path, cls, init_args, call_templates,
+                    base_executor=base_executor, deadline=deadline,
+                )
                 if cross_v is not None:
                     violations.append(cross_v)
 
@@ -4079,12 +4104,15 @@ def explore_state_machine_violations(
             if inv_method is None and not has_internal_asserts:
                 implicit_conservation = _detect_implicit_conservation_relation(
                     modules, path, cls, init_args, pub_methods, call_templates,
+                    base_executor=base_executor, deadline=deadline,
                 )
                 if implicit_conservation is None:
                     continue
                 inv_read_attrs = set(implicit_conservation[0]) | {implicit_conservation[1]}
 
-            init_exec = SafeASTExecutor(modules, max_steps=400)
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            init_exec, _ = base_executor.clone_world(())
             inst0, init_res = init_exec.instantiate_class(path, cls.name, args=copy.deepcopy(init_args))
             if inst0 is None or not init_res.ok:
                 continue
@@ -4110,10 +4138,14 @@ def explore_state_machine_violations(
             explored = 0
 
             while frontier and explored < max_explored_nodes and not found_violation:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
                 cur_exec, cur_inst, trace = frontier.pop(0)
                 if len(trace) >= max_seq_len:
                     continue
                 for m, cargs in call_templates:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
                     explored += 1
                     if explored > max_explored_nodes:
                         break
